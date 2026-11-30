@@ -79,6 +79,23 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     if (!ok) {
         return Err(ServeError.NoMemory);
     }
+    for (i in 0..a.users.length) {
+        let u = borrow a.users[i];
+        let permissions: Permissions? = match (borrow u.permissions) {
+            Some(p) => copyPermissions(p),
+            null => null,
+        };
+        match (c.users.push(
+            User { user: copyText(u.user.view()), pass: copyText(u.pass.view()), permissions: permissions },
+        )) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
+    c.defaultPermissions = match (borrow a.defaultPermissions) {
+        Some(p) => copyPermissions(p),
+        null => null,
+    };
     return Ok(c);
 }
 
@@ -215,6 +232,23 @@ struct Session {
     connected: bool;
     firstPongSent: bool;
     batch: Vector<Cmd>;
+    /// The authenticated user's permissions, when it has any.
+    permissions: ConnPermissions?;
+    denyFilterSent: bool;
+}
+
+/// Go's %q for the ASCII subjects in permission errors.
+fn quoted(out: borrow mut String, s: Slice<u8>) {
+    let _ = out.append("\"");
+    for (i in 0..s.length) {
+        let c = s[i];
+        if (c == 34u8 || c == 92u8) {
+            let _ = out.append("\\");
+        }
+        let one = [c];
+        let _ = out.append(StringView.fromUtf8(one[..]) ?? "?");
+    }
+    let _ = out.append("\"");
 }
 
 fn violation(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>) {
@@ -289,19 +323,36 @@ async fn handle(
             };
             if (shared.authRequired && !session.connected) {
                 // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
-                let needsBcrypt = isBcrypt(
+                var needsBcrypt = isBcrypt(
                     shared.auth.token.view().bytes(),
                 ) || isBcrypt(shared.auth.pass.view().bytes());
+                for (u in 0..shared.auth.users.length) {
+                    needsBcrypt = needsBcrypt || isBcrypt(shared.auth.users[u].pass.view().bytes());
+                }
                 let auth = borrow shared.auth;
                 let user = o.user.view().bytes();
                 let pass = o.pass.view().bytes();
                 let token = o.authToken.view().bytes();
-                let ok = if (needsBcrypt) await Async.blocking(() => authorized(auth, user, pass, token))
-                    else authorized(auth, user, pass, token);
-                if (!ok) {
-                    await flush(session, commands, answer)?;
-                    violation(out, pending);
-                    return Ok(Next.End);
+                let who = if (needsBcrypt) await Async.blocking(() => identify(auth, user, pass, token))
+                    else identify(auth, user, pass, token);
+                match (who) {
+                    Identity.Denied => {
+                        await flush(session, commands, answer)?;
+                        violation(out, pending);
+                        return Ok(Next.End);
+                    }
+                    Identity.Unrestricted => {}
+                    Identity.ListedUser(index) => {
+                        match (permissionsOf(auth, index)) {
+                            Some(p) => {
+                                match (ConnPermissions.create(borrow p)) {
+                                    Ok(cp) => { session.permissions = cp; }
+                                    Err(_) => { return Err(ServeError.NoMemory); }
+                                }
+                            }
+                            null => {}
+                        }
+                    }
                 }
                 connectedFlag.get().store(1);
             }
@@ -358,6 +409,50 @@ async fn handle(
             }
         }
         Op.Sub(subject, queue, sid) => {
+            // processSubEx checks permissions before the subject.
+            var permitted = true;
+            var needsFilter = false;
+            let q: Slice<u8>? = match (borrow queue) {
+                Some(v) => v.view(),
+                null => null,
+            };
+            match (borrow mut session.permissions) {
+                Some(p) => {
+                    permitted = p.canSubscribe(subject.view(), q);
+                    needsFilter = permitted && p.needsDenyFilter(subject.view());
+                }
+                null => {}
+            }
+            if (!permitted) {
+                await flush(session, commands, answer)?;
+                var text = String.create();
+                let _ = text.append("-ERR 'Permissions Violation for Subscription to ");
+                quoted(mut text, subject.view());
+                match (q) {
+                    Some(name) => {
+                        let _ = text.append(" using queue ");
+                        quoted(mut text, name);
+                    }
+                    null => {}
+                }
+                let _ = text.append("'\r\n");
+                let _ = sendText(out, pending, text.view());
+                return Ok(Next.Go);
+            }
+            if (needsFilter && !session.denyFilterSent) {
+                session.denyFilterSent = true;
+                var list = Vector<String>.create();
+                match (borrow session.permissions) {
+                    Some(p) => {
+                        let deny = p.denySubjects();
+                        for (i in 0..deny.length) {
+                            let _ = list.push(copyText(deny[i].view()));
+                        }
+                    }
+                    null => {}
+                }
+                queueCmd(session, Cmd.DenyFilter(session.id, list))?;
+            }
             if (!isValidSubject(subject.view())) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'Invalid Subject'\r\n");
@@ -377,16 +472,30 @@ async fn handle(
             }
         }
         Op.Pub(subject, reply, hdr, message) => {
-            // processInboundClientMsg answers +OK first, then delivers; pedantic mode reports a subject with
-            // wildcards and still delivers.
-            if (session.verbose || (session.pedantic && !isValidLiteralSubject(subject.view()))) {
+            // processPub reports a pedantic subject with wildcards and goes on; processInboundClientMsg then checks
+            // the publish permission (a violation gets no +OK), sends verbose's +OK, and delivers.
+            let badSubject = session.pedantic && !isValidLiteralSubject(subject.view());
+            var allowed = true;
+            match (borrow mut session.permissions) {
+                Some(p) => { allowed = p.canPublish(subject.view()); }
+                null => {}
+            }
+            if (badSubject || !allowed || session.verbose) {
                 await flush(session, commands, answer)?;
-                if (session.pedantic && !isValidLiteralSubject(subject.view())) {
-                    let _ = sendText(out, pending, "-ERR 'Invalid Publish Subject'\r\n");
-                }
-                if (session.verbose) {
-                    let _ = sendText(out, pending, "+OK\r\n");
-                }
+            }
+            if (badSubject) {
+                let _ = sendText(out, pending, "-ERR 'Invalid Publish Subject'\r\n");
+            }
+            if (!allowed) {
+                var text = String.create();
+                let _ = text.append("-ERR 'Permissions Violation for Publish to ");
+                quoted(mut text, subject.view());
+                let _ = text.append("'\r\n");
+                let _ = sendText(out, pending, text.view());
+                return Ok(Next.Go);
+            }
+            if (session.verbose) {
+                let _ = sendText(out, pending, "+OK\r\n");
             }
             queueCmd(session, Cmd.Pub(session.id, subject, reply, hdr, message))?;
         }
@@ -418,6 +527,8 @@ async fn reader(
         connected: false,
         firstPongSent: false,
         batch: Vector<Cmd>.create(),
+        permissions: null,
+        denyFilterSent: false,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {

@@ -1,5 +1,5 @@
 // Simple authentication: nats-server's `server/auth.go` for a single user or a token (isClientAuthorized's "simple
-// auth" and comparePasswords). Accounts, users lists, nkeys and JWTs come in phase 2.
+// auth" and comparePasswords), and users lists with permissions. Accounts, nkeys and JWTs come later in phase 2.
 
 import bcrypt.Bcrypt;
 
@@ -8,12 +8,22 @@ public struct AuthConfig {
     public user: String;
     public pass: String;
     public token: String;
+    /// authorization { users: [...] }
+    public users: Vector<User>;
+    /// authorization { default_permissions: ... }, for listed users without their own.
+    public defaultPermissions: Permissions?;
 
-    public fn none() -> AuthConfig =>
-        AuthConfig { user: String.create(), pass: String.create(), token: String.create() };
+    public fn none() -> AuthConfig => AuthConfig {
+        user: String.create(),
+        pass: String.create(),
+        token: String.create(),
+        users: Vector<User>.create(),
+        defaultPermissions: null,
+    };
 
-    /// nats-server asks for auth when it has a token or a user (auth_required in INFO).
-    public fn required(borrow this) -> bool => this.token.view().length() > 0 || this.user.view().length() > 0;
+    /// nats-server asks for auth when it has a token, a user or a users list (auth_required in INFO).
+    public fn required(borrow this) -> bool =>
+        this.token.view().length() > 0 || this.user.view().length() > 0 || this.users.length > 0;
 }
 
 /// validBcryptPrefix: `$2` then a, b, x or y, then `$`, two digits and `$`.
@@ -62,4 +72,285 @@ public fn authorized(config: borrow AuthConfig, user: Slice<u8>, pass: Slice<u8>
         return comparePasswords(config.pass.view().bytes(), pass);
     }
     return false;
+}
+
+// --- Users lists and permissions (auth.go's users map, client.go's setPermissions, canSubscribe,
+// pubAllowedFullCheck, loadMsgDenyFilter and checkDenySub, sublist.go's isSubsetMatchTokenized) ---
+
+/// An allow and a deny list; a list that is not there is not the same as an empty one: no allow list allows
+/// everything, an empty one nothing.
+public struct SubjectPermission {
+    public allow: Vector<String>?;
+    public deny: Vector<String>?;
+
+    public fn none() -> SubjectPermission => SubjectPermission { allow: null, deny: null };
+}
+
+public struct Permissions {
+    public publish: SubjectPermission;
+    public subscribe: SubjectPermission;
+
+    public fn none() -> Permissions =>
+        Permissions { publish: SubjectPermission.none(), subscribe: SubjectPermission.none() };
+}
+
+public struct User {
+    public user: String;
+    public pass: String;
+    public permissions: Permissions?;
+}
+
+fn copyList(list: borrow Vector<String>?) -> Vector<String>? {
+    match (list) {
+        Some(items) => {
+            var out = Vector<String>.create();
+            for (i in 0..items.length) {
+                var s = String.create();
+                let _ = s.append(items[i].view());
+                let _ = out.push(s);
+            }
+            return out;
+        }
+        null => { return null; }
+    }
+}
+
+public fn copyPermissions(p: borrow Permissions) -> Permissions => Permissions {
+    publish: SubjectPermission { allow: copyList(borrow p.publish.allow), deny: copyList(borrow p.publish.deny) },
+    subscribe: SubjectPermission { allow: copyList(borrow p.subscribe.allow), deny: copyList(borrow p.subscribe.deny) },
+};
+
+/// Who CONNECT authenticated as: no one, someone without permissions, or a user of the list.
+public enum Identity {
+    Denied,
+    Unrestricted,
+    ListedUser(usize),
+}
+
+/// isClientAuthorized for a users list as well: the user by name, then its password.
+public fn identify(config: borrow AuthConfig, user: Slice<u8>, pass: Slice<u8>, token: Slice<u8>) -> Identity {
+    if (config.users.length > 0) {
+        for (i in 0..config.users.length) {
+            if (config.users[i].user.view().bytes() == user) {
+                return if (comparePasswords(
+                    config.users[i].pass.view().bytes(),
+                    pass,
+                )) Identity.ListedUser(i) else Identity.Denied;
+            }
+        }
+        return Identity.Denied;
+    }
+    return if (authorized(config, user, pass, token)) Identity.Unrestricted else Identity.Denied;
+}
+
+/// The permissions a listed user has: its own, else the default_permissions.
+public fn permissionsOf(config: borrow AuthConfig, index: usize) -> Permissions? {
+    match (borrow config.users[index].permissions) {
+        Some(p) => { return copyPermissions(p); }
+        null => {}
+    }
+    match (borrow config.defaultPermissions) {
+        Some(p) => { return copyPermissions(p); }
+        null => { return null; }
+    }
+}
+
+/// A list as a sublist (setPermissions); a subscribe permission "subject queue" is a queue entry.
+fn listSublist(list: borrow Vector<String>?, withQueues: bool) -> Result<Sublist?, SublistError> {
+    match (list) {
+        Some(items) => {
+            var s = Sublist.create()?;
+            for (i in 0..items.length) {
+                let text = items[i].view();
+                var subject = text;
+                var queue: Slice<u8>? = null;
+                if (withQueues) {
+                    let trimmed = text.trim();
+                    match (trimmed.indexOf(" ")) {
+                        Some(at) => {
+                            subject = trimmed.sliceTo(at);
+                            queue = trimmed.sliceFrom(at + 1).trim().bytes();
+                        }
+                        null => { subject = trimmed; }
+                    }
+                }
+                s.insert(subject.bytes(), queue, truncate<u32>(i))?;
+            }
+            return Ok(s);
+        }
+        null => { return Ok(null); }
+    }
+}
+
+fn hasWildcard(subject: Slice<u8>) -> bool {
+    var start: usize = 0;
+    for (i in 0..subject.length + 1) {
+        if (i == subject.length || subject[i] == 46u8) {
+            if (i - start == 1 && (subject[start] == 42u8 || subject[start] == 62u8)) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+fn tokenAt(s: Slice<u8>, index: usize) -> Slice<u8>? {
+    var n: usize = 0;
+    var start: usize = 0;
+    for (i in 0..s.length + 1) {
+        if (i == s.length || s[i] == 46u8) {
+            if (n == index) {
+                return s[start..i];
+            }
+            n += 1;
+            start = i + 1;
+        }
+    }
+    return null;
+}
+
+fn tokenCount(s: Slice<u8>) -> usize {
+    var n: usize = 1;
+    for (i in 0..s.length) {
+        if (s[i] == 46u8) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// subjectIsSubsetMatch(subject, test): whether everything `subject` matches, `test` matches too
+/// (isSubsetMatchTokenized).
+public fn isSubsetMatch(subject: Slice<u8>, test: Slice<u8>) -> bool {
+    let count = tokenCount(subject);
+    let testCount = tokenCount(test);
+    for (i in 0..testCount) {
+        if (i >= count) {
+            return false;
+        }
+        let t2 = tokenAt(test, i) ?? [];
+        if (t2.length == 0) {
+            return false;
+        }
+        if (t2.length == 1 && t2[0] == 62u8) {
+            return true;
+        }
+        let t1 = tokenAt(subject, i) ?? [];
+        if (t1.length == 0 || (t1.length == 1 && t1[0] == 62u8)) {
+            return false;
+        }
+        if (t1.length == 1 && t1[0] == 42u8) {
+            if (!(t2.length == 1 && t2[0] == 42u8)) {
+                return false;
+            }
+            continue;
+        }
+        if (!(t2.length == 1 && t2[0] == 42u8) && t1 != t2) {
+            return false;
+        }
+    }
+    return count == testCount;
+}
+
+/// One connection's permissions, as sublists to match against.
+public struct ConnPermissions {
+    pubAllow: Sublist?;
+    pubDeny: Sublist?;
+    subAllow: Sublist?;
+    subDeny: Sublist?;
+    /// The subscribe deny list as written (the darray), for the delivery filter.
+    denyList: Vector<String>;
+    result: MatchResult;
+
+    public fn create(p: borrow Permissions) -> Result<ConnPermissions, SublistError> {
+        return Ok(ConnPermissions {
+            pubAllow: listSublist(borrow p.publish.allow, false)?,
+            pubDeny: listSublist(borrow p.publish.deny, false)?,
+            subAllow: listSublist(borrow p.subscribe.allow, true)?,
+            subDeny: listSublist(borrow p.subscribe.deny, true)?,
+            denyList: copyList(borrow p.subscribe.deny) ?? Vector<String>.create(),
+            result: MatchResult.create(),
+        });
+    }
+
+    /// pubAllowedFullCheck: the allow list, when there is one, must match; the deny list must not.
+    public fn canPublish(borrow mut this, subject: Slice<u8>) -> bool {
+        var allowed = true;
+        var result = replace(mut this.result, MatchResult.create());
+        match (borrow this.pubAllow) {
+            Some(list) => {
+                let _ = list.matchSubject(subject, mut result);
+                allowed = result.psubs().length > 0;
+            }
+            null => {}
+        }
+        if (allowed) {
+            match (borrow this.pubDeny) {
+                Some(list) => {
+                    let _ = list.matchSubject(subject, mut result);
+                    allowed = result.psubs().length == 0;
+                }
+                null => {}
+            }
+        }
+        this.result = result;
+        return allowed;
+    }
+
+    /// canSubscribe, with the queue rules: an entry with a queue allows (or denies) that queue only.
+    public fn canSubscribe(borrow mut this, subject: Slice<u8>, queue: Slice<u8>?) -> bool {
+        var allowed = true;
+        var result = replace(mut this.result, MatchResult.create());
+        match (borrow this.subAllow) {
+            Some(list) => {
+                let _ = list.matchSubject(subject, mut result);
+                allowed = result.psubs().length > 0;
+                match (queue) {
+                    Some(q) => {
+                        if (result.queueCount() > 0) {
+                            allowed = result.findQueue(q).isSome();
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (allowed) {
+            match (borrow this.subDeny) {
+                Some(list) => {
+                    let _ = list.matchSubject(subject, mut result);
+                    allowed = result.psubs().length == 0;
+                    match (queue) {
+                        Some(q) => {
+                            if (result.queueCount() > 0) {
+                                allowed = result.findQueue(q).isNull();
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        this.result = result;
+        return allowed;
+    }
+
+    /// Whether an allowed wildcard subscription takes in a denied subject, so that deliveries to this connection
+    /// must be filtered against the deny list (canSubscribe's loadMsgDenyFilter).
+    public fn needsDenyFilter(borrow this, subject: Slice<u8>) -> bool {
+        if (this.subDeny.isNull() || !hasWildcard(subject)) {
+            return false;
+        }
+        for (i in 0..this.denyList.length) {
+            if (isSubsetMatch(this.denyList[i].view().bytes(), subject)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public fn denySubjects(borrow this) -> borrow(this) Vector<String> => borrow this.denyList;
 }

@@ -556,6 +556,50 @@ from the fields that are expected to differ: server ID, version, timestamps and 
 The conformance suite is also the start of a CeeSafe NATS **client** library, which CeeSafe programs need in any
 case to talk to either server.
 
+## Phase 2: security and operations
+
+The plan, in dependency order. Each step is checked as in phase 1: nats-server's own behaviour, recorded from raw
+sessions, becomes conformance cases, and its tests become unit tests.
+
+| Step | State | Where |
+|---|---|---|
+| 1. Users lists with permissions: publish/subscribe allow and deny, queue entries, default_permissions, the delivery deny filter | **done** 2026-11-30 | `nats_core/src/auth.cee`, `options.cee`; conformance suite `perms` |
+| 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | next | |
+| 3. Imports and exports: streams and services between accounts | | |
+| 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | | |
+| 5. TLS: client connections (the one-task design of spike 5), verify and certificates | | |
+| 6. allow_responses, max_connections and max_subscriptions, no_auth_user | | |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | | |
+| 8. JWT and operator mode, resolver | | |
+
+**Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
+pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
+- **Config shapes** (parseUserPermissions, parseVariablePermissions, parsePermSubjects, checkPermSubjectArray):
+  `publish`/`pub` and `subscribe`/`sub`, each a subject, an array, or `{allow, deny}`. Subscribe entries may be
+  "subject queue". The same errors as nats-server: an unknown field, a bad subject or queue, and a users list
+  together with a single user or a token.
+- **Checks** (pubAllowedFullCheck, canSubscribe) are made with sublists, as nats-server makes them:
+  - an allow list must match, if there is one; a deny list must not;
+  - a queue entry allows (or denies) that queue only, and an entry without a queue allows any.
+  - A publish violation gets `-ERR 'Permissions Violation for Publish to "<subject>"'` and the message is dropped.
+    A subscribe violation gets `… for Subscription to "<subject>"`, with ` using queue "<q>"` for a queue. The
+    connection goes on in both cases.
+- **The delivery deny filter** (loadMsgDenyFilter, checkDenySub): a wildcard subscription that takes in a denied
+  subject (isSubsetMatchTokenized) turns on a filter in the router, so messages on denied subjects are not
+  delivered to that connection.
+- **Not yet:** allow_responses (step 6), nkey users (step 4), accounts (step 2).
+
+What was run, 2026-11-30:
+- **The `perms` conformance suite,** 12 cases on `conformance/configs/perms.conf`, gave **12 of 12 the same**. It
+  covers allowed and denied publishes (watched by an unrestricted user), allowed and denied subscriptions, queue
+  permissions, the deny filter on a wildcard subscription, an unknown user, a wrong password, verbose with a
+  violation, permission before subject validity, and an unrestricted user.
+- **A bug the suite found:** with verbose on, nats-ceesafe sent `+OK` before the publish permission's `-ERR`.
+  nats-server checks the permission first, and a denied PUB gets no `+OK`. Fixed.
+- **Other suites:** core 36/36, user 12/12 (bcrypt) and token 5/5 are still the same.
+- **Unit tests:** `nats_core` gives 62 passed. They include all 18 cases of nats-server's TestIsSubsetMatch, the
+  subscribe and publish rules, and config refusals.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -148,12 +148,140 @@ fn listen(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void
     }
 }
 
+/// checkPermSubjectArray: each a valid subject, or, where queues are allowed, "subject queue".
+fn checkPermSubject(text: StringView, allowQueue: bool) -> Result<void, ConfError> {
+    if (isValidSubject(text.bytes())) {
+        return Ok();
+    }
+    if (!allowQueue) {
+        return Err(configError("subject \"", text, "\" is not a valid subject"));
+    }
+    var parts = Vector<StringView>.create();
+    for (part in text.split(" ")) {
+        if (part.length() > 0) {
+            let _ = parts.push(part);
+        }
+    }
+    if (parts.length != 2 || !isValidSubject(parts[0].bytes())) {
+        return Err(configError("subject \"", text, "\" is not a valid subject"));
+    }
+    if (!isValidSubject(parts[1].bytes())) {
+        return Err(configError("queue \"", parts[1], "\" is not a valid queue"));
+    }
+    return Ok();
+}
+
+/// parsePermSubjects: a subject or an array of subjects.
+fn permSubjects(v: borrow ConfValue, allowQueue: bool) -> Result<Vector<String>, ConfError> {
+    var out = Vector<String>.create();
+    match (v) {
+        ConfValue.Str(text) => {
+            checkPermSubject(text.view(), allowQueue)?;
+            let _ = out.push(textValue(v, "permission")?);
+        }
+        ConfValue.Array(items) => {
+            for (i in 0..items.length) {
+                match (borrow items[i]) {
+                    ConfValue.Str(text) => {
+                        checkPermSubject(text.view(), allowQueue)?;
+                        let _ = out.push(textValue(borrow items[i], "permission")?);
+                    }
+                    _ => { return Err(configError("Subject in permissions array cannot be cast to string", "", "")); }
+                }
+            }
+        }
+        _ => { return Err(configError("Expected subject permissions to be a subject, or array of subjects", "", "")); }
+    }
+    return Ok(out);
+}
+
+/// parseVariablePermissions: {allow, deny}, or the old style, a subject or array that is the allow list.
+fn variablePermissions(v: borrow ConfValue, allowQueue: bool) -> Result<SubjectPermission, ConfError> {
+    var p = SubjectPermission.none();
+    match (v) {
+        ConfValue.Map(m) => {
+            for (i in 0..m.length()) {
+                let key = lowerKey(m.keyAt(i));
+                if (key.view() == "allow") {
+                    p.allow = permSubjects(m.valueAt(i), allowQueue)?;
+                } else if (key.view() == "deny") {
+                    p.deny = permSubjects(m.valueAt(i), allowQueue)?;
+                } else {
+                    return Err(configError(
+                        "Unknown field name \"",
+                        m.keyAt(i),
+                        "\" parsing subject permissions, only 'allow' or 'deny' are permitted",
+                    ));
+                }
+            }
+        }
+        _ => { p.allow = permSubjects(v, allowQueue)?; }
+    }
+    return Ok(p);
+}
+
+/// parseUserPermissions: publish (pub) and subscribe (sub); allow_responses is not here yet.
+fn userPermissions(v: borrow ConfValue) -> Result<Permissions, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected permissions to be a map/struct", "", "")); }
+    };
+    var p = Permissions.none();
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        if (k == "pub" || k == "publish") {
+            p.publish = variablePermissions(m.valueAt(i), false)?;
+        } else if (k == "sub" || k == "subscribe") {
+            p.subscribe = variablePermissions(m.valueAt(i), true)?;
+        } else if (k == "publish_allow_responses" || k == "allow_responses") {
+            return Err(configError("'", m.keyAt(i), "' is not supported yet"));
+        } else {
+            return Err(configError("Unknown field \"", m.keyAt(i), "\" parsing permissions"));
+        }
+    }
+    return Ok(p);
+}
+
+/// parseUsers: each user's name, password and permissions.
+fn users(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let items = match (v) {
+        ConfValue.Array(a) => a,
+        _ => { return Err(configError("Expected users field to be an array", "", "")); }
+    };
+    for (i in 0..items.length) {
+        let entry = match (borrow items[i]) {
+            ConfValue.Map(m) => m,
+            _ => { return Err(configError("Expected user entry to be a map/struct", "", "")); }
+        };
+        var u = User { user: String.create(), pass: String.create(), permissions: null };
+        for (k in 0..entry.length()) {
+            let key = lowerKey(entry.keyAt(k));
+            let name = key.view();
+            if (name == "user" || name == "username") {
+                u.user = textValue(entry.valueAt(k), name)?;
+            } else if (name == "pass" || name == "password") {
+                u.pass = textValue(entry.valueAt(k), name)?;
+            } else if (name == "permission" || name == "permissions") {
+                u.permissions = userPermissions(entry.valueAt(k))?;
+            } else if (name == "nkey" || name == "allowed_connection_types" || name == "account") {
+                return Err(configError("user '", name, "' is not supported yet"));
+            } else {
+                return Err(configError("Unknown field \"", entry.keyAt(k), "\" parsing users"));
+            }
+        }
+        let _ = options.auth.users.push(u);
+    }
+    return Ok();
+}
+
 /// parseAuthorization for a single user or a token.
 fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
     let block = match (v) {
         ConfValue.Map(m) => m,
         _ => { return Err(configError("authorization needs a block", "", "")); }
     };
+    let blockStart = options.auth.users.length;
     for (i in 0..block.length()) {
         let key = lowerKey(block.keyAt(i));
         let k = key.view();
@@ -174,11 +302,22 @@ fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resu
                 ConfValue.Float(f) => saturatingTruncate<u64>(f * 1000.0),
                 _ => { return Err(configError("authorization timeout needs a number", "", "")); }
             };
-        } else if (k == "users" ||
-            k == "nkeys" || k == "permissions" || k == "default_permissions" || k == "auth_callout") {
-            return Err(configError("authorization ", k, " is not supported yet (phase 2)"));
+        } else if (k == "users") {
+            users(value, mut options)?;
+        } else if (k == "default_permission" || k == "default_permissions" || k == "permissions") {
+            options.auth.defaultPermissions = userPermissions(value)?;
+        } else if (k == "nkeys" || k == "auth_callout") {
+            return Err(configError("authorization ", k, " is not supported yet"));
         } else {
             return Err(configError("unknown field \"", block.keyAt(i), "\" in authorization"));
+        }
+    }
+    if (options.auth.users.length > blockStart) {
+        if (options.auth.user.view().length() > 0) {
+            return Err(configError("Can not have a single user/pass and a users array", "", ""));
+        }
+        if (options.auth.token.view().length() > 0) {
+            return Err(configError("Can not have a token and a users array", "", ""));
         }
     }
     return Ok();
