@@ -1,0 +1,605 @@
+// Scoped signing keys (PLAN.md, phase 2 step 8c): an account's signing key with a template that gives the users it
+// signs their permissions and limits, as nats-server applies it (server/auth.go: processClientOrLeafAuthentication,
+// processUserPermissionsTemplate; jwt/v2's UserScope).
+//
+// - **A scoped user** must set no permissions or limits of its own (ValidateScopedSigner); it gets the template's.
+// - **Templates** in subjects are `{{name()}}`, `{{subject()}}`, `{{account-name()}}`, `{{account-subject()}}`,
+//   `{{tag(x)}}` and `{{account-tag(x)}}` (the values of the user's or the account's tags "x:value"; every
+//   combination when there are several). An unknown operation refuses the user. In a deny list, a subject that is
+//   not valid, or a tag the user lacks, refuses the user; in an allow list, it is left out, and an allow list left
+//   empty denies everything.
+
+import json.JsonValue;
+
+/// A scoped signing key and its template (UserScope.Template): the subject lists as written, with their templates.
+public struct ScopeTemplate {
+    public key: String;
+    public pubAllow: Vector<String>?;
+    public pubDeny: Vector<String>?;
+    public subAllow: Vector<String>?;
+    public subDeny: Vector<String>?;
+    public responses: ResponsePermission?;
+    /// subs and payload; -1: none (NewUserScope's NoLimit when the template leaves them out).
+    public maxSubs: i64;
+    public maxPayload: i64;
+    public bearer: bool;
+    public proxyRequired: bool;
+    public connectionTypes: Vector<String>;
+    /// src or times: restrictions this server does not check, so its users are refused.
+    public restricted: bool;
+}
+
+fn copyTextList(list: borrow Vector<String>?) -> Result<Vector<String>?, AllocError> {
+    match (list) {
+        Some(items) => {
+            var out = Vector<String>.create();
+            for (i in 0..items.length) {
+                var s = String.create();
+                s.append(items[i].view())?;
+                out.push(s)?;
+            }
+            return Ok(out);
+        }
+        null => { return Ok(null); }
+    }
+}
+
+public fn copyScope(s: borrow ScopeTemplate) -> Result<ScopeTemplate, AllocError> {
+    var key = String.create();
+    key.append(s.key.view())?;
+    var types = Vector<String>.create();
+    for (i in 0..s.connectionTypes.length) {
+        var t = String.create();
+        t.append(s.connectionTypes[i].view())?;
+        types.push(t)?;
+    }
+    return Ok(ScopeTemplate {
+        key: key,
+        pubAllow: copyTextList(borrow s.pubAllow)?,
+        pubDeny: copyTextList(borrow s.pubDeny)?,
+        subAllow: copyTextList(borrow s.subAllow)?,
+        subDeny: copyTextList(borrow s.subDeny)?,
+        responses: match (borrow s.responses) {
+            Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
+            null => null,
+        },
+        maxSubs: s.maxSubs,
+        maxPayload: s.maxPayload,
+        bearer: s.bearer,
+        proxyRequired: s.proxyRequired,
+        connectionTypes: types,
+        restricted: s.restricted,
+    });
+}
+
+/// A JSON list of strings, null when absent (or not a list), or an error when an allocation fails.
+fn optionalStrings(v: (borrow JsonValue)?) -> Result<Vector<String>?, AllocError> {
+    match (v) {
+        Some(list) => {
+            if (list.isNull()) {
+                return Ok(null);
+            }
+            var out = Vector<String>.create();
+            for (i in 0..list.length()) {
+                match (list.at(i)) {
+                    Some(item) => {
+                        var s = String.create();
+                        s.append(item.asStr() ?? "")?;
+                        out.push(s)?;
+                    }
+                    null => {}
+                }
+            }
+            return Ok(out);
+        }
+        null => { return Ok(null); }
+    }
+}
+
+/// A user_scope signing key's object.
+public fn scopeFromJson(item: borrow JsonValue) -> Result<ScopeTemplate, AllocError> {
+    var key = String.create();
+    match (item.get("key")) {
+        Some(k) => { key.append(k.asStr() ?? "")?; }
+        null => {}
+    }
+    var s = ScopeTemplate {
+        key: key,
+        pubAllow: null,
+        pubDeny: null,
+        subAllow: null,
+        subDeny: null,
+        responses: null,
+        maxSubs: -1,
+        maxPayload: -1,
+        bearer: false,
+        proxyRequired: false,
+        connectionTypes: Vector<String>.create(),
+        restricted: false,
+    };
+    let t = match (item.get("template")) {
+        Some(t) => t,
+        null => { return Ok(s); }
+    };
+    match (t.get("pub")) {
+        Some(p) => {
+            s.pubAllow = optionalStrings(p.get("allow"))?;
+            s.pubDeny = optionalStrings(p.get("deny"))?;
+        }
+        null => {}
+    }
+    match (t.get("sub")) {
+        Some(p) => {
+            s.subAllow = optionalStrings(p.get("allow"))?;
+            s.subDeny = optionalStrings(p.get("deny"))?;
+        }
+        null => {}
+    }
+    match (t.get("resp")) {
+        Some(r) => {
+            if (!r.isNull()) {
+                let max = match (r.get("max")) {
+                    Some(x) => x.asI64() ?? 0,
+                    null => 0,
+                };
+                let ttl = match (r.get("ttl")) {
+                    Some(x) => x.asI64() ?? 0,
+                    null => 0,
+                };
+                s.responses = ResponsePermission {
+                    maxMsgs: if (max == 0) 1 else max,
+                    expiresMs: if (ttl == 0) 120000 else if (ttl < 0) -1 else ttl / 1000000,
+                };
+            }
+        }
+        null => {}
+    }
+    match (t.get("subs")) {
+        Some(x) => { s.maxSubs = x.asI64() ?? -1; }
+        null => {}
+    }
+    match (t.get("payload")) {
+        Some(x) => { s.maxPayload = x.asI64() ?? -1; }
+        null => {}
+    }
+    match (t.get("bearer_token")) {
+        Some(x) => { s.bearer = x.asBool() ?? false; }
+        null => {}
+    }
+    match (t.get("proxy_required")) {
+        Some(x) => { s.proxyRequired = x.asBool() ?? false; }
+        null => {}
+    }
+    s.connectionTypes = optionalStrings(t.get("allowed_connection_types"))? ?? Vector<String>.create();
+    s.restricted = nonEmpty(t.get("src")) || nonEmpty(t.get("times"));
+    return Ok(s);
+}
+
+/// Present and neither null, "" nor an empty list.
+fn nonEmpty(v: (borrow JsonValue)?) -> bool => match (v) {
+    Some(x) => !x.isNull() && (x.asStr().isNull() || (x.asStr() ?? "").length() > 0) &&
+        (x.asStr().isSome() || x.length() > 0),
+    null => false,
+};
+
+/// HasEmptyPermissions: a scoped user's JWT sets none of the permissions and limits (Go's DeepEqual with the zero
+/// value: a list that is there, even empty, is not empty, nor is a resp, src or times object).
+public fn userSetsNoLimits(nats: borrow JsonValue) -> bool {
+    let sides = ["pub", "sub"];
+    for (s in 0..2) {
+        match (nats.get(sides[s])) {
+            Some(side) => {
+                let lists = ["allow", "deny"];
+                for (l in 0..2) {
+                    match (side.get(lists[l])) {
+                        Some(x) => {
+                            if (!x.isNull()) {
+                                return false;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
+    }
+    let objects = ["resp", "src", "times", "allowed_connection_types"];
+    for (k in 0..objects.length) {
+        match (nats.get(objects[k])) {
+            Some(x) => {
+                if (!x.isNull() && !(x.asStr().isSome() && (x.asStr() ?? "").length() == 0)) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    match (nats.get("times_location")) {
+        Some(x) => {
+            if ((x.asStr() ?? "").length() > 0) {
+                return false;
+            }
+        }
+        null => {}
+    }
+    let numbers = ["subs", "data", "payload"];
+    for (k in 0..numbers.length) {
+        match (nats.get(numbers[k])) {
+            Some(x) => {
+                if ((x.asI64() ?? 0) != 0) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    let flags = ["bearer_token", "proxy_required"];
+    for (k in 0..flags.length) {
+        match (nats.get(flags[k])) {
+            Some(x) => {
+                if (x.asBool() ?? false) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    return true;
+}
+
+/// What templates are filled from: the user's JWT and its account.
+public struct TemplateContext {
+    public name: String;
+    public subject: String;
+    public accountName: String;
+    public accountSubject: String;
+    public userTags: Vector<String>;
+    public accountTags: Vector<String>;
+}
+
+/// processUserPermissionsTemplate's limit on the subjects one list may give.
+const MAX_TEMPLATE_EXPANSIONS: usize = 4096;
+
+/// Where the `{{...}}` templates of `s` are (mustacheRE, `{{2}([^}]+)}{2}`): start and end of each.
+fn templateSpans(
+    s: Slice<u8>,
+    starts: borrow mut Vector<usize>,
+    ends: borrow mut Vector<usize>,
+) -> Result<void, AllocError> {
+    starts.clear();
+    ends.clear();
+    var i: usize = 0;
+    while (i + 1 < s.length) {
+        if (s[i] == 123u8 && s[i + 1] == 123u8) {
+            var j = i + 2;
+            while (j < s.length && s[j] != 125u8) {
+                j += 1;
+            }
+            if (j > i + 2 && j + 1 < s.length && s[j + 1] == 125u8) {
+                starts.push(i)?;
+                ends.push(j + 2)?;
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+fn lowerTagName(s: StringView, out: borrow mut String) -> Result<void, AllocError> {
+    let b = s.bytes();
+    for (i in 0..b.length) {
+        let c = b[i];
+        let one = [if (c >= 65u8 && c <= 90u8) c + 32u8 else c];
+        out.append(StringView.fromUtf8(one[..]) ?? "?")?;
+    }
+    return Ok();
+}
+
+/// Why a list's templates refuse the user.
+enum TemplateError {
+    Refused,
+    NoMemory,
+}
+
+fn orRefuse(r: Result<void, AllocError>) -> Result<void, TemplateError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(TemplateError.NoMemory),
+};
+
+/// The values a template's operation gives (`op` trimmed), into `out`; Refused for an undefined one, or a tag
+/// missing from a deny list. True when it was a tag.
+fn templateValues(
+    op: StringView,
+    ctx: borrow TemplateContext,
+    failOnBad: bool,
+    out: borrow mut Vector<String>,
+) -> Result<bool, TemplateError> {
+    out.clear();
+    var one = String.create();
+    if (op.equalsIgnoreAsciiCase("name()")) {
+        orRefuse(one.append(ctx.name.view()))?;
+    } else if (op.equalsIgnoreAsciiCase("subject()")) {
+        orRefuse(one.append(ctx.subject.view()))?;
+    } else if (op.equalsIgnoreAsciiCase("account-name()")) {
+        orRefuse(one.append(ctx.accountName.view()))?;
+    } else if (op.equalsIgnoreAsciiCase("account-subject()")) {
+        orRefuse(one.append(ctx.accountSubject.view()))?;
+    } else {
+        // isTag: "tag(x)" or "account-tag(x)", the prefix in any case, then TrimPrefix as written.
+        let isUserTag = op.length() >= 4 && op.sliceTo(4).equalsIgnoreAsciiCase("tag(") && op.endsWith(")");
+        let isAccountTag = !isUserTag && op.length() >= 12 && op.sliceTo(12).equalsIgnoreAsciiCase("account-tag(") &&
+            op.endsWith(")");
+        if (!isUserTag && !isAccountTag) {
+            return Err(TemplateError.Refused);
+        }
+        var v = op;
+        let prefix = if (isUserTag) "tag(" else "account-tag(";
+        if (v.startsWith(prefix)) {
+            v = v.sliceFrom(prefix.length());
+        }
+        if (v.endsWith(")")) {
+            v = v.sliceTo(v.length() - 1);
+        }
+        var tagPrefix = String.create();
+        orRefuse(lowerTagName(v, mut tagPrefix))?;
+        orRefuse(tagPrefix.append(":"))?;
+        let tags = if (isUserTag) borrow ctx.userTags else borrow ctx.accountTags;
+        for (t in 0..tags.length) {
+            let tag = tags[t].view();
+            if (tag.startsWith(tagPrefix.view())) {
+                var value = String.create();
+                orRefuse(value.append(tag.sliceFrom(tagPrefix.view().length())))?;
+                orRefuse(out.push(value))?;
+            }
+        }
+        if (out.length == 0) {
+            if (failOnBad) {
+                return Err(TemplateError.Refused);
+            }
+            orRefuse(one.append(" "))?; // an invalid subject, left out below
+            orRefuse(out.push(one))?;
+        }
+        return Ok(true);
+    }
+    orRefuse(out.push(one))?;
+    return Ok(false);
+}
+
+/// The subject with each template replaced by its choice of values (strings.Replace of every occurrence, in turn).
+fn fillTemplate(
+    subject: StringView,
+    srcs: borrow Vector<String>,
+    values: borrow Vector<Vector<String>>,
+    choice: borrow Vector<usize>,
+) -> Result<String, AllocError> {
+    var current = String.create();
+    current.append(subject)?;
+    for (j in 0..srcs.length) {
+        let src = srcs[j].view();
+        let value = values[j][choice[j]].view();
+        var next = String.create();
+        var rest = current.view();
+        loop {
+            match (rest.indexOf(src)) {
+                Some(at) => {
+                    next.append(rest.sliceTo(at))?;
+                    next.append(value)?;
+                    rest = rest.sliceFrom(at + src.length());
+                }
+                null => {
+                    next.append(rest)?;
+                    break;
+                }
+            }
+        }
+        current = next;
+    }
+    return Ok(current);
+}
+
+/// applyTemplate for one list: unchanged without templates, else every subject filled in.
+fn applyTemplate(
+    list: borrow Vector<String>?,
+    failOnBad: bool,
+    ctx: borrow TemplateContext,
+) -> Result<Vector<String>?, TemplateError> {
+    let items = match (list) {
+        Some(items) => items,
+        null => { return Ok(null); }
+    };
+    var starts = Vector<usize>.create();
+    var ends = Vector<usize>.create();
+    var found = false;
+    for (i in 0..items.length) {
+        orRefuse(templateSpans(items[i].view().bytes(), mut starts, mut ends))?;
+        found = found || starts.length > 0;
+    }
+    var out = Vector<String>.create();
+    if (!found) {
+        for (i in 0..items.length) {
+            var s = String.create();
+            orRefuse(s.append(items[i].view()))?;
+            orRefuse(out.push(s))?;
+        }
+        return Ok(out);
+    }
+    for (i in 0..items.length) {
+        let subject = items[i].view();
+        orRefuse(templateSpans(subject.bytes(), mut starts, mut ends))?;
+        var srcs = Vector<String>.create();
+        var values = Vector<Vector<String>>.create();
+        var hasTags = false;
+        for (t in 0..starts.length) {
+            let src = StringView.fromUtf8(subject.bytes()[starts[t]..ends[t]]) ?? "";
+            let op = src.sliceFrom(2).sliceTo(src.length() - 4).trim();
+            var v = Vector<String>.create();
+            hasTags = templateValues(op, ctx, failOnBad, mut v)? || hasTags;
+            var s = String.create();
+            orRefuse(s.append(src))?;
+            orRefuse(srcs.push(s))?;
+            match (values.push(v)) {
+                Ok() => {}
+                Err(_) => { return Err(TemplateError.NoMemory); }
+            }
+        }
+        // The combinations, the last template's values changing fastest (nArrayCartesianProduct).
+        var count: usize = 1;
+        for (t in 0..values.length) {
+            if (!hasTags) {
+                break;
+            }
+            if (count > MAX_TEMPLATE_EXPANSIONS / values[t].length) {
+                return Err(TemplateError.Refused);
+            }
+            count *= values[t].length;
+        }
+        if (!hasTags) {
+            count = 1;
+        }
+        if (out.length + count > MAX_TEMPLATE_EXPANSIONS) {
+            return Err(TemplateError.Refused);
+        }
+        var choice = Vector<usize>.create();
+        for (t in 0..values.length) {
+            orRefuse(choice.push(0))?;
+        }
+        for (n in 0..count) {
+            let filled = match (fillTemplate(subject, borrow srcs, borrow values, borrow choice)) {
+                Ok(f) => f,
+                Err(_) => { return Err(TemplateError.NoMemory); }
+            };
+            if (isValidSubject(filled.view().bytes())) {
+                orRefuse(out.push(filled))?;
+            } else if (failOnBad) {
+                return Err(TemplateError.Refused);
+            }
+            var j = choice.length;
+            while (j > 0) {
+                j -= 1;
+                choice[j] += 1;
+                if (choice[j] < values[j].length) {
+                    break;
+                }
+                choice[j] = 0;
+            }
+        }
+    }
+    return Ok(out);
+}
+
+/// processUserPermissionsTemplate: the template's permissions for this user, or null when the user is refused (or
+/// an allocation fails). An allow list that was not empty and is left empty adds ">" to its deny list.
+public fn templatePermissions(scope: borrow ScopeTemplate, ctx: borrow TemplateContext) -> Permissions?? {
+    let subAllow = match (applyTemplate(borrow scope.subAllow, false, ctx)) {
+        Ok(l) => l,
+        Err(_) => { return null; }
+    };
+    var subDeny = match (applyTemplate(borrow scope.subDeny, true, ctx)) {
+        Ok(l) => l,
+        Err(_) => { return null; }
+    };
+    let pubAllow = match (applyTemplate(borrow scope.pubAllow, false, ctx)) {
+        Ok(l) => l,
+        Err(_) => { return null; }
+    };
+    var pubDeny = match (applyTemplate(borrow scope.pubDeny, true, ctx)) {
+        Ok(l) => l,
+        Err(_) => { return null; }
+    };
+    let subWasSet = match (borrow scope.subAllow) {
+        Some(l) => l.length > 0,
+        null => false,
+    };
+    let pubWasSet = match (borrow scope.pubAllow) {
+        Some(l) => l.length > 0,
+        null => false,
+    };
+    let subLeft = match (borrow subAllow) {
+        Some(l) => l.length,
+        null => 0,
+    };
+    let pubLeft = match (borrow pubAllow) {
+        Some(l) => l.length,
+        null => 0,
+    };
+    if (subWasSet && subLeft == 0 && !denyAll(mut subDeny)) {
+        return null;
+    }
+    if (pubWasSet && pubLeft == 0 && !denyAll(mut pubDeny)) {
+        return null;
+    }
+    if (emptyList(
+        borrow subAllow,
+    ) && emptyList(borrow subDeny) && emptyList(borrow pubAllow) && emptyList(borrow pubDeny) &&
+        scope.responses.isNull()) {
+        return Some(null); // no permissions: the account's default ones apply
+    }
+    var p = Permissions.none();
+    p.publish = SubjectPermission {
+        allow: if (emptyList(borrow pubAllow)) null else pubAllow,
+        deny: if (emptyList(borrow pubDeny)) null else pubDeny,
+    };
+    p.subscribe = SubjectPermission {
+        allow: if (emptyList(borrow subAllow)) null else subAllow,
+        deny: if (emptyList(borrow subDeny)) null else subDeny,
+    };
+    match (borrow scope.responses) {
+        Some(r) => {
+            p.responses = ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs };
+            if (p.publish.allow.isNull()) {
+                p.publish.allow = Vector<String>.create();
+            }
+        }
+        null => {}
+    }
+    return Some(p);
+}
+
+fn emptyList(l: borrow Vector<String>?) -> bool => match (l) {
+    Some(x) => x.length == 0,
+    null => true,
+};
+
+/// Adds ">" to a deny list; false when an allocation fails.
+fn denyAll(list: borrow mut (Vector<String>?)) -> bool {
+    var s = String.create();
+    if (!s.append(">").isOk()) {
+        return false;
+    }
+    match (list) {
+        Some(l) => {
+            // StringList.Add: once.
+            for (i in 0..l.length) {
+                if (l[i].view() == ">") {
+                    return true;
+                }
+            }
+            return l.push(s).isOk();
+        }
+        null => {
+            var l = Vector<String>.create();
+            if (!l.push(s).isOk()) {
+                return false;
+            }
+            list = l;
+            return true;
+        }
+    }
+}
+
+/// convertAllowedConnectionTypes and connectionTypeAllowed for this server's clients, which are all STANDARD: none
+/// listed allows every type; else STANDARD must be among them (a list of only unknown types refuses).
+public fn standardAllowed(types: borrow Vector<String>) -> bool {
+    if (types.length == 0) {
+        return true;
+    }
+    for (i in 0..types.length) {
+        if (types[i].view().equalsIgnoreAsciiCase("STANDARD")) {
+            return true;
+        }
+    }
+    return false;
+}

@@ -570,7 +570,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | 8a, 8b **done** 2026-11-30; 8c (scoped signing keys), 8d (other resolvers) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links` |
+| 8. JWT and operator mode, resolver | 8a, 8b, 8c **done** 2026-11-30; 8d (other resolvers) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links`. 8c: `scopes.cee`, `operator.cee`; suite `scoped` |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -1037,6 +1037,40 @@ What was run, 2026-11-30:
   but the same 4 of 33) and **unit tests** (93) pass; `ceesafec test --sweep alloc` gave 0 failures in 5,029 runs,
   after it found the account lists one apart when the default `$G` could not be added. The `user` suite once
   differed in one case and was the same in three reruns (it checks bcrypt passwords; not investigated further).
+
+**Step 8c, scoped signing keys.** An account's signing key with a `user_scope` template, as nats-server applies it
+(auth.go: processClientOrLeafAuthentication, processUserPermissionsTemplate; jwt/v2's UserScope), in `scopes.cee`:
+- **A scoped user** must set no permissions or limits of its own (ValidateScopedSigner, Go's DeepEqual with the
+  zero value: a list that is there, even empty, counts), and gets the template's permissions, limits, bearer
+  setting, connection types and proxy requirement.
+- **Templates:** `{{name()}}`, `{{subject()}}`, `{{account-name()}}`, `{{account-subject()}}`, `{{tag(x)}}` and
+  `{{account-tag(x)}}`, every combination of the tags' values (at most 4,096 subjects a list). An undefined
+  operation refuses the user; so does a subject that is not valid, or a missing tag, in a deny list. In an allow
+  list they are left out, and an allow list that is left empty adds `>` to the deny list.
+- **A scope's key must be an account key** (UserScope.Validate), else the account is invalid; a signing key object
+  of another kind does not decode ("invalid account JWT").
+- **Also, for every JWT user:** `allowed_connection_types` now allows this server's clients when it lists STANDARD
+  (step 8a refused any list), and `proxy_required` refuses the user, as this server has no trusted proxies (step 8a
+  ignored it: it failed open). `src` and `times` are still refused.
+
+What was run, 2026-11-30:
+- **An oracle for templates:** nats-server 4d4596372's processUserPermissionsTemplate and IsValidSubject, copied
+  into a Go program outside this tree, on 17 templates (`tests/fixtures/templates.txt`); `scopes_tests` gives the
+  same lists, or the same refusal, for all 17. It showed that a `>` already in the deny list is not added twice.
+- **Suite `scoped`** (12 cases: a templated user's publish and subscribe subjects, deny list, subscription and
+  payload limits, a scoped user with permissions of its own, a bearer template, an undefined operation, missing
+  tags in a deny and an allow list, a user that requires a proxy, verbose) against nats-server: the same.
+- **All fourteen suites,** both system comparisons and **unit tests** (96) pass; `ceesafec test --sweep alloc`
+  gave 0 failures in 5,285 runs. Seen while running them: the operator probe's disconnect reason for a user it
+  leaves open differs one run in four (whether the server's first PING, 2 s plus jitter, arrives before the probe
+  exits, which makes the close a reset), on either server.
+- **Two faults in the `links` suite, not the server** (7 of 20 runs differed, found by running it in a loop): its
+  longest case lasted about 2 s, so the server's first PING (2 s after CONNECT plus up to a fifth at random) fell
+  in one server's transcript or the other's by chance; and nats-server delivers one message's two stream imports
+  in either order (3 one way, 7 the other in 10 runs; this server always the same). The harness now leaves the
+  server's PINGs out of transcripts (ping timing is compared on its own, in phase 1), the long case is split in
+  two (13 cases), and the two imports deliver to different connections. 12 looped runs and two full runs: the
+  same.
 
 ## Later phases
 

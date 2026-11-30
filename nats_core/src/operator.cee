@@ -225,7 +225,12 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
             valid: valid,
             notBefore: j.notBefore,
             signingKeys: Vector<String>.create(),
-            scopedKeys: Vector<String>.create(),
+            scopes: Vector<ScopeTemplate>.create(),
+            name: keyText(j.name.view())?,
+            tags: match (strings(nats.get("tags"))) {
+                Ok(list) => list,
+                Err(_) => { return Err(opError("out of memory", "")); }
+            },
             revokedKeys: Vector<String>.create(),
             revokedAt: Vector<i64>.create(),
             expires: j.expires,
@@ -244,10 +249,24 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
                             match (item.asStr()) {
                                 Some(s) => { pushed(acc.signingKeys.push(ownText(s)))?; }
                                 null => {
-                                    match (item.get("key")) {
-                                        Some(kv) => { pushed(acc.scopedKeys.push(ownText(kv.asStr() ?? "")))?; }
-                                        null => {}
+                                    // SigningKeys.UnmarshalJSON: a user_scope, or the JWT does not decode.
+                                    match (item.get("kind")) {
+                                        Some(kind) => {
+                                            if ((kind.asStr() ?? "") != "user_scope") {
+                                                return Err(opError("invalid account JWT", ""));
+                                            }
+                                        }
+                                        null => { return Err(opError("invalid account JWT", "")); }
                                     }
+                                    let scope = match (scopeFromJson(item)) {
+                                        Ok(s) => s,
+                                        Err(_) => { return Err(opError("out of memory", "")); }
+                                    };
+                                    // UserScope.Validate: its key is an account key.
+                                    if (publicKeyBytes(scope.key.view().bytes(), PREFIX_ACCOUNT).isNull()) {
+                                        acc.valid = false;
+                                    }
+                                    pushed(acc.scopes.push(scope))?;
                                 }
                             }
                         }
@@ -331,15 +350,6 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
         Some(n) => n,
         null => { return Identity.Denied; }
     };
-    // Restrictions this server does not check yet: refused rather than ignored.
-    let types = match (strings(nats.get("allowed_connection_types"))) {
-        Ok(list) => list,
-        Err(_) => { return Identity.Denied; }
-    };
-    if (types.length > 0 || nats.get("src").isSome() ||
-        nats.get("times").isSome()) {
-        return Identity.Denied;
-    }
     let issuerAccount = match (nats.get("issuer_account")) {
         Some(v) => v.asStr() ?? "",
         null => "",
@@ -360,13 +370,20 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
         Some(x) => x,
         null => { return Identity.Denied; }
     };
+    // hasIssuer: the account's key, a signing key, or a scoped one, whose template the user gets.
+    var scope: usize? = null;
     if (j.issuer.view() != accountKey) {
         var signing = false;
         for (k in 0..acc.signingKeys.length) {
             signing = signing || acc.signingKeys[k].view() == j.issuer.view();
         }
-        if (!signing) {
-            return Identity.Denied; // not this account's key: or a scoped one, which is not applied yet
+        for (k in 0..acc.scopes.length) {
+            if (!signing && acc.scopes[k].key.view() == j.issuer.view()) {
+                scope = k;
+            }
+        }
+        if (!signing && scope.isNull()) {
+            return Identity.Denied;
         }
     }
     // An account whose JWT has blocking issues, or is not valid yet, cannot be looked up.
@@ -383,21 +400,71 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
             return Identity.Denied;
         }
     }
-    let bearer = match (nats.get("bearer_token")) {
-        Some(v) => v.asBool() ?? false,
-        null => false,
-    };
-    if (bearer) {
-        if (acc.disallowBearer) {
-            return Identity.Denied;
+    // The user's permissions and limits: its JWT's, or for a scoped signer, the template's.
+    var fromUser: Permissions? = null;
+    var maxSubs: i64 = -1;
+    var maxPayload: i64 = -1;
+    var bearer = false;
+    var proxyRequired = false;
+    var restricted = false;
+    var types = Vector<String>.create();
+    match (scope) {
+        Some(k) => {
+            let s = borrow acc.scopes[k];
+            // ValidateScopedSigner: the user sets nothing of its own.
+            if (!userSetsNoLimits(nats)) {
+                return Identity.Denied;
+            }
+            let ctx = match (templateContext(borrow j, nats, config, a)) {
+                Some(c) => c,
+                null => { return Identity.Denied; }
+            };
+            fromUser = match (templatePermissions(s, borrow ctx)) {
+                Some(p) => p,
+                null => { return Identity.Denied; }
+            };
+            maxSubs = s.maxSubs;
+            maxPayload = s.maxPayload;
+            bearer = s.bearer;
+            proxyRequired = s.proxyRequired;
+            restricted = s.restricted;
+            for (t in 0..s.connectionTypes.length) {
+                match (types.push(copyText(s.connectionTypes[t].view()))) {
+                    Ok() => {}
+                    Err(_) => { return Identity.Denied; }
+                }
+            }
         }
-    } else if (sig.length == 0 || !verifyNonce(j.subject.view().bytes(), nonce, sig)) {
+        null => {
+            fromUser = match (jwtPermissions(nats)) {
+                Ok(p) => p,
+                Err(_) => { return Identity.Denied; }
+            };
+            maxSubs = numberOr(nats.get("subs"), -1);
+            maxPayload = numberOr(nats.get("payload"), -1);
+            bearer = match (nats.get("bearer_token")) {
+                Some(v) => v.asBool() ?? false,
+                null => false,
+            };
+            proxyRequired = match (nats.get("proxy_required")) {
+                Some(v) => v.asBool() ?? false,
+                null => false,
+            };
+            restricted = nonEmpty(nats.get("src")) || nonEmpty(nats.get("times"));
+            types = match (strings(nats.get("allowed_connection_types"))) {
+                Ok(list) => list,
+                Err(_) => { return Identity.Denied; }
+            };
+        }
+    }
+    // No trusted proxies here (ErrAuthProxyRequired); bearer tokens the account allows; this server's clients are
+    // STANDARD connections; src and times are not checked yet, so refused rather than ignored.
+    if (proxyRequired || (bearer && acc.disallowBearer) || !standardAllowed(borrow types) || restricted) {
         return Identity.Denied;
     }
-    let fromUser = match (jwtPermissions(nats)) {
-        Ok(p) => p,
-        Err(_) => { return Identity.Denied; }
-    };
+    if (!bearer && (sig.length == 0 || !verifyNonce(j.subject.view().bytes(), nonce, sig))) {
+        return Identity.Denied;
+    }
     let permissions: Permissions? = match (fromUser) {
         Some(p) => p,
         null => match (borrow acc.defaultPermissions) {
@@ -408,11 +475,47 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
     return Identity.JwtUser(JwtGrant {
         account: truncate<u32>(a),
         permissions: permissions,
-        maxSubs: lowerLimit(numberOr(nats.get("subs"), -1), acc.maxSubs),
-        maxPayload: lowerLimit(numberOr(nats.get("payload"), -1), acc.maxPayload),
+        maxSubs: lowerLimit(maxSubs, acc.maxSubs),
+        maxPayload: lowerLimit(maxPayload, acc.maxPayload),
         user: ownText(j.subject.view()),
         issuer: ownText(j.issuer.view()),
         expires: j.expires,
         accountExpires: acc.expires,
     });
+}
+
+/// What a scoped user's template is filled from: its name, key, tags, and its account's name, key and tags. Null
+/// when an allocation fails.
+fn templateContext(j: borrow Jwt, nats: borrow JsonValue, config: borrow AuthConfig, a: usize) -> TemplateContext? {
+    let acc = match (borrow config.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return null; }
+    };
+    var c = TemplateContext {
+        name: String.create(),
+        subject: String.create(),
+        accountName: String.create(),
+        accountSubject: String.create(),
+        userTags: match (strings(nats.get("tags"))) {
+            Ok(list) => list,
+            Err(_) => { return null; }
+        },
+        accountTags: Vector<String>.create(),
+    };
+    let issuerAccount = match (nats.get("issuer_account")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let ok = c.name.append(j.name.view()).isOk() && c.subject.append(j.subject.view()).isOk() &&
+        c.accountName.append(acc.name.view()).isOk() && c.accountSubject.append(issuerAccount).isOk();
+    if (!ok) {
+        return null;
+    }
+    for (t in 0..acc.tags.length) {
+        var s = String.create();
+        if (!s.append(acc.tags[t].view()).isOk() || !c.accountTags.push(s).isOk()) {
+            return null;
+        }
+    }
+    return c;
 }
