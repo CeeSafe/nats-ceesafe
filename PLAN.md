@@ -1429,6 +1429,34 @@ What was run, 2026-12-01:
   request answers differ as phase 2 recorded: no cpu, mem or gomaxprocs, no sublist cache statistics, Go's JSON
   error text, account order, internal subscription counts).
 
+**Step 6, leaf nodes: what nats-server does** (recorded 2026-12-01 by tracing a nats-server leaf and hub, and by
+playing a leaf by hand against nats-server 4d4596372; leafnode.go):
+- **Handshake (accepting side, the hub):** INFO first, always with `auth_required`, a `nonce`, `compression`
+  (s2_auto by default), `info_on_connect`, `leafnode_urls`, `ip`, `client_id`. The leaf answers CONNECT:
+  `version`, `server_id`, `name`, `headers`, `compress_mode` (its chosen level; none from a leaf that does not
+  compress), `remote_account`, `protocol`, credentials, and `hub`, `cluster`, `deny_pub` when set. The hub replies
+  with a second INFO (`connect_info`, `remote_account`), then LS+ for the account's interest.
+- **Interest:** `LS+ subject` and `LS+ subject queue weight`, `LS- subject [queue]`, with no account: a leaf
+  connection is bound to one account (the hub's authorized user's, else `$G`; the leaf's remote's `account`).
+  The hub sends every subscription of the account (its clients', its routes', other leafs'), its service imports'
+  subjects, and a loop detection subject `$LDS.<random>` per account; a leaf that receives its own `$LDS` back has a
+  loop and the connection ends.
+- **Messages:** `LMSG subject [reply] size`, `HMSG subject [reply] hsize size`, and for queue groups chosen across
+  the connection `LMSG subject + reply group... size` (`|` without a reply), as RMSG marks them.
+- **Routes:** a leaf's interest goes to the routes as RS+ (to a route without `lnoc`, which this server's do not
+  advertise), and a hub's routes' interest to its leafs.
+- **Compression:** leaf connections negotiate S2 like routes (default s2_auto on both sides); a nats-server leaf
+  sends `compress_mode`, and everything after CONNECT is S2.
+
+The plan:
+
+| Part | What | State |
+|---|---|---|
+| 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | |
+| 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | |
+| 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | |
+| 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | |
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
