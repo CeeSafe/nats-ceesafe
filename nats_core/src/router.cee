@@ -29,6 +29,8 @@ public struct ConnHandle {
 
 /// What CONNECT set that the router uses or reports.
 public struct ConnOptions {
+    /// The account the connection authenticated into (0: $G).
+    account: u32;
     echo: bool;
     headers: bool;
     noResponders: bool;
@@ -129,11 +131,13 @@ struct Conn {
     version: String;
     /// The delivery deny filter (checkDenySub), once a wildcard subscription needed it.
     denyFilter: Sublist?;
+    account: u32;
 }
 
 struct Subscription {
     used: bool;
     conn: u64;
+    account: u32;
     subject: Vector<u8>;
     queue: Vector<u8>;
     hasQueue: bool;
@@ -207,7 +211,8 @@ public struct Router {
     conns: HashMap<u64, Conn>;
     subs: Vector<Subscription>;
     freeSubs: Vector<u32>;
-    sublist: Sublist;
+    /// One subject space per account (0: $G).
+    accounts: Vector<Sublist>;
     result: MatchResult;
     dirty: Vector<u64>;
     ended: Vector<u32>;
@@ -219,16 +224,23 @@ public struct Router {
     outBytes: u64;
     slowConsumers: u64;
 
-    public fn create(maxPending: u64) -> Result<Router, RouterError> {
-        let sublist = match (Sublist.create()) {
-            Ok(s) => s,
-            Err(_) => { return Err(RouterError.NoMemory); }
-        };
+    public fn create(maxPending: u64, accountCount: usize) -> Result<Router, RouterError> {
+        var accounts = Vector<Sublist>.create();
+        for (i in 0..(if (accountCount == 0) 1 else accountCount)) {
+            let sublist = match (Sublist.create()) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            match (accounts.push(sublist)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
         return Ok(Router {
             conns: HashMap<u64, Conn>.create(),
             subs: Vector<Subscription>.create(),
             freeSubs: Vector<u32>.create(),
-            sublist: sublist,
+            accounts: accounts,
             result: MatchResult.create(),
             dirty: Vector<u64>.create(),
             ended: Vector<u32>.create(),
@@ -319,6 +331,7 @@ public struct Router {
                     lang: String.create(),
                     version: String.create(),
                     denyFilter: null,
+                    account: 0,
                 };
                 this.totalConnections += 1;
                 match (this.conns.put(id, conn)) {
@@ -329,6 +342,7 @@ public struct Router {
             Cmd.Options(id, o) => {
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
+                        c.account = o.account;
                         c.echo = o.echo;
                         c.headers = o.headers;
                         c.noResponders = o.noResponders;
@@ -372,11 +386,13 @@ public struct Router {
         queue: Vector<u8>?,
         sid: Vector<u8>,
     ) -> Result<void, RouterError> {
+        var account: u32 = 0;
         match (this.conns.get(borrow id)) {
             Some(c) => {
                 if (c.sids.contains(borrow sid)) {
                     return Ok(); // nats-server ignores a SUB whose sid is in use
                 }
+                account = c.account;
             }
             null => { return Ok(); }
         }
@@ -389,6 +405,7 @@ public struct Router {
                 match (this.subs.push(Subscription {
                     used: false,
                     conn: 0,
+                    account: 0,
                     subject: Vector<u8>.create(),
                     queue: Vector<u8>.create(),
                     hasQueue: false,
@@ -403,7 +420,7 @@ public struct Router {
             }
         };
         let q: Slice<u8>? = if (hasQueue) queueBytes.view() else null;
-        match (this.sublist.insert(subject.view(), q, slot)) {
+        match (this.accounts[account as usize].insert(subject.view(), q, slot)) {
             Ok() => {}
             Err(_) => {
                 let _ = this.freeSubs.push(slot);
@@ -427,6 +444,7 @@ public struct Router {
         this.subs[slot as usize] = Subscription {
             used: true,
             conn: id,
+            account: account,
             subject: subject,
             queue: queueBytes,
             hasQueue: hasQueue,
@@ -465,7 +483,7 @@ public struct Router {
         }
         s.used = false;
         let q: Slice<u8>? = if (s.hasQueue) s.queue.view() else null;
-        let _ = this.sublist.remove(s.subject.view(), q, slot);
+        let _ = this.accounts[s.account as usize].remove(s.subject.view(), q, slot);
         let conn = s.conn;
         match (this.conns.getMut(borrow conn)) {
             Some(c) => { let _ = c.sids.remove(borrow s.sid); }
@@ -576,8 +594,10 @@ public struct Router {
     ) -> Result<void, RouterError> {
         var fromEcho = true;
         var fromNoResponders = false;
+        var account: u32 = 0;
         match (this.conns.getMut(borrow from)) {
             Some(c) => {
+                account = c.account;
                 fromEcho = c.echo;
                 fromNoResponders = c.noResponders;
                 c.inMsgs += 1;
@@ -592,7 +612,7 @@ public struct Router {
             null => null,
         };
         var result = replace(mut this.result, MatchResult.create());
-        match (this.sublist.matchSubject(subject, mut result)) {
+        match (this.accounts[account as usize].matchSubject(subject, mut result)) {
             Ok() => {}
             Err(_) => {
                 this.result = result;
@@ -632,7 +652,7 @@ public struct Router {
         }
         if (!delivered && fromNoResponders) {
             match (r) {
-                Some(replySubject) => { this.noResponders(from, subject, replySubject)?; }
+                Some(replySubject) => { this.noResponders(from, account, subject, replySubject)?; }
                 null => {}
             }
         }
@@ -640,9 +660,15 @@ public struct Router {
     }
 
     /// nats-server's no responders message: HMSG to the publisher's own subscription on the reply subject.
-    fn noResponders(borrow mut this, from: u64, subject: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+    fn noResponders(
+        borrow mut this,
+        from: u64,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
         var result = replace(mut this.result, MatchResult.create());
-        match (this.sublist.matchSubject(reply, mut result)) {
+        match (this.accounts[account as usize].matchSubject(reply, mut result)) {
             Ok() => {}
             Err(_) => {
                 this.result = result;

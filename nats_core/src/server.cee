@@ -86,8 +86,20 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
             null => null,
         };
         match (c.users.push(
-            User { user: copyText(u.user.view()), pass: copyText(u.pass.view()), permissions: permissions },
+            User {
+                user: copyText(u.user.view()),
+                pass: copyText(u.pass.view()),
+                permissions: permissions,
+                account: u.account,
+            },
         )) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
+    c.accounts.clear();
+    for (i in 0..a.accounts.length) {
+        match (c.accounts.push(copyText(a.accounts[i].view()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
@@ -173,6 +185,7 @@ fn infoLine(
     clientId: u64,
     clientIp: Slice<u8>,
     connectInfo: bool,
+    account: StringView,
 ) -> Result<Vector<u8>, AllocError> {
     var w = Vector<u8>.create();
     w.extend("INFO {\"server_id\":".bytes())?;
@@ -196,7 +209,8 @@ fn infoLine(
     w.extend(",\"client_ip\":".bytes())?;
     jsonString(mut w, clientIp)?;
     if (connectInfo) {
-        w.extend(",\"connect_info\":true,\"remote_account\":\"$G\"".bytes())?;
+        w.extend(",\"connect_info\":true,\"remote_account\":".bytes())?;
+        jsonString(mut w, account.bytes())?;
     }
     w.extend("} \r\n".bytes())?;
     return Ok(w);
@@ -235,6 +249,8 @@ struct Session {
     /// The authenticated user's permissions, when it has any.
     permissions: ConnPermissions?;
     denyFilterSent: bool;
+    /// The account the connection authenticated into: an index into shared.auth.accounts (0: $G).
+    account: u32;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -312,7 +328,7 @@ async fn handle(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
-    connectedFlag: borrow Arc<AtomicU64>,
+    connected: borrow Channel<u64>,
 ) -> Result<Next, ServeError> {
     match (op) {
         Op.Connect(json) => {
@@ -343,6 +359,7 @@ async fn handle(
                     }
                     Identity.Unrestricted => {}
                     Identity.ListedUser(index) => {
+                        session.account = auth.users[index].account;
                         match (permissionsOf(auth, index)) {
                             Some(p) => {
                                 match (ConnPermissions.create(borrow p)) {
@@ -354,7 +371,10 @@ async fn handle(
                         }
                     }
                 }
-                connectedFlag.get().store(1);
+            }
+            if (!session.connected) {
+                // processConnect clears the auth timer and sets the first ping timer.
+                let _ = connected.trySend(Clock.monotonicNanos());
             }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
@@ -362,6 +382,7 @@ async fn handle(
             session.connected = true;
             parser.setHeaders(o.headers);
             let connOptions = ConnOptions {
+                account: session.account,
                 echo: o.echo,
                 headers: o.headers,
                 noResponders: o.noResponders,
@@ -391,7 +412,13 @@ async fn handle(
             if (session.connected && !session.firstPongSent) {
                 session.firstPongSent = true;
                 if (session.protocol >= 1) {
-                    match (infoLine(shared, session.id, clientIp, true)) {
+                    match (infoLine(
+                        shared,
+                        session.id,
+                        clientIp,
+                        true,
+                        shared.auth.accounts[session.account as usize].view(),
+                    )) {
                         Ok(line) => { let _ = send(out, pending, line); }
                         Err(_) => { return Err(ServeError.NoMemory); }
                     }
@@ -514,7 +541,7 @@ async fn reader(
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
-    connectedFlag: borrow Arc<AtomicU64>,
+    connected: borrow Channel<u64>,
 ) -> Result<void, ServeError> {
     var parser = Parser.create();
     parser.setMaxPayload(shared.maxPayload);
@@ -529,6 +556,7 @@ async fn reader(
         batch: Vector<Cmd>.create(),
         permissions: null,
         denyFilterSent: false,
+        account: 0,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -544,7 +572,6 @@ async fn reader(
         if (n == 0) {
             break;
         }
-        lastIn.get().store(Clock.monotonicNanos());
         // parseSome stops after each CONNECT, so its options apply to what follows it in the same read.
         var at: usize = 0;
         while (at < n && !ending) {
@@ -571,6 +598,17 @@ async fn reader(
                     Some(o) => o,
                     null => { break; }
                 };
+                // readLoop's activity for the ping timer: messages, interest changes, and processPing.
+                let active = match (borrow op) {
+                    Op.Pub(_, _, _, _) => true,
+                    Op.Sub(_, _, _) => true,
+                    Op.Unsub(_, _) => true,
+                    Op.Ping => true,
+                    _ => false,
+                };
+                if (active) {
+                    lastIn.get().store(Clock.monotonicNanos());
+                }
                 match (await handle(
                     op,
                     mut session,
@@ -582,7 +620,7 @@ async fn reader(
                     out,
                     pending,
                     pingsOut,
-                    connectedFlag,
+                    connected,
                 )?) {
                     Next.Go => {}
                     Next.End => {
@@ -647,47 +685,113 @@ async fn writer(
     }
 }
 
-/// nats-server's ping timer: every ping interval, unless the client sent something within it, a PING; with
-/// ping_max PINGs unanswered, "Stale Connection" and the end.
+enum Wake {
+    Timer,
+    Connected,
+}
+
+async fn sleepFor(ms: u64) -> Result<Wake, ServeError> {
+    await Timer.sleep(ms)?;
+    return Ok(Wake.Timer);
+}
+
+async fn waitConnected(signal: borrow Channel<u64>) -> Result<Wake, ServeError> {
+    let _ = await signal.recvAsync()?;
+    return Ok(Wake.Connected);
+}
+
+/// Parks for good: used once the connection is ending, so that the writer, not this task, ends the race.
+async fn park() -> Result<bool, ServeError> {
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// nats-server's ping and auth timers (client.go: setPingTimer, setFirstPingTimer, processPingTimer, the auth
+/// timer):
+/// - **Until CONNECT,** the ping timer runs at the ping interval, and with auth required, CONNECT must have passed
+///   within the auth timeout, else `Authentication Timeout`.
+/// - **After CONNECT,** the first PING comes at the shorter of the interval and 2 s, plus up to a fifth more at
+///   random. It is always sent, since no RTT has been measured yet.
+/// - **Each later firing** sends a PING unless the client was active within the interval (messages, SUB/UNSUB or
+///   a PING) and an RTT was measured within the hour. With ping_max PINGs unanswered, `Stale Connection`.
 async fn pinger(
     shared: borrow Shared,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
-    connectedFlag: borrow Arc<AtomicU64>,
+    connected: borrow Channel<u64>,
 ) -> Result<bool, ServeError> {
-    // nats-server's auth timer: with auth required, CONNECT must have passed within the auth timeout.
-    if (shared.authRequired) {
-        await Timer.sleep(shared.authTimeoutMs)?;
-        if (connectedFlag.get().load() == 0) {
-            let _ = sendText(out, pending, "-ERR 'Authentication Timeout'\r\n");
-            out.close();
-            // As for a stale connection: the writer sends the -ERR and ends the connection, and with it this race.
-            loop {
-                await Timer.sleep(3600000)?;
-            }
-        }
-    }
-    let interval = shared.pingIntervalMs;
+    let interval = shared.pingIntervalMs * 1000000;
+    let start = Clock.monotonicNanos();
+    var pingAt = start + interval;
+    var authAt: u64? = if (shared.authRequired) start + shared.authTimeoutMs * 1000000 else null;
+    var isConnected = false;
+    var rttStart: u64 = 0;
     loop {
-        await Timer.sleep(interval)?;
-        let idleNs = Clock.monotonicNanos() - lastIn.get().load();
-        if (idleNs < interval * 1000000) {
-            continue;
-        }
-        if (pingsOut.get().load() + 1 > shared.maxPingsOut) {
-            let _ = sendText(out, pending, "-ERR 'Stale Connection'\r\n");
-            out.close();
-            // The writer sends what is queued, the -ERR last, and then ends the connection, which ends this race.
-            // Returning here would win the race and cancel the writer before it sent the -ERR.
-            loop {
-                await Timer.sleep(3600000)?;
+        let now = Clock.monotonicNanos();
+        var next = pingAt;
+        match (authAt) {
+            Some(a) => {
+                if (a < next) {
+                    next = a;
+                }
             }
+            null => {}
         }
-        let _ = pingsOut.get().fetchAdd(1);
-        if (!sendText(out, pending, "PING\r\n")) {
-            return Ok(true);
+        let waitMs = if (next > now) (next - now + 999999) / 1000000 else 0;
+        let wake: Wake = if (isConnected) await sleepFor(waitMs)? else {
+            let raced: Result<Raced<Wake>, ServeError> = await Async.race(
+                async () => await sleepFor(waitMs),
+                async () => await waitConnected(connected),
+            );
+            raced?.value
+        };
+        let at = Clock.monotonicNanos();
+        match (wake) {
+            Wake.Connected => {
+                isConnected = true;
+                authAt = null;
+                // setFirstPingTimer: 2 s for clients (firstClientPingInterval), plus up to 20% at random.
+                let first = if (interval > 2000000000) 2000000000 else interval;
+                let jitter = match (Random.below(first / 5 + 1)) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                pingAt = at + first + jitter;
+            }
+            Wake.Timer => {
+                match (authAt) {
+                    Some(a) => {
+                        if (at >= a) {
+                            let _ = sendText(out, pending, "-ERR 'Authentication Timeout'\r\n");
+                            out.close();
+                            return await park();
+                        }
+                    }
+                    null => {}
+                }
+                if (at >= pingAt) {
+                    let needRtt = rttStart == 0 || at - rttStart > 3600000000000;
+                    let idle = at - lastIn.get().load();
+                    if (needRtt || idle >= interval) {
+                        if (pingsOut.get().load() + 1 > shared.maxPingsOut) {
+                            let _ = sendText(out, pending, "-ERR 'Stale Connection'\r\n");
+                            out.close();
+                            // The writer sends the -ERR last and then ends the connection, and with it this race;
+                            // returning here would cancel the writer before it sent the -ERR.
+                            return await park();
+                        }
+                        let _ = pingsOut.get().fetchAdd(1);
+                        rttStart = at;
+                        if (!sendText(out, pending, "PING\r\n")) {
+                            return Ok(true);
+                        }
+                    }
+                    pingAt = at + interval;
+                }
+            }
         }
     }
 }
@@ -704,7 +808,7 @@ async fn readAndWrite(
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
-    connectedFlag: borrow Arc<AtomicU64>,
+    connected: borrow Channel<u64>,
 ) -> Result<bool, ServeError> {
     let _ = await Async.scope(ServeError.NoMemory, (scope) => {
         scope.spawn(
@@ -719,7 +823,7 @@ async fn readAndWrite(
                 pending,
                 pingsOut,
                 lastIn,
-                connectedFlag,
+                connected,
             ),
         );
         scope.spawn(async () => await writer(stream, out, pending));
@@ -749,7 +853,7 @@ async fn connection(
         }
         Err(_) => {}
     }
-    let info = match (infoLine(shared.get(), id, clientIp.view(), false)) {
+    let info = match (infoLine(shared.get(), id, clientIp.view(), false, "$G")) {
         Ok(line) => line,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -777,8 +881,8 @@ async fn connection(
         Ok(a) => a,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    let connectedFlag = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
-        Ok(a) => a,
+    let connectSignal = match (Channel<u64>.create(2)) {
+        Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     var register = Vector<Cmd>.create();
@@ -817,9 +921,9 @@ async fn connection(
             borrow pending,
             borrow pingsOut,
             borrow lastIn,
-            borrow connectedFlag,
+            borrow connectSignal,
         ),
-        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn, borrow connectedFlag),
+        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn, borrow connectSignal),
     );
     return Ok();
 }
@@ -882,7 +986,7 @@ public struct Server {
             Ok(c) => c,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
-        var router = match (Router.create(options.maxPending)) {
+        var router = match (Router.create(options.maxPending, options.auth.accounts.length)) {
             Ok(r) => r,
             Err(_) => { return Err(ServeError.NoMemory); }
         };

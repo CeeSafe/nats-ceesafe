@@ -564,8 +564,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | Step | State | Where |
 |---|---|---|
 | 1. Users lists with permissions: publish/subscribe allow and deny, queue entries, default_permissions, the delivery deny filter | **done** 2026-11-30 | `nats_core/src/auth.cee`, `options.cee`; conformance suite `perms` |
-| 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | next | |
-| 3. Imports and exports: streams and services between accounts | | |
+| 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | **done** 2026-11-30 | `router.cee` (a sublist per account), `options.cee`; conformance suite `accounts` |
+| 3. Imports and exports: streams and services between accounts | next | |
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | | |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | | |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | | |
@@ -599,6 +599,40 @@ What was run, 2026-11-30:
 - **Other suites:** core 36/36, user 12/12 (bcrypt) and token 5/5 are still the same.
 - **Unit tests:** `nats_core` gives 62 passed. They include all 18 cases of nats-server's TestIsSubsetMatch, the
   subscribe and publish rules, and config refusals.
+
+**Step 2, accounts.**
+- **Config** (parseAccounts): `accounts { NAME: { users: [...] } }`, or a list of names. A user's permissions
+  work as in step 1. Users of the `authorization` block are in the global account `$G`. Duplicate accounts and
+  duplicate users are refused, as in nats-server, and so is any other account setting (imports, exports,
+  jetstream, mappings, limits, ...) for now.
+- **Router:** keeps one sublist per account. A connection's account comes with its CONNECT, and its
+  subscriptions, publishes, queue groups and no responders stay in it.
+- **Async INFO:** after the first PING, `remote_account` names the connection's account.
+
+**A phase 1 gap the account sessions showed, and its fix: the first PING.**
+- **What was missing:** nats-server sends a client its first PING 2 s after CONNECT, plus up to 20% at random
+  (setFirstPingTimer, firstClientPingInterval), and it is always sent, since no RTT has been measured. Later PINGs
+  come at the ping interval, skipped while the client was active within it, unless no RTT was measured within the
+  hour. Activity is messages, SUB/UNSUB and PING; PONG and other bytes do not count (readLoop, processPing).
+- **Why the suite missed it:** phase 1's cases are all shorter than 2 s.
+- **The fix:** the pinger now follows these rules. The reader signals CONNECT through a channel, and the auth
+  timer is part of the pinger.
+- **Checked** with `ping_interval: "3s"` on both servers:
+
+  | Connection | nats-server | nats-ceesafe |
+  |---|---|---|
+  | idle | PINGs at 2.34 s and 5.34 s | PINGs at 2.39 s and 5.39 s |
+  | publishing every 0.5 s | one PING at 2.16 s | one PING at 2.21 s |
+
+What was run, 2026-11-30:
+- **The `accounts` conformance suite,** 8 cases on `conformance/configs/accounts.conf`, gave **8 of 8 the same**:
+  each account sees only its own messages (two accounts and `$G`), two users of one account, remote_account in
+  the async INFO, no responders across accounts, queue groups that do not span accounts, a user's permissions in
+  an account, a wrong password, and wildcards staying in their account.
+- **INFO comparison:** the suite now compares the remote_account value of INFO lines, not only that they are
+  there.
+- **Other suites:** perms 12/12, core 36/36, user 12/12 and token 5/5 are still the same.
+- **Unit tests:** `nats_core` gives 63 passed; the new one is the account config, both forms and the refusals.
 
 ## Later phases
 
