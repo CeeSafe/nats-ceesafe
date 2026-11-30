@@ -1183,6 +1183,46 @@ Still open from phase 2 (none of them blocks phase 3; the ones that matter to se
 - **Kept differences:** the match cache; Go's error wording (JSON decoding, jwt's validation lists); statsz's memory
   and CPU; a system answer sent before the PONG of the read that asked for it, where nats-server's comes after.
 
+## Phase 3: clustering
+
+The plan, in dependency order. Each step is checked with **mixed clusters**: nats-ceesafe nodes joined to
+nats-server 4d4596372 nodes, with clients on each node, compared with the same clients on an all-nats-server
+cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-server checks our side of every route.
+
+| Step | State | Where |
+|---|---|---|
+| 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | next | |
+| 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | | |
+| 3. Route compression (s2), which needs an s2 codec in CeeSafe | | |
+| 4. Route TLS and route permissions (import and export) | | |
+| 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | | |
+| 6. Leaf nodes | | |
+| 7. Gateways | | |
+
+Step 1 relies on nats-server's compatibility with older servers: a peer whose INFO advertises no route pool size
+and no compression gets one plain route, so a pre-2.10 route is the smallest route nats-server accepts.
+
+**Step 1, what nats-server does on a route** (recorded 2026-11-30 by playing a pre-2.10 route by hand against
+nats-server 4d4596372; the script stays outside this tree):
+- **Handshake:** the accepting server sends its route INFO first (`cluster`, `connect_urls`, and for 2.10 peers
+  `route_pool_size`, `compression`, `lnoc`, `lnocu`, `ln`). The soliciting server answers CONNECT (`name` is its
+  server id, `cluster`, `headers`, credentials from the route URL), then its own INFO.
+- **Interest:** once registered, each side sends RS+ for all its interest, the system account's internal
+  subscriptions included (`RS+ $SYS $SYS.REQ.SERVER.PING`, ...). A subject is sent once however many local
+  subscribers it has, and RS- when the last one leaves. A queue group's RS+ carries a weight, its local member count,
+  sent again as it changes (`RS+ $G work q1 1`, then `RS+ $G work q1 2`).
+- **Messages:** `RMSG <account> <subject> [reply] <size>`, and `HMSG <account> <subject> [reply] <header size>
+  <size>`. When queue groups were chosen for that route, the reply is marked: `RMSG acc subject + reply q1 q2 size`,
+  or `RMSG acc subject | q1 size` without a reply. A routed message reaches local plain subscriptions and members of
+  the queue groups it names, and is not routed again.
+- **Queue selection** (processMsgResults): a local publish picks one member at random among the group's local
+  members and its route entries (a route entry weighs its queue weight); a route picked gets the message with the
+  group named.
+- **Clients:** their INFO gains `cluster` and `connect_urls` (every node's client URL).
+
+Step 1 is split: **1a**, route connections, the handshake, interest and messages both ways; **1b**, gossip and
+implicit routes, reconnects, duplicate routes, and the async INFO to clients when the cluster's URLs change.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
