@@ -120,26 +120,77 @@ struct Shared {
     generation: AtomicU64;
     /// The cluster (PLAN.md, phase 3): its name (made up when the config gives none), whether it was made up, its
     /// options, the client URLs it knows (this server's first), and the ids routes take.
-    clusterName: String;
     clusterDynamic: bool;
     cluster: ClusterOptions;
-    connectUrls: Mutex<Vector<String>>;
+    clusterState: Mutex<ClusterState>;
     nextRoute: AtomicU64;
+    /// Servers met through a route's INFO, to connect to (processImplicitRoute).
+    implicit: Channel<String>;
     maxPayload: i64;
 }
 
 /// Route connections' ids, apart from the clients' (which count up from 1).
 const ROUTE_IDS: u64 = 0x1000000000000;
 
-fn knownUrls(shared: borrow Shared) -> Vector<String> {
+/// What the cluster is now: its name (a made-up one gives way to a named peer's), the client URLs it knows (this
+/// server's first), whether a route has added to them (connect_urls is in INFO from then on), and the servers it
+/// has a route to.
+struct ClusterState {
+    name: String;
+    urls: Vector<String>;
+    advertised: bool;
+    routeIds: Vector<String>;
+}
+
+fn clusterName(shared: borrow Shared) -> String {
     loop {
-        match (shared.connectUrls.tryLock()) {
+        match (shared.clusterState.tryLock()) {
             Some(g) => {
                 var guard = g;
-                let held = guard.data();
+                return copyText(guard.data().name.view());
+            }
+            null => {}
+        }
+    }
+}
+
+/// processRouteInfo: a made-up name gives way to a peer's that is not made up, or that sorts after it.
+fn adoptClusterName(shared: borrow Shared, name: StringView, peerDynamic: bool) -> bool {
+    if (!shared.clusterDynamic) {
+        return false;
+    }
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                if (state.name.view() == name) {
+                    return false;
+                }
+                if (!peerDynamic || state.name.view().compare(name) < 0) {
+                    state.name = copyText(name);
+                    return true;
+                }
+                return false;
+            }
+            null => {}
+        }
+    }
+}
+
+/// The client URLs for INFO's connect_urls, or null before any route added to them.
+fn knownUrls(shared: borrow Shared) -> Vector<String>? {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                if (!state.advertised) {
+                    return null;
+                }
                 var out = Vector<String>.create();
-                for (i in 0..held.length) {
-                    let _ = out.push(copyText(held[i].view()));
+                for (i in 0..state.urls.length) {
+                    let _ = out.push(copyText(state.urls[i].view()));
                 }
                 return out;
             }
@@ -148,34 +199,116 @@ fn knownUrls(shared: borrow Shared) -> Vector<String> {
     }
 }
 
-/// A route's client URLs added to (or, when `add` is false, taken from) the ones the cluster knows.
-fn learnUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) {
+/// All the client URLs, for a route's INFO.
+fn allUrls(shared: borrow Shared) -> Vector<String> {
     loop {
-        match (shared.connectUrls.tryLock()) {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                var out = Vector<String>.create();
+                for (i in 0..state.urls.length) {
+                    let _ = out.push(copyText(state.urls[i].view()));
+                }
+                return out;
+            }
+            null => {}
+        }
+    }
+}
+
+/// addConnectURLsAndSendINFOToClients, removeConnectURLsAndSendINFOToClients: a route's client URLs added (or taken
+/// away); whether the list changed.
+fn learnUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) -> bool {
+    loop {
+        match (shared.clusterState.tryLock()) {
             Some(g) => {
                 var guard = g;
                 let held = guard.data();
+                var changed = false;
+                if (add && urls.length > 0 && !held.advertised) {
+                    held.advertised = true;
+                    changed = true;
+                }
                 for (u in 0..urls.length) {
                     var at: usize? = null;
-                    for (i in 1..held.length) {
-                        if (held[i].view() == urls[u].view()) {
+                    for (i in 0..held.urls.length) {
+                        if (held.urls[i].view() == urls[u].view()) {
                             at = i;
                         }
                     }
                     match (at) {
                         Some(i) => {
-                            if (!add) {
-                                let _ = held.remove(i);
+                            if (!add && i > 0) {
+                                let _ = held.urls.remove(i);
+                                changed = true;
                             }
                         }
                         null => {
-                            if (add && held.length > 0 && held[0].view() != urls[u].view()) {
-                                let _ = held.push(copyText(urls[u].view()));
+                            if (add) {
+                                let _ = held.urls.push(copyText(urls[u].view()));
+                                changed = true;
                             }
                         }
                     }
                 }
+                return changed;
+            }
+            null => {}
+        }
+    }
+}
+
+/// A route to `id` registers only when there is none yet (addRoute: the later one is the duplicate).
+fn claimRoute(shared: borrow Shared, id: StringView) -> bool {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                for (i in 0..state.routeIds.length) {
+                    if (state.routeIds[i].view() == id) {
+                        return false;
+                    }
+                }
+                return state.routeIds.push(copyText(id)).isOk();
+            }
+            null => {}
+        }
+    }
+}
+
+fn releaseRoute(shared: borrow Shared, id: StringView) {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                for (i in 0..state.routeIds.length) {
+                    if (state.routeIds[i].view() == id) {
+                        let _ = state.routeIds.remove(i);
+                        return;
+                    }
+                }
                 return;
+            }
+            null => {}
+        }
+    }
+}
+
+fn hasRoute(shared: borrow Shared, id: StringView) -> bool {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                for (i in 0..state.routeIds.length) {
+                    if (state.routeIds[i].view() == id) {
+                        return true;
+                    }
+                }
+                return false;
             }
             null => {}
         }
@@ -496,20 +629,19 @@ fn infoLine(
     }
     if (shared.cluster.port != 0) {
         w.extend(",\"cluster\":".bytes())?;
-        jsonString(mut w, shared.clusterName.view().bytes())?;
-        if (shared.clusterDynamic) {
-            w.extend(",\"cluster_dynamic\":true".bytes())?;
-        }
-        if (!shared.cluster.noAdvertise) {
-            let urls = knownUrls(shared);
-            w.extend(",\"connect_urls\":[".bytes())?;
-            for (i in 0..urls.length) {
-                if (i > 0) {
-                    w.push(44u8)?;
+        jsonString(mut w, clusterName(shared).view().bytes())?;
+        match (if (shared.cluster.noAdvertise) null else knownUrls(shared)) {
+            Some(urls) => {
+                w.extend(",\"connect_urls\":[".bytes())?;
+                for (i in 0..urls.length) {
+                    if (i > 0) {
+                        w.push(44u8)?;
+                    }
+                    jsonString(mut w, urls[i].view().bytes())?;
                 }
-                jsonString(mut w, urls[i].view().bytes())?;
+                w.push(93u8)?;
             }
-            w.push(93u8)?;
+            null => {}
         }
     }
     if (connectInfo) {
@@ -518,6 +650,30 @@ fn infoLine(
     }
     w.extend("} \r\n".bytes())?;
     return Ok(w);
+}
+
+/// sendAsyncInfoToClients: the INFO a connected client gets when the cluster's URLs change, around its own
+/// client_id and client_ip (which the router puts in).
+public struct InfoParts {
+    public head: Vector<u8>;
+    public tail: Vector<u8>;
+}
+
+fn asyncInfoParts(shared: borrow Shared, cfg: borrow Settings) -> Result<InfoParts, AllocError> {
+    var whole = infoLine(shared, cfg, 0, "".bytes(), false, "$G", "".bytes())?;
+    let text = whole.view();
+    let marker = ",\"client_id\":0,\"client_ip\":\"\"".bytes();
+    var at: usize = 0;
+    while (at + marker.length <= text.length && text[at..at + marker.length] != marker) {
+        at += 1;
+    }
+    var head = Vector<u8>.create();
+    var tail = Vector<u8>.create();
+    head.extend(text[0..at])?;
+    if (at + marker.length <= text.length) {
+        tail.extend(text[at + marker.length..text.length])?;
+    }
+    return Ok(InfoParts { head: head, tail: tail });
 }
 
 /// Queues bytes for the writer, as nats-server's enqueueProto; false when the connection is going away.
@@ -732,6 +888,7 @@ async fn handle(
                                     issuerKey: String.create(),
                                     maxSubscriptions: -1,
                                     accountConnections: -1,
+                                    protocol: o.protocol,
                                 },
                             ),
                         )?;
@@ -841,6 +998,7 @@ async fn handle(
                 issuerKey: copyText(session.issuerKey.view()),
                 maxSubscriptions: session.maxSubs,
                 accountConnections: session.accountConnLimit,
+                protocol: o.protocol,
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (session.accountConnLimit >= 0) {
@@ -1848,14 +2006,22 @@ public struct Server {
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
             generation: AtomicU64.create(0),
-            clusterName: clusterName,
             clusterDynamic: clusterDynamic,
             cluster: copyCluster(borrow options.cluster),
-            connectUrls: match (Mutex<Vector<String>>.create(ownUrls)) {
+            clusterState: match (Mutex<ClusterState>.create(ClusterState {
+                name: clusterName,
+                urls: ownUrls,
+                advertised: false,
+                routeIds: Vector<String>.create(),
+            })) {
                 Ok(m) => m,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
             nextRoute: AtomicU64.create(ROUTE_IDS),
+            implicit: match (Channel<String>.create(64)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            },
             maxPayload: options.maxPayload,
         })) {
             Ok(a) => a,
@@ -1991,6 +2157,13 @@ public struct Server {
                         borrow shared,
                         borrow commands,
                     ),
+                ),
+            );
+            s.spawn(
+                async () => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await implicitRoutes(set, borrow shared, borrow commands),
                 ),
             );
             s.spawn(async () => await control(borrow shared, borrow commands, args, options, borrow claims));

@@ -6,7 +6,8 @@ import json.Json;
 
 /// How a route ended: as routes end, or because it led back to this server, which then stops soliciting it.
 enum RouteEnd {
-    Closed,
+    /// The server it reached, when the handshake got that far (empty otherwise).
+    Closed(String),
     Itself,
 }
 
@@ -18,11 +19,11 @@ fn routeSelf(shared: borrow Shared) -> RouteSelf {
         name: copyText(StringView.fromUtf8(shared.serverName.view()) ?? ""),
         host: copyText(if (c.host.view().length() == 0) "0.0.0.0" else c.host.view()),
         port: c.port,
-        cluster: copyText(shared.clusterName.view()),
+        cluster: clusterName(shared),
         dynamic: shared.clusterDynamic,
         authRequired: c.user.view().length() > 0,
         maxPayload: shared.maxPayload,
-        connectUrls: if (c.noAdvertise) Vector<String>.create() else knownUrls(shared),
+        connectUrls: if (c.noAdvertise) Vector<String>.create() else allUrls(shared),
     };
 }
 
@@ -68,7 +69,14 @@ async fn solicitRoutes(
 /// Solicits a configured route, and again a second after it ends or cannot be reached, until it turns out to lead
 /// back to this server.
 async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
+    // The server this URL reached last: while a route to it is up (it may be the one it solicited), there is no
+    // need to dial it again.
+    var reached = String.create();
     loop {
+        if (reached.view().length() > 0 && hasRoute(shared.get(), reached.view())) {
+            await Timer.sleep(1000)?;
+            continue;
+        }
         match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
             Ok(stream) => {
                 let id = shared.get().nextRoute.fetchAdd(1);
@@ -80,7 +88,12 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
                 };
                 match (await routeConnection(stream, id, shared.clone(), commands.clone(), again)) {
                     Ok(RouteEnd.Itself) => { return Ok(); }
-                    _ => {}
+                    Ok(RouteEnd.Closed(server)) => {
+                        if (server.view().length() > 0) {
+                            reached = server;
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             Err(_) => {}
@@ -153,7 +166,7 @@ async fn routeConnection(
             // Solicited: its INFO first, then this server's CONNECT and INFO.
             let json = match (await routeHandshakeRead(stream, mut parser, mut pendingOps, false)) {
                 Some(j) => j,
-                null => { return Ok(RouteEnd.Closed); }
+                null => { return Ok(RouteEnd.Closed(String.create())); }
             };
             var hello = Vector<u8>.create();
             match (routeConnectJson(borrow me, u, mut hello)) {
@@ -165,7 +178,7 @@ async fn routeConnection(
             }
             match (await stream.write(hello.view())) {
                 Ok() => {}
-                Err(_) => { return Ok(RouteEnd.Closed); }
+                Err(_) => { return Ok(RouteEnd.Closed(String.create())); }
             }
             json
         }
@@ -173,33 +186,56 @@ async fn routeConnection(
             // Accepted: this server's INFO, then its CONNECT (checked) and its INFO.
             match (await stream.write(info.view())) {
                 Ok() => {}
-                Err(_) => { return Ok(RouteEnd.Closed); }
+                Err(_) => { return Ok(RouteEnd.Closed(String.create())); }
             }
             let connect = match (await routeHandshakeRead(stream, mut parser, mut pendingOps, true)) {
                 Some(j) => j,
-                null => { return Ok(RouteEnd.Closed); }
+                null => { return Ok(RouteEnd.Closed(String.create())); }
             };
             if (!routeAuthorized(shared.get(), connect.view())) {
                 let _ = await stream.write("-ERR 'Authorization Violation'\r\n".bytes());
-                return Ok(RouteEnd.Closed);
+                return Ok(RouteEnd.Closed(String.create()));
+            }
+            // processRouteConnect: another cluster's server is refused, but that a made-up name takes its name.
+            match (connectCluster(connect.view())) {
+                Some(theirs) => {
+                    let ours = clusterName(shared.get());
+                    if (theirs.name.view() != ours.view() &&
+                        !adoptClusterName(shared.get(), theirs.name.view(), theirs.dynamic)) {
+                        var refusal = String.create();
+                        let _ = refusal.append("-ERR 'Rejecting connection, cluster name \"");
+                        let _ = refusal.append(theirs.name.view());
+                        let _ = refusal.append("\" does not match \"");
+                        let _ = refusal.append(ours.view());
+                        let _ = refusal.append("\"'\r\n");
+                        let _ = await stream.write(refusal.view().bytes());
+                        return Ok(RouteEnd.Closed(String.create()));
+                    }
+                }
+                null => {}
             }
             match (await routeHandshakeRead(stream, mut parser, mut pendingOps, false)) {
                 Some(j) => j,
-                null => { return Ok(RouteEnd.Closed); }
+                null => { return Ok(RouteEnd.Closed(String.create())); }
             }
         }
     };
     let peer = match (routePeerFrom(peerInfo.view())) {
         Some(p) => p,
-        null => { return Ok(RouteEnd.Closed); }
+        null => { return Ok(RouteEnd.Closed(String.create())); }
     };
-    // processRouteInfo: a route to this server itself, or to another cluster, ends.
+    // processRouteInfo: a route to this server itself ends; one to another cluster too, but that a made-up name
+    // gives way to the peer's; and a second route to a server is the duplicate (addRoute).
     if (peer.id.view() == me.id.view()) {
         return Ok(RouteEnd.Itself);
     }
-    if (peer.cluster.view().length() > 0 && peer.cluster.view() != me.cluster.view() && !me.dynamic &&
-        !peer.dynamic) {
-        return Ok(RouteEnd.Closed);
+    let peerId = copyText(peer.id.view());
+    if (peer.cluster.view().length() > 0 && peer.cluster.view() != me.cluster.view() &&
+        !adoptClusterName(shared.get(), peer.cluster.view(), peer.dynamic)) {
+        return Ok(RouteEnd.Closed(peerId));
+    }
+    if (!claimRoute(shared.get(), peer.id.view())) {
+        return Ok(RouteEnd.Closed(peerId));
     }
     // Registered with the router like a connection, then as a route.
     let out = match (Channel<Vector<u8>>.create(65536)) {
@@ -234,6 +270,8 @@ async fn routeConnection(
         Err(_) => {}
     }
     let urls = copyTexts(borrow peer.connectUrls)?;
+    // forwardNewRouteInfoToKnownServers: the other routes hear of it, with where to reach it.
+    let forwarded = forwardedInfo(peerInfo.view(), borrow peer, ip.view());
     var register = Vector<Cmd>.create();
     let handle = ConnHandle {
         permits: permits.clone(),
@@ -244,7 +282,10 @@ async fn routeConnection(
         port: remotePort,
         startNs: nowNs(),
     };
-    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.RouteUp(id, peer)).isOk()) {
+    let failed = !register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.RouteUp(id, peer)).isOk() ||
+        !register.push(Cmd.ForwardInfo(id, forwarded)).isOk();
+    if (failed) {
+        releaseRoute(shared.get(), peerId.view());
         return Err(ServeError.NoMemory);
     }
     // The operations that came with the handshake.
@@ -260,29 +301,71 @@ async fn routeConnection(
     }
     match (await commands.sendAsync(Batch { from: id, cmds: register })) {
         Ok() => {}
-        Err(_) => { return Ok(RouteEnd.Closed); }
+        Err(_) => {
+            releaseRoute(shared.get(), peerId.view());
+            return Ok(RouteEnd.Closed(peerId));
+        }
     }
     match (await answer.recvAsync()) {
         Ok(_) => {}
-        Err(_) => { return Ok(RouteEnd.Closed); }
+        Err(_) => {
+            releaseRoute(shared.get(), peerId.view());
+            return Ok(RouteEnd.Closed(peerId));
+        }
     }
-    learnUrls(shared.get(), borrow urls, true);
+    if (learnUrls(shared.get(), borrow urls, true)) {
+        await announceUrls(shared.get(), borrow commands);
+    }
+    let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     let _ = await Async.scope(ServeError.NoMemory, (scope) => {
         scope.spawn(
             async () => await routeReader(
                 borrow stream,
                 mut parser,
                 id,
+                peerId.view(),
+                shared.get(),
                 borrow commands,
                 borrow answer,
                 borrow out,
                 borrow pending,
+                borrow unanswered,
             ),
         );
         scope.spawn(async () => await writer(borrow stream, borrow out, borrow pending));
+        scope.spawn(async () => await routePinger(borrow out, borrow pending, borrow unanswered));
     });
-    learnUrls(shared.get(), borrow urls, false);
-    return Ok(RouteEnd.Closed);
+    releaseRoute(shared.get(), peerId.view());
+    if (learnUrls(shared.get(), borrow urls, false)) {
+        await announceUrls(shared.get(), borrow commands);
+    }
+    return Ok(RouteEnd.Closed(peerId));
+}
+
+struct ConnectCluster {
+    name: String;
+    dynamic: bool;
+}
+
+/// A route CONNECT's cluster name and whether it was made up.
+fn connectCluster(connect: Slice<u8>) -> ConnectCluster? {
+    let doc = match (Json.parse(connect)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    var name = String.create();
+    match (doc.get("cluster")) {
+        Some(v) => { let _ = name.append(v.asStr() ?? ""); }
+        null => {}
+    }
+    let dynamic = match (doc.get("dynamic")) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+    return ConnectCluster { name: name, dynamic: dynamic };
 }
 
 /// processRouteConnect: with cluster authorization, the CONNECT's user and password must be its.
@@ -327,10 +410,13 @@ async fn routeReader(
     stream: borrow AsyncTcpStream,
     parser: borrow mut RouteParser,
     id: u64,
+    peerId: StringView,
+    shared: borrow Shared,
     commands: borrow Channel<Batch>,
     answer: borrow Channel<Arc<AtomicU64>?>,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
+    unanswered: borrow Arc<AtomicU64>,
 ) -> Result<void, ServeError> {
     var buffer = Vector<u8>.create();
     match (buffer.resize(65536, 0u8)) {
@@ -358,6 +444,19 @@ async fn routeReader(
             match (op) {
                 RouteOp.Ping => {
                     let _ = sendText(out, pending, "PONG\r\n");
+                }
+                RouteOp.Pong => { unanswered.get().store(0); }
+                RouteOp.Info(json) => {
+                    // Another server's INFO, forwarded: an implicit route to it (processImplicitRoute). The
+                    // route's own server's INFO again (its URLs, lame duck) is not acted on yet.
+                    match (routePeerFrom(json.view())) {
+                        Some(p) => {
+                            if (p.id.view() != peerId) {
+                                let _ = shared.implicit.trySend(copyText(StringView.fromUtf8(json.view()) ?? ""));
+                            }
+                        }
+                        null => {}
+                    }
                 }
                 RouteOp.Err(_) => { failed = true; }
                 other => {
@@ -389,6 +488,131 @@ async fn routeReader(
     var gone = Vector<Cmd>.create();
     if (gone.push(Cmd.Gone(id, CLOSED_CLIENT, Vector<u8>.create())).isOk()) {
         let _ = await commands.sendAsync(Batch { from: 0, cmds: gone });
+    }
+    return Ok();
+}
+
+/// The INFO of a route's server as the other routes get it: with "ip", where to reach it.
+fn forwardedInfo(json: Slice<u8>, peer: borrow RoutePeer, ip: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    if (json.length < 2 || json[0] != 123u8) {
+        let _ = out.extend(json);
+        return out;
+    }
+    var at = String.create();
+    let _ = at.append("{\"ip\":\"nats-route://");
+    let _ = at.append(StringView.fromUtf8(ip) ?? "");
+    let _ = at.append(":");
+    let _ = at.appendNumber(peer.port as u64);
+    let _ = at.append("/\",");
+    let _ = out.extend(at.view().bytes());
+    let _ = out.extend(json[1..json.length]);
+    return out;
+}
+
+/// The cluster's client URLs changed: the connected clients get the async INFO.
+async fn announceUrls(shared: borrow Shared, commands: borrow Channel<Batch>) {
+    if (shared.cluster.noAdvertise) {
+        return;
+    }
+    let settings = settingsOf(shared);
+    match (asyncInfoParts(shared, settings.get())) {
+        Ok(parts) => {
+            var cmds = Vector<Cmd>.create();
+            if (cmds.push(Cmd.AsyncInfo(parts)).isOk()) {
+                let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// A route's PINGs, every two minutes; with two unanswered, the route ends (routeStale).
+async fn routePinger(
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    unanswered: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    loop {
+        await Timer.sleep(120000)?;
+        if (unanswered.get().load() >= 2) {
+            out.close();
+            return Ok();
+        }
+        let _ = unanswered.get().fetchAdd(1);
+        if (!sendText(out, pending, "PING\r\n")) {
+            return Ok();
+        }
+    }
+}
+
+/// processImplicitRoute: servers met through routes' INFOs, connected to unless there is a route to them, they are
+/// configured routes, or they are this server.
+async fn implicitRoutes(
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let json = match (await shared.get().implicit.recvAsync()?) {
+            Some(j) => j,
+            null => { return Ok(); }
+        };
+        let peer = match (routePeerFrom(json.view().bytes())) {
+            Some(p) => p,
+            null => { continue; }
+        };
+        let mine = StringView.fromUtf8(shared.get().serverId.view()) ?? "";
+        if (peer.id.view() == mine || hasRoute(shared.get(), peer.id.view())) {
+            continue;
+        }
+        var url = match (parseRouteUrl(peer.ip.view())) {
+            Some(u) => u,
+            null => { continue; }
+        };
+        // hasThisRouteConfigured
+        var configured = false;
+        let here = shared.get();
+        for (r in 0..here.cluster.routes.length) {
+            match (parseRouteUrl(here.cluster.routes[r].view())) {
+                Some(c) => {
+                    configured = configured || (c.port == peer.port &&
+                        (c.host.view() == peer.host.view() || c.host.view() == url.host.view()));
+                }
+                null => {}
+            }
+        }
+        if (configured) {
+            continue;
+        }
+        if (peer.authRequired) {
+            url.user = copyText(shared.get().cluster.user.view());
+            url.pass = copyText(shared.get().cluster.pass.view());
+        }
+        let mine2 = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await implicitRoute(url, sharedHere, mine2))?;
+    }
+}
+
+/// An implicit route: tried a few times, not solicited again once it ends.
+async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
+    for (attempt in 0..3) {
+        match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+            Ok(stream) => {
+                let id = shared.get().nextRoute.fetchAdd(1);
+                let again = RouteUrl {
+                    host: copyText(url.host.view()),
+                    port: url.port,
+                    user: copyText(url.user.view()),
+                    pass: copyText(url.pass.view()),
+                };
+                let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again);
+                return Ok();
+            }
+            Err(_) => {}
+        }
+        await Timer.sleep(1000)?;
     }
     return Ok();
 }

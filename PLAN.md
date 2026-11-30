@@ -1191,7 +1191,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 
 | Step | State | Where |
 |---|---|---|
-| 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | 1a **done** 2026-11-30; 1b next | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports` |
+| 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | **done** 2026-11-30 (1a, 1b) | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports`. 1b: `routes.cee` (gossip, duplicates, pings), `server.cee` (ClusterState, async INFO); suite `gossip` |
 | 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | | |
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | | |
 | 4. Route TLS and route permissions (import and export) | | |
@@ -1240,9 +1240,6 @@ implicit routes, reconnects, duplicate routes, and the async INFO to clients whe
   (weighted by the route's queue weight); a routed message goes through the same path (imports, system answers) but
   reaches only local subscribers and the queue groups it names. Clients' INFO gains `cluster`, `cluster_dynamic`
   when the name was made up, and `connect_urls` (this server's first, then the routes').
-- **Not yet (1b):** gossip (servers met through a route's INFO, connected to as well), duplicate routes when two
-  servers solicit each other, the async INFO to clients when the cluster's URLs change, route PINGs and stale
-  routes, a made-up cluster name taking a named peer's.
 
 What was run, 2026-11-30:
 - **Suites `routes`** (13 cases: messages, replies, headers, wildcards, one copy per subscriber, unsubscribes and
@@ -1255,6 +1252,34 @@ What was run, 2026-11-30:
   the responder got it twice; nats-server does not advertise them.
 - **Unit tests** (108, `route_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,755 runs;
   all earlier suites, the updates suite, the nats.go checks and the system comparisons are unchanged.
+
+**Step 1b, the cluster around the routes.**
+- **Gossip:** a route that registers has its server's INFO forwarded to the other routes, with an `ip`
+  (`nats-route://host:port/`) for reaching it (forwardNewRouteInfoToKnownServers); a forwarded INFO for a server
+  this one has no route to, that is not a configured route and not itself, starts an implicit route, tried three
+  times and not solicited again once it ends (processImplicitRoute).
+- **Duplicates:** a second route to a server is closed before it registers (addRoute); a configured route is not
+  dialed while a route to the server it reached last is up, so two servers that list each other settle on one.
+- **Clients:** `connect_urls` appears once a route has added URLs (a single node's INFO has none), and every
+  connected client of protocol 1 gets an async INFO when the list changes (sendAsyncInfoToClients); `cluster_dynamic`
+  is a route's field only.
+- **Names:** a made-up cluster name takes a named peer's, or a made-up one that sorts after it, from the peer's
+  CONNECT or INFO; another cluster's is refused (`Rejecting connection, cluster name "X" does not match "Y"`).
+- **Pings:** a route is pinged every two minutes, and ends with two PINGs unanswered.
+- **Seen and kept:** nats-server asks a peer without pools for a dedicated `$SYS` route once, is refused, and does
+  not ask again; this server closes that second connection as a duplicate.
+
+What was run, 2026-11-30:
+- **Suite `gossip`** (5 cases) on three-node clusters whose nodes 1 and 2 only know node 0, so their route is
+  gossip's: nats-ceesafe as node 1, as node 0, and as every node; the same as nats-server's cluster.
+- **The `routes` suite with nodes that list each other** (nats-ceesafe with nats-server, and two nats-ceesafe): the
+  same, with no message delivered twice; over ten seconds nats-server's log showed three route connections and no
+  churn.
+- **Clients' INFO compared with nats-server's** (Python, outside this tree): a single node's INFO, the async INFO on
+  a node joining and leaving, none for a protocol 0 client, a new client's; and a node without a cluster name
+  joining a named cluster, which first differed (this server took names only from INFO; nats-server takes them from
+  CONNECT, and adopts after one refused round) and now matches.
+- **Unit tests** (110) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,802 runs.
 
 ## Later phases
 
