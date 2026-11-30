@@ -569,8 +569,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
-| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a, 7b and 7c (first part) done 2026-11-30; 7d next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | | |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
+| 8. JWT and operator mode, resolver | next | |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -916,6 +916,53 @@ What was run, 2026-11-30:
   `$G`'s details are the same too) and **unit tests:** 82 passed (Go's durations, JSON escaping, user info
   permissions, the system account set-up and its error); `ceesafec test --sweep alloc` gave 0 failures in 3,531
   runs.
+
+**Step 7d, the system user's requests and the system account's timers.** Read from upstream `server/events.go`
+(initEventTracking's handlers, zReq, statszReq, sendStatsz, heartbeatStatsz, accConnsUpdate, sendAuthErrorEvent,
+EventFilterOptions).
+- **Server requests,** as `$SYS.REQ.SERVER.PING.<kind>` (every server answers) and `$SYS.REQ.SERVER.<id>.<kind>`:
+  STATSZ (also plain `$SYS.REQ.SERVER.PING`), VARZ, CONNZ, SUBSZ, HEALTHZ, IDZ, ACCOUNTZ, and ROUTEZ, GATEWAYZ,
+  LEAFZ and JSZ, which answer as nats-server does without routes, gateways, leaf nodes or JetStream. The data is
+  what the HTTP endpoints give, compact.
+- **Account requests,** `$SYS.REQ.ACCOUNT.<acc>.<kind>`: SUBSZ, CONNZ, INFO, STATZ, CONNS, LEAFZ and JSZ (an
+  error, "jetstream not enabled"), and `$SYS.REQ.ACCOUNT.PING.STATZ` for every account with clients (or all, with
+  include_unused). An account with no clients gets nats-server's empty connz (no server_id, null connections); an
+  unknown one an error for INFO.
+- **Options** in the request's JSON: the filter (server_name, host, cluster, domain, tags: a request for another
+  server gets no answer), CONNZ's acc, SUBSZ's subscriptions, account, test, offset and limit, ACCOUNTZ's account,
+  STATZ's accounts and include_unused. A body that is not JSON gets a 400 error.
+- **The wire, as nats-server writes it:** answers that go straight to a system user have an empty reply (two
+  spaces before the size); answers that go back through an import, and the system user's own user info, have
+  none.
+- **Timers:** a tick every 250 ms drives the statsz heartbeat on `$SYS.SERVER.<id>.STATSZ` (first after 250 ms,
+  doubling to every 10 s, at most one a second, and only when someone listens) and each account's conns update
+  every 30 s while it has clients (the system account's too).
+- **Auth errors:** a refused login also sends `$SYS.SERVER.<id>.CLIENT.AUTH.ERR`.
+- **Counts as nats-server keeps them:** the system client's own messages are not client traffic, and a service
+  import counts as a subscription of its account (in /subsz, /accountz and statsz); /subsz lists the imports'
+  subscriptions, with their request counts.
+- **Differences kept:** statsz has no mem, cpu or gomaxprocs and VARZ nats-server's extra fields (this server cannot
+  read its memory or CPU, and has no cluster, gateway, leaf node, MQTT, WebSocket or JetStream); totals still leave
+  out nats-server's ~60 other internal `$SYS` subscriptions; no match cache; Go's JSON error text; account and
+  import lists in config order (nats-server's come from maps). EXPVARZ, IPQUEUESZ, RAFTZ, PROFILEZ, RELOAD, KICK,
+  LDM, CLAIMS.UPDATE and NSUBS are not answered.
+
+What was run, 2026-11-30:
+- **A second system comparison** (Python, outside this tree): a system user sent 32 requests (every kind above,
+  by PING and by server id, with options, a filter for another server, and a body that is not JSON) on both
+  servers, and a refused login was watched for its auth error event. Compared strictly, 20 of 33 answers were the
+  same; compared with the counts that include nats-server's own internal subscriptions set aside, lists sorted, and
+  only the fields both write, **all but 4 were the same**, and those 4 are the kept differences (no match cache,
+  the error text, and each server's own HTTP port in VARZ).
+- **Bugs this comparison found and fixed:** the system client's messages were counted as client traffic; /accountz
+  wrote `share: false` for the user info import; service imports were neither counted nor listed as subscriptions;
+  answers to a system user had one space where nats-server writes two (and the reverse for its user info).
+- **A mistake in the comparison:** the first version's direct `$SYS.REQ.SERVER.<id>` subjects named no server, so
+  neither answered; it now takes the id from IDZ.
+- **Heartbeats** watched for 35 s on both servers: statsz every +2, +4, +8, +10 s on both (the first ones a few
+  hundred ms apart), and both accounts' conns updates at 30 s once the system account's was added.
+- **The first system comparison** (15 messages) is still 15 of 15. **All eleven suites,** both monitor comparisons
+  and **unit tests** (82) pass; `ceesafec test --sweep alloc` gave 0 failures in 3,531 runs.
 
 ## Later phases
 

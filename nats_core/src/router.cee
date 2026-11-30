@@ -16,6 +16,9 @@
 // - **Slow consumers.** A connection whose pending bytes pass max_pending is cut off.
 // - **Stalls.** A publisher that fed a connection past STALL_PENDING is told to wait.
 
+import json.Json;
+import json.JsonValue;
+
 /// What a connection gives the router when it registers.
 public struct ConnHandle {
     out: Channel<Vector<u8>>;
@@ -129,12 +132,38 @@ struct InternalRequest {
     subject: Vector<u8>;
     reply: Vector<u8>;
     from: u64;
+    /// The request's payload: its options as JSON, if any.
+    body: Vector<u8>;
 }
 
-/// The system client's subscriptions: user info, an account's connz, an account's statz.
+/// What the system client's subscriptions answer: per account (user info, connz, statz, subsz, leafz, jsz, info,
+/// conns) and per server (statsz, varz, connz, subsz, healthz, idz, accountz, routez, gatewayz, leafz, jsz).
 const INTERNAL_USER_INFO: u8 = 1;
 const INTERNAL_CONNZ: u8 = 2;
 const INTERNAL_STATZ: u8 = 3;
+const SERVER_STATSZ: u8 = 4;
+const SERVER_VARZ: u8 = 5;
+const SERVER_CONNZ: u8 = 6;
+const SERVER_SUBSZ: u8 = 7;
+const SERVER_HEALTHZ: u8 = 8;
+const SERVER_IDZ: u8 = 9;
+const SERVER_ACCOUNTZ: u8 = 10;
+const SERVER_ROUTEZ: u8 = 11;
+const SERVER_GATEWAYZ: u8 = 12;
+const SERVER_LEAFZ: u8 = 13;
+const SERVER_JSZ: u8 = 14;
+const ACCOUNT_SUBSZ: u8 = 15;
+const ACCOUNT_LEAFZ: u8 = 16;
+const ACCOUNT_JSZ: u8 = 17;
+const ACCOUNT_INFO: u8 = 18;
+const ACCOUNT_CONNS: u8 = 19;
+
+/// statsHBInterval and the heartbeat's start (startStatszTimer): 250 ms, doubling up to 10 s; at most one statsz a
+/// second (statszRateLimit); an account's conns update every 30 s while it has clients (eventsHBInterval).
+const STATSZ_START_NS: u64 = 250000000;
+const STATSZ_MAX_NS: u64 = 10000000000;
+const STATSZ_LIMIT_NS: u64 = 1000000000;
+const CONNS_HEARTBEAT_NS: u64 = 30000000000;
 
 /// What CONNECT set that the router uses or reports.
 public struct ConnOptions {
@@ -260,6 +289,8 @@ public enum Cmd {
     Refused(u64, ConnOptions),
     /// conn, the round trip its last PONG measured (nanoseconds)
     Rtt(u64, u64),
+    /// The system account's timers: the statsz heartbeat and the accounts' conns updates
+    Tick,
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
     Reload(Arc<Settings>),
 }
@@ -587,6 +618,14 @@ public struct Router {
     /// its subject cannot be one of them; and whether any import begins with a wildcard.
     importHeads: Vector<Vector<Vector<u8>>>;
     importWild: Vector<bool>;
+    /// How many requests went through each service import (its subscription's msgs on nats-server).
+    importHits: Vector<u64>;
+    /// For the system requests that report what monitoring reports.
+    monitor: Arc<MonitorInfo>?;
+    statszEvery: u64;
+    statszNext: u64;
+    statszLast: u64;
+    connsLast: Vector<u64>;
 
     public fn create(
         maxPending: u64,
@@ -657,6 +696,13 @@ public struct Router {
                 }
             }
         }
+        var hits = Vector<u64>.create();
+        for (k in 0..imports.services.length) {
+            match (hits.push(0)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
         return Ok(Router {
             conns: HashMap<u64, Conn>.create(),
             subs: Vector<Subscription>.create(),
@@ -691,13 +737,37 @@ public struct Router {
             counters: counters,
             importHeads: heads,
             importWild: wild,
+            importHits: hits,
+            monitor: null,
+            statszEvery: STATSZ_START_NS,
+            statszNext: 0,
+            statszLast: 0,
+            connsLast: Vector<u64>.create(),
         });
     }
 
     /// The system account (initEventTracking): its client, and the subscriptions that answer the four services every
     /// other account imports.
-    public fn enableSystem(borrow mut this, system: u32, info: SystemInfo) -> Result<void, RouterError> {
+    public fn enableSystem(
+        borrow mut this,
+        system: u32,
+        info: SystemInfo,
+        monitor: Arc<MonitorInfo>,
+    ) -> Result<void, RouterError> {
         this.system = system;
+        this.monitor = monitor;
+        this.statszNext = Clock.monotonicNanos() + STATSZ_START_NS;
+        for (a in 0..this.names.length) {
+            match (this.connsLast.push(0)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        var serverId = String.create();
+        match (serverId.append(info.id.view())) {
+            Ok() => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
         this.sysInfo = info;
         let out = match (Channel<Vector<u8>>.create(1)) {
             Ok(c) => c,
@@ -735,18 +805,54 @@ public struct Router {
             }
             null => {}
         }
-        let subjects = ["$SYS.REQ.USER.*.INFO", "$SYS.REQ.ACCOUNT.*.CONNZ", "$SYS.REQ.ACCOUNT.*.STATZ"];
-        let kinds = [INTERNAL_USER_INFO, INTERNAL_CONNZ, INTERNAL_STATZ];
+        // The subjects, and what each answers (initEventTracking's subscriptions).
+        var subjects = Vector<String>.create();
+        var kinds = Vector<u8>.create();
+        let fixed = [
+            "$SYS.REQ.USER.*.INFO", "$SYS.REQ.ACCOUNT.*.CONNZ", "$SYS.REQ.ACCOUNT.*.STATZ", "$SYS.REQ.USER.INFO",
+            "$SYS.REQ.SERVER.PING", "$SYS.REQ.ACCOUNT.*.SUBSZ", "$SYS.REQ.ACCOUNT.*.LEAFZ", "$SYS.REQ.ACCOUNT.*.JSZ",
+            "$SYS.REQ.ACCOUNT.*.INFO", "$SYS.REQ.ACCOUNT.*.CONNS",
+        ];
+        let fixedKinds = [
+            INTERNAL_USER_INFO, INTERNAL_CONNZ, INTERNAL_STATZ, INTERNAL_USER_INFO, SERVER_STATSZ, ACCOUNT_SUBSZ,
+            ACCOUNT_LEAFZ, ACCOUNT_JSZ, ACCOUNT_INFO, ACCOUNT_CONNS,
+        ];
+        for (i in 0..fixed.length) {
+            let ok = subjects.push(copyText(fixed[i])).isOk() && kinds.push(fixedKinds[i]).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let names = [
+            "STATSZ", "VARZ", "CONNZ", "SUBSZ", "HEALTHZ", "IDZ", "ACCOUNTZ", "ROUTEZ", "GATEWAYZ", "LEAFZ", "JSZ",
+        ];
+        let serverKinds = [
+            SERVER_STATSZ, SERVER_VARZ, SERVER_CONNZ, SERVER_SUBSZ, SERVER_HEALTHZ, SERVER_IDZ, SERVER_ACCOUNTZ,
+            SERVER_ROUTEZ, SERVER_GATEWAYZ, SERVER_LEAFZ, SERVER_JSZ,
+        ];
+        for (i in 0..names.length) {
+            for (form in 0..2) {
+                var s = String.create();
+                let ok = s.append("$SYS.REQ.SERVER.").isOk() &&
+                    s.append(if (form == 0) "PING" else serverId.view()).isOk() && s.append(".").isOk() &&
+                    s.append(names[i]).isOk() && subjects.push(s).isOk() && kinds.push(serverKinds[i]).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
         for (i in 0..subjects.length) {
             let slot = this.newSlot()?;
-            match (this.accounts[system as usize].insert(subjects[i].bytes(), null, slot)) {
+            match (this.accounts[system as usize].insert(subjects[i].view().bytes(), null, slot)) {
                 Ok() => { this.spaceStats[system as usize].inserts += 1; }
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
             var subject = Vector<u8>.create();
             var sid = Vector<u8>.create();
             var sidText = String.create();
-            let made = subject.extend(subjects[i].bytes()).isOk() && sidText.appendNumber((i + 1) as u64).isOk() &&
+            let made = subject.extend(
+                subjects[i].view().bytes(),
+            ).isOk() && sidText.appendNumber((i + 1) as u64).isOk() &&
                 sid.extend(sidText.view().bytes()).isOk();
             if (!made) {
                 return Err(RouterError.NoMemory);
@@ -949,10 +1055,18 @@ public struct Router {
         return Ok();
     }
 
-    /// The system client publishes in the system account. An event carries an empty reply rather than none, as
-    /// sendInternalMsg's do, so its MSG line has two spaces before the size; an answer to a request has no reply.
+    /// The system client publishes an event in the system account. It carries an empty reply rather than none, as
+    /// sendInternalMsg's do, so its MSG line has two spaces before the size.
     fn systemPublish(borrow mut this, subject: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
-        let event = !(subject.length > 4 && subject[0..4] == "_R_.".bytes());
+        return this.systemSend(subject, body, true);
+    }
+
+    /// An answer to a request (sendInternalResponse): no reply at all, so its MSG line has one space.
+    fn systemAnswer(borrow mut this, subject: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
+        return this.systemSend(subject, body, false);
+    }
+
+    fn systemSend(borrow mut this, subject: Slice<u8>, body: Vector<u8>, event: bool) -> Result<void, RouterError> {
         let reply: Vector<u8>? = if (event) Vector<u8>.create() else null;
         this.publish(SYSTEM_CONN, subject, reply, -1, body.view())?;
         return Ok();
@@ -998,6 +1112,9 @@ public struct Router {
 
     /// sendAccConnsUpdate: the account's connection counts, on both subjects.
     fn connsEvent(borrow mut this, account: u32) -> Result<void, RouterError> {
+        if ((account as usize) < this.connsLast.length) {
+            this.connsLast[account as usize] = Clock.monotonicNanos();
+        }
         let subjects = ["$SYS.SERVER.ACCOUNT.", "$SYS.ACCOUNT."];
         let tails = [".CONNS", ".SERVER.CONNS"];
         var body = Vector<u8>.create();
@@ -1140,7 +1257,32 @@ public struct Router {
         return this.systemPublish(subject.view(), body);
     }
 
-    /// The requests the system client's subscriptions took, answered in order (sendInternalResponse).
+    /// sendAuthErrorEvent: $SYS.SERVER.<id>.CLIENT.AUTH.ERR, a disconnect event for the server's own listeners.
+    fn authErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let known = Router.userOf(c);
+        let name = if (known.length > 0) known.view() else user;
+        let serverId = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => copyText(""),
+        };
+        let ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect").isOk() &&
+            body.extend(",\"client\":".bytes()).isOk() &&
+            this.clientInfo(mut body, id, c, name, nowNs()).isOk() &&
+            body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
+            body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
+            body.extend(",\"reason\":".bytes()).isOk() &&
+            jsonText(mut body, closedText(CLOSED_AUTH_VIOLATION).bytes()).isOk() && body.push(125u8).isOk() &&
+            subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(serverId.view().bytes()).isOk() &&
+            subject.extend(".CLIENT.AUTH.ERR".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.systemPublish(subject.view(), body);
+    }
+
+    /// The requests the system client's subscriptions took, answered in order (zReq, sendInternalResponse).
     fn serveInternal(borrow mut this) -> Result<void, RouterError> {
         var rounds: u32 = 0;
         while (this.internalQueue.length > 0 && rounds < 64) {
@@ -1151,40 +1293,525 @@ public struct Router {
                 if (req.reply.length == 0) {
                     continue;
                 }
-                var body = Vector<u8>.create();
-                let made = body.extend("{\"server\":".bytes()).isOk() && this.serverInfo(mut body).isOk() &&
-                    body.extend(",\"data\":".bytes()).isOk();
-                if (!made) {
-                    return Err(RouterError.NoMemory);
-                }
-                // The account a CONNZ or STATZ request is for: $SYS.REQ.ACCOUNT.<acc>.<kind>.
-                let s = req.subject.view();
-                var account: u32 = 0;
-                var start: usize = 0;
-                var token: usize = 0;
-                for (k in 0..s.length + 1) {
-                    if (k == s.length || s[k] == 46u8) {
-                        if (token == 3) {
-                            for (n in 0..this.names.length) {
-                                if (this.names[n].view().bytes() == s[start..k]) {
-                                    account = truncate<u32>(n);
-                                }
-                            }
+                match (this.answer(req)) {
+                    Ok(Some(body)) => {
+                        // sendInternalResponse gives an empty reply, as an event has: the two spaces show when the
+                        // answer goes straight to a system user. Through an import it reaches the requester with no
+                        // reply at all, and nats-server answers the system user's own user info that way too.
+                        let direct = !(req.reply.length > 4 && req.reply.view()[0..4] == "_R_.".bytes());
+                        if (direct && req.kind != INTERNAL_USER_INFO) {
+                            this.systemPublish(req.reply.view(), body)?;
+                        } else {
+                            this.systemAnswer(req.reply.view(), body)?;
                         }
-                        token += 1;
-                        start = k + 1;
                     }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
                 }
-                let built = if (req.kind == INTERNAL_USER_INFO) this.userInfoJson(mut body, req.from)
-                    else if (req.kind == INTERNAL_CONNZ) this.connzJson(mut body, account)
-                    else this.statzJson(mut body, account);
-                if (!built.isOk() || !body.push(125u8).isOk()) {
-                    return Err(RouterError.NoMemory);
-                }
-                this.systemPublish(req.reply.view(), body)?;
             }
         }
         return Ok();
+    }
+
+    /// The account a per-account request names ($SYS.REQ.ACCOUNT.<acc>.<kind>, $SYS.REQ.USER.<acc>.INFO), or null.
+    fn accountOf(borrow this, subject: Slice<u8>) -> u32? {
+        var start: usize = 0;
+        var token: usize = 0;
+        for (k in 0..subject.length + 1) {
+            if (k == subject.length || subject[k] == 46u8) {
+                if (token == 3) {
+                    for (n in 0..this.names.length) {
+                        if (this.names[n].view().bytes() == subject[start..k]) {
+                            return truncate<u32>(n);
+                        }
+                    }
+                    return null;
+                }
+                token += 1;
+                start = k + 1;
+            }
+        }
+        return null;
+    }
+
+    fn fourthToken(subject: Slice<u8>) -> Slice<u8> {
+        var start: usize = 0;
+        var token: usize = 0;
+        for (k in 0..subject.length + 1) {
+            if (k == subject.length || subject[k] == 46u8) {
+                if (token == 3) {
+                    return subject[start..k];
+                }
+                token += 1;
+                start = k + 1;
+            }
+        }
+        return [];
+    }
+
+    /// `{"server":{...},` then `"data":` or `"statsz":` and what `write` adds, then `}`.
+    fn wrapped(borrow mut this, key: StringView, data: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+        var out = Vector<u8>.create();
+        out.extend("{\"server\":".bytes())?;
+        this.serverInfo(mut out)?;
+        out.extend(",\"".bytes())?;
+        out.extend(key.bytes())?;
+        out.extend("\":".bytes())?;
+        out.extend(data)?;
+        out.push(125u8)?;
+        return Ok(out);
+    }
+
+    /// An ApiError response: `{"server":{...},"data":null,"error":{...}}` (the data is left out for a bad request).
+    fn failure(borrow mut this, code: u64, description: Slice<u8>, withData: bool) -> Result<Vector<u8>, AllocError> {
+        var out = Vector<u8>.create();
+        out.extend("{\"server\":".bytes())?;
+        this.serverInfo(mut out)?;
+        if (withData) {
+            out.extend(",\"data\":null".bytes())?;
+        }
+        out.extend(",\"error\":{\"code\":".bytes())?;
+        jsonNumber(mut out, code)?;
+        out.extend(",\"description\":".bytes())?;
+        jsonText(mut out, description)?;
+        out.extend("}}".bytes())?;
+        return Ok(out);
+    }
+
+    /// One request's answer, or null when this server does not answer it (a filter for another server, an account
+    /// with nothing to report).
+    fn answer(borrow mut this, req: borrow InternalRequest) -> Result<Vector<u8>?, AllocError> {
+        if (req.kind == INTERNAL_USER_INFO) {
+            var data = Vector<u8>.create();
+            this.userInfoJson(mut data, req.from)?;
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        // The options a request may carry (EventFilterOptions and the endpoint's own).
+        let text = StringView.fromUtf8(req.body.view()) ?? "";
+        let trimmed = text.trim();
+        var options: JsonValue? = null;
+        if (trimmed.length() > 0) {
+            match (Json.parse(trimmed.bytes())) {
+                Ok(doc) => { options = doc; }
+                Err(_) => { return Ok(this.failure(400, "invalid JSON in the request".bytes(), false)?); }
+            }
+        }
+        match (borrow options) {
+            Some(o) => {
+                if (!this.forThisServer(o)) {
+                    return Ok(null);
+                }
+            }
+            null => {}
+        }
+        let now = nowNs();
+        let kind = req.kind;
+        if (kind == SERVER_STATSZ) {
+            var data = Vector<u8>.create();
+            this.statszObject(mut data)?;
+            return Ok(this.wrapped("statsz", data.view())?);
+        }
+        if (kind == SERVER_IDZ) {
+            var out = Vector<u8>.create();
+            match (borrow this.sysInfo) {
+                Some(info) => {
+                    out.extend("{\"name\":".bytes())?;
+                    jsonText(mut out, info.name.view().bytes())?;
+                    jsonKey(mut out, "host", false)?;
+                    jsonText(mut out, info.host.view().bytes())?;
+                    jsonKey(mut out, "id", false)?;
+                    jsonText(mut out, info.id.view().bytes())?;
+                    out.push(125u8)?;
+                }
+                null => {}
+            }
+            return Ok(out);
+        }
+        if (kind == SERVER_HEALTHZ) {
+            return Ok(this.wrapped("data", "{\"status\":\"ok\",\"status_code\":200}".bytes())?);
+        }
+        let id = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => copyText(""),
+        };
+        if (kind == SERVER_ROUTEZ ||
+            kind == SERVER_GATEWAYZ || kind == SERVER_LEAFZ || kind == ACCOUNT_LEAFZ || kind == SERVER_JSZ) {
+            var data = Vector<u8>.create();
+            if (kind == SERVER_JSZ) {
+                data.extend(
+                    "{\"memory\":0,\"storage\":0,\"reserved_memory\":0,\"reserved_storage\":0,\"accounts\":0,\"ha_assets\":0,\"api\":{\"level\":0,\"total\":0,\"errors\":0},\"server_id\":".bytes(),
+                )?;
+            } else {
+                data.extend("{\"server_id\":".bytes())?;
+            }
+            jsonText(mut data, id.view().bytes())?;
+            if (kind == SERVER_ROUTEZ) {
+                jsonKey(mut data, "server_name", false)?;
+                match (borrow this.sysInfo) {
+                    Some(info) => { jsonText(mut data, info.name.view().bytes())?; }
+                    null => { jsonText(mut data, [])?; }
+                }
+            }
+            jsonKey(mut data, "now", false)?;
+            jsonText(mut data, formatTime(now).view().bytes())?;
+            data.extend(
+                if (kind == SERVER_ROUTEZ) ",\"num_routes\":0,\"routes\":[]}".bytes()
+                    else if (kind == SERVER_GATEWAYZ) ",\"outbound_gateways\":{},\"inbound_gateways\":{}}".bytes()
+                    else if (kind ==
+                        SERVER_JSZ) ",\"disabled\":true,\"config\":{\"max_memory\":0,\"max_storage\":0},\"streams\":0,\"consumers\":0,\"messages\":0,\"bytes\":0,\"total\":0}".bytes()
+                    else ",\"leafnodes\":0,\"leafs\":[]}".bytes(),
+            )?;
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        if (kind == ACCOUNT_JSZ) {
+            return Ok(this.failure(500, "jetstream not enabled".bytes(), true)?);
+        }
+        let account = this.accountOf(req.subject.view());
+        if (kind == INTERNAL_CONNZ || kind == SERVER_CONNZ) {
+            var filter: u32? = if (kind == INTERNAL_CONNZ) account else null;
+            var unknown = kind == INTERNAL_CONNZ && account.isNull();
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("acc")) {
+                        Some(v) => {
+                            let name = v.asStr() ?? "";
+                            if (name.length() > 0) {
+                                filter = null;
+                                unknown = true;
+                                for (n in 0..this.names.length) {
+                                    if (this.names[n].view() == name) {
+                                        filter = truncate<u32>(n);
+                                        unknown = false;
+                                    }
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            var data = Vector<u8>.create();
+            this.connzJson(mut data, filter, unknown)?;
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        if (kind == INTERNAL_STATZ) {
+            let token = Router.fourthToken(req.subject.view());
+            let all = token == "PING".bytes();
+            var unused = false;
+            var wanted = Vector<u32>.create();
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("include_unused")) {
+                        Some(v) => { unused = v.asBool() ?? false; }
+                        null => {}
+                    }
+                    match (o.get("accounts")) {
+                        Some(list) => {
+                            for (k in 0..list.length()) {
+                                match (list.at(k)) {
+                                    Some(item) => {
+                                        let name = item.asStr() ?? "";
+                                        for (n in 0..this.names.length) {
+                                            if (this.names[n].view() == name) {
+                                                wanted.push(truncate<u32>(n))?;
+                                            }
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (!all) {
+                match (account) {
+                    Some(a) => { wanted.push(a)?; }
+                    null => { return Ok(null); }
+                }
+            }
+            var data = Vector<u8>.create();
+            let any = this.statzJson(mut data, borrow wanted, all && wanted.length == 0, unused)?;
+            if (!any) {
+                return Ok(null); // no account to report, and include_unused not asked: nats-server stays quiet
+            }
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        if (kind == ACCOUNT_CONNS) {
+            match (account) {
+                Some(a) => {
+                    var body = Vector<u8>.create();
+                    this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections")?;
+                    this.accountStat(mut body, a, false)?;
+                    body.push(125u8)?;
+                    return Ok(body);
+                }
+                null => { return Ok(null); }
+            }
+        }
+        // What /varz, /subsz and /accountz report.
+        let monitor = match (borrow this.monitor) {
+            Some(m) => m.clone(),
+            null => { return Ok(null); }
+        };
+        let info = monitor.get();
+        if (kind == SERVER_VARZ) {
+            let snapshot = this.snapshot(false);
+            return match (varzJson(info, borrow snapshot, now, false)) {
+                Ok(data) => Ok(this.wrapped("data", data.view())?),
+                Err(_) => Err(AllocError.OutOfMemory),
+            };
+        }
+        if (kind == SERVER_SUBSZ || kind == ACCOUNT_SUBSZ) {
+            var q = SubszQuery {
+                subs: kind == ACCOUNT_SUBSZ,
+                offset: 0,
+                limit: 0,
+                account: copyText(""),
+                test: copyText(""),
+            };
+            if (kind == ACCOUNT_SUBSZ) {
+                q.account = copyText(StringView.fromUtf8(Router.fourthToken(req.subject.view())) ?? "");
+            }
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("subscriptions")) {
+                        Some(v) => { q.subs = v.asBool() ?? q.subs; }
+                        null => {}
+                    }
+                    match (o.get("offset")) {
+                        Some(v) => { q.offset = v.asU64() ?? 0; }
+                        null => {}
+                    }
+                    match (o.get("limit")) {
+                        Some(v) => { q.limit = v.asU64() ?? 0; }
+                        null => {}
+                    }
+                    match (o.get("account")) {
+                        Some(v) => { q.account = copyText(v.asStr() ?? ""); }
+                        null => {}
+                    }
+                    match (o.get("test")) {
+                        Some(v) => { q.test = copyText(v.asStr() ?? ""); }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            let report = this.subsReport(q.subs);
+            return match (subszJson(info, borrow report, borrow q, now, false)) {
+                Ok(data) => Ok(this.wrapped("data", data.view())?),
+                Err(_) => Err(AllocError.OutOfMemory),
+            };
+        }
+        if (kind == SERVER_ACCOUNTZ || kind == ACCOUNT_INFO) {
+            var name = copyText("");
+            if (kind == ACCOUNT_INFO) {
+                name = copyText(StringView.fromUtf8(Router.fourthToken(req.subject.view())) ?? "");
+            } else {
+                match (borrow options) {
+                    Some(o) => {
+                        match (o.get("account")) {
+                            Some(v) => { name = copyText(v.asStr() ?? ""); }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            var known = name.view().length() == 0;
+            for (n in 0..this.names.length) {
+                if (this.names[n].view() == name.view()) {
+                    known = true;
+                }
+            }
+            if (!known) {
+                var message = Vector<u8>.create();
+                message.extend("Account ".bytes())?;
+                message.extend(name.view().bytes())?;
+                message.extend(" does not exist".bytes())?;
+                return Ok(this.failure(500, message.view(), true)?);
+            }
+            let report = this.subsReport(false);
+            let built = if (kind == ACCOUNT_INFO) accountDetailJson(info, borrow report, name.view())
+                else accountzJson(info, borrow report, name.view(), now, false);
+            return match (built) {
+                Ok(data) => Ok(this.wrapped("data", data.view())?),
+                Err(_) => Err(AllocError.OutOfMemory),
+            };
+        }
+        return Ok(null);
+    }
+
+    /// EventFilterOptions: a request for another server (by name, host, cluster, domain or tags) is not answered.
+    fn forThisServer(borrow this, o: borrow JsonValue) -> bool {
+        let info = match (borrow this.sysInfo) {
+            Some(i) => i,
+            null => { return false; }
+        };
+        match (o.get("server_name")) {
+            Some(v) => {
+                let n = v.asStr() ?? "";
+                if (n.length() > 0 && n != info.name.view()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        match (o.get("host")) {
+            Some(v) => {
+                let h = v.asStr() ?? "";
+                if (h.length() > 0 && h != info.host.view()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        let empties = ["cluster", "domain"];
+        for (k in 0..empties.length) {
+            match (o.get(empties[k])) {
+                Some(v) => {
+                    if ((v.asStr() ?? "").length() > 0) {
+                        return false;
+                    }
+                }
+                null => {}
+            }
+        }
+        match (o.get("tags")) {
+            Some(v) => {
+                if (v.length() > 0) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        return true;
+    }
+
+    /// ServerStats: the server's counters (without mem, cpu and gomaxprocs, which this server cannot read).
+    fn statszObject(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        var connections: u64 = 0;
+        var accounts = Vector<bool>.create();
+        for (a in 0..this.names.length) {
+            accounts.push(false)?;
+        }
+        for (i in 0..this.conns.length()) {
+            if (this.conns.keyAt(i) == SYSTEM_CONN) {
+                continue;
+            }
+            let c = this.conns.valueAt(i);
+            connections += 1;
+            if ((c.account as usize) < accounts.length) {
+                accounts[c.account as usize] = true;
+            }
+        }
+        var active: u64 = 0;
+        for (a in 0..accounts.length) {
+            if (accounts[a]) {
+                active += 1;
+            }
+        }
+        var subscriptions: u64 = this.imports.services.length as u64;
+        for (a in 0..this.accounts.length) {
+            subscriptions += this.accounts[a].count() as u64;
+        }
+        let start = match (borrow this.monitor) {
+            Some(m) => m.get().startNs,
+            null => 0,
+        };
+        out.extend("{\"start\":".bytes())?;
+        jsonText(mut out, formatTime(start).view().bytes())?;
+        jsonKey(mut out, "cores", false)?;
+        jsonNumber(mut out, Thread.cpuCount() as u64)?;
+        jsonKey(mut out, "connections", false)?;
+        jsonNumber(mut out, connections)?;
+        jsonKey(mut out, "total_connections", false)?;
+        jsonNumber(mut out, this.totalConnections)?;
+        jsonKey(mut out, "active_accounts", false)?;
+        jsonNumber(mut out, active)?;
+        jsonKey(mut out, "subscriptions", false)?;
+        jsonNumber(mut out, subscriptions)?;
+        let keys = ["sent", "sent_to_clients", "received", "received_from_clients"];
+        for (k in 0..4) {
+            jsonKey(mut out, keys[k], false)?;
+            if (k < 2) {
+                dataStats(mut out, this.outMsgs, this.outBytes, false)?;
+            } else {
+                dataStats(mut out, this.inMsgs, this.inBytes, false)?;
+            }
+        }
+        jsonKey(mut out, "slow_consumers", false)?;
+        jsonNumber(mut out, this.slowConsumers)?;
+        out.extend(",\"active_servers\":1}".bytes())?;
+        return Ok();
+    }
+
+    /// The system account's timers (heartbeatStatsz, accConnsUpdate).
+    fn tick(borrow mut this) -> Result<void, RouterError> {
+        if (this.system == NO_SYSTEM) {
+            return Ok();
+        }
+        let now = Clock.monotonicNanos();
+        if (now >= this.statszNext) {
+            this.statszEvery = if (this.statszEvery * 2 > STATSZ_MAX_NS) STATSZ_MAX_NS else this.statszEvery * 2;
+            this.statszNext = now + this.statszEvery;
+            let limit = if (this.statszEvery < STATSZ_LIMIT_NS) this.statszEvery else STATSZ_LIMIT_NS;
+            if (now - this.statszLast >= limit) {
+                this.sendStatsz(now)?;
+            }
+        }
+        for (a in 1..this.names.length) {
+            if (a >= this.connsLast.length) {
+                continue;
+            }
+            var conns: u64 = 0;
+            for (i in 0..this.conns.length()) {
+                let c = this.conns.valueAt(i);
+                if (c.account == truncate<u32>(a) && c.connected && this.conns.keyAt(i) != SYSTEM_CONN) {
+                    conns += 1;
+                }
+            }
+            if (conns > 0 && now - this.connsLast[a] >= CONNS_HEARTBEAT_NS) {
+                this.connsEvent(truncate<u32>(a))?;
+            }
+        }
+        return Ok();
+    }
+
+    /// sendStatsz: $SYS.SERVER.<id>.STATSZ, sent only when someone in the system account listens to it.
+    fn sendStatsz(borrow mut this, now: u64) -> Result<void, RouterError> {
+        var subject = Vector<u8>.create();
+        let named = match (borrow this.sysInfo) {
+            Some(info) => subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(
+                info.id.view().bytes(),
+            ).isOk() &&
+                subject.extend(".STATSZ".bytes()).isOk(),
+            null => false,
+        };
+        if (!named) {
+            return Ok();
+        }
+        var result = replace(mut this.result, MatchResult.create());
+        let matched = this.accounts[this.system as usize].matchSubject(subject.view(), mut result).isOk();
+        let listeners = matched && (result.psubs().length > 0 || result.queueCount() > 0);
+        this.result = result;
+        if (!listeners) {
+            return Ok();
+        }
+        this.statszLast = now;
+        var data = Vector<u8>.create();
+        if (!this.statszObject(mut data).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let body = match (this.wrapped("statsz", data.view())) {
+            Ok(b) => b,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return this.systemPublish(subject.view(), body);
     }
 
     /// UserInfo: the requester's user, account and permissions (userInfoReq).
@@ -1213,15 +1840,27 @@ public struct Router {
         return Ok();
     }
 
-    /// Connz for one account (zReq on $SYS.REQ.ACCOUNT.<acc>.CONNZ): its clients, sorted by cid.
-    fn connzJson(borrow this, out: borrow mut Vector<u8>, account: u32) -> Result<void, AllocError> {
+    /// Connz (zReq on $SYS.REQ.SERVER.*.CONNZ and $SYS.REQ.ACCOUNT.<acc>.CONNZ): the clients of the account, or of
+    /// all, sorted by cid. An account with no clients, or none at all, gets nats-server's empty Connz: no server_id,
+    /// and null connections.
+    fn connzJson(borrow this, out: borrow mut Vector<u8>, account: u32?, unknown: bool) -> Result<void, AllocError> {
         var ids = Vector<u64>.create();
         for (i in 0..this.conns.length()) {
             let id = this.conns.keyAt(i);
             let c = this.conns.valueAt(i);
-            if (id != SYSTEM_CONN && c.account == account && c.connected) {
+            let inAccount = match (account) {
+                Some(a) => c.account == a,
+                null => !unknown,
+            };
+            if (id != SYSTEM_CONN && inAccount && c.connected) {
                 ids.push(id)?;
             }
+        }
+        if (ids.length == 0 && account.isSome() || unknown) {
+            out.extend("{\"server_id\":\"\",\"now\":".bytes())?;
+            jsonText(mut out, formatTime(nowNs()).view().bytes())?;
+            out.extend(",\"num_connections\":0,\"total\":0,\"offset\":0,\"limit\":1024,\"connections\":null}".bytes())?;
+            return Ok();
         }
         for (i in 1..ids.length) {
             var j = i;
@@ -1290,8 +1929,15 @@ public struct Router {
         return Ok();
     }
 
-    /// Statz for one account ($SYS.REQ.ACCOUNT.<acc>.STATZ).
-    fn statzJson(borrow this, out: borrow mut Vector<u8>, account: u32) -> Result<void, AllocError> {
+    /// AccountStatz: the accounts asked for, or with `all` every one, those with clients unless include_unused.
+    /// False when no account is left to report.
+    fn statzJson(
+        borrow this,
+        out: borrow mut Vector<u8>,
+        wanted: borrow Vector<u32>,
+        all: bool,
+        unused: bool,
+    ) -> Result<bool, AllocError> {
         out.extend("{\"server_id\":".bytes())?;
         match (borrow this.sysInfo) {
             Some(info) => { jsonText(mut out, info.id.view().bytes())?; }
@@ -1299,10 +1945,38 @@ public struct Router {
         }
         jsonKey(mut out, "now", false)?;
         jsonText(mut out, formatTime(nowNs()).view().bytes())?;
-        out.extend(",\"account_statz\":[{".bytes())?;
-        this.accountStat(mut out, account, true)?;
-        out.extend("}]}".bytes())?;
-        return Ok();
+        out.extend(",\"account_statz\":[".bytes())?;
+        var written: u64 = 0;
+        for (a in 0..this.names.length) {
+            var asked = all;
+            for (w in 0..wanted.length) {
+                if (wanted[w] == truncate<u32>(a)) {
+                    asked = true;
+                }
+            }
+            if (!asked) {
+                continue;
+            }
+            var conns: u64 = 0;
+            for (i in 0..this.conns.length()) {
+                let c = this.conns.valueAt(i);
+                if (c.account == truncate<u32>(a) && c.connected && this.conns.keyAt(i) != SYSTEM_CONN) {
+                    conns += 1;
+                }
+            }
+            if (conns == 0 && !unused) {
+                continue;
+            }
+            if (written > 0) {
+                out.push(44u8)?;
+            }
+            out.push(123u8)?;
+            this.accountStat(mut out, truncate<u32>(a), true)?;
+            out.push(125u8)?;
+            written += 1;
+        }
+        out.extend("]}".bytes())?;
+        return Ok(written > 0);
     }
 
     /// A line of the server's own (an -ERR or +OK) into a connection's buffer, in order with its messages.
@@ -1548,6 +2222,7 @@ public struct Router {
             Cmd.Pub(_, _, _, _, _) => {}
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
             Cmd.Reload(_) => {}
+            Cmd.Tick => { this.tick()?; }
         }
         return Ok();
     }
@@ -1792,6 +2467,9 @@ public struct Router {
                         this.connsEvent(c.account)?;
                     }
                     let why = if (c.closeReason != CLOSED_CLIENT) c.closeReason else reason;
+                    if (why == CLOSED_AUTH_VIOLATION) {
+                        this.authErrorEvent(id, borrow c, user.view())?;
+                    }
                     this.disconnectEvent(id, borrow c, why, user.view())?;
                 }
             }
@@ -1949,7 +2627,16 @@ public struct Router {
                     subject: Vector<u8>.create(),
                     reply: Vector<u8>.create(),
                     from: from,
+                    body: Vector<u8>.create(),
                 };
+                let payload = if (hdr > 0 && truncate<usize>(
+                    hdr,
+                ) <= message.length) message[truncate<usize>(hdr)..message.length]
+                    else message;
+                if (!req.body.extend(payload).isOk()) {
+                    this.result = result;
+                    return Err(RouterError.NoMemory);
+                }
                 let r: Slice<u8> = match (reply) {
                     Some(v) => v,
                     null => [],
@@ -2023,9 +2710,12 @@ public struct Router {
             }
             null => {}
         }
-        this.inMsgs += 1;
-        this.inBytes += message.length as u64;
-        if ((account as usize) < this.counters.length) {
+        // The system client's own events and answers are not client traffic (inClientMsgs).
+        if (from != SYSTEM_CONN) {
+            this.inMsgs += 1;
+            this.inBytes += message.length as u64;
+        }
+        if (from != SYSTEM_CONN && (account as usize) < this.counters.length) {
             this.counters[account as usize].inMsgs += 1;
             this.counters[account as usize].inBytes += message.length as u64;
         }
@@ -2052,6 +2742,7 @@ public struct Router {
         for (k in 0..(if (mayImport) this.imports.services.length else 0)) {
             let si = borrow this.imports.services[k];
             if (si.into == account && isSubset(subject, si.from.view().bytes())) {
+                this.importHits[k] += 1;
                 delivered = this.serviceRequest(k, from, subject, r, hdr, message)? || delivered;
             }
         }
@@ -2327,8 +3018,15 @@ public struct Router {
         var spaces = Vector<SpaceStats>.create();
         for (a in 0..this.spaceStats.length) {
             let st = borrow this.spaceStats[a];
+            // A service import is a subscription in its account on nats-server, and counts as one.
+            var imports: u64 = 0;
+            for (k in 0..this.imports.services.length) {
+                if (this.imports.services[k].into as usize == a) {
+                    imports += 1;
+                }
+            }
             let _ = spaces.push(SpaceStats {
-                subscriptions: this.accounts[a].count() as u64,
+                subscriptions: this.accounts[a].count() as u64 + imports,
                 inserts: st.inserts,
                 removes: st.removes,
                 matches: st.matches,
@@ -2346,6 +3044,33 @@ public struct Router {
         }
         var subs = Vector<SubEntry>.create();
         if (withSubs) {
+            // Each service import is a subscription of the account's internal client on nats-server: sids from 1 in
+            // the order the account's imports were made, and a cid of 0 here (nats-server's internal clients have
+            // their own cids).
+            var perAccount = Vector<u64>.create();
+            for (a in 0..this.names.length) {
+                let _ = perAccount.push(0);
+            }
+            for (k in 0..this.imports.services.length) {
+                let si = borrow this.imports.services[k];
+                let a = si.into as usize;
+                if (a >= perAccount.length) {
+                    continue;
+                }
+                perAccount[a] += 1;
+                var sid = String.create();
+                let _ = sid.appendNumber(perAccount[a]);
+                let _ = subs.push(SubEntry {
+                    space: si.into,
+                    account: si.into,
+                    subject: bytesText(si.from.view().bytes()),
+                    queue: bytesText([]),
+                    sid: sid,
+                    msgs: this.importHits[k],
+                    max: 0,
+                    cid: 0,
+                });
+            }
             for (i in 0..this.subs.length) {
                 let s = borrow this.subs[i];
                 if (!s.used) {
