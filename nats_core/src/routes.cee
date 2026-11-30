@@ -3,6 +3,9 @@
 // reConnectToRoute, createRoute, processRouteInfo, processRouteConnect). See route.cee for the protocol.
 
 import json.Json;
+import tls.TlsError;
+import tls.TlsErrors;
+import tls.TlsStream;
 
 /// How a route ended: as routes end, or because it led back to this server, which then stops soliciting it.
 enum RouteEnd {
@@ -37,6 +40,11 @@ fn routeSelf(shared: borrow Shared) -> RouteSelf {
         poolIdx: 0,
         account: String.create(),
         compression: c.compression,
+        tls: c.tls.enabled,
+        permissions: match (borrow c.permissions) {
+            Some(p) => Some(copyPermissions(p)),
+            null => null,
+        },
     };
 }
 
@@ -118,7 +126,7 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
 
 /// Reads operations until `want` (an INFO or a CONNECT) arrives; the operations after it are kept in `rest`.
 async fn routeHandshakeRead(
-    stream: borrow AsyncTcpStream,
+    wire: borrow mut RouteWire,
     parser: borrow mut RouteParser,
     input: borrow mut RouteIn,
     rest: borrow mut Vector<RouteOp>,
@@ -144,7 +152,7 @@ async fn routeHandshakeRead(
                     }
                 }
                 RouteOp.Ping => {
-                    let _ = await routeSend(stream, level, "PONG\r\n".bytes());
+                    let _ = await routeSend(wire, level, "PONG\r\n".bytes());
                 }
                 RouteOp.Err(_) => { return null; }
                 _ => {}
@@ -153,10 +161,7 @@ async fn routeHandshakeRead(
         if (rest.length > 0) {
             continue;
         }
-        let n = match (await stream.read(mut buffer[..])) {
-            Ok(n) => n,
-            Err(_) => { return null; }
-        };
+        let n = await wire.read(mut buffer[..]);
         if (n == 0) {
             return null;
         }
@@ -202,21 +207,90 @@ impl RouteIn {
 
 /// Writes on a route: as it is, or once compression is on, as one S2 stream (as nats-server's writer makes on each
 /// flush: Reset, Write, Close). Level 1 stores the bytes uncompressed.
-async fn routeSend(stream: borrow AsyncTcpStream, level: u64, bytes: Slice<u8>) -> bool {
+async fn routeSend(wire: borrow mut RouteWire, level: u64, bytes: Slice<u8>) -> bool {
     if (level == 0) {
-        return (await stream.write(bytes)).isOk();
+        return await wire.write(bytes);
     }
     var packed = Vector<u8>.create();
     if (!s2Stream(bytes, level >= 2, mut packed).isOk()) {
         return false;
     }
-    return (await stream.write(packed.view())).isOk();
+    return await wire.write(packed.view());
+}
+
+/// A route's connection: TCP, or TLS from its first byte (createRoute's doTLSHandshake, before INFO).
+enum RouteWire {
+    Tcp(AsyncTcpStream),
+    Tls(TlsStream),
+}
+
+impl RouteWire {
+    /// What arrives (0: the end, or an error).
+    async fn read(borrow mut this, buffer: SliceMut<u8>) -> usize {
+        return match (this) {
+            RouteWire.Tcp(s) => match (await s.read(buffer)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+            RouteWire.Tls(s) => match (await s.read(buffer)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+        };
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> bool {
+        return match (this) {
+            RouteWire.Tcp(s) => (await s.write(bytes)).isOk(),
+            RouteWire.Tls(s) => (await s.write(bytes)).isOk(),
+        };
+    }
 }
 
 /// A route's writer: what is queued goes out as it is, or once compression is on, gathered (up to a block) into one
 /// S2 stream per write.
 async fn routeWriter(
-    stream: borrow AsyncTcpStream,
+    stream: borrow (AsyncTcpStream?),
+    pump: (borrow Channel<Vector<u8>>)?,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    level: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    let ended = await routeWrites(stream, pump, out, pending, level);
+    match (pump) {
+        Some(p) => { p.close(); }
+        null => {}
+    }
+    return ended;
+}
+
+/// Bytes to the peer: on the socket, or to the TLS task.
+async fn routeOut(
+    stream: borrow (AsyncTcpStream?),
+    pump: (borrow Channel<Vector<u8>>)?,
+    bytes: Vector<u8>,
+) -> Result<void, ServeError> {
+    match (pump) {
+        Some(p) => {
+            match (await p.sendAsync(bytes)) {
+                Ok() => { return Ok(); }
+                Err(_) => { return Err(ServeError.Closed); }
+            }
+        }
+        null => {}
+    }
+    match (stream) {
+        Some(s) => {
+            await s.write(bytes.view())?;
+            return Ok();
+        }
+        null => { return Err(ServeError.Closed); }
+    }
+}
+
+async fn routeWrites(
+    stream: borrow (AsyncTcpStream?),
+    pump: (borrow Channel<Vector<u8>>)?,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     level: borrow Arc<AtomicU64>,
@@ -226,8 +300,9 @@ async fn routeWriter(
             Some(first) => {
                 let lv = level.get().load();
                 if (lv == 0) {
-                    await stream.write(first.view())?;
-                    let _ = pending.get().fetchSub(first.length as u64);
+                    let size = first.length as u64;
+                    await routeOut(stream, pump, first)?;
+                    let _ = pending.get().fetchSub(size);
                     continue;
                 }
                 var batch = first;
@@ -249,7 +324,7 @@ async fn routeWriter(
                     Ok() => {}
                     Err(_) => { return Err(ServeError.NoMemory); }
                 }
-                await stream.write(packed.view())?;
+                await routeOut(stream, pump, packed)?;
                 let _ = pending.get().fetchSub(batch.length as u64);
             }
             null => { return Err(ServeError.Closed); }
@@ -272,8 +347,27 @@ async fn routeConnection(
     account: String,
 ) -> Result<RouteEnd, ServeError> {
     let _ = stream.setNoDelay(true);
+    let address = stream.peerAddress();
     var me = routeSelf(shared.get());
     let solicited = url.isSome();
+    // TLS first, both ways, when the cluster has it: the soliciting server as the client, checking the server's
+    // certificate for the route's host (unless insecure), the accepting server requiring the client's.
+    var wire = match (borrow shared.get().routeTls) {
+        Some(rt) => {
+            let opened = match (borrow url) {
+                Some(u) => await TlsStream.connectWithin(stream, borrow rt.client, u.host.view(), rt.timeoutMs),
+                null => await TlsStream.acceptWithin(stream, borrow rt.server, rt.timeoutMs),
+            };
+            match (opened) {
+                Ok(session) => RouteWire.Tls(session),
+                Err(e) => {
+                    await routeTlsFailed(e, solicited);
+                    return Ok(RouteEnd.Closed(String.create()));
+                }
+            }
+        }
+        null => RouteWire.Tcp(stream),
+    };
     if (solicited) {
         me.poolIdx = poolIdx;
         me.account = copyText(account.view());
@@ -297,14 +391,14 @@ async fn routeConnection(
             // Solicited: its INFO first, then this server's CONNECT and INFO, which names the mode the two settled
             // on. When that compresses, this INFO is the last plain bytes each way; the other side's second INFO
             // comes compressed, and this server's INFO goes again (the delayed INFO).
-            let json = match (await routeHandshakeRead(stream, mut parser, mut input, mut pendingOps, false, 0)) {
+            let json = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut pendingOps, false, 0)) {
                 Some(j) => j,
                 null => { return Ok(RouteEnd.Closed(String.create())); }
             };
             let chosen = match (negotiated(configured, json.view(), startNs, borrow thresholds)) {
                 Some(c) => c,
                 null => {
-                    await refuseCompression(stream, json.view());
+                    await refuseCompression(mut wire, json.view());
                     return Ok(RouteEnd.Closed(String.create()));
                 }
             };
@@ -322,9 +416,8 @@ async fn routeConnection(
             if (!hello.extend(info.view()).isOk()) {
                 return Err(ServeError.NoMemory);
             }
-            match (await stream.write(hello.view())) {
-                Ok() => {}
-                Err(_) => { return Ok(RouteEnd.Closed(String.create())); }
+            if (!await wire.write(hello.view())) {
+                return Ok(RouteEnd.Closed(String.create()));
             }
             if (writerLevel(chosen) == 0) {
                 json
@@ -334,7 +427,7 @@ async fn routeConnection(
                     return Ok(RouteEnd.Closed(String.create()));
                 }
                 let again = match (await routeHandshakeRead(
-                    stream,
+                    mut wire,
                     mut parser,
                     mut input,
                     mut pendingOps,
@@ -344,7 +437,7 @@ async fn routeConnection(
                     Some(j) => j,
                     null => { return Ok(RouteEnd.Closed(String.create())); }
                 };
-                if (!await routeSend(stream, level, info.view())) {
+                if (!await routeSend(mut wire, level, info.view())) {
                     return Ok(RouteEnd.Closed(String.create()));
                 }
                 again
@@ -352,16 +445,15 @@ async fn routeConnection(
         }
         null => {
             // Accepted: this server's INFO, then its CONNECT (checked) and its INFO.
-            match (await stream.write(info.view())) {
-                Ok() => {}
-                Err(_) => { return Ok(RouteEnd.Closed(String.create())); }
+            if (!await wire.write(info.view())) {
+                return Ok(RouteEnd.Closed(String.create()));
             }
-            let connect = match (await routeHandshakeRead(stream, mut parser, mut input, mut pendingOps, true, 0)) {
+            let connect = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut pendingOps, true, 0)) {
                 Some(j) => j,
                 null => { return Ok(RouteEnd.Closed(String.create())); }
             };
             if (!routeAuthorized(shared.get(), connect.view())) {
-                let _ = await stream.write("-ERR 'Authorization Violation'\r\n".bytes());
+                let _ = await wire.write("-ERR 'Authorization Violation'\r\n".bytes());
                 return Ok(RouteEnd.Closed(String.create()));
             }
             // processRouteConnect: another cluster's server is refused, but that a made-up name takes its name.
@@ -376,13 +468,13 @@ async fn routeConnection(
                         let _ = refusal.append("\" does not match \"");
                         let _ = refusal.append(ours.view());
                         let _ = refusal.append("\"'\r\n");
-                        let _ = await stream.write(refusal.view().bytes());
+                        let _ = await wire.write(refusal.view().bytes());
                         return Ok(RouteEnd.Closed(String.create()));
                     }
                 }
                 null => {}
             }
-            let json = match (await routeHandshakeRead(stream, mut parser, mut input, mut pendingOps, false, 0)) {
+            let json = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut pendingOps, false, 0)) {
                 Some(j) => j,
                 null => { return Ok(RouteEnd.Closed(String.create())); }
             };
@@ -391,7 +483,7 @@ async fn routeConnection(
             let chosen = match (negotiated(configured, json.view(), startNs, borrow thresholds)) {
                 Some(c) => c,
                 null => {
-                    await refuseCompression(stream, json.view());
+                    await refuseCompression(mut wire, json.view());
                     return Ok(RouteEnd.Closed(String.create()));
                 }
             };
@@ -408,10 +500,10 @@ async fn routeConnection(
                     Ok() => {}
                     Err(_) => { return Err(ServeError.NoMemory); }
                 }
-                if (!await routeSend(stream, level, info.view())) {
+                if (!await routeSend(mut wire, level, info.view())) {
                     return Ok(RouteEnd.Closed(String.create()));
                 }
-                match (await routeHandshakeRead(stream, mut parser, mut input, mut pendingOps, false, level)) {
+                match (await routeHandshakeRead(mut wire, mut parser, mut input, mut pendingOps, false, level)) {
                     Some(j) => j,
                     null => { return Ok(RouteEnd.Closed(String.create())); }
                 }
@@ -446,7 +538,7 @@ async fn routeConnection(
             let _ = refusal.append("-ERR 'Not possible to have a dedicated route for account \"");
             let _ = refusal.append(routeAccount.view());
             let _ = refusal.append("\" between those servers'\r\n");
-            let _ = await routeSend(stream, level, refusal.view().bytes());
+            let _ = await routeSend(mut wire, level, refusal.view().bytes());
         }
         return Ok(RouteEnd.Unneeded);
     }
@@ -502,7 +594,7 @@ async fn routeConnection(
     };
     var ip = Vector<u8>.create();
     var remotePort: u16 = 0;
-    match (stream.peerAddress()) {
+    match (address) {
         Ok(a) => {
             remotePort = match (a) {
                 SocketAddress.V4(_, p) => p,
@@ -601,32 +693,31 @@ async fn routeConnection(
         Compression.Auto => level > 0,
         _ => false,
     };
-    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
-        scope.spawn(
-            async () => await routeReader(
-                borrow stream,
-                mut parser,
-                mut input,
-                id,
-                peerId.view(),
-                shared.get(),
-                borrow commands,
-                borrow answer,
-                borrow out,
-                borrow pending,
-                borrow unanswered,
-                if (auto) Some(
-                    RouteAuto {
-                        level: writing.clone(),
-                        pingSent: pingSent.clone(),
-                        thresholds: copyU64s(borrow thresholds),
-                    },
-                ) else null,
-            ),
-        );
-        scope.spawn(async () => await routeWriter(borrow stream, borrow out, borrow pending, borrow writing));
-        scope.spawn(async () => await routePinger(borrow out, borrow pending, borrow unanswered, borrow pingSent));
-    });
+    var plain: AsyncTcpStream? = null;
+    var session: TlsStream? = null;
+    match (wire) {
+        RouteWire.Tcp(s) => { plain = s; }
+        RouteWire.Tls(s) => { session = s; }
+    }
+    let _ = await routeTasks(
+        borrow plain,
+        mut session,
+        mut parser,
+        mut input,
+        id,
+        peerId.view(),
+        shared.get(),
+        borrow commands,
+        borrow answer,
+        borrow out,
+        borrow pending,
+        borrow unanswered,
+        borrow writing,
+        borrow pingSent,
+        if (auto) Some(
+            RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
+        ) else null,
+    );
     releaseRoute(shared.get(), key.view());
     if (main && learnUrls(shared.get(), borrow urls, false)) {
         await announceUrls(shared.get(), borrow commands);
@@ -696,7 +787,8 @@ fn routeCommand(id: u64, op: RouteOp) -> Cmd? => match (op) {
 
 /// A route's reader: its operations to the router in batches, PINGs answered; when it ends, the router forgets it.
 async fn routeReader(
-    stream: borrow AsyncTcpStream,
+    stream: borrow (AsyncTcpStream?),
+    inbound: (borrow Channel<Vector<u8>>)?,
     parser: borrow mut RouteParser,
     input: borrow mut RouteIn,
     id: u64,
@@ -707,7 +799,7 @@ async fn routeReader(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     unanswered: borrow Arc<AtomicU64>,
-    auto: RouteAuto?,
+    auto: borrow (RouteAuto?),
 ) -> Result<void, ServeError> {
     var buffer = Vector<u8>.create();
     match (buffer.resize(65536, 0u8)) {
@@ -716,9 +808,22 @@ async fn routeReader(
     }
     var ops = Vector<RouteOp>.create();
     loop {
-        let n = match (await stream.read(buffer.viewMut())) {
-            Ok(n) => n,
-            Err(_) => 0,
+        let n = match (stream) {
+            Some(s) => match (await s.read(buffer.viewMut())) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+            null => match (inbound) {
+                Some(ch) => match (await ch.recvAsync()) {
+                    Ok(Some(chunk)) => {
+                        let k = if (chunk.length > buffer.length) buffer.length else chunk.length;
+                        buffer.viewMut()[0..k].copyFrom(chunk.view()[0..k]);
+                        k
+                    }
+                    _ => 0,
+                },
+                null => 0,
+            },
         };
         if (n == 0) {
             break;
@@ -738,7 +843,7 @@ async fn routeReader(
                 RouteOp.Pong => {
                     unanswered.get().store(0);
                     // s2_auto: the round trip picks the writer's level again (updateS2AutoCompressionLevel).
-                    match (borrow auto) {
+                    match (auto) {
                         Some(a) => {
                             let sent = a.pingSent.get().load();
                             if (sent > 0) {
@@ -1026,7 +1131,7 @@ fn infoCompression(ours: Compression, chosen: Compression) -> Compression => mat
 };
 
 /// A mode nats-server does not know: the error it sends, and the route ends.
-async fn refuseCompression(stream: borrow AsyncTcpStream, json: Slice<u8>) {
+async fn refuseCompression(wire: borrow mut RouteWire, json: Slice<u8>) {
     let theirs = match (routePeerFrom(json)) {
         Some(p) => p.compression,
         null => String.create(),
@@ -1035,5 +1140,100 @@ async fn refuseCompression(stream: borrow AsyncTcpStream, json: Slice<u8>) {
     let _ = refusal.append("-ERR 'unsupported route compression mode \"");
     let _ = refusal.append(theirs.view());
     let _ = refusal.append("\"'\r\n");
-    let _ = await stream.write(refusal.view().bytes());
+    let _ = await wire.write(refusal.view().bytes());
+}
+
+/// A route's tasks once it is up: its reader, writer and pinger; on TLS, with the one task that owns the session
+/// (tlsPump, as client connections have it), which the reader hears from and the writer gives its bytes to.
+async fn routeTasks(
+    plain: borrow (AsyncTcpStream?),
+    session: borrow mut (TlsStream?),
+    parser: borrow mut RouteParser,
+    input: borrow mut RouteIn,
+    id: u64,
+    peerId: StringView,
+    shared: borrow Shared,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    unanswered: borrow Arc<AtomicU64>,
+    writing: borrow Arc<AtomicU64>,
+    pingSent: borrow Arc<AtomicU64>,
+    auto: RouteAuto?,
+) -> Result<void, ServeError> {
+    match (session) {
+        Some(tls) => {
+            let inbound = match (Channel<Vector<u8>>.create(64)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let toPump = match (Channel<Vector<u8>>.create(64)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            // The pump's own count: the route's pending bytes are counted down by its writer.
+            let wirePending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                scope.spawn(
+                    async () => await routeReader(
+                        plain,
+                        borrow inbound,
+                        parser,
+                        input,
+                        id,
+                        peerId,
+                        shared,
+                        commands,
+                        answer,
+                        out,
+                        pending,
+                        unanswered,
+                        borrow auto,
+                    ),
+                );
+                scope.spawn(async () => await routeWriter(plain, borrow toPump, out, pending, writing));
+                scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+                scope.spawn(async () => await tlsPump(mut tls, borrow toPump, borrow wirePending, borrow inbound));
+            });
+        }
+        null => {
+            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                scope.spawn(
+                    async () => await routeReader(
+                        plain,
+                        null,
+                        parser,
+                        input,
+                        id,
+                        peerId,
+                        shared,
+                        commands,
+                        answer,
+                        out,
+                        pending,
+                        unanswered,
+                        borrow auto,
+                    ),
+                );
+                scope.spawn(async () => await routeWriter(plain, null, out, pending, writing));
+                scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+            });
+        }
+    }
+    return Ok();
+}
+
+/// A route's TLS handshake failed (doTLSHandshake): nats-server's error line, and the connection closes.
+async fn routeTlsFailed(e: TlsError, solicited: bool) {
+    var line = String.create();
+    let _ = line.append("[ERR] TLS route handshake error: ");
+    var reason = [0u8; 256];
+    let n = TlsErrors.describe(e, mut reason[..]);
+    let _ = line.append(StringView.fromUtf8(reason[0..n]) ?? "failed");
+    let _ = line.append(if (solicited) " (dialing)\n" else "\n");
+    await log(line.view());
 }

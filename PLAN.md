@@ -1194,7 +1194,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 | 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | **done** 2026-11-30 (1a, 1b) | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports`. 1b: `routes.cee` (gossip, duplicates, pings), `server.cee` (ClusterState, async INFO); suite `gossip` |
 | 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | **done** 2026-11-30 | `route.cee` (pool fields in INFO, account routes' parsing), `routes.cee` (pool keys, the solicitor's extra connections), `router.cee` (`carries`, `routePoolIdx`), `options.cee`; config `pinned.conf` |
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | **done** 2026-11-30 | `nats_core/src/s2.cee` (the codec), `route.cee` (modes, negotiation rules), `routes.cee` (the switch, `RouteIn`, `routeWriter`), `options.cee` (`compression`); tests `s2_tests`, `compression_tests` |
-| 4. Route TLS and route permissions (import and export) | | |
+| 4. Route TLS and route permissions (import and export) | **done** 2026-11-30 | `secure.cee` (`RouteTls`), `routes.cee` (`RouteWire`, `routeTasks`, the TLS pump), `router.cee` (`canImport`, `canExport`), `options.cee`, `route.cee` (INFO); tests `cluster_tests`; suite `routes_perms`; certificates `conformance/configs/certs` |
 | 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | | |
 | 6. Leaf nodes | | |
 | 7. Gateways | | |
@@ -1348,6 +1348,47 @@ What was run, 2026-11-30:
 - **Unit tests** (119: `s2_tests`, `compression_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 7,785 runs; every earlier suite is unchanged.
 - **Not run:** s2_auto's change of level on a PONG (route PINGs go every two minutes, and a local round trip stays
   at the first level).
+
+**Step 4, route TLS and permissions** (recorded 2026-11-30 from nats-server 4d4596372's route.go, opts.go and
+client.go, and from pairs of nats-servers with the same certificates):
+- **TLS** (createRoute, doTLSHandshake, getTLSConfig): with `cluster { tls { ... } }` a route is TLS from its first
+  byte, before INFO, both ways. The accepting server always requires and verifies the dialing server's certificate
+  ("For clusters/gateways, we will force strict verification"), against the ca_file (else the system's roots); the
+  dialing server presents the same certificate and checks the accepting server's chain and the route's host, unless
+  `insecure`, which nats-server warns of at start. The handshake has the block's timeout (2 s). INFO says
+  `tls_required` and `tls_verify`, CONNECT `tls_required`. A failed handshake is logged and the route ends.
+- **TLS on the wire here:** a route is a `RouteWire`, TCP or a `TlsStream`; the handshake reads and writes it in turn;
+  afterwards a TCP route keeps a reader and a writer on the socket, and a TLS route has one task owning the session
+  (`tlsPump`, as client connections have), which the reader hears from and the writer, compressing as before, gives
+  its bytes to.
+- **Permissions** (setClusterPermissions, canImport, canExport): `import` (or publish) is what this server sends
+  interest for, `export` (or subscribe) what interest it takes from routes; they filter RS+ only, both the running
+  interest and the interest sent to a route that registers, and messages follow interest. A wildcard that passes
+  the import check brings in messages a narrower denied subscription then also gets (as on nats-server). INFO names
+  them (`import`, `export`, with Go's escaping of `>`). Errors as nats-server's: subjects checked without queues
+  ("cluster export allow: ..."), no `allow_responses`.
+- **The test certificates** (`conformance/configs/certs`, data made with OpenSSL 3 outside this tree): a CA; a route
+  certificate for localhost and 127.0.0.1 usable as server and client; one from another CA; one for server use only;
+  and one for another name.
+
+What was run, 2026-11-30:
+- **TLS pairs** (two nodes, each certificate case, with nats-server as either side and with two nats-ceesafe):
+  routes form exactly where they form between two nats-servers (the route certificate both ways; a server-only
+  certificate on the accepting side; another name with `insecure` on the dialing side) and are refused at the
+  handshake in the other four cases (another CA either way, a server-only certificate dialing, another name
+  checked). One wording differs: where nats-server's dialing side sends no certificate to an accepting server whose
+  CA list does not name its issuer ("client didn't provide a certificate"), OpenSSL sends it and it is refused as
+  signed by an unknown authority.
+- **Suites** `routes` and `routes_imports` over TLS routes, plain and compressed (accept/accept, s2_fast/accept,
+  s2_auto/s2_best), mixed, soliciting and all nats-ceesafe: the same as nats-server's clusters.
+- **Suite `routes_perms`** (4 cases; node 0 does not import `secret.>` nor export `hidden.>`): the same, plain and
+  over TLS with compression, in the three arrangements; nats-server's own transcripts show the filtered subjects not
+  delivered.
+- **Unit tests** (122: `cluster_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,077 runs.
+- **Found by the allocation sweep, and fixed (fail-open, older than this step):** the config lexer dropped what it
+  could not allocate, a whole token included, so a deny list could come out empty with no error; and 18 config
+  pushes ignored failure (users, routes, accounts, exports, imports, permission subjects). The lexer now reports a
+  lost allocation and the config fails ("out of memory"), as do those pushes.
 
 ## Later phases
 
