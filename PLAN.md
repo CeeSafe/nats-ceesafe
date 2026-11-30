@@ -1192,7 +1192,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 | Step | State | Where |
 |---|---|---|
 | 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | **done** 2026-11-30 (1a, 1b) | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports`. 1b: `routes.cee` (gossip, duplicates, pings), `server.cee` (ClusterState, async INFO); suite `gossip` |
-| 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | | |
+| 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | **done** 2026-11-30 | `route.cee` (pool fields in INFO, account routes' parsing), `routes.cee` (pool keys, the solicitor's extra connections), `router.cee` (`carries`, `routePoolIdx`), `options.cee`; config `pinned.conf` |
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | | |
 | 4. Route TLS and route permissions (import and export) | | |
 | 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | | |
@@ -1280,6 +1280,33 @@ What was run, 2026-11-30:
   joining a named cluster, which first differed (this server took names only from INFO; nats-server takes them from
   CONNECT, and adopts after one refused round) and now matches.
 - **Unit tests** (110) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,802 runs.
+
+**Step 2, pools and account routes** (recorded 2026-11-30 by playing a pooled peer by hand against nats-server
+4d4596372):
+- **Pools:** a server with `route_pool_size` N > 0 in its INFO opens N connections to each peer, `route_pool_idx`
+  0 to N-1; the soliciting server dials them all (solicitRoutes, startNewRoute). Each account's interest and
+  messages go only over connection `fnv32a(name) % N` (computeRoutePoolIdx): with N = 3, A and B on 0, CC and `$G`
+  on 2, none on 1. A peer without a pool still gets one route for every account; a peer with another size is not
+  pooled with.
+- **Account routes:** every account in `cluster { accounts: [...] }`, and the system account whenever there is a
+  pool, gets a connection of its own (`route_account` in the soliciting side's INFO). On it RS+, RS-, RMSG and HMSG
+  leave the account out (`RS+ $SYS.SERVER.*.SHUTDOWN`); the account is not on any pool connection. A server
+  without a pool answers a request for one with `-ERR 'Not possible to have a dedicated route for account ...'`.
+- **Gossip and URLs:** a forwarded INFO goes once to each other server, on its lowest pool connection, never an
+  account route (forEachRemote); only the first connection's INFO is gossiped and counted for client URLs.
+- **The handshake** stops parsing at the peer's INFO, since what follows it is read differently on an account route.
+- **Config:** `pool_size` (0 means 3, below 0 none) and `accounts` (a duplicate is nats-server's error); our default
+  is nats-server's, a pool of 3, so every route suite now runs pooled.
+
+What was run, 2026-11-30:
+- **nats-server's log** for a two-node mixed cluster, each side soliciting: four connections (three pooled, one
+  `$SYS`), none closed before shutdown, no duplicates. First found: our accepting side read the `$SYS` route's RS+
+  lines before its INFO said it was an account route, and our gossip went down account routes, so nats-server saw a
+  route to itself; both fixed.
+- **Suites** `routes` and `routes_imports`, in the five arrangements (mixed, solicit, both, mutual, mutualboth), and
+  `routes_imports` again with account A pinned (`configs/pinned.conf`); `gossip` in its three arrangements: the
+  same as nats-server's clusters.
+- **Unit tests** (112: `poolIndexesAreNatsServers`, `accountRoutesLeaveTheAccountOut`) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,821 runs; every earlier suite is unchanged.
 
 ## Later phases
 

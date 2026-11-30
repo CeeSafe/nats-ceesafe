@@ -9,6 +9,15 @@ enum RouteEnd {
     /// The server it reached, when the handshake got that far (empty otherwise).
     Closed(String),
     Itself,
+    /// A connection the pool does not need (a server without a pool, or with another size): not dialed again.
+    Unneeded,
+}
+
+/// Routes to dial: a server met through a forwarded INFO, or another of a pool's connections (its place, or the
+/// account it is for) to a server this one reached.
+public enum SolicitRequest {
+    Gossip(String),
+    Extra(RouteUrl, u32, String, String),
 }
 
 /// This server as a route describes it.
@@ -24,6 +33,9 @@ fn routeSelf(shared: borrow Shared) -> RouteSelf {
         authRequired: c.user.view().length() > 0,
         maxPayload: shared.maxPayload,
         connectUrls: if (c.noAdvertise) Vector<String>.create() else allUrls(shared),
+        poolSize: c.poolSize,
+        poolIdx: 0,
+        account: String.create(),
     };
 }
 
@@ -40,7 +52,7 @@ async fn routeAcceptLoop(
         let mine = commands.clone();
         let sharedHere = shared.clone();
         await set.spawnSend(async move () => {
-            let _ = await routeConnection(stream, id, sharedHere, mine, null);
+            let _ = await routeConnection(stream, id, sharedHere, mine, null, 0, String.create());
             return Ok();
         })?;
     }
@@ -86,8 +98,9 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
                     user: copyText(url.user.view()),
                     pass: copyText(url.pass.view()),
                 };
-                match (await routeConnection(stream, id, shared.clone(), commands.clone(), again)) {
+                match (await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create())) {
                     Ok(RouteEnd.Itself) => { return Ok(); }
+                    Ok(RouteEnd.Unneeded) => { return Ok(); }
                     Ok(RouteEnd.Closed(server)) => {
                         if (server.view().length() > 0) {
                             reached = server;
@@ -151,9 +164,16 @@ async fn routeConnection(
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     url: RouteUrl?,
+    poolIdx: u32,
+    account: String,
 ) -> Result<RouteEnd, ServeError> {
     let _ = stream.setNoDelay(true);
-    let me = routeSelf(shared.get());
+    var me = routeSelf(shared.get());
+    let solicited = url.isSome();
+    if (solicited) {
+        me.poolIdx = poolIdx;
+        me.account = copyText(account.view());
+    }
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var pendingOps = Vector<RouteOp>.create();
     var info = Vector<u8>.create();
@@ -234,8 +254,53 @@ async fn routeConnection(
         !adoptClusterName(shared.get(), peer.cluster.view(), peer.dynamic)) {
         return Ok(RouteEnd.Closed(peerId));
     }
-    if (!claimRoute(shared.get(), peer.id.view())) {
+    // The pool (addRoute): a server without one gets a single route; one with another size is refused; else the
+    // connection takes its place in the pool, or is an account's own route.
+    let pooled = peer.poolSize > 0 && me.poolSize > 0;
+    if (pooled && peer.poolSize != me.poolSize) {
+        return Ok(RouteEnd.Unneeded);
+    }
+    let routeAccount = copyText(if (solicited) account.view() else peer.account.view());
+    let routeIdx = if (solicited) poolIdx else peer.poolIdx;
+    if (!pooled && (routeIdx > 0 || routeAccount.view().length() > 0)) {
+        if (!solicited) {
+            var refusal = String.create();
+            let _ = refusal.append("-ERR 'Not possible to have a dedicated route for account \"");
+            let _ = refusal.append(routeAccount.view());
+            let _ = refusal.append("\" between those servers'\r\n");
+            let _ = await stream.write(refusal.view().bytes());
+        }
+        return Ok(RouteEnd.Unneeded);
+    }
+    var key = copyText(peer.id.view());
+    if (routeAccount.view().length() > 0) {
+        let _ = key.append("#");
+        let _ = key.append(routeAccount.view());
+    } else if (routeIdx > 0) {
+        let _ = key.append("/");
+        let _ = key.appendNumber(routeIdx as u64);
+    }
+    let main = key.view() == peer.id.view();
+    if (!claimRoute(shared.get(), key.view())) {
         return Ok(RouteEnd.Closed(peerId));
+    }
+    if (routeAccount.view().length() > 0) {
+        match (parser.setAccount(routeAccount.view().bytes())) {
+            Ok() => {}
+            Err(_) => {
+                releaseRoute(shared.get(), key.view());
+                return Err(ServeError.NoMemory);
+            }
+        }
+    }
+    // What came after the INFO, read now that the route's kind is known.
+    parser.handshakeDone();
+    match (parser.parse([], mut pendingOps)) {
+        Ok() => {}
+        Err(_) => {
+            releaseRoute(shared.get(), key.view());
+            return Ok(RouteEnd.Closed(peerId));
+        }
     }
     // Registered with the router like a connection, then as a route.
     let out = match (Channel<Vector<u8>>.create(65536)) {
@@ -282,10 +347,13 @@ async fn routeConnection(
         port: remotePort,
         startNs: nowNs(),
     };
-    let failed = !register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.RouteUp(id, peer)).isOk() ||
-        !register.push(Cmd.ForwardInfo(id, forwarded)).isOk();
+    var routed = peer;
+    routed.poolIdx = routeIdx;
+    routed.account = copyText(routeAccount.view());
+    let failed = !register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.RouteUp(id, routed)).isOk() ||
+        (main && !register.push(Cmd.ForwardInfo(id, forwarded)).isOk());
     if (failed) {
-        releaseRoute(shared.get(), peerId.view());
+        releaseRoute(shared.get(), key.view());
         return Err(ServeError.NoMemory);
     }
     // The operations that came with the handshake.
@@ -302,19 +370,42 @@ async fn routeConnection(
     match (await commands.sendAsync(Batch { from: id, cmds: register })) {
         Ok() => {}
         Err(_) => {
-            releaseRoute(shared.get(), peerId.view());
+            releaseRoute(shared.get(), key.view());
             return Ok(RouteEnd.Closed(peerId));
         }
     }
     match (await answer.recvAsync()) {
         Ok(_) => {}
         Err(_) => {
-            releaseRoute(shared.get(), peerId.view());
+            releaseRoute(shared.get(), key.view());
             return Ok(RouteEnd.Closed(peerId));
         }
     }
-    if (learnUrls(shared.get(), borrow urls, true)) {
+    if (main && learnUrls(shared.get(), borrow urls, true)) {
         await announceUrls(shared.get(), borrow commands);
+    }
+    // A pool this server dialed: its other connections and the accounts' own routes (startNewRoute,
+    // solicitRoutes' pinned accounts).
+    if (main && pooled && solicited) {
+        match (borrow url) {
+            Some(u) => {
+                let here = shared.get();
+                for (k in 1..truncate<u32>(me.poolSize)) {
+                    let _ = here.implicit.trySend(
+                        SolicitRequest.Extra(copyUrl(u), k, String.create(), copyText(peerId.view())),
+                    );
+                }
+                for (a in 0..here.cluster.accounts.length) {
+                    let _ = here.implicit.trySend(SolicitRequest.Extra(
+                        copyUrl(u),
+                        0,
+                        copyText(here.cluster.accounts[a].view()),
+                        copyText(peerId.view()),
+                    ));
+                }
+            }
+            null => {}
+        }
     }
     let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
         Ok(a) => a,
@@ -338,8 +429,8 @@ async fn routeConnection(
         scope.spawn(async () => await writer(borrow stream, borrow out, borrow pending));
         scope.spawn(async () => await routePinger(borrow out, borrow pending, borrow unanswered));
     });
-    releaseRoute(shared.get(), peerId.view());
-    if (learnUrls(shared.get(), borrow urls, false)) {
+    releaseRoute(shared.get(), key.view());
+    if (main && learnUrls(shared.get(), borrow urls, false)) {
         await announceUrls(shared.get(), borrow commands);
     }
     return Ok(RouteEnd.Closed(peerId));
@@ -452,7 +543,9 @@ async fn routeReader(
                     match (routePeerFrom(json.view())) {
                         Some(p) => {
                             if (p.id.view() != peerId) {
-                                let _ = shared.implicit.trySend(copyText(StringView.fromUtf8(json.view()) ?? ""));
+                                let _ = shared.implicit.trySend(
+                                    SolicitRequest.Gossip(copyText(StringView.fromUtf8(json.view()) ?? "")),
+                                );
                             }
                         }
                         null => {}
@@ -554,9 +647,18 @@ async fn implicitRoutes(
     commands: borrow Channel<Batch>,
 ) -> Result<void, ServeError> {
     loop {
-        let json = match (await shared.get().implicit.recvAsync()?) {
-            Some(j) => j,
+        let request = match (await shared.get().implicit.recvAsync()?) {
+            Some(r) => r,
             null => { return Ok(); }
+        };
+        let json = match (request) {
+            SolicitRequest.Gossip(j) => j,
+            SolicitRequest.Extra(url, idx, account, peerId) => {
+                let mine = commands.clone();
+                let sharedHere = shared.clone();
+                await set.spawnSend(async move () => await extraRoute(url, idx, account, peerId, sharedHere, mine))?;
+                continue;
+            }
         };
         let peer = match (routePeerFrom(json.view().bytes())) {
             Some(p) => p,
@@ -607,7 +709,7 @@ async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Bat
                     user: copyText(url.user.view()),
                     pass: copyText(url.pass.view()),
                 };
-                let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again);
+                let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create());
                 return Ok();
             }
             Err(_) => {}
@@ -615,4 +717,60 @@ async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Bat
         await Timer.sleep(1000)?;
     }
     return Ok();
+}
+
+fn copyUrl(u: borrow RouteUrl) -> RouteUrl => RouteUrl {
+    host: copyText(u.host.view()),
+    port: u.port,
+    user: copyText(u.user.view()),
+    pass: copyText(u.pass.view()),
+};
+
+/// Another connection of a pool this server dialed (its place, or the account it is for): dialed again while the
+/// pool's first connection to that server is up.
+async fn extraRoute(
+    url: RouteUrl,
+    idx: u32,
+    account: String,
+    peerId: String,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var key = copyText(peerId.view());
+    if (account.view().length() > 0) {
+        let _ = key.append("#");
+        let _ = key.append(account.view());
+    } else {
+        let _ = key.append("/");
+        let _ = key.appendNumber(idx as u64);
+    }
+    loop {
+        if (!hasRoute(shared.get(), peerId.view())) {
+            return Ok();
+        }
+        if (hasRoute(shared.get(), key.view())) {
+            await Timer.sleep(1000)?;
+            continue;
+        }
+        match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+            Ok(stream) => {
+                let id = shared.get().nextRoute.fetchAdd(1);
+                match (await routeConnection(
+                    stream,
+                    id,
+                    shared.clone(),
+                    commands.clone(),
+                    copyUrl(borrow url),
+                    idx,
+                    copyText(account.view()),
+                )) {
+                    Ok(RouteEnd.Unneeded) => { return Ok(); }
+                    Ok(RouteEnd.Itself) => { return Ok(); }
+                    _ => {}
+                }
+            }
+            Err(_) => {}
+        }
+        await Timer.sleep(1000)?;
+    }
 }

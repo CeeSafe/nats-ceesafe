@@ -25,6 +25,10 @@ public struct ClusterOptions {
     public pass: String;
     /// no_advertise: the cluster's client URLs are not given to clients.
     public noAdvertise: bool;
+    /// pool_size: how many connections to each server of the cluster (-1: one, as servers before 2.10), and the
+    /// accounts with a route of their own (the system account's added when there is a pool).
+    public poolSize: i64;
+    public accounts: Vector<String>;
 }
 
 public fn noCluster() -> ClusterOptions => ClusterOptions {
@@ -35,6 +39,8 @@ public fn noCluster() -> ClusterOptions => ClusterOptions {
     user: String.create(),
     pass: String.create(),
     noAdvertise: false,
+    poolSize: 3,
+    accounts: Vector<String>.create(),
 };
 
 /// A route URL, `nats-route://[user:pass@]host:port`, read.
@@ -114,6 +120,11 @@ public struct RouteParser {
     buffer: Vector<u8>;
     maxPayload: i64;
     maxControlLine: usize;
+    /// An account's own route: its RS+, RS-, RMSG and HMSG leave the account out.
+    account: Vector<u8>?;
+    /// During the handshake, parsing stops after an INFO: what follows may be an account route's, to be read once
+    /// the INFO has said so.
+    stopAtInfo: bool;
 }
 
 /// Where each space-separated argument of a control line starts and ends: start, end, start, end...
@@ -176,7 +187,20 @@ impl RouteParser {
         buffer: Vector<u8>.create(),
         maxPayload: maxPayload,
         maxControlLine: maxControlLine,
+        account: null,
+        stopAtInfo: true,
     };
+
+    /// The handshake is over: INFOs no longer stop parsing.
+    public fn handshakeDone(borrow mut this) {
+        this.stopAtInfo = false;
+    }
+
+    /// From now on the route is the account's own.
+    public fn setAccount(borrow mut this, name: Slice<u8>) -> Result<void, RouteParseError> {
+        this.account = routeBytes(name)?;
+        return Ok();
+    }
 
     /// Adds what was read and gives every whole operation in it.
     public fn parse(
@@ -210,7 +234,29 @@ impl RouteParser {
                     break;
                 }
             };
-            let line = b[at..lineEnd];
+            let raw = b[at..lineEnd];
+            // An account's own route leaves the account out: put it back, after the operation.
+            var withAccount = Vector<u8>.create();
+            let line = match (borrow this.account) {
+                Some(acc) => {
+                    if (raw.length > 3 && (upperIs(raw[0..3], "RS+") || upperIs(raw[0..3], "RS-") ||
+                        (raw.length > 4 && (upperIs(raw[0..4], "RMSG") || upperIs(raw[0..4], "HMSG"))))) {
+                        var cut: usize = 0;
+                        while (cut < raw.length && raw[cut] != 32u8 && raw[cut] != 9u8) {
+                            cut += 1;
+                        }
+                        let ok = withAccount.extend(raw[0..cut]).isOk() && withAccount.push(32u8).isOk() &&
+                            withAccount.extend(acc.view()).isOk() && withAccount.extend(raw[cut..raw.length]).isOk();
+                        if (!ok) {
+                            return Err(RouteParseError.NoMemory);
+                        }
+                        withAccount.view()
+                    } else {
+                        raw
+                    }
+                }
+                null => raw,
+            };
             match (splitArgs(line, mut spans)) {
                 Ok() => {}
                 Err(_) => { return Err(RouteParseError.NoMemory); }
@@ -338,9 +384,14 @@ impl RouteParser {
                     "INFO",
                 )) RouteOp.Info(text) else if (upperIs(op, "CONNECT")) RouteOp.Connect(text)
                     else RouteOp.Err(text);
+                let isInfo = upperIs(op, "INFO");
                 match (ops.push(item)) {
                     Ok() => {}
                     Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+                if (isInfo && this.stopAtInfo) {
+                    at = consumed;
+                    break;
                 }
             } else {
                 return Err(RouteParseError.UnknownOperation);
@@ -373,6 +424,11 @@ public struct RouteSelf {
     public maxPayload: i64;
     /// The client URLs this server knows: its own first.
     public connectUrls: Vector<String>;
+    /// Its pool size (-1: none), and for a route it solicits, the connection's place in the pool and the account it
+    /// is for.
+    public poolSize: i64;
+    public poolIdx: u32;
+    public account: String;
 }
 
 public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
@@ -409,6 +465,18 @@ public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Resu
             jsonText(mut out, s.connectUrls[i].view().bytes())?;
         }
         out.push(93u8)?;
+    }
+    if (s.poolSize > 0) {
+        jsonKey(mut out, "route_pool_size", false)?;
+        jsonNumber(mut out, truncate<u64>(s.poolSize))?;
+    }
+    if (s.poolIdx > 0) {
+        jsonKey(mut out, "route_pool_idx", false)?;
+        jsonNumber(mut out, s.poolIdx as u64)?;
+    }
+    if (s.account.view().length() > 0) {
+        jsonKey(mut out, "route_account", false)?;
+        jsonText(mut out, s.account.view().bytes())?;
     }
     out.extend("}\r\n".bytes())?;
     return Ok();
@@ -453,6 +521,10 @@ public struct RoutePeer {
     /// Where to reach it, from a forwarded INFO (`nats-route://host:port/`); and whether it wants credentials.
     public ip: String;
     public authRequired: bool;
+    /// Its pool size (0: none, a server before 2.10), the connection's place in the pool, and its account.
+    public poolSize: i64;
+    public poolIdx: u32;
+    public account: String;
 }
 
 fn peerText(v: (borrow JsonValue)?) -> String {
@@ -504,5 +576,14 @@ public fn routePeerFrom(json: Slice<u8>) -> RoutePeer? {
         connectUrls: urls,
         ip: peerText(doc.get("ip")),
         authRequired: jsonFlag(borrow doc, "auth_required"),
+        poolSize: match (doc.get("route_pool_size")) {
+            Some(x) => x.asI64() ?? 0,
+            null => 0,
+        },
+        poolIdx: match (doc.get("route_pool_idx")) {
+            Some(x) => truncate<u32>(x.asI64() ?? 0),
+            null => 0,
+        },
+        account: peerText(doc.get("route_account")),
     };
 }

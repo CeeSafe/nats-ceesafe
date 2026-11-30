@@ -126,6 +126,19 @@ fn anyPublicKey(key: Slice<u8>) -> bool {
     return false;
 }
 
+/// computeRoutePoolIdx: FNV-1a (32 bits) of the account's name, modulo the pool size.
+public fn routePoolIdx(size: i64, name: Slice<u8>) -> u32 {
+    if (size <= 1) {
+        return 0;
+    }
+    var h: u32 = 0x811c9dc5;
+    for (i in 0..name.length) {
+        h = h ^ (name[i] as u32);
+        h = truncate<u32>((h as u64) * 0x01000193);
+    }
+    return truncate<u32>((h as u64) % truncate<u64>(size));
+}
+
 /// Connection ids in increasing order: the order they connected in.
 fn sortIds(ids: borrow mut Vector<u64>) {
     for (i in 1..ids.length) {
@@ -448,6 +461,11 @@ struct Conn {
     /// A route to another server of the cluster (its sids are the remote interest it sent), and that server.
     route: bool;
     peer: RoutePeer?;
+    /// A route's place in its server's pool, the account it is for (empty: none), and whether that server has no
+    /// pool (one route for every account, as servers before 2.10).
+    poolIdx: u32;
+    routeAccount: Vector<u8>;
+    noPool: bool;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
 }
@@ -722,6 +740,9 @@ public struct Router {
     /// and queue, with its count; the routes; and while a routed message is delivered, the queue groups it names.
     interest: Vector<HashMap<Vector<u8>, i64>>;
     routes: Vector<u64>;
+    /// This server's route pool size (-1: none) and the accounts with routes of their own.
+    routePool: i64;
+    pinned: Vector<String>;
     fromRoute: bool;
     routedQueues: Vector<Vector<u8>>;
     routeTargets: Vector<RouteTarget>;
@@ -856,6 +877,8 @@ public struct Router {
             claimRequests: Vector<ClaimRequest>.create(),
             interest: interest,
             routes: Vector<u64>.create(),
+            routePool: -1,
+            pinned: Vector<String>.create(),
             fromRoute: false,
             routedQueues: Vector<Vector<u8>>.create(),
             routeTargets: Vector<RouteTarget>.create(),
@@ -1200,6 +1223,57 @@ public struct Router {
         null => false,
     };
 
+    fn peerOf(borrow this, conn: u64) -> String => match (this.conns.get(borrow conn)) {
+        Some(c) => match (borrow c.peer) {
+            Some(p) => copyText(p.id.view()),
+            null => String.create(),
+        },
+        null => String.create(),
+    };
+
+    fn poolIdxOf(borrow this, conn: u64) -> u32 => match (this.conns.get(borrow conn)) {
+        Some(c) => c.poolIdx,
+        null => 0,
+    };
+
+    fn isAccountRoute(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.routeAccount.length > 0,
+        null => false,
+    };
+
+    /// Whether a route carries an account's interest and messages: an account's own route only its account; a
+    /// route to a server without a pool every account; else the pool's connection the account's name hashes to
+    /// (computeRoutePoolIdx), but for the accounts with routes of their own.
+    fn carries(borrow this, conn: u64, account: u32) -> bool {
+        let name = this.names[account as usize].view();
+        match (this.conns.get(borrow conn)) {
+            Some(c) => {
+                if (c.routeAccount.length > 0) {
+                    return c.routeAccount.view() == name.bytes();
+                }
+                if (c.noPool) {
+                    return true;
+                }
+                for (p in 0..this.pinned.length) {
+                    if (this.pinned[p].view() == name) {
+                        return false;
+                    }
+                }
+                return routePoolIdx(this.routePool, name.bytes()) == c.poolIdx;
+            }
+            null => { return false; }
+        }
+    }
+
+    /// The pool size and the accounts with routes of their own, before the routes start.
+    public fn setRoutePool(borrow mut this, size: i64, pinned: borrow Vector<String>) {
+        this.routePool = size;
+        this.pinned.clear();
+        for (i in 0..pinned.length) {
+            let _ = this.pinned.push(copyText(pinned[i].view()));
+        }
+    }
+
     fn memberWeight(borrow this, slot: u32) -> u64 {
         let s = borrow this.subs[slot as usize];
         return if (this.isRoute(s.conn) && s.weight > 1) truncate<u64>(s.weight) else 1;
@@ -1261,8 +1335,11 @@ public struct Router {
         for (i in 0..targets.length) {
             var line = Vector<u8>.create();
             let t = borrow targets[i];
+            let named = !this.isAccountRoute(t.conn);
             let ok = line.extend(if (hdr >= 0) "HMSG ".bytes() else "RMSG ".bytes()).isOk() &&
-                line.extend(this.names[account as usize].view().bytes()).isOk() && line.push(32u8).isOk() &&
+                (!named || (line.extend(
+                    this.names[account as usize].view().bytes(),
+                ).isOk() && line.push(32u8).isOk())) &&
                 line.extend(subject).isOk() && line.push(32u8).isOk();
             if (!ok) {
                 return Err(RouterError.NoMemory);
@@ -1348,11 +1425,14 @@ public struct Router {
         queue: Slice<u8>?,
         count: i64,
         add: bool,
+        named: bool,
     ) -> Vector<u8> {
         var line = Vector<u8>.create();
         let _ = line.extend(if (add) "RS+ ".bytes() else "RS- ".bytes());
-        let _ = line.extend(this.names[account as usize].view().bytes());
-        let _ = line.push(32u8);
+        if (named) {
+            let _ = line.extend(this.names[account as usize].view().bytes());
+            let _ = line.push(32u8);
+        }
         let _ = line.extend(subject);
         match (queue) {
             Some(q) => {
@@ -1403,17 +1483,24 @@ public struct Router {
         if (!send || this.routes.length == 0) {
             return;
         }
-        let line = this.interestLine(account, subject, queue, after, after > 0);
+        let line = this.interestLine(account, subject, queue, after, after > 0, true);
+        let bare = this.interestLine(account, subject, queue, after, after > 0, false);
         for (r in 0..this.routes.length) {
             let id = this.routes[r];
-            let _ = this.routeLine(id, line.view());
+            if (this.carries(id, account)) {
+                let _ = this.routeLine(id, if (this.isAccountRoute(id)) bare.view() else line.view());
+            }
         }
     }
 
     /// The accounts' interest at once, for a route that just registered (sendSubsToRoute).
     fn sendAllInterest(borrow mut this, id: u64) -> Result<void, RouterError> {
         var out = Vector<u8>.create();
+        let named = !this.isAccountRoute(id);
         for (a in 0..this.interest.length) {
+            if (!this.carries(id, truncate<u32>(a))) {
+                continue;
+            }
             for (i in 0..this.interest[a].length()) {
                 let key = this.interest[a].keyAt(i).view();
                 let count = *this.interest[a].valueAt(i);
@@ -1424,8 +1511,15 @@ public struct Router {
                     }
                 }
                 let line = match (space) {
-                    Some(sp) => this.interestLine(truncate<u32>(a), key[0..sp], key[sp + 1..key.length], count, true),
-                    null => this.interestLine(truncate<u32>(a), key, null, count, true),
+                    Some(sp) => this.interestLine(
+                        truncate<u32>(a),
+                        key[0..sp],
+                        key[sp + 1..key.length],
+                        count,
+                        true,
+                        named,
+                    ),
+                    null => this.interestLine(truncate<u32>(a), key, null, count, true, named),
                 };
                 if (!out.extend(line.view()).isOk()) {
                     return Err(RouterError.NoMemory);
@@ -1471,9 +1565,16 @@ public struct Router {
 
     /// A route registered: it is told of the interest here.
     fn routeUp(borrow mut this, id: u64, peer: RoutePeer) -> Result<void, RouterError> {
+        let pooled = peer.poolSize > 0 && this.routePool > 0;
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
                 c.route = true;
+                c.noPool = !pooled;
+                c.poolIdx = peer.poolIdx;
+                c.routeAccount.clear();
+                if (!c.routeAccount.extend(peer.account.view().bytes()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
                 c.peer = peer;
             }
             null => { return Ok(); }
@@ -3105,6 +3206,9 @@ public struct Router {
                     refusedJwt: Vector<u8>.create(),
                     route: false,
                     peer: null,
+                    poolIdx: 0,
+                    routeAccount: Vector<u8>.create(),
+                    noPool: true,
                     protocol: 0,
                     buf: Vector<u8>.create(),
                     live: true,
@@ -3234,17 +3338,43 @@ public struct Router {
             Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
             Cmd.AsyncInfo(parts) => { this.asyncInfo(borrow parts)?; }
             Cmd.ForwardInfo(from, json) => {
+                // forEachRemote: once to each other server, on its first pool connection (not an account's).
                 var line = Vector<u8>.create();
                 let ok = line.extend("INFO ".bytes()).isOk() && line.extend(json.view()).isOk() &&
                     line.extend("\r\n".bytes()).isOk();
                 if (!ok) {
                     return Err(RouterError.NoMemory);
                 }
+                let fromPeer = this.peerOf(from);
+                var targets = Vector<u64>.create();
+                var peers = Vector<String>.create();
                 for (r in 0..this.routes.length) {
                     let id = this.routes[r];
-                    if (id != from) {
-                        this.routeLine(id, line.view())?;
+                    let peer = this.peerOf(id);
+                    if (this.isAccountRoute(id) || peer.view() == fromPeer.view()) {
+                        continue;
                     }
+                    var chosen: usize? = null;
+                    for (p in 0..peers.length) {
+                        if (peers[p].view() == peer.view()) {
+                            chosen = p;
+                        }
+                    }
+                    match (chosen) {
+                        Some(p) => {
+                            if (this.poolIdxOf(id) < this.poolIdxOf(targets[p])) {
+                                targets[p] = id;
+                            }
+                        }
+                        null => {
+                            if (!targets.push(id).isOk() || !peers.push(peer).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                    }
+                }
+                for (k in 0..targets.length) {
+                    this.routeLine(targets[k], line.view())?;
                 }
             }
             Cmd.RouteSub(id, account, subject, queue, weight) => {
