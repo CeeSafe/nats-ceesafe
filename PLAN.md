@@ -259,7 +259,9 @@ lifecycle in `server.go`, `opts.go` and `conf/` for the subset below, and `auth.
 | 2. Incremental protocol parser (PUB, HPUB, SUB, UNSUB, PING, PONG, CONNECT, INFO, +OK/-ERR) | **done** 2026-11-30 | `nats_core/src/parser.cee`, `nats_core/tests/parser_tests.cee` |
 | 3. Server core: the spike-4 design on the sublist and parser, CONNECT options, HPUB/HMSG, queue delivery, UNSUB max, PING timer, limits | **done** 2026-11-30 | `nats_core/src/{server,router,connect,subjects}.cee`, `server/` (the `nats-ceesafe` executable) |
 | 4. Conformance suite against nats-server | **done** 2026-11-30 | `conformance/` (36 cases) |
-| 5. Config file and flags, auth (user/password, token, bcrypt), minimal monitoring | next | |
+| 5a. Auth: a single user, a token, bcrypt secrets, the auth timeout | **done** 2026-11-30 | `nats_core/src/auth.cee`, conformance suites `user` and `token` |
+| 5b. Config file (nats-server's format) and more flags | next | |
+| 5c. Minimal monitoring (`/varz`, `/connz`, `/healthz`) | | |
 
 **Step 1, the sublist.** It has nats-server's semantics, from `server/sublist.go`:
 - **Subjects:** insert rejects empty tokens and tokens after `>`, and a published subject with an empty token
@@ -409,6 +411,32 @@ What was run, 2026-11-30:
 
 To run it, start both servers, then `conformance/out/conformance <port-a> <port-b>`. Its exit status is the number
 of cases that differ.
+
+**Step 5a, auth.** This is nats-server's simple auth (`server/auth.go`, isClientAuthorized and
+comparePasswords) for a single user (`--user`, `--pass`) or a token (`--auth`):
+- **INFO** says `"auth_required":true` (after `headers`, as nats-server places it).
+- **Before CONNECT,** any operation is `-ERR 'Authorization Violation'` and a close. nats-server checks the first
+  byte of each operation while it awaits auth.
+- **CONNECT** must carry the configured token, or else the configured user with its password, and the wrong kind
+  of credential is a violation.
+- **Secrets:** a secret that matches validBcryptPrefix (`$2a$`, `$2b$`, `$2x$` or `$2y$`, then two digits) is
+  checked with CeeSafeLibs' bcrypt on a worker thread (`Async.blocking`, since it is CPU-bound). Others are compared
+  in constant time.
+- **Timeout:** without a successful CONNECT within the auth timeout (2 s, AUTH_TIMEOUT), the client gets
+  `-ERR 'Authentication Timeout'` and a close.
+
+What was run, 2026-11-30:
+- **Conformance, nats-server against nats-ceesafe:**
+  - `user` suite, 12 cases: 12 the same, both with `--pass s3cr3t` and with that password as a bcrypt hash made by
+    Go's golang.org/x/crypto/bcrypt.
+  - `token` suite, 5 cases: 5 the same, both plain and as a bcrypt hash.
+  - `core` suite, 36 cases: still 36 the same.
+  - The user suite covers good and bad credentials, the wrong kind of credential, operations and garbage before
+    CONNECT, CONNECT followed by SUB and PUB in one write, the timeout, and a CONNECT just in time.
+- **Unit tests:** `nats_core` gives 51 passed. The new tests cover the bcrypt prefixes, plain and bcrypt
+  comparison (against the Go-made hash), and the simple-auth rules.
+- **nats.go:** with `nats://derek:s3cr3t@…` and the bcrypt hash configured, 5 × 50k × 256 B arrived verified.
+  With a wrong password, the client reports `nats: Authorization Violation`.
 
 **Done when:**
 - Unchanged NATS clients connect and work, including nats.go and the `nats` CLI.

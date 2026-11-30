@@ -21,6 +21,10 @@ public struct ServerOptions {
     public pingIntervalMs: u64;
     public maxPingsOut: u64;
     public workers: u32;
+    /// A single user or a token (--user/--pass, --auth); none by default.
+    public auth: AuthConfig;
+    /// nats-server's AUTH_TIMEOUT: CONNECT must come within it when auth is required.
+    public authTimeoutMs: u64;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -34,6 +38,8 @@ public struct ServerOptions {
         pingIntervalMs: 120000,
         maxPingsOut: 2,
         workers: 1,
+        auth: AuthConfig.none(),
+        authTimeoutMs: 2000,
     };
 }
 
@@ -54,6 +60,20 @@ struct Shared {
     maxControlLine: usize;
     pingIntervalMs: u64;
     maxPingsOut: u64;
+    auth: AuthConfig;
+    authRequired: bool;
+    authTimeoutMs: u64;
+}
+
+fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
+    var c = AuthConfig.none();
+    let ok = c.user.append(
+        a.user.view(),
+    ).isOk() && c.pass.append(a.pass.view()).isOk() && c.token.append(a.token.view()).isOk();
+    if (!ok) {
+        return Err(ServeError.NoMemory);
+    }
+    return Ok(c);
 }
 
 fn bytesOf(s: StringView) -> Result<Vector<u8>, ServeError> {
@@ -142,7 +162,11 @@ fn infoLine(
     jsonString(mut w, shared.host.view())?;
     w.extend(",\"port\":".bytes())?;
     appendDecimal(mut w, shared.port as u64)?;
-    w.extend(",\"headers\":true,\"max_payload\":".bytes())?;
+    w.extend(",\"headers\":true".bytes())?;
+    if (shared.authRequired) {
+        w.extend(",\"auth_required\":true".bytes())?;
+    }
+    w.extend(",\"max_payload\":".bytes())?;
     appendDecimal(mut w, truncate<u64>(shared.maxPayload))?;
     w.extend(",\"client_id\":".bytes())?;
     appendDecimal(mut w, clientId)?;
@@ -185,6 +209,10 @@ struct Session {
     connected: bool;
     firstPongSent: bool;
     batch: Vector<Cmd>;
+}
+
+fn violation(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>) {
+    let _ = sendText(out, pending, "-ERR 'Authorization Violation'\r\n");
 }
 
 /// Hands the router what the reader has gathered and waits for its answer; when the answer names a subscriber
@@ -244,6 +272,7 @@ async fn handle(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
+    connectedFlag: borrow Arc<AtomicU64>,
 ) -> Result<Next, ServeError> {
     match (op) {
         Op.Connect(json) => {
@@ -252,6 +281,24 @@ async fn handle(
                 Err(ConnectError.Invalid) => { return Ok(Next.End); }
                 Err(ConnectError.NoMemory) => { return Err(ServeError.NoMemory); }
             };
+            if (shared.authRequired && !session.connected) {
+                // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
+                let needsBcrypt = isBcrypt(
+                    shared.auth.token.view().bytes(),
+                ) || isBcrypt(shared.auth.pass.view().bytes());
+                let auth = borrow shared.auth;
+                let user = o.user.view().bytes();
+                let pass = o.pass.view().bytes();
+                let token = o.authToken.view().bytes();
+                let ok = if (needsBcrypt) await Async.blocking(() => authorized(auth, user, pass, token))
+                    else authorized(auth, user, pass, token);
+                if (!ok) {
+                    await flush(session, commands, answer)?;
+                    violation(out, pending);
+                    return Ok(Next.End);
+                }
+                connectedFlag.get().store(1);
+            }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
             session.protocol = o.protocol;
@@ -344,6 +391,7 @@ async fn reader(
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
+    connectedFlag: borrow Arc<AtomicU64>,
 ) -> Result<void, ServeError> {
     var parser = Parser.create();
     parser.setMaxPayload(shared.maxPayload);
@@ -375,6 +423,14 @@ async fn reader(
         // parseSome stops after each CONNECT, so its options apply to what follows it in the same read.
         var at: usize = 0;
         while (at < n && !ending) {
+            // nats-server, at the start of each operation while it awaits auth: anything but CONNECT is a violation.
+            let first = buf[at];
+            if (shared.authRequired && !session.connected && parser.atStart() && first != 67u8 && first != 99u8) {
+                await flush(mut session, commands, answer)?;
+                violation(out, pending);
+                ending = true;
+                break;
+            }
             var ops = Vector<Op>.create();
             let parsed = parser.parseSome(buf.view()[at..n], mut ops);
             // The operations before an error are handled first, as nats-server handles them while it parses.
@@ -401,6 +457,7 @@ async fn reader(
                     out,
                     pending,
                     pingsOut,
+                    connectedFlag,
                 )?) {
                     Next.Go => {}
                     Next.End => {
@@ -473,7 +530,20 @@ async fn pinger(
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
+    connectedFlag: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
+    // nats-server's auth timer: with auth required, CONNECT must have passed within the auth timeout.
+    if (shared.authRequired) {
+        await Timer.sleep(shared.authTimeoutMs)?;
+        if (connectedFlag.get().load() == 0) {
+            let _ = sendText(out, pending, "-ERR 'Authentication Timeout'\r\n");
+            out.close();
+            // As for a stale connection: the writer sends the -ERR and ends the connection, and with it this race.
+            loop {
+                await Timer.sleep(3600000)?;
+            }
+        }
+    }
     let interval = shared.pingIntervalMs;
     loop {
         await Timer.sleep(interval)?;
@@ -509,10 +579,23 @@ async fn readAndWrite(
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
+    connectedFlag: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
     let _ = await Async.scope(ServeError.NoMemory, (scope) => {
         scope.spawn(
-            async () => await reader(stream, shared, id, clientIp, commands, answer, out, pending, pingsOut, lastIn),
+            async () => await reader(
+                stream,
+                shared,
+                id,
+                clientIp,
+                commands,
+                answer,
+                out,
+                pending,
+                pingsOut,
+                lastIn,
+                connectedFlag,
+            ),
         );
         scope.spawn(async () => await writer(stream, out, pending));
     });
@@ -564,6 +647,10 @@ async fn connection(
         Ok(a) => a,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    let connectedFlag = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     var register = Vector<Cmd>.create();
     let handle = ConnHandle { out: out.clone(), pending: pending.clone(), answer: answer.clone() };
     match (register.push(Cmd.Register(id, handle))) {
@@ -593,8 +680,9 @@ async fn connection(
             borrow pending,
             borrow pingsOut,
             borrow lastIn,
+            borrow connectedFlag,
         ),
-        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn),
+        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn, borrow connectedFlag),
     );
     return Ok();
 }
@@ -646,6 +734,9 @@ public struct Server {
             maxControlLine: options.maxControlLine,
             pingIntervalMs: options.pingIntervalMs,
             maxPingsOut: options.maxPingsOut,
+            auth: copyAuth(borrow options.auth)?,
+            authRequired: options.auth.required(),
+            authTimeoutMs: options.authTimeoutMs,
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
