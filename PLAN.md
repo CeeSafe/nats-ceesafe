@@ -1153,6 +1153,36 @@ What was run, 2026-11-30:
 - **Unit tests** (104, `claims_tests` among them: saves, limits, unsigned tombstones, deletes) pass;
   `ceesafec test --sweep alloc` gave 0 failures in 6,678 runs.
 
+### Phase 2: where it stands (2026-11-30)
+
+All eight steps are done: users lists with permissions, accounts, imports and exports, nkeys, TLS, the limits and
+allow_responses, config reload and the system account with its events and requests, and operator mode (JWTs, the
+MEMORY and directory resolvers, account links, scoped signing keys, claims updates and deletes).
+
+**Done when** (set now, as for phase 1):
+1. **An unchanged client uses each feature, and both servers answer it the same.** nats.go v1.55.0, through its own
+   options (`UserInfo`, `Nkey`, `RootCAs` and `ClientCert`, `UserJWTAndSeed` and `UserJWT`, requests to the system
+   account as `nsc push` and `nsc delete` make them), in 10 scenarios: users with permissions, imports between
+   accounts, nkeys, TLS with client certificates, allow_responses and no_auth_user, max_connections and
+   max_subscriptions, operator mode, account JWT links, scoped signing keys, and an account pushed then deleted
+   while the server runs. All 10 gave the same lines from nats-server and nats-ceesafe (the program is outside this
+   tree, as the comparison scripts are). The `nats` CLI and `nsc` were not tried; neither is installed here.
+2. **The conformance suite gives the same transcripts against both servers:** 15 suites (core, user, token, perms,
+   accounts, imports, nkeys, tls, tlsverify, limits, responses, operator, links, scoped, updates, and links again
+   from a directory resolver), every case the same, in looped runs.
+3. **The system account's messages compare with nats-server's:** 15 of 15 events; 33 answers, all but the 4 kept
+   differences.
+
+Still open from phase 2 (none of them blocks phase 3; the ones that matter to security fail closed):
+- **Refused as not supported yet:** subject mappings (config and JWT), external authorization (auth callout),
+  message tracing, latency tracking, `$n` references in import subjects, the CACHE and URL resolvers, and users with
+  `src` or `times` restrictions.
+- **Not followed:** chained imports (one hop only).
+- **After a claims update:** a connected client's payload and subscription limits and a changed account expiry stay
+  as they were; /accountz and /varz do not learn of new accounts; MEMORY resolver updates are not answered.
+- **Kept differences:** the match cache; Go's error wording (JSON decoding, jwt's validation lists); statsz's memory
+  and CPU; a system answer sent before the PONG of the read that asked for it, where nats-server's comes after.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
