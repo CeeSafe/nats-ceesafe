@@ -1105,6 +1105,10 @@ What was run, 2026-11-30:
 - **Unit tests** (101, `resolver_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,116
   runs. The sweep's first run left 671 temporary directories behind (a run it ends early never cleans up); the
   tests now use fixed directories under `out/`, emptied as they start.
+- **The first system comparison** differed once in looped runs (12 of 15): within one step, nats-server sent an
+  account's CONNS update and a client's DISCONNECT event in either order (they go out by different paths; six runs
+  of each server alone showed one order each time, so the race is rare). The comparison (outside this tree) now
+  sorts each step's messages; six looped runs: 15 of 15. The operator probe: six looped runs, the same.
 - **Found on the way, in the harness:** step 8c's split case had put its suite number at the end of the list, so
   for one run of suites the last `links` case ran as a `scoped` one and the reverse. The harness now refuses a case
   whose name does not begin with its suite's.
