@@ -570,7 +570,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | 8a, 8b, 8c **done** 2026-11-30; 8d (other resolvers) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links`. 8c: `scopes.cee`, `operator.cee`; suite `scoped` |
+| 8. JWT and operator mode, resolver | 8a to 8d **done** 2026-11-30; 8e (claim updates and deletes) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links`. 8c: `scopes.cee`, `operator.cee`; suite `scoped`. 8d: `operator.cee` (the store), `options.cee`, `router.cee` (CLAIMS requests); `links` from `configs/dir.conf` |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -1071,6 +1071,43 @@ What was run, 2026-11-30:
   server's PINGs out of transcripts (ping timing is compared on its own, in phase 1), the long case is split in
   two (13 cases), and the two imports deliver to different connections. 12 looped runs and two full runs: the
   same.
+
+**Step 8d, the directory resolver, as read at start.** `resolver: { type: full, dir: ... }`, as opts.go parses it
+and DirAccResolver and DirJWTStore keep it:
+- **Config:** `type` FULL (or MEM/MEMORY), `dir`, `allow_delete`, `hard_delete`, `limit`, `interval`, `timeout`
+  (`resolver`, `account_resolver` or `accounts_resolver`), with nats-server's errors: no dir, a dir that is not a
+  directory, FULL with ttl, hard_delete without allow_delete, a bad duration, an unknown type or string, a value of
+  the wrong type. CACHE and URL resolvers are refused as not supported yet.
+- **Operator checks** (validateTrustedOperators), several of them missing until now: the operator JWT's
+  `system_account` is used when the config names none, and the two must agree; a directory resolver needs a system
+  account; `assert_server_version` is checked against this server's; `strict_signing_key_usage` stops the
+  operator's own key from signing accounts (step 8a trusted it: it failed open).
+- **The store:** the directory is made if missing; each preload is saved unless the JWT there was issued later (or
+  in the same second and sorts after it), or a `.deleted` tombstone covers it (saveIfNewer). The accounts are then
+  the `<key>.jwt` files, in name order. A file that does not decode, is not trusted, or uses what this server does not
+  support makes no account, where a bad preload fails the config.
+- **Requests** on the system account: `$SYS.REQ.ACCOUNT.<key>.CLAIMS.LOOKUP` answers with the file as stored (an
+  empty message when there is none, nothing for a key that is not one), and `$SYS.REQ.CLAIMS.LIST` with the stored
+  keys.
+- **A user of an account with no JWT here** is refused only after the resolver's fetch `timeout` (1.9 s by
+  default), as nats-server first asks other servers for the account.
+- **Base64 in JWTs skips line breaks,** as Go's decoder does: a JWT file that ends with a newline decodes.
+- **Not yet (8e):** CLAIMS.UPDATE and CLAIMS.DELETE, which change accounts while the server runs; the PACK sync
+  between servers (no clustering). **Kept difference:** nats-server sends a system answer after the PONG of the read
+  that asked for it, from its internal send loop; this server sends it before.
+
+What was run, 2026-11-30:
+- **The `links` suite from a directory** (`configs/dir.conf`, the same JWTs as files): the same as nats-server.
+- **Comparisons with nats-server** (Go clients outside this tree): CLAIMS.LIST and CLAIMS.LOOKUP (stored, unknown,
+  malformed key), the same once ordering and the `server` object are set aside; preloads into an empty directory and
+  next to a newer JWT, the same files byte for byte, and the newer account in use; a login to an account with no
+  JWT, refused at 1.9 s by both; and 10 config errors, the same messages.
+- **Unit tests** (101, `resolver_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,116
+  runs. The sweep's first run left 671 temporary directories behind (a run it ends early never cleans up); the
+  tests now use fixed directories under `out/`, emptied as they start.
+- **Found on the way, in the harness:** step 8c's split case had put its suite number at the end of the list, so
+  for one run of suites the last `links` case ran as a `scoped` one and the reverse. The harness now refuses a case
+  whose name does not begin with its suite's.
 
 ## Later phases
 

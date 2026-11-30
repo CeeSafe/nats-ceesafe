@@ -182,12 +182,56 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     if (options.auth.accounts.length == 0) {
         return Err(opError("out of memory", "")); // $G, which the defaults add, is missing
     }
-    if (!options.resolverMemory) {
-        return Err(opError("operator mode needs resolver: MEMORY (other resolvers are not supported yet)", ""));
+    let directory = options.resolverDir.view().length() > 0;
+    if (!options.resolverMemory && !directory) {
+        return Err(opError("operators require an account resolver to be configured", ""));
+    }
+    // validateTrustedOperators: the system account, from the config or else the operator's JWT, the same in both
+    // when both name one; and one there must be for a directory resolver, whose requests are the system account's.
+    let opNats = op.claims.get("nats");
+    let opSystem = match (opNats) {
+        Some(n) => match (n.get("system_account")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        },
+        null => "",
+    };
+    if (options.systemAccount.view().length() > 0) {
+        if (opSystem.length() > 0 && opSystem != options.systemAccount.view()) {
+            return Err(opError("system_account in config and operator JWT must be identical", ""));
+        }
+    } else if (opSystem.length() > 0) {
+        options.systemAccount.clear();
+        pushed(options.systemAccount.append(opSystem))?;
+    } else if (directory) {
+        return Err(opError(
+            "using nats based account resolver - the system account needs to be specified in configuration or the operator jwt",
+            "",
+        ));
+    }
+    // assert_server_version: an operator that expects a later server.
+    let wanted = match (opNats) {
+        Some(n) => match (n.get("assert_server_version")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        },
+        null => "",
+    };
+    if (wanted.length() > 0) {
+        match (versionProblem(op.subject.view(), wanted, PROTOCOL_VERSION)) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
     }
     var trust = OperatorTrust { key: ownText(op.subject.view()), signingKeys: Vector<String>.create() };
+    // strict_signing_key_usage: accounts must be signed by one of the operator's signing keys, not by its own key.
+    var strict = false;
     match (op.claims.get("nats")) {
         Some(n) => {
+            strict = match (n.get("strict_signing_key_usage")) {
+                Some(v) => v.asBool() ?? false,
+                null => false,
+            };
             trust.signingKeys = match (strings(n.get("signing_keys"))) {
                 Ok(list) => list,
                 Err(_) => { return Err(opError("out of memory", "")); }
@@ -202,25 +246,55 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     pushed(options.auth.accountTags.push(String.create()))?;
     // Each account's claims, for its exports and imports once every account is known.
     var claims = Vector<Jwt>.create();
-    for (i in 0..options.preloadKeys.length) {
-        let key = options.preloadKeys[i].view();
-        let j = match (decodeJwt(options.preloadJwts[i].view().bytes())) {
+    // The accounts: MEMORY's preloads, or the directory's JWTs (the preloads stored in it first). A directory's JWT
+    // that does not decode or is not trusted makes no account, as nats-server's lookup of it fails.
+    if (directory) {
+        storeDirectory(mut options)?;
+    }
+    let sourceCount = if (directory) options.storedKeys.length else options.preloadKeys.length;
+    for (i in 0..sourceCount) {
+        let key = if (directory) options.storedKeys[i].view() else options.preloadKeys[i].view();
+        let text = if (directory) options.storedJwts[i].view() else options.preloadJwts[i].view();
+        let j = match (decodeJwt(text.bytes())) {
             Ok(j) => j,
-            Err(_) => { return Err(opError("invalid account JWT", "")); }
+            Err(_) => {
+                if (directory) {
+                    continue;
+                }
+                return Err(opError("invalid account JWT", ""));
+            }
         };
-        var trusted = j.issuer.view() == trust.key.view();
+        var trusted = !strict && j.issuer.view() == trust.key.view();
         for (k in 0..trust.signingKeys.length) {
             trusted = trusted || j.issuer.view() == trust.signingKeys[k].view();
         }
         if (j.kind.view() != "account" || !trusted) {
+            if (directory) {
+                continue;
+            }
             return Err(opError("invalid account JWT", ""));
         }
         let nats = match (j.claims.get("nats")) {
             Some(n) => n,
-            null => { return Err(opError("invalid account JWT", "")); }
+            null => {
+                if (directory) {
+                    continue;
+                }
+                return Err(opError("invalid account JWT", ""));
+            }
         };
         // fetchAccountClaims: the JWT is the account's, and verifyAccountClaims: without blocking issues.
-        let valid = accountJwtValid(key, nats)? && j.subject.view() == key;
+        let checked = match (accountJwtValid(key, nats)) {
+            Ok(v) => v,
+            Err(e) => {
+                // A directory's JWT with what this server does not support: no account, rather than no server.
+                if (directory) {
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        let valid = checked && j.subject.view() == key;
         var acc = AccountJwt {
             valid: valid,
             notBefore: j.notBefore,
@@ -318,6 +392,140 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     }
     resolveJwtLinks(mut options.auth, borrow claims, nowSeconds())?;
     options.auth.operator = trust;
+    return Ok();
+}
+
+/// newDir: the directory, made with its parents when missing.
+fn makeDirectories(path: StringView) -> Result<void, ConfError> {
+    match (File.kind(path)) {
+        Ok(Some(_)) => { return Ok(); }
+        _ => {}
+    }
+    var at = String.create();
+    var first = true;
+    for (part in path.split("/")) {
+        if (!first) {
+            pushed(at.append("/"))?;
+        }
+        first = false;
+        pushed(at.append(part))?;
+        if (part.length() == 0) {
+            continue;
+        }
+        match (File.kind(at.view())) {
+            Ok(Some(_)) => {}
+            _ => {
+                match (Directory.create(at.view())) {
+                    Ok() => {}
+                    Err(_) => { return Err(opError("error creating the resolver directory ", path)); }
+                }
+            }
+        }
+    }
+    return Ok();
+}
+
+fn jwtPath(dir: StringView, key: StringView) -> Result<String, ConfError> {
+    var p = String.create();
+    pushed(p.append(dir))?;
+    if (!dir.endsWith("/")) {
+        pushed(p.append("/"))?;
+    }
+    pushed(p.append(key))?;
+    pushed(p.append(".jwt"))?;
+    return Ok(p);
+}
+
+fn writeText(path: StringView, text: StringView) -> bool {
+    var file = match (File.create(path)) {
+        Ok(f) => f,
+        Err(_) => { return false; }
+    };
+    return file.write(text.bytes()).isOk();
+}
+
+/// DirJWTStore.saveIfNewer: stores a JWT unless the one there was issued later (or at the same second and sorts
+/// after it), or a tombstone covers it. An error leaves the store as it was (configureResolver ignores it).
+public fn saveIfNewer(dir: StringView, key: StringView, text: StringView) -> Result<bool, ConfError> {
+    if (key.length() < 2 || publicKeyBytes(key.bytes(), PREFIX_ACCOUNT).isNull()) {
+        return Ok(false); // pathForKey: not a public key
+    }
+    let path = jwtPath(dir, key)?;
+    let fresh = match (decodeJwt(text.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return Ok(false); }
+    };
+    match (readFileText(path.view())) {
+        Some(bytes) => {
+            let existing = StringView.fromUtf8(bytes.view()) ?? "";
+            match (decodeJwt(existing.bytes())) {
+                Ok(old) => {
+                    if (old.issuedAt > fresh.issuedAt) {
+                        return Ok(false);
+                    }
+                    if (old.issuedAt == fresh.issuedAt && existing.compare(text) >= 0) {
+                        return Ok(false);
+                    }
+                    if (fresh.subject.view() != key || old.subject.view() != fresh.subject.view()) {
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {} // one that cannot be decoded is replaced
+            }
+        }
+        null => {}
+    }
+    // isDeleted: a tombstone issued at or after this JWT.
+    var tomb = String.create();
+    pushed(tomb.append(path.view()))?;
+    pushed(tomb.append(".deleted"))?;
+    match (readFileText(tomb.view())) {
+        Some(bytes) => {
+            match (decodeJwt(bytes.view())) {
+                Ok(t) => {
+                    if (fresh.issuedAt <= t.issuedAt) {
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        null => {}
+    }
+    return Ok(writeText(path.view(), text));
+}
+
+/// The directory resolver's store: made if missing, the preloads saved in it when newer, then every `<key>.jwt` in
+/// it, in name order, into storedKeys and storedJwts.
+fn storeDirectory(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let dir = ownText(options.resolverDir.view());
+    makeDirectories(dir.view())?;
+    for (i in 0..options.preloadKeys.length) {
+        let _ = saveIfNewer(dir.view(), options.preloadKeys[i].view(), options.preloadJwts[i].view())?;
+    }
+    let names = match (Directory.list(dir.view())) {
+        Ok(n) => n,
+        Err(_) => { return Err(opError("error reading the resolver directory ", dir.view())); }
+    };
+    options.storedKeys.clear();
+    options.storedJwts.clear();
+    options.auth.storedKeys.clear();
+    for (n in 0..names.length) {
+        let name = names[n].view();
+        if (!name.endsWith(".jwt") || name.length() <= 4) {
+            continue;
+        }
+        let path = jwtPath(dir.view(), name.sliceTo(name.length() - 4))?;
+        match (readFileText(path.view())) {
+            Some(bytes) => {
+                let text = StringView.fromUtf8(bytes.view()) ?? "";
+                pushed(options.storedKeys.push(keyText(name.sliceTo(name.length() - 4))?))?;
+                pushed(options.auth.storedKeys.push(keyText(name.sliceTo(name.length() - 4))?))?;
+                pushed(options.storedJwts.push(keyText(text)?))?; // as stored: CLAIMS.LOOKUP sends the file
+            }
+            null => {}
+        }
+    }
     return Ok();
 }
 
@@ -518,4 +726,88 @@ fn templateContext(j: borrow Jwt, nats: borrow JsonValue, config: borrow AuthCon
         }
     }
     return c;
+}
+
+/// Whether a refused user JWT names an account the directory resolver has no JWT for: nats-server then asks the
+/// other servers for it, and refuses the user when its fetch times out.
+public fn fetchedInVain(config: borrow AuthConfig, token: Slice<u8>) -> bool {
+    if (config.fetchTimeoutMs == 0) {
+        return false;
+    }
+    let j = match (decodeJwt(token)) {
+        Ok(j) => j,
+        Err(_) => { return false; }
+    };
+    if (j.kind.view() != "user") {
+        return false;
+    }
+    let issuerAccount = match (j.claims.get("nats")) {
+        Some(n) => match (n.get("issuer_account")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        },
+        null => "",
+    };
+    let account = if (issuerAccount.length() > 0) issuerAccount else j.issuer.view();
+    for (k in 0..config.storedKeys.length) {
+        if (config.storedKeys[k].view() == account) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn versionParts(v: StringView) -> Vector<i64>? {
+    var out = Vector<i64>.create();
+    let core = match (v.indexOf("-")) {
+        Some(at) => v.sliceTo(at),
+        null => v,
+    };
+    for (part in core.split(".")) {
+        let n = part.parseInt<i64>()?;
+        if (!out.push(n).isOk()) {
+            return null;
+        }
+    }
+    return if (out.length == 3) out else null;
+}
+
+/// validateTrustedOperators' version check: the operator's assert_server_version against this server's.
+fn versionProblem(operator: StringView, wanted: StringView, have: StringView) -> ConfError? {
+    let w = match (versionParts(wanted)) {
+        Some(p) => p,
+        null => {
+            var s = String.create();
+            let _ = s.append("operator ");
+            let _ = s.append(operator);
+            let _ = s.append(" expects version ");
+            let _ = s.append(wanted);
+            let _ = s.append(" got error instead: version \"");
+            let _ = s.append(wanted);
+            let _ = s.append("\" is not a valid version");
+            return ConfError { message: s };
+        }
+    };
+    let h = versionParts(have) ?? { return null; };
+    let names = ["major", "minor", "update"];
+    for (i in 0..3) {
+        if (h[i] > w[i]) {
+            return null;
+        }
+        if (w[i] > h[i]) {
+            var s = String.create();
+            let _ = s.append("operator ");
+            let _ = s.append(operator);
+            let _ = s.append(" expected ");
+            let _ = s.append(names[i]);
+            let _ = s.append(" version ");
+            let _ = s.appendNumber(truncate<u64>(w[i]));
+            let _ = s.append(" > server ");
+            let _ = s.append(names[i]);
+            let _ = s.append(" version ");
+            let _ = s.appendNumber(truncate<u64>(h[i]));
+            return ConfError { message: s };
+        }
+    }
+    return null;
 }
