@@ -569,7 +569,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
-| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a done 2026-11-30; 7b next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs) |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a and 7b done 2026-11-30; 7c next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
 | 8. JWT and operator mode, resolver | | |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
@@ -833,6 +833,41 @@ What was run, 2026-11-30:
 - **The phase 1 monitor comparison** (/healthz, /varz, /connz) found no problems.
 - **All eleven suites** are still the same. **Unit tests:** 76 passed (the /subsz order, filters and paging);
   `ceesafec test --sweep alloc` gave 0 failures in 3,369 runs.
+
+**Step 7b, config reload.** Read from upstream `server/reload.go` (Reload, diffOptions, reloadAuthorization,
+clientHasMovedToDifferentAccount), `server/client.go` (processSubsOnConfigReload) and `server/signal.go`.
+- **Signals:** the server subscribes to the process's signals (CeeSafe's ProcessSignals): SIGHUP reloads, SIGINT
+  and SIGTERM end the server ("[INF] Server Exiting..").
+- **The reload** reads the arguments and the config file again, so flags still override the file (nats-server's
+  prepareReloadOptions), on a worker thread. It refuses what nats-server refuses, with its message
+  (`[ERR] Failed to reload server configuration: config reload not supported for MaxSubs: old=0, new=1`): Host,
+  Port, ServerName, HTTPHost, HTTPPort, MaxPending, MaxSubs, and a no_auth_user that is added or changed. It also
+  refuses, for now, any change to the accounts, their imports or their exports (nats-server reloads those).
+  Everything else applies: auth (users, nkeys, tokens, permissions, accounts' users), the ping settings, the auth
+  timeout, max_payload, max_control_line, max_connections, TLS.
+- **The settings** a reload changes moved out of the connections' shared state into `Settings`, behind a Mutex
+  (only taken to clone or swap an Arc) with a generation counter. New connections use the new settings; existing
+  readers take them when the generation moves (max_payload applies to them, as on nats-server); the pinger reads
+  them at each ping.
+- **Connected clients** are checked by the router, which now keeps each client's CONNECT credentials, as
+  reloadAuthorization does: a client whose user or nkey is gone or in another account is closed without a word; one
+  that is no longer authorized gets `Authorization Violation`; the others get their user's new permissions (through
+  a per-connection permit slot the reader checks with one atomic load per read), and each subscription the new
+  permissions refuse is removed with `-ERR 'Permissions Violation for Subscription to "x" (sid "1")'`.
+- **A nats-server rule kept:** a client that sent a user name is closed by any reload unless that name is in a
+  users list (so, with a single user, every reload closes its clients); a client with a token is not.
+- **A fix found on the way:** a connection the router cut off (a slow consumer, and now a reload) ended without its
+  reader telling the router, which kept it, and /connz showed it. Every connection now sends Gone when it ends.
+
+What was run, 2026-11-30:
+- **Reload sessions** (a probe that starts a server on a config file, connects, rewrites the file and sends SIGHUP),
+  12 cases on both servers: auth turned on, a changed password, a removed user, new permissions, a user moved to
+  another account, max_payload, a port change under `-p`, max_subscriptions (refused), a new no_auth_user
+  (refused), a client with only a name, a single user, a token. **11 were the same**; the permissions case differs
+  only in the order of the two removed subscriptions' -ERRs (a Go map's order) and the first PING's time.
+- **/connz after a reload** closed one of two clients: it showed 1, then 0 after the other left.
+- **All eleven suites** are still the same, and both monitor comparisons. **Unit tests:** 78 passed (flags and
+  switches, refusals with nats-server's messages); `ceesafec test --sweep alloc` gave 0 failures in 3,440 runs.
 
 ## Later phases
 

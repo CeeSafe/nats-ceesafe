@@ -21,10 +21,66 @@ public struct ConnHandle {
     out: Channel<Vector<u8>>;
     pending: Arc<AtomicU64>;
     answer: Channel<Arc<AtomicU64>?>;
+    /// Where a reload leaves the connection's new permissions for its reader.
+    permits: Arc<PermitSlot>;
     /// For /connz: the client's address and when it connected (Unix time, nanoseconds).
     ip: String;
     port: u16;
     startNs: u64;
+}
+
+/// A connection's permissions after a reload: the reader takes them when `version` moves.
+public struct PermitSlot {
+    public version: AtomicU64;
+    public permissions: Mutex<Permissions?>;
+
+    public fn create() -> Result<PermitSlot, AllocError> =>
+        Ok(PermitSlot { version: AtomicU64.create(0), permissions: Mutex<Permissions?>.create(null)? });
+
+    /// The permissions now in the slot.
+    public fn current(borrow this) -> Permissions? {
+        loop {
+            match (this.permissions.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    let held = guard.data();
+                    return match (held) {
+                        Some(p) => copyPermissions(p),
+                        null => null,
+                    };
+                }
+                null => {}
+            }
+        }
+    }
+
+    fn store(borrow this, p: Permissions?) {
+        loop {
+            match (this.permissions.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    let held = guard.data();
+                    let _ = replace(mut held, p);
+                    let _ = this.version.fetchAdd(1);
+                    return;
+                }
+                null => {}
+            }
+        }
+    }
+}
+
+/// What CONNECT offered, kept so a reload can check it again (isClientAuthorized on reload).
+public struct Credentials {
+    public user: Vector<u8>;
+    public pass: Vector<u8>;
+    public token: Vector<u8>;
+    public nkey: Vector<u8>;
+    public sig: Vector<u8>;
+    public nonce: Vector<u8>;
+    /// The user or nkey the client became (c.opts.Username or Nkey, after a no_auth_user), empty if none.
+    public name: Vector<u8>;
+    public nameIsNkey: bool;
 }
 
 /// What CONNECT set that the router uses or reports.
@@ -41,6 +97,7 @@ public struct ConnOptions {
     rttNs: u64;
     /// The user's allow_responses, if any.
     responses: ResponsePermission?;
+    credentials: Credentials;
 }
 
 /// One connection, as /connz reports it.
@@ -142,6 +199,8 @@ public enum Cmd {
     Gone(u64),
     /// conn, the round trip its last PONG measured (nanoseconds)
     Rtt(u64, u64),
+    /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
+    Reload(Arc<Settings>),
 }
 
 public struct Batch {
@@ -182,6 +241,10 @@ struct Conn {
     responses: ResponsePermission?;
     replies: HashMap<Vector<u8>, ReplyGrant>;
     lastPrune: u64;
+    permits: Arc<PermitSlot>;
+    credentials: Credentials?;
+    /// Close once the buffer is handed over (after an -ERR from a reload).
+    closing: bool;
 }
 
 struct ReplyGrant {
@@ -222,6 +285,37 @@ struct Response {
     /// When it was made or last used (monotonic nanoseconds), and how long it lasts.
     at: u64;
     thresholdNs: u64;
+}
+
+/// Go's %q for the ASCII subjects in -ERR lines.
+fn goQuote(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, AllocError> {
+    out.push(34u8)?;
+    for (i in 0..s.length) {
+        if (s[i] == 34u8 || s[i] == 92u8) {
+            out.push(92u8)?;
+        }
+        out.push(s[i])?;
+    }
+    out.push(34u8)?;
+    return Ok();
+}
+
+/// clientHasMovedToDifferentAccount: the client's user (or nkey) is not in the new config, or is in another account.
+/// A client that named none, a token or no auth, has not moved.
+fn movedAway(auth: borrow AuthConfig, cr: borrow Credentials, account: u32) -> bool {
+    let name = cr.name.view();
+    if (name.length == 0) {
+        return false;
+    }
+    for (i in 0..auth.users.length) {
+        let u = borrow auth.users[i];
+        let key = if (cr.nameIsNkey) u.nkey.view().bytes() else u.user.view().bytes();
+        let kind = if (cr.nameIsNkey) u.nkey.view().length() > 0 else u.nkey.view().length() == 0;
+        if (kind && key == name) {
+            return u.account != account;
+        }
+    }
+    return true;
 }
 
 /// deliverMsg's reply tracking: a new grant for the reply subject, and pruneReplyPerms now and then.
@@ -479,6 +573,153 @@ public struct Router {
         this.maxSubscriptions = max;
     }
 
+    /// reloadAuthorization for the connected clients, with the new settings:
+    /// - **A client whose user or nkey is gone, or now in another account** (clientHasMovedToDifferentAccount), is
+    ///   closed without a word.
+    /// - **A client that is no longer authorized** gets `-ERR 'Authorization Violation'` and is closed.
+    /// - **The others** take their user's new permissions (registerUser): the reader gets them through its permit
+    ///   slot, the delivery deny filter is dropped until a SUB needs it again, allow_responses is the new one, and
+    ///   each subscription the new permissions refuse is removed with an -ERR (processSubsOnConfigReload).
+    async fn reload(borrow mut this, settings: Arc<Settings>) -> Result<void, RouterError> {
+        var ids = Vector<u64>.create();
+        for (i in 0..this.conns.length()) {
+            let c = this.conns.valueAt(i);
+            if (c.live && c.credentials.isSome()) {
+                match (ids.push(this.conns.keyAt(i))) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+        }
+        let cfg = settings.get();
+        let auth = borrow cfg.auth;
+        var needsBcrypt = isBcrypt(auth.token.view().bytes()) || isBcrypt(auth.pass.view().bytes());
+        for (u in 0..auth.users.length) {
+            needsBcrypt = needsBcrypt || isBcrypt(auth.users[u].pass.view().bytes());
+        }
+        for (k in 0..ids.length) {
+            let id = ids[k];
+            var account: u32 = 0;
+            var moved = false;
+            var who = Identity.Unrestricted;
+            match (this.conns.get(borrow id)) {
+                Some(c) => {
+                    account = c.account;
+                    match (borrow c.credentials) {
+                        Some(cr) => {
+                            moved = movedAway(auth, cr, account);
+                            if (!moved && cfg.authRequired) {
+                                let user = cr.user.view();
+                                let pass = cr.pass.view();
+                                let token = cr.token.view();
+                                let nkey = cr.nkey.view();
+                                let sig = cr.sig.view();
+                                let nonce = cr.nonce.view();
+                                who = if (needsBcrypt) await Async.blocking(
+                                    () => identify(auth, user, pass, token, nkey, sig, nonce),
+                                ) else identify(auth, user, pass, token, nkey, sig, nonce);
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => { continue; }
+            }
+            if (moved) {
+                this.closeAfterFlush(id)?;
+                continue;
+            }
+            let permissions: Permissions? = match (who) {
+                Identity.Denied => {
+                    this.sendLine(id, "-ERR 'Authorization Violation'\r\n".bytes())?;
+                    this.closeAfterFlush(id)?;
+                    continue;
+                }
+                Identity.Unrestricted => null,
+                Identity.ListedUser(index) => permissionsOf(auth, index),
+            };
+            this.applyPermissions(id, permissions)?;
+        }
+        return Ok();
+    }
+
+    fn closeAfterFlush(borrow mut this, id: u64) -> Result<void, RouterError> {
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                c.closing = true;
+                if (!c.dirty) {
+                    c.dirty = true;
+                    match (this.dirty.push(id)) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// registerUser and processSubsOnConfigReload for one connection.
+    fn applyPermissions(borrow mut this, id: u64, permissions: Permissions?) -> Result<void, RouterError> {
+        var check: ConnPermissions? = match (borrow permissions) {
+            Some(p) => match (ConnPermissions.create(p)) {
+                Ok(cp) => cp,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            null => null,
+        };
+        var refused = Vector<u32>.create();
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                c.responses = match (borrow permissions) {
+                    Some(p) => match (borrow p.responses) {
+                        Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
+                        null => null,
+                    },
+                    null => null,
+                };
+                c.denyFilter = null;
+                c.permits.get().store(permissions);
+                match (borrow mut check) {
+                    Some(cp) => {
+                        for (i in 0..c.sids.length()) {
+                            let slot = c.sids.valueAt(i);
+                            let s = borrow this.subs[slot as usize];
+                            let q: Slice<u8>? = if (s.hasQueue) s.queue.view() else null;
+                            if (!cp.canSubscribe(s.subject.view(), q)) {
+                                match (refused.push(slot)) {
+                                    Ok() => {}
+                                    Err(_) => { return Err(RouterError.NoMemory); }
+                                }
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => { return Ok(); }
+        }
+        for (i in 0..refused.length) {
+            let slot = refused[i];
+            var line = Vector<u8>.create();
+            let s = borrow this.subs[slot as usize];
+            let ok = line.extend("-ERR 'Permissions Violation for Subscription to ".bytes()).isOk() &&
+                goQuote(mut line, s.subject.view()).isOk() &&
+                (if (s.hasQueue) line.extend(" using queue ".bytes()).isOk() && goQuote(mut line, s.queue.view()).isOk()
+                    else true) &&
+                line.extend(" (sid ".bytes()).isOk() &&
+                goQuote(mut line, s.sid.view()).isOk() &&
+                line.extend(")'\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.endSubscription(slot);
+            this.sendLine(id, line.view())?;
+        }
+        return Ok();
+    }
+
     /// A line of the server's own (an -ERR or +OK) into a connection's buffer, in order with its messages.
     fn sendLine(borrow mut this, conn: u64, line: Slice<u8>) -> Result<void, RouterError> {
         match (this.conns.getMut(borrow conn)) {
@@ -570,6 +811,7 @@ public struct Router {
                         this.publish(conn, subject.view(), reply, hdr, message.view())?;
                         fedSomeone = true;
                     }
+                    Cmd.Reload(settings) => { await this.reload(settings)?; }
                     Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
                         if (this.responseAllowed(conn, subject.view())) {
                             if (verbose) {
@@ -605,6 +847,9 @@ public struct Router {
                     out: handle.out,
                     pending: handle.pending,
                     answer: handle.answer,
+                    permits: handle.permits,
+                    credentials: null,
+                    closing: false,
                     buf: Vector<u8>.create(),
                     live: true,
                     dirty: false,
@@ -648,6 +893,7 @@ public struct Router {
                         c.version = o.version;
                         c.rttNs = o.rttNs;
                         c.responses = o.responses;
+                        c.credentials = o.credentials;
                     }
                     null => {}
                 }
@@ -687,6 +933,7 @@ public struct Router {
             }
             Cmd.Pub(_, _, _, _, _) => {}
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
+            Cmd.Reload(_) => {}
         }
         return Ok();
     }
@@ -1497,6 +1744,10 @@ public struct Router {
                     c.dirty = false;
                     if (!c.live || c.buf.length == 0) {
                         c.buf.clear();
+                        if (c.live && c.closing) {
+                            c.live = false;
+                            c.out.close();
+                        }
                         continue;
                     }
                     let size = c.buf.length as u64;
@@ -1508,9 +1759,16 @@ public struct Router {
                         continue;
                     }
                     let bytes = replace(mut c.buf, Vector<u8>.create());
+                    let closeNow = c.closing;
                     match (c.out.trySend(bytes)) {
                         Ok() => {
                             let _ = c.pending.get().fetchAdd(size);
+                            if (closeNow) {
+                                // The writer sends what is queued, then the connection ends.
+                                c.live = false;
+                                c.out.close();
+                                continue;
+                            }
                         }
                         Err(_) => {
                             this.slowConsumers += 1;
