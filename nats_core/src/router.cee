@@ -36,9 +36,14 @@ public struct ConnHandle {
 public struct PermitSlot {
     public version: AtomicU64;
     public permissions: Mutex<Permissions?>;
+    /// Set by the router when it refuses the connection's CONNECT (its account's connection limit).
+    public refused: AtomicU64;
 
-    public fn create() -> Result<PermitSlot, AllocError> =>
-        Ok(PermitSlot { version: AtomicU64.create(0), permissions: Mutex<Permissions?>.create(null)? });
+    public fn create() -> Result<PermitSlot, AllocError> => Ok(PermitSlot {
+        version: AtomicU64.create(0),
+        permissions: Mutex<Permissions?>.create(null)?,
+        refused: AtomicU64.create(0),
+    });
 
     /// The permissions now in the slot.
     public fn current(borrow this) -> Permissions? {
@@ -106,6 +111,8 @@ public const CLOSED_PARSE: u8 = 10;
 public const CLOSED_MAX_SUBSCRIPTIONS: u8 = 11;
 public const CLOSED_READ_ERROR: u8 = 12;
 public const CLOSED_AUTH_EXPIRED: u8 = 13;
+public const CLOSED_MAX_ACCOUNT_CONNECTIONS: u8 = 14;
+public const CLOSED_REVOKED: u8 = 15;
 
 /// activationExpired: an import an activation token granted ends when the token expires (Unix seconds; 0: never).
 /// nkeys.IsValidPublicKey: a public key of any kind (operator, server, cluster, account, user, curve).
@@ -117,6 +124,17 @@ fn anyPublicKey(key: Slice<u8>) -> bool {
         }
     }
     return false;
+}
+
+/// Connection ids in increasing order: the order they connected in.
+fn sortIds(ids: borrow mut Vector<u64>) {
+    for (i in 1..ids.length) {
+        var j = i;
+        while (j > 0 && ids[j - 1] > ids[j]) {
+            ids.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 }
 
 fn importLive(expires: i64) -> bool => expires == 0 || Clock.now().seconds < expires;
@@ -134,6 +152,8 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_MAX_SUBSCRIPTIONS) "Maximum Subscriptions Exceeded"
     else if (reason == CLOSED_READ_ERROR) "Read Error"
     else if (reason == CLOSED_AUTH_EXPIRED) "Authentication Expired"
+    else if (reason == CLOSED_MAX_ACCOUNT_CONNECTIONS) "Maximum Account Connections Exceeded"
+    else if (reason == CLOSED_REVOKED) "Credentials Revoked"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -185,6 +205,29 @@ const ACCOUNT_CONNS: u8 = 19;
 /// The directory resolver's requests (DirAccResolver.Start).
 const CLAIMS_LOOKUP: u8 = 20;
 const CLAIMS_LIST: u8 = 21;
+/// Claims updates and deletes, which the server's control task applies (it owns the store and the options).
+public const CLAIMS_UPDATE: u8 = 22;
+public const CLAIMS_UPDATE_ANY: u8 = 23;
+public const CLAIMS_DELETE: u8 = 24;
+
+/// A claims update or delete, passed on by the router: its kind, subject, reply and payload.
+/// What a claims update or delete changed: the settings before and after, the store as it is now (for
+/// CLAIMS.LOOKUP and LIST), and the accounts whose JWT changed or was deleted.
+public struct AccountsUpdate {
+    public before: Arc<Settings>;
+    public after: Arc<Settings>;
+    public storedKeys: Vector<String>;
+    public storedJwts: Vector<String>;
+    public changed: Vector<u32>;
+    public deleted: Vector<u32>;
+}
+
+public struct ClaimRequest {
+    public kind: u8;
+    public subject: Vector<u8>;
+    public reply: Vector<u8>;
+    public body: Vector<u8>;
+}
 
 /// statsHBInterval and the heartbeat's start (startStatszTimer): 250 ms, doubling up to 10 s; at most one statsz a
 /// second (statszRateLimit); an account's conns update every 30 s while it has clients (eventsHBInterval).
@@ -215,6 +258,8 @@ public struct ConnOptions {
     /// A JWT user's issuer (for events), and its subscription limit (-1: the server's).
     issuerKey: String;
     maxSubscriptions: i64;
+    /// The account's connection limit (an account JWT's conn), -1 for none.
+    accountConnections: i64;
 }
 
 /// One connection, as /connz reports it.
@@ -322,6 +367,10 @@ public enum Cmd {
     Rtt(u64, u64),
     /// The system account's timers: the statsz heartbeat and the accounts' conns updates
     Tick,
+    /// A claims update or delete applied: the accounts as they are now (see AccountsUpdate)
+    Accounts(AccountsUpdate),
+    /// The answer to a claims request: reply, account (empty: none), message, and the error, if it failed
+    ClaimAnswer(Vector<u8>, String, String, String?),
     /// conn, the size of a message it published that its permissions refused: counted as received, then dropped
     Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
@@ -643,6 +692,8 @@ public struct Router {
     storedKeys: Vector<String>;
     storedJwts: Vector<String>;
     claimsServed: bool;
+    /// Claims requests waiting to be passed on.
+    claimRequests: Vector<ClaimRequest>;
     /// Per account: its sublist's inserts, removes and matches (SublistStats).
     spaceStats: Vector<SpaceStats>;
     imports: Imports;
@@ -770,6 +821,7 @@ public struct Router {
             storedKeys: Vector<String>.create(),
             storedJwts: Vector<String>.create(),
             claimsServed: false,
+            claimRequests: Vector<ClaimRequest>.create(),
             spaceStats: spaceStats,
             imports: match (imports.copy()) {
                 Ok(c) => c,
@@ -876,11 +928,22 @@ public struct Router {
             }
         }
         if (this.claimsServed) {
-            let ok = subjects.push(copyText("$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP")).isOk() &&
-                kinds.push(CLAIMS_LOOKUP).isOk() && subjects.push(copyText("$SYS.REQ.CLAIMS.LIST")).isOk() &&
-                kinds.push(CLAIMS_LIST).isOk();
-            if (!ok) {
-                return Err(RouterError.NoMemory);
+            let claimSubjects = [
+                "$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP", "$SYS.REQ.CLAIMS.LIST", "$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE",
+                "$SYS.ACCOUNT.*.CLAIMS.UPDATE", "$SYS.REQ.CLAIMS.UPDATE", "$SYS.REQ.CLAIMS.DELETE",
+            ];
+            let claimKinds = [
+                CLAIMS_LOOKUP,
+                CLAIMS_LIST,
+                CLAIMS_UPDATE,
+                CLAIMS_UPDATE,
+                CLAIMS_UPDATE_ANY,
+                CLAIMS_DELETE,
+            ];
+            for (i in 0..claimSubjects.length) {
+                if (!subjects.push(copyText(claimSubjects[i])).isOk() || !kinds.push(claimKinds[i]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
             }
         }
         let names = [
@@ -1047,6 +1110,307 @@ public struct Router {
             this.applyPermissions(id, permissions)?;
         }
         return Ok();
+    }
+
+    fn claimAnswer(
+        borrow mut this,
+        out: borrow mut Vector<u8>,
+        account: StringView,
+        message: StringView,
+        failure: borrow String?,
+    ) -> Result<void, AllocError> {
+        out.extend("{\"server\":".bytes())?;
+        this.serverInfo(mut out)?;
+        match (failure) {
+            Some(e) => {
+                out.extend(",\"error\":{".bytes())?;
+                if (account.length() > 0) {
+                    jsonKey(mut out, "account", true)?;
+                    jsonText(mut out, account.bytes())?;
+                    out.extend(",\"code\":500".bytes())?;
+                } else {
+                    out.extend("\"code\":500".bytes())?;
+                }
+                var description = String.create();
+                description.append(message)?;
+                description.append(" - ")?;
+                description.append(e.view())?;
+                jsonKey(mut out, "description", false)?;
+                jsonText(mut out, description.view().bytes())?;
+            }
+            null => {
+                out.extend(",\"data\":{".bytes())?;
+                if (account.length() > 0) {
+                    jsonKey(mut out, "account", true)?;
+                    jsonText(mut out, account.bytes())?;
+                    out.extend(",\"code\":200".bytes())?;
+                } else {
+                    out.extend("\"code\":200".bytes())?;
+                }
+                jsonKey(mut out, "message", false)?;
+                jsonText(mut out, message.bytes())?;
+            }
+        }
+        out.extend("}}".bytes())?;
+        return Ok();
+    }
+
+    /// A claims update or delete (DirAccResolver's changed and deleted callbacks, updateAccountClaimsWithRefresh):
+    /// new accounts get their subject spaces, the imports are replaced and every client subscription's shadows made
+    /// again, then the clients of the accounts that changed are checked as nats-server checks them.
+    async fn adoptAccounts(borrow mut this, update: AccountsUpdate) -> Result<void, RouterError> {
+        let after = update.after.get();
+        let auth = borrow after.auth;
+        // The store, for CLAIMS.LOOKUP and CLAIMS.LIST.
+        this.storedKeys.clear();
+        this.storedJwts.clear();
+        for (i in 0..update.storedKeys.length) {
+            let ok = this.storedKeys.push(copyText(update.storedKeys[i].view())).isOk() &&
+                this.storedJwts.push(copyText(update.storedJwts[i].view())).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // New accounts, after the ones there were (their indexes stay).
+        while (this.names.length < auth.accounts.length) {
+            let a = this.names.length;
+            let sublist = match (Sublist.create()) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let ok = this.names.push(copyText(auth.accounts[a].view())).isOk() && this.accounts.push(sublist).isOk() &&
+                this.responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
+                this.replyPrefixes.push(Vector<u8>.create()).isOk() &&
+                this.spaceStats.push(SpaceStats { subscriptions: 0, inserts: 0, removes: 0, matches: 0, clients: 0 })
+                    .isOk() &&
+                this.counters.push(AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 })
+                    .isOk() &&
+                this.importHeads.push(Vector<Vector<u8>>.create()).isOk() && this.importWild.push(false).isOk() &&
+                (this.system == NO_SYSTEM || this.connsLast.push(0).isOk());
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.setTags(borrow auth.accountTags);
+        // The imports: every shadow ended, the imports replaced, the shadows made again.
+        var clientSlots = Vector<u32>.create();
+        for (s in 0..this.subs.length) {
+            let sub = borrow this.subs[s];
+            if (sub.used && sub.importOf != 0) {
+                this.endSubscription(truncate<u32>(s));
+            }
+        }
+        for (s in 0..this.subs.length) {
+            let sub = borrow mut this.subs[s];
+            if (sub.used && sub.importOf == 0) {
+                sub.shadows.clear();
+                if (sub.conn != SYSTEM_CONN) {
+                    match (clientSlots.push(truncate<u32>(s))) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+        }
+        this.imports = match (auth.imports.copy()) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.importHits.clear();
+        for (k in 0..this.imports.services.length) {
+            match (this.importHits.push(0)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        this.indexImportHeads()?;
+        for (i in 0..clientSlots.length) {
+            this.addShadows(clientSlots[i])?;
+        }
+        // The clients, oldest first.
+        var ids = Vector<u64>.create();
+        for (i in 0..this.conns.length()) {
+            let id = this.conns.keyAt(i);
+            let c = this.conns.valueAt(i);
+            if (id != SYSTEM_CONN && c.live && c.connected && !c.closing) {
+                match (ids.push(id)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+        }
+        sortIds(mut ids);
+        let before = update.before.get();
+        for (d in 0..update.deleted.length) {
+            // removeCb: the account's clients end as its JWT had expired.
+            let account = update.deleted[d];
+            for (k in 0..ids.length) {
+                if (this.connAccount(ids[k]) == account) {
+                    this.endClient(ids[k], "-ERR 'Account Authentication Expired'\r\n", CLOSED_AUTH_EXPIRED)?;
+                }
+            }
+        }
+        for (u in 0..update.changed.length) {
+            let account = update.changed[u];
+            let limit = match (borrow auth.jwtAccounts[account as usize]) {
+                Some(j) => j.maxConnections,
+                null => -1,
+            };
+            var count: i64 = 0;
+            for (k in 0..ids.length) {
+                let id = ids[k];
+                if (this.connAccount(id) != account || this.connClosing(id)) {
+                    continue;
+                }
+                if (limit >= 0 && count >= limit) {
+                    this.endClient(
+                        id, "-ERR 'maximum account active connections exceeded'\r\n",
+                        CLOSED_MAX_ACCOUNT_CONNECTIONS,
+                    )?;
+                    continue;
+                }
+                count += 1;
+                let jwt = this.connJwt(id);
+                let verdict = jwtClientAfterUpdate(borrow before.auth, auth, account, jwt.view());
+                if (verdict == UPDATE_BEARER_REFUSED) {
+                    this.endClient(id, "-ERR 'Authorization Violation'\r\n", CLOSED_AUTH_VIOLATION)?;
+                } else if (verdict == UPDATE_REVOKED) {
+                    this.endClient(id, "-ERR 'User Authentication Revoked'\r\n", CLOSED_REVOKED)?;
+                }
+            }
+            // signersChanged: the users of a signing key gone, or whose scope changed, end without a word.
+            for (k in 0..ids.length) {
+                let id = ids[k];
+                if (this.connAccount(id) != account || this.connClosing(id)) {
+                    continue;
+                }
+                let jwt = this.connJwt(id);
+                if (jwtClientAfterUpdate(borrow before.auth, auth, account, jwt.view()) == UPDATE_SIGNER_GONE) {
+                    this.endClient(id, "", CLOSED_AUTH_VIOLATION)?;
+                }
+            }
+            // The others: their permissions as the account's JWT gives them now (its default permissions).
+            for (k in 0..ids.length) {
+                let id = ids[k];
+                if (this.connAccount(id) != account || this.connClosing(id)) {
+                    continue;
+                }
+                var who = Identity.Denied;
+                match (this.conns.get(borrow id)) {
+                    Some(c) => {
+                        match (borrow c.credentials) {
+                            Some(cr) => {
+                                who = identify(
+                                    auth,
+                                    cr.user.view(),
+                                    cr.pass.view(),
+                                    cr.token.view(),
+                                    cr.nkey.view(),
+                                    cr.sig.view(),
+                                    cr.nonce.view(),
+                                    cr.jwt.view(),
+                                );
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+                match (who) {
+                    Identity.JwtUser(g) => { this.applyPermissions(id, g.permissions)?; }
+                    _ => {}
+                }
+            }
+        }
+        return Ok();
+    }
+
+    fn connAccount(borrow this, id: u64) -> u32 => match (this.conns.get(borrow id)) {
+        Some(c) => c.account,
+        null => NO_SYSTEM,
+    };
+
+    fn connClosing(borrow this, id: u64) -> bool => match (this.conns.get(borrow id)) {
+        Some(c) => c.closing,
+        null => true,
+    };
+
+    fn connJwt(borrow this, id: u64) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                match (borrow c.credentials) {
+                    Some(cr) => { let _ = out.extend(cr.jwt.view()); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return out;
+    }
+
+    /// Sends `line` (if any) and closes the connection once it is written, for `reason`.
+    fn endClient(borrow mut this, id: u64, line: StringView, reason: u8) -> Result<void, RouterError> {
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => { c.closeReason = reason; }
+            null => { return Ok(); }
+        }
+        if (line.length() > 0) {
+            this.sendLine(id, line.bytes())?;
+        }
+        return this.closeAfterFlush(id);
+    }
+
+    /// The first tokens of each account's service imports (importHeads, importWild), from the imports.
+    fn indexImportHeads(borrow mut this) -> Result<void, RouterError> {
+        for (a in 0..this.importHeads.length) {
+            this.importHeads[a].clear();
+            this.importWild[a] = false;
+        }
+        for (k in 0..this.imports.services.length) {
+            let a = this.imports.services[k].into as usize;
+            if (a >= this.importHeads.length) {
+                continue;
+            }
+            var head = Vector<u8>.create();
+            let from = this.imports.services[k].from.view().bytes();
+            var end: usize = 0;
+            while (end < from.length && from[end] != 46u8) {
+                end += 1;
+            }
+            match (head.extend(from[0..end])) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+            if (head.length == 1 && (head[0] == 42u8 || head[0] == 62u8)) {
+                this.importWild[a] = true;
+                continue;
+            }
+            var known = false;
+            for (h in 0..this.importHeads[a].length) {
+                known = known || this.importHeads[a][h].view() == head.view();
+            }
+            if (!known) {
+                match (this.importHeads[a].push(head)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// The account's live client connections, but `except`.
+    fn accountConnections(borrow this, account: u32, except: u64) -> u64 {
+        var n: u64 = 0;
+        for (i in 0..this.conns.length()) {
+            let id = this.conns.keyAt(i);
+            let c = this.conns.valueAt(i);
+            if (id != except && id != SYSTEM_CONN && c.live && c.connected && c.account == account) {
+                n += 1;
+            }
+        }
+        return n;
     }
 
     fn closeAfterFlush(borrow mut this, id: u64) -> Result<void, RouterError> {
@@ -1514,6 +1878,20 @@ public struct Router {
     /// One request's answer, or null when this server does not answer it (a filter for another server, an account
     /// with nothing to report).
     fn answer(borrow mut this, req: borrow InternalRequest) -> Result<Vector<u8>?, AllocError> {
+        if (req.kind == CLAIMS_UPDATE || req.kind == CLAIMS_UPDATE_ANY || req.kind == CLAIMS_DELETE) {
+            // Passed on to the control task, which answers when it has applied it.
+            var c = ClaimRequest {
+                kind: req.kind,
+                subject: Vector<u8>.create(),
+                reply: Vector<u8>.create(),
+                body: Vector<u8>.create(),
+            };
+            c.subject.extend(req.subject.view())?;
+            c.reply.extend(req.reply.view())?;
+            c.body.extend(req.body.view())?;
+            this.claimRequests.push(c)?;
+            return Ok(null);
+        }
         if (req.kind == CLAIMS_LOOKUP) {
             // The account's JWT as stored, or an empty message when there is none.
             let key = Router.fourthToken(req.subject.view());
@@ -2199,7 +2577,11 @@ public struct Router {
     }
 
     /// Runs until the commands channel closes.
-    public async fn run(borrow mut this, commands: borrow Channel<Batch>) -> Result<void, RouterError> {
+    public async fn run(
+        borrow mut this,
+        commands: borrow Channel<Batch>,
+        claims: borrow Channel<ClaimRequest>,
+    ) -> Result<void, RouterError> {
         loop {
             var batch = match (await commands.recvAsync()?) {
                 Some(b) => b,
@@ -2233,6 +2615,7 @@ public struct Router {
                         fedSomeone = true;
                     }
                     Cmd.Reload(settings) => { await this.reload(settings)?; }
+                    Cmd.Accounts(update) => { await this.adoptAccounts(update)?; }
                     Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
                         if (this.responseAllowed(conn, subject.view())) {
                             if (verbose) {
@@ -2248,6 +2631,10 @@ public struct Router {
                 }
             }
             this.sendDeferred()?;
+            while (this.claimRequests.length > 0) {
+                let c = this.claimRequests.remove(0);
+                let _ = claims.trySend(c); // a full queue drops it: the requester times out
+            }
             let worst = this.flushAll()?;
             // Answer the connection that sent the batch; it waits for this before reading on.
             match (this.conns.get(borrow from)) {
@@ -2310,6 +2697,15 @@ public struct Router {
                 }
             }
             Cmd.Options(id, o) => {
+                // registerWithAccount: MaxTotalConnectionsReached refuses the connection.
+                if (o.accountConnections >= 0 &&
+                    this.accountConnections(o.account, id) >= truncate<u64>(o.accountConnections)) {
+                    match (this.conns.get(borrow id)) {
+                        Some(c) => { c.permits.get().refused.store(1); }
+                        null => {}
+                    }
+                    return Ok();
+                }
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
                         c.account = o.account;
@@ -2391,7 +2787,19 @@ public struct Router {
             Cmd.Pub(_, _, _, _, _) => {}
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
             Cmd.Reload(_) => {}
+            Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
+            Cmd.ClaimAnswer(reply, account, message, failure) => {
+                // respondToUpdate: ServerAPIClaimUpdateResponse, data or error, sent as a system message.
+                var body = Vector<u8>.create();
+                let built = this.claimAnswer(mut body, account.view(), message.view(), borrow failure);
+                if (!built.isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                if (reply.length > 0) {
+                    this.systemPublish(reply.view(), body)?;
+                }
+            }
             Cmd.Dropped(id, size) => {
                 var account: u32 = 0;
                 match (this.conns.getMut(borrow id)) {

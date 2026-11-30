@@ -570,7 +570,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | 8a to 8d **done** 2026-11-30; 8e (claim updates and deletes) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links`. 8c: `scopes.cee`, `operator.cee`; suite `scoped`. 8d: `operator.cee` (the store), `options.cee`, `router.cee` (CLAIMS requests); `links` from `configs/dir.conf` |
+| 8. JWT and operator mode, resolver | **done** 2026-11-30 (8a to 8e) | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links`. 8c: `scopes.cee`, `operator.cee`; suite `scoped`. 8d: `operator.cee` (the store), `options.cee`, `router.cee` (CLAIMS requests); `links` from `configs/dir.conf`. 8e: `operator.cee` (applyClaim), `router.cee` (adoptAccounts), `server.cee` (the control task); suite `updates` |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -1112,6 +1112,46 @@ What was run, 2026-11-30:
 - **Found on the way, in the harness:** step 8c's split case had put its suite number at the end of the list, so
   for one run of suites the last `links` case ran as a `scoped` one and the reverse. The harness now refuses a case
   whose name does not begin with its suite's.
+
+**Step 8e, claims updates and deletes while the server runs.** The directory resolver's requests on the system
+account (DirAccResolver.Start, handleDeleteRequest, updateAccountClaimsWithRefresh):
+- **Updates:** `$SYS.REQ.ACCOUNT.<key>.CLAIMS.UPDATE`, the older `$SYS.ACCOUNT.<key>.CLAIMS.UPDATE`, and
+  `$SYS.REQ.CLAIMS.UPDATE` (the key from the JWT). Checked as nats-server checks them (decodes, no blocking issue,
+  the subject's key, a signing key when the operator is strict), then saved: a JWT that a tombstone covers is refused,
+  the same one again changes nothing, a new account over `limit` is refused; any other is stored, older or not.
+- **Deletes:** `$SYS.REQ.CLAIMS.DELETE`, the operator's self-signed request naming accounts: refused unless
+  `allow_delete`, not self-signed, not by the operator (or its signing keys), a list that is not one, or the system
+  account. Each account's JWT is removed, with a tombstone unless `hard_delete`; its clients end with `Account
+  Authentication Expired`, and its users are refused from then on.
+- **Answers:** ServerAPIClaimUpdateResponse, `data` (code 200, the message) or `error` (code 500, "message -
+  reason"), as a system message to the reply subject, after the change is in force.
+- **The accounts change in place:** the control task (which owns the options; it also handles the signals) builds the
+  accounts again from the store, each where it was, new ones after them, a deleted one as an account no one can use;
+  new connections get the new settings, and the router grows its per-account state, replaces the imports and makes
+  every subscription's shadows again. Then each client of a changed account, oldest first, as nats-server treats it:
+  over the account's connection limit, `maximum account active connections exceeded`; a bearer token the account now
+  disallows, `Authorization Violation`; revoked, `User Authentication Revoked`; its signing key gone or its scope
+  changed, closed without a word; the others get their permissions again (the account's default permissions, with
+  the subscriptions they no longer allow ended).
+- **Fails open, fixed:** an account JWT's connection limit (`conn`) was read in step 8a but never applied: a
+  connection over it is now refused with `maximum account active connections exceeded`. Step 8d's tombstone check
+  verified a signature, which tombstones do not have, so a real tombstone never counted.
+- **Not done:** MEMORY resolver updates (nats-server applies them to accounts already looked up); a connected
+  client's payload and subscription limits after an update (applyAccountLimits, with an INFO for a new max_payload);
+  a changed account expiry for connected clients; /accountz and /varz learning of new accounts; the PACK sync between
+  servers (no clustering). **Kept differences:** the reason of a JWT that does not decode, and the list of jwt's
+  validation issues, are worded by Go's libraries, which this server does not copy (the harness sets them aside); a
+  tombstone keeps only the account's key and the delete's time (nats-server keeps the deleted JWT's claims too).
+
+What was run, 2026-11-30:
+- **Suite `updates`** (14 cases, run in order on one store, each server starting from a fresh copy of
+  `configs/updates_jwt`; JWTs from a Go program outside this tree): the connection limit, a revocation, a lower
+  limit, bearer tokens disallowed, a signing key removed, a scope changed, default permissions, a new account, update
+  errors, a lookup after updates, a delete and the user refused after it, an older JWT stored over a newer one, and
+  four delete requests that fail. The same as nats-server in 15 looped runs (10 before the delete errors were added,
+  5 after). The harness gained `<LEN:n>`, and sets aside each server's own `server` object in system answers.
+- **Unit tests** (104, `claims_tests` among them: saves, limits, unsigned tombstones, deletes) pass;
+  `ceesafec test --sweep alloc` gave 0 failures in 6,678 runs.
 
 ## Later phases
 

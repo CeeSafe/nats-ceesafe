@@ -15,6 +15,7 @@
 // read, and users issued by a scoped signing key, or restricted to source networks, times or connection types, are
 // refused.
 
+import encoding.Base64;
 import json.JsonValue;
 
 /// A key's text, or an error: a key cut short would not match its revocation.
@@ -223,7 +224,7 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
             null => {}
         }
     }
-    var trust = OperatorTrust { key: ownText(op.subject.view()), signingKeys: Vector<String>.create() };
+    var trust = OperatorTrust { key: ownText(op.subject.view()), signingKeys: Vector<String>.create(), strict: false };
     // strict_signing_key_usage: accounts must be signed by one of the operator's signing keys, not by its own key.
     var strict = false;
     match (op.claims.get("nats")) {
@@ -239,6 +240,135 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
         }
         null => {}
     }
+    if (directory) {
+        storeDirectory(mut options)?;
+    }
+    trust.strict = strict;
+    let none = Vector<String>.create();
+    buildJwtAccounts(mut options, borrow trust, directory, borrow none)?;
+    options.auth.operator = trust;
+    return Ok();
+}
+
+/// isDeleted: a tombstone (unsigned, read unverified) issued at or after `issuedAt`.
+fn coveredByTombstone(path: StringView, issuedAt: i64) -> bool => match (readFileText(path)) {
+    Some(bytes) => {
+        let tomb = decodeUnverified(bytes.view());
+        issuedAt <= tomb.issuedAt
+    }
+    null => false,
+};
+
+/// newDir: the directory, made with its parents when missing.
+fn makeDirectories(path: StringView) -> Result<void, ConfError> {
+    match (File.kind(path)) {
+        Ok(Some(_)) => { return Ok(); }
+        _ => {}
+    }
+    var at = String.create();
+    var first = true;
+    for (part in path.split("/")) {
+        if (!first) {
+            pushed(at.append("/"))?;
+        }
+        first = false;
+        pushed(at.append(part))?;
+        if (part.length() == 0) {
+            continue;
+        }
+        match (File.kind(at.view())) {
+            Ok(Some(_)) => {}
+            _ => {
+                match (Directory.create(at.view())) {
+                    Ok() => {}
+                    Err(_) => { return Err(opError("error creating the resolver directory ", path)); }
+                }
+            }
+        }
+    }
+    return Ok();
+}
+
+fn jwtPath(dir: StringView, key: StringView) -> Result<String, ConfError> {
+    var p = String.create();
+    pushed(p.append(dir))?;
+    if (!dir.endsWith("/")) {
+        pushed(p.append("/"))?;
+    }
+    pushed(p.append(key))?;
+    pushed(p.append(".jwt"))?;
+    return Ok(p);
+}
+
+fn writeText(path: StringView, text: StringView) -> bool {
+    var file = match (File.create(path)) {
+        Ok(f) => f,
+        Err(_) => { return false; }
+    };
+    return file.write(text.bytes()).isOk();
+}
+
+/// DirJWTStore.saveIfNewer: stores a JWT unless the one there was issued later (or at the same second and sorts
+/// after it), or a tombstone covers it. An error leaves the store as it was (configureResolver ignores it).
+public fn saveIfNewer(dir: StringView, key: StringView, text: StringView) -> Result<bool, ConfError> {
+    if (key.length() < 2 || publicKeyBytes(key.bytes(), PREFIX_ACCOUNT).isNull()) {
+        return Ok(false); // pathForKey: not a public key
+    }
+    let path = jwtPath(dir, key)?;
+    let fresh = match (decodeJwt(text.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return Ok(false); }
+    };
+    match (readFileText(path.view())) {
+        Some(bytes) => {
+            let existing = StringView.fromUtf8(bytes.view()) ?? "";
+            match (decodeJwt(existing.bytes())) {
+                Ok(old) => {
+                    if (old.issuedAt > fresh.issuedAt) {
+                        return Ok(false);
+                    }
+                    if (old.issuedAt == fresh.issuedAt && existing.compare(text) >= 0) {
+                        return Ok(false);
+                    }
+                    if (fresh.subject.view() != key || old.subject.view() != fresh.subject.view()) {
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {} // one that cannot be decoded is replaced
+            }
+        }
+        null => {}
+    }
+    // isDeleted: a tombstone issued at or after this JWT.
+    var tomb = String.create();
+    pushed(tomb.append(path.view()))?;
+    pushed(tomb.append(".deleted"))?;
+    if (coveredByTombstone(tomb.view(), decodeUnverified(text.bytes()).issuedAt)) {
+        return Ok(false);
+    }
+    return Ok(writeText(path.view(), text));
+}
+
+/// The directory resolver's store: made if missing, the preloads saved in it when newer, then every `<key>.jwt` in
+/// it, in name order, into storedKeys and storedJwts.
+fn storeDirectory(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let dir = ownText(options.resolverDir.view());
+    makeDirectories(dir.view())?;
+    for (i in 0..options.preloadKeys.length) {
+        let _ = saveIfNewer(dir.view(), options.preloadKeys[i].view(), options.preloadJwts[i].view())?;
+    }
+    return readDirectory(mut options);
+}
+
+/// The JWT accounts after $G, their links and the system account's imports, from the preloads or the directory's
+/// store (storedKeys, storedJwts): `order` keeps accounts where they were before (an update or delete).
+fn buildJwtAccounts(
+    options: borrow mut ServerOptions,
+    trust: borrow OperatorTrust,
+    directory: bool,
+    order: borrow Vector<String>,
+) -> Result<void, ConfError> {
+    let strict = trust.strict;
     // $G stays account 0, without a JWT.
     options.auth.jwtAccounts.clear();
     options.auth.accountTags.clear();
@@ -246,19 +376,47 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     pushed(options.auth.accountTags.push(String.create()))?;
     // Each account's claims, for its exports and imports once every account is known.
     var claims = Vector<Jwt>.create();
-    // The accounts: MEMORY's preloads, or the directory's JWTs (the preloads stored in it first). A directory's JWT
-    // that does not decode or is not trusted makes no account, as nats-server's lookup of it fails.
+    // The accounts: MEMORY's preloads, or the directory's JWTs, the ones of `order` first (where they were before an
+    // update), then the others in name order. A directory's JWT that does not decode, is not trusted or uses what
+    // this server does not support (or a key of `order` without one any more) is an account no one can use, as
+    // nats-server's lookup of it fails.
+    var keys = Vector<String>.create();
+    var texts = Vector<String>.create();
     if (directory) {
-        storeDirectory(mut options)?;
+        for (o in 0..order.length) {
+            pushed(keys.push(keyText(order[o].view())?))?;
+            var text = String.create();
+            for (s in 0..options.storedKeys.length) {
+                if (options.storedKeys[s].view() == order[o].view()) {
+                    pushed(text.append(options.storedJwts[s].view()))?;
+                }
+            }
+            pushed(texts.push(text))?;
+        }
+        for (s in 0..options.storedKeys.length) {
+            var known = false;
+            for (o in 0..order.length) {
+                known = known || order[o].view() == options.storedKeys[s].view();
+            }
+            if (!known) {
+                pushed(keys.push(keyText(options.storedKeys[s].view())?))?;
+                pushed(texts.push(keyText(options.storedJwts[s].view())?))?;
+            }
+        }
+    } else {
+        for (p in 0..options.preloadKeys.length) {
+            pushed(keys.push(keyText(options.preloadKeys[p].view())?))?;
+            pushed(texts.push(keyText(options.preloadJwts[p].view())?))?;
+        }
     }
-    let sourceCount = if (directory) options.storedKeys.length else options.preloadKeys.length;
-    for (i in 0..sourceCount) {
-        let key = if (directory) options.storedKeys[i].view() else options.preloadKeys[i].view();
-        let text = if (directory) options.storedJwts[i].view() else options.preloadJwts[i].view();
+    for (i in 0..keys.length) {
+        let key = keys[i].view();
+        let text = texts[i].view();
         let j = match (decodeJwt(text.bytes())) {
             Ok(j) => j,
             Err(_) => {
                 if (directory) {
+                    placeholder(mut options, mut claims, key)?;
                     continue;
                 }
                 return Err(opError("invalid account JWT", ""));
@@ -270,6 +428,8 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
         }
         if (j.kind.view() != "account" || !trusted) {
             if (directory) {
+                placeholder(mut options, mut claims, key)?;
+                placeholder(mut options, mut claims, key)?;
                 continue;
             }
             return Err(opError("invalid account JWT", ""));
@@ -278,6 +438,7 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
             Some(n) => n,
             null => {
                 if (directory) {
+                    placeholder(mut options, mut claims, key)?;
                     continue;
                 }
                 return Err(opError("invalid account JWT", ""));
@@ -289,6 +450,7 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
             Err(e) => {
                 // A directory's JWT with what this server does not support: no account, rather than no server.
                 if (directory) {
+                    placeholder(mut options, mut claims, key)?;
                     continue;
                 }
                 return Err(e);
@@ -391,118 +553,81 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
         pushed(claims.push(j))?;
     }
     resolveJwtLinks(mut options.auth, borrow claims, nowSeconds())?;
-    options.auth.operator = trust;
     return Ok();
 }
 
-/// newDir: the directory, made with its parents when missing.
-fn makeDirectories(path: StringView) -> Result<void, ConfError> {
-    match (File.kind(path)) {
-        Ok(Some(_)) => { return Ok(); }
-        _ => {}
-    }
-    var at = String.create();
-    var first = true;
-    for (part in path.split("/")) {
-        if (!first) {
-            pushed(at.append("/"))?;
-        }
-        first = false;
-        pushed(at.append(part))?;
-        if (part.length() == 0) {
-            continue;
-        }
-        match (File.kind(at.view())) {
-            Ok(Some(_)) => {}
-            _ => {
-                match (Directory.create(at.view())) {
-                    Ok() => {}
-                    Err(_) => { return Err(opError("error creating the resolver directory ", path)); }
-                }
-            }
-        }
-    }
+/// An account no one can use: a key without a usable JWT.
+fn placeholder(
+    options: borrow mut ServerOptions,
+    claims: borrow mut Vector<Jwt>,
+    key: StringView,
+) -> Result<void, ConfError> {
+    pushed(options.auth.accounts.push(keyText(key)?))?;
+    pushed(options.auth.jwtAccounts.push(AccountJwt {
+        valid: false,
+        notBefore: 0,
+        signingKeys: Vector<String>.create(),
+        scopes: Vector<ScopeTemplate>.create(),
+        name: String.create(),
+        tags: Vector<String>.create(),
+        revokedKeys: Vector<String>.create(),
+        revokedAt: Vector<i64>.create(),
+        expires: 0,
+        disallowBearer: false,
+        maxSubs: -1,
+        maxPayload: -1,
+        maxConnections: -1,
+        defaultPermissions: null,
+    }))?;
+    pushed(options.auth.accountTags.push(keyText(key)?))?;
+    pushed(claims.push(Jwt {
+        claims: JsonValue.Null,
+        kind: String.create(),
+        issuer: String.create(),
+        subject: String.create(),
+        name: String.create(),
+        issuedAt: 0,
+        expires: 0,
+        notBefore: 0,
+    }))?;
     return Ok();
 }
 
-fn jwtPath(dir: StringView, key: StringView) -> Result<String, ConfError> {
-    var p = String.create();
-    pushed(p.append(dir))?;
-    if (!dir.endsWith("/")) {
-        pushed(p.append("/"))?;
+/// After a claims update or delete: the accounts built again from the directory, each one where it was, new ones
+/// after them, then the system account's imports (DirAccResolver's changed and deleted callbacks).
+public fn rebuildJwtAccounts(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    var order = Vector<String>.create();
+    for (a in 1..options.auth.accounts.length) {
+        pushed(order.push(keyText(options.auth.accounts[a].view())?))?;
     }
-    pushed(p.append(key))?;
-    pushed(p.append(".jwt"))?;
-    return Ok(p);
-}
-
-fn writeText(path: StringView, text: StringView) -> bool {
-    var file = match (File.create(path)) {
-        Ok(f) => f,
-        Err(_) => { return false; }
+    let trust = match (borrow options.auth.operator) {
+        Some(t) => OperatorTrust {
+            key: keyText(t.key.view())?,
+            signingKeys: copyKeys(borrow t.signingKeys)?,
+            strict: t.strict,
+        },
+        null => { return Ok(); }
     };
-    return file.write(text.bytes()).isOk();
+    readDirectory(mut options)?;
+    options.auth.accounts.clear();
+    pushed(options.auth.accounts.push(keyText("$G")?))?;
+    options.auth.imports = Imports.none();
+    options.auth.system = NO_SYSTEM;
+    buildJwtAccounts(mut options, borrow trust, true, borrow order)?;
+    return setUpSystemAccount(mut options);
 }
 
-/// DirJWTStore.saveIfNewer: stores a JWT unless the one there was issued later (or at the same second and sorts
-/// after it), or a tombstone covers it. An error leaves the store as it was (configureResolver ignores it).
-public fn saveIfNewer(dir: StringView, key: StringView, text: StringView) -> Result<bool, ConfError> {
-    if (key.length() < 2 || publicKeyBytes(key.bytes(), PREFIX_ACCOUNT).isNull()) {
-        return Ok(false); // pathForKey: not a public key
+fn copyKeys(list: borrow Vector<String>) -> Result<Vector<String>, ConfError> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        pushed(out.push(keyText(list[i].view())?))?;
     }
-    let path = jwtPath(dir, key)?;
-    let fresh = match (decodeJwt(text.bytes())) {
-        Ok(j) => j,
-        Err(_) => { return Ok(false); }
-    };
-    match (readFileText(path.view())) {
-        Some(bytes) => {
-            let existing = StringView.fromUtf8(bytes.view()) ?? "";
-            match (decodeJwt(existing.bytes())) {
-                Ok(old) => {
-                    if (old.issuedAt > fresh.issuedAt) {
-                        return Ok(false);
-                    }
-                    if (old.issuedAt == fresh.issuedAt && existing.compare(text) >= 0) {
-                        return Ok(false);
-                    }
-                    if (fresh.subject.view() != key || old.subject.view() != fresh.subject.view()) {
-                        return Ok(false);
-                    }
-                }
-                Err(_) => {} // one that cannot be decoded is replaced
-            }
-        }
-        null => {}
-    }
-    // isDeleted: a tombstone issued at or after this JWT.
-    var tomb = String.create();
-    pushed(tomb.append(path.view()))?;
-    pushed(tomb.append(".deleted"))?;
-    match (readFileText(tomb.view())) {
-        Some(bytes) => {
-            match (decodeJwt(bytes.view())) {
-                Ok(t) => {
-                    if (fresh.issuedAt <= t.issuedAt) {
-                        return Ok(false);
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        null => {}
-    }
-    return Ok(writeText(path.view(), text));
+    return Ok(out);
 }
 
-/// The directory resolver's store: made if missing, the preloads saved in it when newer, then every `<key>.jwt` in
-/// it, in name order, into storedKeys and storedJwts.
-fn storeDirectory(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+/// The directory's `<key>.jwt` files, in name order, into storedKeys and storedJwts (and the auth's storedKeys).
+fn readDirectory(options: borrow mut ServerOptions) -> Result<void, ConfError> {
     let dir = ownText(options.resolverDir.view());
-    makeDirectories(dir.view())?;
-    for (i in 0..options.preloadKeys.length) {
-        let _ = saveIfNewer(dir.view(), options.preloadKeys[i].view(), options.preloadJwts[i].view())?;
-    }
     let names = match (Directory.list(dir.view())) {
         Ok(n) => n,
         Err(_) => { return Err(opError("error reading the resolver directory ", dir.view())); }
@@ -689,6 +814,7 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
         issuer: ownText(j.issuer.view()),
         expires: j.expires,
         accountExpires: acc.expires,
+        maxConnections: acc.maxConnections,
     });
 }
 
@@ -749,8 +875,9 @@ public fn fetchedInVain(config: borrow AuthConfig, token: Slice<u8>) -> bool {
         null => "",
     };
     let account = if (issuerAccount.length() > 0) issuerAccount else j.issuer.view();
-    for (k in 0..config.storedKeys.length) {
-        if (config.storedKeys[k].view() == account) {
+    // An account with a file, usable or not, or deleted while the server runs (its placeholder stays), is known.
+    for (k in 0..config.accounts.length) {
+        if (config.accounts[k].view() == account) {
             return false;
         }
     }
@@ -810,4 +937,520 @@ fn versionProblem(operator: StringView, wanted: StringView, have: StringView) ->
         }
     }
     return null;
+}
+
+/// What an account update does to one of its JWT clients (updateAccountClaimsWithRefresh).
+public const UPDATE_KEEP: u8 = 0;
+public const UPDATE_BEARER_REFUSED: u8 = 1;
+public const UPDATE_REVOKED: u8 = 2;
+public const UPDATE_SIGNER_GONE: u8 = 3;
+
+/// A client's fate when its account's JWT changes: refused when its JWT no longer decodes or is a bearer token the
+/// account now disallows (with revocations or disallow_bearer set), revoked, or its signing key gone or its scope
+/// changed (when the signing keys changed), else kept.
+public fn jwtClientAfterUpdate(
+    before: borrow AuthConfig,
+    after: borrow AuthConfig,
+    account: u32,
+    jwt: Slice<u8>,
+) -> u8 {
+    if (jwt.length == 0) {
+        return UPDATE_KEEP;
+    }
+    let a = account as usize;
+    let fresh = match (borrow after.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return UPDATE_KEEP; }
+    };
+    let j = decodeJwt(jwt);
+    if (fresh.revokedKeys.length > 0 || fresh.disallowBearer) {
+        let user = match (borrow j) {
+            Ok(u) => u,
+            Err(_) => { return UPDATE_BEARER_REFUSED; }
+        };
+        let bearer = match (user.claims.get("nats")) {
+            Some(n) => match (n.get("bearer_token")) {
+                Some(v) => v.asBool() ?? false,
+                null => false,
+            },
+            null => false,
+        };
+        if (bearer && fresh.disallowBearer) {
+            return UPDATE_BEARER_REFUSED;
+        }
+        for (k in 0..fresh.revokedKeys.length) {
+            let key = fresh.revokedKeys[k].view();
+            if ((key == user.subject.view() || key == "*") && fresh.revokedAt[k] >= user.issuedAt) {
+                return UPDATE_REVOKED;
+            }
+        }
+    }
+    let old = match (a < before.jwtAccounts.length) {
+        true => match (borrow before.jwtAccounts[a]) {
+            Some(x) => x,
+            null => { return UPDATE_KEEP; }
+        },
+        false => { return UPDATE_KEEP; },
+    };
+    if (!signersChanged(old, fresh)) {
+        return UPDATE_KEEP;
+    }
+    let user = match (borrow j) {
+        Ok(u) => u,
+        Err(_) => { return UPDATE_KEEP; }
+    };
+    let issuer = user.issuer.view();
+    if (issuer == after.accounts[a].view()) {
+        return UPDATE_KEEP;
+    }
+    // alteredScope, or no longer a signing key of the account.
+    let wasScope = scopeIndex(old, issuer);
+    let isScope = scopeIndex(fresh, issuer);
+    match (wasScope) {
+        Some(w) => {
+            match (isScope) {
+                Some(i) => {
+                    if (!sameScope(borrow old.scopes[w], borrow fresh.scopes[i])) {
+                        return UPDATE_SIGNER_GONE;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    var known = isScope.isSome();
+    for (k in 0..fresh.signingKeys.length) {
+        known = known || fresh.signingKeys[k].view() == issuer;
+    }
+    return if (known) UPDATE_KEEP else UPDATE_SIGNER_GONE;
+}
+
+fn scopeIndex(acc: borrow AccountJwt, key: StringView) -> usize? {
+    for (k in 0..acc.scopes.length) {
+        if (acc.scopes[k].key.view() == key) {
+            return k;
+        }
+    }
+    return null;
+}
+
+fn sameSubjects(a: borrow Vector<String>?, b: borrow Vector<String>?) -> bool {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => {
+                    if (x.length != y.length) {
+                        return false;
+                    }
+                    for (i in 0..x.length) {
+                        if (x[i].view() != y[i].view()) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                null => { return x.length == 0; }
+            }
+        }
+        null => {
+            return match (b) {
+                Some(y) => y.length == 0,
+                null => true,
+            };
+        }
+    }
+}
+
+/// reflect.DeepEqual of two scopes, as far as this server keeps them.
+fn sameScope(a: borrow ScopeTemplate, b: borrow ScopeTemplate) -> bool {
+    let responses = match (borrow a.responses) {
+        Some(x) => match (borrow b.responses) {
+            Some(y) => x.maxMsgs == y.maxMsgs && x.expiresMs == y.expiresMs,
+            null => false,
+        },
+        null => b.responses.isNull(),
+    };
+    var types = a.connectionTypes.length == b.connectionTypes.length;
+    for (i in 0..a.connectionTypes.length) {
+        types = types && i < b.connectionTypes.length && a.connectionTypes[i].view() == b.connectionTypes[i].view();
+    }
+    return sameSubjects(borrow a.pubAllow, borrow b.pubAllow) && sameSubjects(borrow a.pubDeny, borrow b.pubDeny) &&
+        sameSubjects(borrow a.subAllow, borrow b.subAllow) && sameSubjects(borrow a.subDeny, borrow b.subDeny) &&
+        responses && a.maxSubs == b.maxSubs && a.maxPayload == b.maxPayload && a.bearer == b.bearer &&
+        a.proxyRequired == b.proxyRequired && a.restricted == b.restricted && types;
+}
+
+/// Whether the account's signing keys, or a scope, changed.
+fn signersChanged(old: borrow AccountJwt, fresh: borrow AccountJwt) -> bool {
+    if (old.signingKeys.length != fresh.signingKeys.length || old.scopes.length != fresh.scopes.length) {
+        return true;
+    }
+    for (k in 0..old.signingKeys.length) {
+        var found = false;
+        for (f in 0..fresh.signingKeys.length) {
+            found = found || old.signingKeys[k].view() == fresh.signingKeys[f].view();
+        }
+        if (!found) {
+            return true;
+        }
+    }
+    for (k in 0..old.scopes.length) {
+        match (scopeIndex(fresh, old.scopes[k].key.view())) {
+            Some(f) => {
+                if (!sameScope(borrow old.scopes[k], borrow fresh.scopes[f])) {
+                    return true;
+                }
+            }
+            null => { return true; }
+        }
+    }
+    return false;
+}
+
+/// What a claims request did: the answer (account, message, and the error when it failed; nothing to answer when
+/// `answer` is false), and the accounts it changed or deleted.
+public struct ClaimOutcome {
+    public answer: bool;
+    public account: String;
+    public message: String;
+    public failure: String?;
+    public changed: Vector<String>;
+    public deleted: Vector<String>;
+}
+
+fn outcome(account: StringView, message: StringView, failure: StringView?) -> ClaimOutcome {
+    var a = String.create();
+    let _ = a.append(account);
+    var m = String.create();
+    let _ = m.append(message);
+    let f: String? = match (failure) {
+        Some(text) => {
+            var s = String.create();
+            let _ = s.append(text);
+            s
+        }
+        null => null,
+    };
+    return ClaimOutcome {
+        answer: true,
+        account: a,
+        message: m,
+        failure: f,
+        changed: Vector<String>.create(),
+        deleted: Vector<String>.create(),
+    };
+}
+
+/// The subject's token at `index`, and how many there are.
+fn subjectToken(subject: StringView, index: usize) -> StringView {
+    var i: usize = 0;
+    for (t in subject.split(".")) {
+        if (i == index) {
+            return t;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn countFiles(dir: StringView) -> u64 {
+    var n: u64 = 0;
+    match (Directory.list(dir)) {
+        Ok(names) => {
+            for (i in 0..names.length) {
+                if (names[i].view().endsWith(".jwt")) {
+                    n += 1;
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return n;
+}
+
+/// DirJWTStore.save: the JWT stored (unless a tombstone covers it), whether that changed the store, or why not.
+fn saveClaim(dir: StringView, key: StringView, text: StringView, limit: i64) -> Result<bool, String> {
+    if (key.length() < 2 || anyKeyBytes(key.bytes()).isNull()) {
+        return Err(ownText("invalid public key"));
+    }
+    let path = match (jwtPath(dir, key)) {
+        Ok(p) => p,
+        Err(_) => { return Err(ownText("out of memory")); }
+    };
+    var tomb = ownText(path.view());
+    let _ = tomb.append(".deleted");
+    if (coveredByTombstone(tomb.view(), decodeUnverified(text.bytes()).issuedAt)) {
+        return Err(ownText("jwt was deleted, it must be re-issued"));
+    }
+    match (readFileText(path.view())) {
+        Some(bytes) => {
+            if (bytes.view() == text.bytes()) {
+                return Ok(false);
+            }
+        }
+        null => {
+            if (limit > 0 && countFiles(dir) >= truncate<u64>(limit)) {
+                return Err(ownText("jwt store is full"));
+            }
+        }
+    }
+    if (!writeText(path.view(), text)) {
+        return Err(ownText("the JWT could not be written"));
+    }
+    return Ok(true);
+}
+
+/// DirJWTStore.delete: a tombstone written (unless hard), the JWT removed; whether there was one, or why not.
+fn deleteClaim(dir: StringView, key: StringView, deletedAt: i64, hard: bool) -> Result<bool, String> {
+    if (key.length() < 2 || anyKeyBytes(key.bytes()).isNull()) {
+        return Err(ownText("invalid public key"));
+    }
+    let path = match (jwtPath(dir, key)) {
+        Ok(p) => p,
+        Err(_) => { return Err(ownText("out of memory")); }
+    };
+    let live = readFileText(path.view());
+    match (borrow live) {
+        Some(bytes) => {
+            if (decodeUnverified(bytes.view()).issuedAt > deletedAt) {
+                return Err(ownText("jwt was re-issued after the delete"));
+            }
+        }
+        null => {}
+    }
+    if (!hard) {
+        var tomb = ownText(path.view());
+        let _ = tomb.append(".deleted");
+        let older = match (readFileText(tomb.view())) {
+            Some(bytes) => decodeUnverified(bytes.view()).issuedAt < deletedAt,
+            null => true,
+        };
+        if (older) {
+            // Unsigned, as nats-server writes it: a deleted JWT must be issued again anyway. Its claims are the
+            // account's key and the delete's time (nats-server keeps the deleted JWT's other claims there too).
+            var payload = String.create();
+            let _ = payload.append("{\"iat\":");
+            let _ = payload.appendNumber(truncate<u64>(deletedAt));
+            let _ = payload.append(",\"sub\":\"");
+            let _ = payload.append(key);
+            let _ = payload.append("\"}");
+            var tombstone = Vector<u8>.create();
+            let ok = Base64.encodeUrl("{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}".bytes(), mut tombstone).isOk() &&
+                tombstone.push(46u8).isOk() && Base64.encodeUrl(payload.view().bytes(), mut tombstone).isOk() &&
+                tombstone.push(46u8).isOk();
+            if (!ok || !writeText(tomb.view(), StringView.fromUtf8(tombstone.view()) ?? "")) {
+                return Err(ownText("the tombstone could not be written"));
+            }
+        }
+    }
+    if (live.isNull()) {
+        return Ok(false);
+    }
+    match (File.remove(path.view())) {
+        Ok() => { return Ok(true); }
+        Err(_) => { return Err(ownText("the JWT could not be removed")); }
+    }
+}
+
+/// The directory resolver's claims requests (DirAccResolver.Start's handlers, handleDeleteRequest): checked as
+/// nats-server checks them, then the store changed and the accounts built again.
+public fn applyClaim(
+    options: borrow mut ServerOptions,
+    kind: u8,
+    subject: StringView,
+    body: StringView,
+) -> ClaimOutcome {
+    let dir = ownText(options.resolverDir.view());
+    let trust = match (borrow options.auth.operator) {
+        Some(t) => t,
+        null => {
+            var none = outcome("", "", null);
+            none.answer = false;
+            return none;
+        }
+    };
+    let strict = trust.strict;
+    let operatorKey = ownText(trust.key.view());
+    if (kind == CLAIMS_DELETE) {
+        return applyDelete(options, body);
+    }
+    var pubKey = String.create();
+    if (kind == CLAIMS_UPDATE) {
+        let count = jwtTokenCount(subject);
+        let _ = pubKey.append(if (count == 6) subjectToken(subject, 3) else if (count == 5) subjectToken(subject, 2)
+            else "");
+        if (pubKey.view().length() == 0) {
+            var none = outcome("", "", null);
+            none.answer = false;
+            return none;
+        }
+    }
+    let claim = match (decodeJwt(body.bytes())) {
+        Ok(j) => j,
+        Err(e) => { return outcome("n/a", "jwt update resulted in error", e.view()); }
+    };
+    if (claim.kind.view() != "account") {
+        return outcome("n/a", "jwt update resulted in error", "not an account JWT");
+    }
+    let account = ownText(claim.subject.view());
+    if (kind == CLAIMS_UPDATE_ANY && claim.issuer.view() == operatorKey.view() && strict) {
+        return outcome(account.view(), "jwt update resulted in error", "operator requires issuer to be a signing key");
+    }
+    // claimValidate: the blocking issues, without the times.
+    let nats = match (claim.claims.get("nats")) {
+        Some(n) => n,
+        null => { return outcome("n/a", "jwt update resulted in error", "not an account JWT"); }
+    };
+    match (accountJwtValid(account.view(), nats)) {
+        Ok(true) => {}
+        Ok(false) => {
+            return outcome(
+                account.view(),
+                "jwt validation failed",
+                "validation errors: [the account JWT has blocking issues]",
+            );
+        }
+        Err(e) => {
+            if (e.text() == "invalid account JWT") {
+                return outcome("n/a", "jwt update resulted in error", "the JWT does not decode");
+            }
+            return outcome(account.view(), "jwt validation failed", e.text());
+        }
+    }
+    if (kind == CLAIMS_UPDATE) {
+        if (account.view() != pubKey.view()) {
+            return outcome(pubKey.view(), "jwt update resulted in error", "subject does not match jwt content");
+        }
+        if (claim.issuer.view() == operatorKey.view() && strict) {
+            return outcome(
+                pubKey.view(),
+                "jwt update resulted in error",
+                "operator requires issuer to be a signing key",
+            );
+        }
+    }
+    match (saveClaim(dir.view(), account.view(), body, options.resolverLimit)) {
+        Ok(changed) => {
+            var done = outcome(account.view(), "jwt updated", null);
+            if (changed) {
+                match (rebuildJwtAccounts(mut options)) {
+                    Ok() => { let _ = done.changed.push(ownText(account.view())); }
+                    Err(e) => { return outcome(account.view(), "jwt update resulted in error", e.text()); }
+                }
+            }
+            return done;
+        }
+        Err(e) => { return outcome(account.view(), "jwt update resulted in error", e.view()); }
+    }
+}
+
+/// handleDeleteRequest: an operator's (self-signed) request to delete accounts.
+fn applyDelete(options: borrow mut ServerOptions, body: StringView) -> ClaimOutcome {
+    var by = String.create();
+    var failure: String? = null;
+    var keys = Vector<String>.create();
+    var deletedAt: i64 = 0;
+    match (decodeGenericJwt(body.bytes())) {
+        Err(e) => { failure = ownText(e.view()); }
+        Ok(g) => {
+            let _ = by.append(g.subject.view());
+            deletedAt = g.issuedAt;
+            var trusted = false;
+            match (borrow options.auth.operator) {
+                Some(t) => {
+                    trusted = !t.strict && t.key.view() == g.issuer.view();
+                    for (k in 0..t.signingKeys.length) {
+                        trusted = trusted || t.signingKeys[k].view() == g.issuer.view();
+                    }
+                }
+                null => {}
+            }
+            let system =
+                if (options.auth.system != NO_SYSTEM) options.auth.accounts[options.auth.system as usize].view()
+                    else "";
+            if (!options.allowDelete) {
+                failure = ownText("delete must be enabled in server config");
+            } else if (g.subject.view() != g.issuer.view()) {
+                failure = ownText("not self signed");
+            } else if (!trusted) {
+                failure = ownText("not trusted");
+            } else {
+                let list = match (g.claims.get("nats")) {
+                    Some(n) => n.get("accounts"),
+                    null => null,
+                };
+                match (list) {
+                    Some(l) => {
+                        if (l.asStr().isSome() || l.asI64().isSome() || l.asBool().isSome() || l.isNull()) {
+                            failure = ownText("malformed request");
+                        }
+                        for (i in 0..l.length()) {
+                            if (failure.isSome()) {
+                                break;
+                            }
+                            let entry = match (l.at(i)) {
+                                Some(x) => x.asStr() ?? "",
+                                null => "",
+                            };
+                            if (entry.length() == 0 || publicKeyBytes(entry.bytes(), PREFIX_ACCOUNT).isNull()) {
+                                failure = ownText("malformed request");
+                            } else if (entry == system) {
+                                failure = ownText("not allowed to delete system account");
+                            } else {
+                                let _ = keys.push(ownText(entry));
+                            }
+                        }
+                    }
+                    null => { failure = ownText("malformed request"); }
+                }
+            }
+        }
+    }
+    var request = String.create();
+    let _ = request.append("delete accounts request by ");
+    let _ = request.append(by.view());
+    let _ = request.append(" failed");
+    match (borrow failure) {
+        Some(f) => { return outcome("", request.view(), f.view()); }
+        null => {}
+    }
+    let dir = ownText(options.resolverDir.view());
+    var errors = String.create();
+    var failed: u64 = 0;
+    var passed: u64 = 0;
+    var gone = Vector<String>.create();
+    for (k in 0..keys.length) {
+        match (deleteClaim(dir.view(), keys[k].view(), deletedAt, options.hardDelete)) {
+            Ok(removed) => {
+                passed += 1;
+                if (removed) {
+                    let _ = gone.push(ownText(keys[k].view()));
+                }
+            }
+            Err(e) => {
+                if (failed > 0) {
+                    let _ = errors.append("\n");
+                }
+                let _ = errors.append(e.view());
+                failed += 1;
+            }
+        }
+    }
+    var message = String.create();
+    let _ = message.append("deleted ");
+    let _ = message.appendNumber(passed);
+    let _ = message.append(" accounts");
+    if (failed > 0) {
+        let _ = message.append(", failed for ");
+        let _ = message.appendNumber(failed);
+    }
+    var done = outcome("", message.view(), if (failed > 0) errors.view() else null);
+    if (gone.length > 0) {
+        match (rebuildJwtAccounts(mut options)) {
+            Ok() => { done.deleted = gone; }
+            Err(_) => {}
+        }
+    }
+    return done;
 }

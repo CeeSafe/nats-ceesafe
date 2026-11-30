@@ -1,0 +1,140 @@
+// Tests of the directory resolver's store as claims updates and deletes change it (src/operator.cee: saveClaim,
+// deleteClaim; nats-server's DirJWTStore.save and delete). The JWTs are links.conf's (tests/fixtures), made by
+// jwt/v2; the conformance suite "updates" compares whole sessions with nats-server.
+
+import encoding.Base64;
+
+fn claimsDirectory(name: StringView) -> String {
+    var p = String.create();
+    p.append("out/claims-tests/")!;
+    p.append(name)!;
+    removeAll(p.view());
+    let _ = Directory.create("out");
+    let _ = Directory.create("out/claims-tests");
+    let _ = Directory.create(p.view());
+    return p;
+}
+
+/// links.conf's JWT for an account key.
+fn preloadOf(key: StringView) -> String {
+    let text = jwtFixture("links.conf");
+    var out = String.create();
+    for (line in text.view().split("\n")) {
+        let t = line.trim();
+        if (t.startsWith(key) && t.length() > key.length() + 2) {
+            out.append(t.sliceFrom(key.length() + 2))!;
+        }
+    }
+    return out;
+}
+
+/// An unsigned tombstone, as DirJWTStore.delete writes it, for `key` deleted at `at`.
+fn tombstoneText(key: StringView, at: u64) -> String {
+    var payload = String.create();
+    payload.append("{\"iat\":")!;
+    payload.appendNumber(at)!;
+    payload.append(",\"sub\":\"")!;
+    payload.append(key)!;
+    payload.append("\"}")!;
+    var out = Vector<u8>.create();
+    Base64.encodeUrl("{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}".bytes(), mut out)!;
+    out.push(46u8)!;
+    Base64.encodeUrl(payload.view().bytes(), mut out)!;
+    out.push(46u8)!;
+    var s = String.create();
+    s.append(StringView.fromUtf8(out.view()) ?? "")!;
+    return s;
+}
+
+const C_KEY: StringView = "ABCQHUQIKDSRWKETGW3AWUERWGZQSNBYMSARIRW6EAYHKTCO2AMAZM5R";
+
+@test
+fn savesChangeTheStoreOnce() -> Result<void, TestFailure> {
+    let dir = claimsDirectory("save");
+    let c = preloadOf(C_KEY);
+    Check.isTrue(c.view().length() > 0, "C's JWT")?;
+    match (saveClaim(dir.view(), C_KEY, c.view(), 0)) {
+        Ok(changed) => { Check.isTrue(changed, "a new JWT changes the store")?; }
+        Err(e) => { return Check.fail(e.view()); }
+    }
+    match (saveClaim(dir.view(), C_KEY, c.view(), 0)) {
+        Ok(changed) => { Check.isTrue(!changed, "the same JWT again does not")?; }
+        Err(e) => { return Check.fail(e.view()); }
+    }
+    // limit: a new account when the store holds that many JWTs.
+    let p = preloadOf("ADSYKAPWQOFFSD6BBHVFYJBIH26NTKZ24GOMKCS2WOI3HSAOICJOXMLF");
+    match (saveClaim(dir.view(), "ADSYKAPWQOFFSD6BBHVFYJBIH26NTKZ24GOMKCS2WOI3HSAOICJOXMLF", p.view(), 1)) {
+        Ok(_) => { return Check.fail("over the limit"); }
+        Err(e) => { Check.equalText("jwt store is full", e.view())?; }
+    }
+    match (saveClaim(dir.view(), "nope", c.view(), 0)) {
+        Ok(_) => { return Check.fail("a key that is not one"); }
+        Err(e) => { Check.equalText("invalid public key", e.view())?; }
+    }
+    removeAll(dir.view());
+    return Ok();
+}
+
+@test
+fn tombstonesAreReadUnsigned() -> Result<void, TestFailure> {
+    let dir = claimsDirectory("tombstone");
+    let c = preloadOf(C_KEY);
+    let issued = decodeUnverified(c.view().bytes()).issuedAt;
+    Check.isTrue(issued > 0, "C's iat")?;
+    // A tombstone issued at or after the JWT covers it: nats-server's isDeleted.
+    var tomb = pathIn(dir.view(), C_KEY);
+    tomb.append(".jwt.deleted")!;
+    writeFixture(tomb.view(), tombstoneText(C_KEY, truncate<u64>(issued)).view());
+    let read = decodeUnverified(tombstoneText(C_KEY, 7).view().bytes());
+    Check.equalU64(7, truncate<u64>(read.issuedAt))?;
+    Check.equalText(C_KEY, read.subject.view())?;
+    match (saveClaim(dir.view(), C_KEY, c.view(), 0)) {
+        Ok(_) => { return Check.fail("a deleted account"); }
+        Err(e) => { Check.equalText("jwt was deleted, it must be re-issued", e.view())?; }
+    }
+    // One issued before the JWT does not.
+    writeFixture(tomb.view(), tombstoneText(C_KEY, truncate<u64>(issued - 1)).view());
+    match (saveClaim(dir.view(), C_KEY, c.view(), 0)) {
+        Ok(changed) => { Check.isTrue(changed, "a JWT issued after the delete")?; }
+        Err(e) => { return Check.fail(e.view()); }
+    }
+    removeAll(dir.view());
+    return Ok();
+}
+
+@test
+fn deletesLeaveTombstones() -> Result<void, TestFailure> {
+    let dir = claimsDirectory("delete");
+    let c = preloadOf(C_KEY);
+    let issued = decodeUnverified(c.view().bytes()).issuedAt;
+    let _ = saveClaim(dir.view(), C_KEY, c.view(), 0);
+    // A delete issued before the JWT is refused.
+    match (deleteClaim(dir.view(), C_KEY, issued - 1, false)) {
+        Ok(_) => { return Check.fail("a JWT issued after the delete"); }
+        Err(e) => { Check.equalText("jwt was re-issued after the delete", e.view())?; }
+    }
+    match (deleteClaim(dir.view(), C_KEY, issued + 5, false)) {
+        Ok(removed) => { Check.isTrue(removed, "the JWT was there")?; }
+        Err(e) => { return Check.fail(e.view()); }
+    }
+    var name = String.create();
+    name.append(C_KEY)!;
+    name.append(".jwt.deleted")!;
+    let names = Directory.list(dir.view())!;
+    Check.equalU64(1, names.length as u64)?;
+    Check.equalText(name.view(), names[0].view())?;
+    // The tombstone records the delete's time.
+    let tomb = jwtFixture(pathIn("../../out/claims-tests/delete", name.view()).view());
+    Check.equalU64(truncate<u64>(issued + 5), truncate<u64>(decodeUnverified(tomb.view().bytes()).issuedAt))?;
+    // A hard delete leaves nothing.
+    let hard = claimsDirectory("hard");
+    let _ = saveClaim(hard.view(), C_KEY, c.view(), 0);
+    match (deleteClaim(hard.view(), C_KEY, issued + 5, true)) {
+        Ok(removed) => { Check.isTrue(removed, "the JWT was there")?; }
+        Err(e) => { return Check.fail(e.view()); }
+    }
+    Check.equalU64(0, Directory.list(hard.view())!.length as u64)?;
+    removeAll(dir.view());
+    removeAll(hard.view());
+    return Ok();
+}

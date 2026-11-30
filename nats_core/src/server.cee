@@ -210,7 +210,11 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     c.system = a.system;
     // Operator mode's trust and accounts.
     c.operator = match (borrow a.operator) {
-        Some(o) => OperatorTrust { key: copyText(o.key.view()), signingKeys: copyTexts(borrow o.signingKeys)? },
+        Some(o) => OperatorTrust {
+            key: copyText(o.key.view()),
+            signingKeys: copyTexts(borrow o.signingKeys)?,
+            strict: o.strict,
+        },
         null => null,
     };
     for (i in 0..a.jwtAccounts.length) {
@@ -474,6 +478,8 @@ struct Session {
     maxSubs: i64;
     /// When the JWT the client logged in with expires (expirySignal), 0 for never.
     expiry: u64;
+    /// Its account's connection limit (an account JWT's conn), -1 for none.
+    accountConnLimit: i64;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -560,6 +566,7 @@ async fn handle(
     pingsOut: borrow Arc<AtomicU64>,
     rttStart: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
+    permits: borrow Arc<PermitSlot>,
 ) -> Result<Next, ServeError> {
     match (op) {
         Op.Connect(json) => {
@@ -625,6 +632,7 @@ async fn handle(
                                     announce: false,
                                     issuerKey: String.create(),
                                     maxSubscriptions: -1,
+                                    accountConnections: -1,
                                 },
                             ),
                         )?;
@@ -645,6 +653,7 @@ async fn handle(
                         let _ = session.name.extend(g.user.view().bytes());
                         session.issuerKey = copyText(g.issuer.view());
                         session.expiry = expirySignal(g.expires, g.accountExpires);
+                        session.accountConnLimit = g.maxConnections;
                         session.maxSubs = g.maxSubs;
                         if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
                             parser.setMaxPayload(g.maxPayload);
@@ -732,8 +741,18 @@ async fn handle(
                 announce: cfg.authRequired,
                 issuerKey: copyText(session.issuerKey.view()),
                 maxSubscriptions: session.maxSubs,
+                accountConnections: session.accountConnLimit,
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
+            if (session.accountConnLimit >= 0) {
+                // registerWithAccount: the router counts the account's connections and refuses one too many.
+                await flush(session, commands, answer)?;
+                if (permits.get().refused.load() != 0) {
+                    let _ = sendText(out, pending, "-ERR 'maximum account active connections exceeded'\r\n");
+                    session.closeReason = CLOSED_MAX_ACCOUNT_CONNECTIONS;
+                    return Ok(Next.End);
+                }
+            }
             if (o.protocol < 0 || o.protocol > 1) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'invalid client protocol'\r\n");
@@ -940,6 +959,7 @@ async fn reader(
         issuerKey: String.create(),
         maxSubs: -1,
         expiry: 0,
+        accountConnLimit: -1,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -1045,6 +1065,7 @@ async fn reader(
                     pingsOut,
                     rttStart,
                     connected,
+                    permits,
                 )?) {
                     Next.Go => {}
                     Next.End => {
@@ -1790,8 +1811,13 @@ public struct Server {
             }
         }
         let monitorCommands = commands.clone();
+        // Claims updates and deletes, from the router to the control task.
+        let claims = match (Channel<ClaimRequest>.create(64)) {
+            Ok(c) => c,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
         await Async.scope(ServeError.NoMemory, (s) => {
-            s.spawn(async () => match (await router.run(borrow routerCommands)) {
+            s.spawn(async () => match (await router.run(borrow routerCommands, borrow claims)) {
                 Ok() => Ok(),
                 Err(_) => Err(ServeError.NoMemory),
             });
@@ -1806,7 +1832,7 @@ public struct Server {
                 Some(l) => await serveMonitor(l, info.clone(), monitorCommands.clone()),
                 null => Ok(),
             });
-            s.spawn(async () => await signals(borrow shared, borrow commands, args, options));
+            s.spawn(async () => await control(borrow shared, borrow commands, args, options, borrow claims));
             s.spawn(async () => await ticks(borrow commands));
         })?;
         return Ok();
@@ -1817,21 +1843,54 @@ async fn log(line: StringView) {
     let _ = await AsyncConsole.writeError(line);
 }
 
-/// The process's signals (nats-server's handleSignals): SIGHUP reloads the config, SIGINT and SIGTERM end the server.
-async fn signals(
+/// What wakes the control task.
+enum Control {
+    Signal(ProcessSignal),
+    Claim(ClaimRequest),
+    Done,
+}
+
+async fn waitSignal(subscription: borrow ProcessSignals) -> Result<Control, ServeError> {
+    let signal = await subscription.waitAsync()?;
+    return Ok(Control.Signal(signal));
+}
+
+async fn waitClaim(claims: borrow Channel<ClaimRequest>) -> Result<Control, ServeError> {
+    return Ok(match (await claims.recvAsync()?) {
+        Some(c) => Control.Claim(c),
+        null => Control.Done,
+    });
+}
+
+/// The server's control task, which owns the options in force: the process's signals (nats-server's handleSignals:
+/// SIGHUP reloads the config, SIGINT and SIGTERM end the server), and the directory resolver's claims updates and
+/// deletes, which change the store and the accounts.
+async fn control(
     shared: borrow Arc<Shared>,
     commands: borrow Channel<Batch>,
     args: borrow Vector<String>,
     first: borrow ServerOptions,
+    claims: borrow Channel<ClaimRequest>,
 ) -> Result<void, ServeError> {
-    let subscription = match (ProcessSignals.subscribe()) {
+    let subscription: ProcessSignals? = match (ProcessSignals.subscribe()) {
         Ok(s) => s,
-        Err(_) => { return Ok(); } // another subscription (an embedding program) or no signals here
+        Err(_) => null, // another subscription (an embedding program) or no signals here
     };
     var latest: ServerOptions? = null;
     loop {
-        match (await subscription.waitAsync()?) {
-            ProcessSignal.Hangup => {
+        let event = match (borrow subscription) {
+            Some(sub) => {
+                let raced: Result<Raced<Control>, ServeError> = await Async.race(
+                    async () => await waitSignal(sub),
+                    async () => await waitClaim(claims),
+                );
+                let won = raced?;
+                won.value
+            }
+            null => await waitClaim(claims)?,
+        };
+        match (event) {
+            Control.Signal(ProcessSignal.Hangup) => {
                 let current = match (borrow latest) {
                     Some(o) => o,
                     null => first,
@@ -1841,12 +1900,110 @@ async fn signals(
                     null => {}
                 }
             }
-            _ => {
+            Control.Signal(_) => {
                 await log("[INF] Server Exiting..\n");
                 Process.exit(0);
             }
+            Control.Claim(request) => {
+                if (latest.isNull()) {
+                    // The options as they were read at start, to change: read again from the same arguments.
+                    let parsed: Result<ServerOptions, CliError> = await Async.blocking(() => {
+                        var warnings = Vector<String>.create();
+                        return optionsFromArguments(args, mut warnings);
+                    });
+                    match (parsed) {
+                        Ok(o) => { latest = o; }
+                        Err(_) => { continue; }
+                    }
+                }
+                match (borrow mut latest) {
+                    Some(current) => { await claim(shared.get(), commands, mut current, request); }
+                    null => {}
+                }
+            }
+            Control.Done => { return Ok(); }
         }
     }
+}
+
+/// A claims request applied off the async thread (it reads and writes the store); when it changed the accounts,
+/// the new settings put in force for new connections and given to the router, with the store as it is now; then
+/// the answer, which the router sends after it has applied them.
+async fn claim(
+    shared: borrow Shared,
+    commands: borrow Channel<Batch>,
+    current: borrow mut ServerOptions,
+    request: ClaimRequest,
+) {
+    let subject = StringView.fromUtf8(request.subject.view()) ?? "";
+    let body = StringView.fromUtf8(request.body.view()) ?? "";
+    let kind = request.kind;
+    let done: ClaimOutcome = await Async.blocking(() => applyClaim(mut current, kind, subject, body));
+    var cmds = Vector<Cmd>.create();
+    if (done.changed.length > 0 || done.deleted.length > 0) {
+        var tlsConfig: TlsConfig? = null;
+        if (current.tls.enabled) {
+            let tlsOptions = borrow current.tls;
+            tlsConfig = match (await Async.blocking(() => serverTlsConfig(tlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return; }
+            };
+        }
+        let settings = match (settingsFrom(current, tlsConfig)) {
+            Ok(s) => s,
+            Err(_) => { return; }
+        };
+        let after = match (Arc<Settings>.create(settings)) {
+            Ok(a) => a,
+            Err(_) => { return; }
+        };
+        let before = settingsOf(shared);
+        storeSettings(shared, after.clone());
+        let changed = accountIndexes(current, borrow done.changed);
+        let deleted = accountIndexes(current, borrow done.deleted);
+        let stored = match (copyTexts(borrow current.storedKeys)) {
+            Ok(s) => s,
+            Err(_) => { return; }
+        };
+        let storedJwts = match (copyTexts(borrow current.storedJwts)) {
+            Ok(s) => s,
+            Err(_) => { return; }
+        };
+        let update = AccountsUpdate {
+            before: before,
+            after: after,
+            storedKeys: stored,
+            storedJwts: storedJwts,
+            changed: changed,
+            deleted: deleted,
+        };
+        if (!cmds.push(Cmd.Accounts(update)).isOk()) {
+            return;
+        }
+    }
+    if (done.answer) {
+        var reply = Vector<u8>.create();
+        if (!reply.extend(request.reply.view()).isOk() ||
+            !cmds.push(Cmd.ClaimAnswer(reply, done.account, done.message, done.failure)).isOk()) {
+            return;
+        }
+    }
+    if (cmds.length > 0) {
+        let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+    }
+}
+
+/// The accounts' indexes in the options, for their keys.
+fn accountIndexes(options: borrow ServerOptions, keys: borrow Vector<String>) -> Vector<u32> {
+    var out = Vector<u32>.create();
+    for (k in 0..keys.length) {
+        for (a in 0..options.auth.accounts.length) {
+            if (options.auth.accounts[a].view() == keys[k].view()) {
+                let _ = out.push(truncate<u32>(a));
+            }
+        }
+    }
+    return out;
 }
 
 fn refusal(field: StringView, old: StringView, new: StringView) -> String {
