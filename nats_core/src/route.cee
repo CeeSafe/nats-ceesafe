@@ -29,6 +29,9 @@ public struct ClusterOptions {
     /// accounts with a route of their own (the system account's added when there is a pool).
     public poolSize: i64;
     public accounts: Vector<String>;
+    /// compression: the mode, and for s2_auto the round trip thresholds of its levels, in milliseconds.
+    public compression: Compression;
+    public rttThresholds: Vector<u64>;
 }
 
 public fn noCluster() -> ClusterOptions => ClusterOptions {
@@ -41,7 +44,112 @@ public fn noCluster() -> ClusterOptions => ClusterOptions {
     noAdvertise: false,
     poolSize: 3,
     accounts: Vector<String>.create(),
+    compression: Compression.Accept,
+    rttThresholds: defaultRttThresholds(),
 };
+
+/// A route's compression modes (server.go's Compression*): what this server is configured with, what a route's INFO
+/// says, and what the two settle on.
+public enum Compression {
+    /// A server before 2.10, or one configured to behave as one: its INFO says nothing of compression.
+    NotSupported,
+    Off,
+    /// Compression when the other side asks for it, at its level.
+    Accept,
+    /// A level by the route's round trip time.
+    Auto,
+    Uncompressed,
+    Fast,
+    Better,
+    Best,
+}
+
+public fn compressionName(c: Compression) -> StringView => match (c) {
+    Compression.NotSupported => "not supported",
+    Compression.Off => "off",
+    Compression.Accept => "accept",
+    Compression.Auto => "s2_auto",
+    Compression.Uncompressed => "s2_uncompressed",
+    Compression.Fast => "s2_fast",
+    Compression.Better => "s2_better",
+    Compression.Best => "s2_best",
+};
+
+/// needsCompression: whether the mode negotiates compression at all.
+public fn negotiates(c: Compression) -> bool => match (c) {
+    Compression.NotSupported => false,
+    Compression.Off => false,
+    _ => true,
+};
+
+/// A level's writer: 0 none, 1 uncompressed, else compressed (this codec has one compressor for every level).
+public fn writerLevel(c: Compression) -> u64 => match (c) {
+    Compression.Uncompressed => 1,
+    Compression.Fast => 2,
+    Compression.Better => 3,
+    Compression.Best => 4,
+    _ => 0,
+};
+
+/// defaultCompressionS2AutoRTTThresholds: 10ms, 50ms, 100ms, 250ms.
+public fn defaultRttThresholds() -> Vector<u64> {
+    var v = Vector<u64>.create();
+    let _ = v.push(10);
+    let _ = v.push(50);
+    let _ = v.push(100);
+    let _ = v.push(250);
+    return v;
+}
+
+/// selectCompressionMode: this server's mode (neither off nor not supported) against the mode the peer's INFO
+/// names; null for a mode nats-server does not know ("unsupported route compression mode").
+public fn selectCompression(ours: Compression, theirs: StringView) -> Compression? {
+    if (theirs.length() == 0 || theirs == "not supported") {
+        return Compression.NotSupported;
+    }
+    if (theirs == "off") {
+        return Compression.Off;
+    }
+    if (theirs == "accept") {
+        return match (ours) {
+            Compression.Accept => Compression.Off,
+            _ => ours,
+        };
+    }
+    let named = if (theirs == "s2_auto") Compression.Auto
+        else if (theirs == "s2_uncompressed") Compression.Uncompressed
+        else if (theirs == "s2_fast") Compression.Fast
+        else if (theirs == "s2_better") Compression.Better
+        else if (theirs == "s2_best") Compression.Best
+        else { return null; };
+    return match (ours) {
+        Compression.Accept => match (named) {
+            Compression.Auto => Compression.Fast,
+            _ => named,
+        },
+        _ => ours,
+    };
+}
+
+/// selectS2AutoModeBasedOnRTT: the first level whose threshold the round trip does not pass; past them all, best
+/// with four levels' thresholds (three or more), else the last's.
+public fn autoLevel(rttMs: u64, thresholds: borrow Vector<u64>) -> Compression {
+    var idx: usize = 0;
+    var found = false;
+    for (i in 0..thresholds.length) {
+        if (!found && rttMs <= thresholds[i]) {
+            idx = i;
+            found = true;
+        }
+    }
+    if (!found) {
+        idx = if (thresholds.length >= 3) 3 else if (thresholds.length == 0) 0 else thresholds.length - 1;
+    }
+    return if (idx == 0) Compression.Uncompressed
+        else if (idx == 1) Compression.Fast
+        else if (idx == 2) Compression.Better
+        else Compression.Best;
+}
 
 /// A route URL, `nats-route://[user:pass@]host:port`, read.
 public struct RouteUrl {
@@ -190,6 +298,14 @@ impl RouteParser {
         account: null,
         stopAtInfo: true,
     };
+
+    /// What arrived after the INFO parsing stopped at: from here on the route is compressed, so those bytes are the
+    /// start of the S2 stream, to be decoded and parsed again.
+    public fn takeRest(borrow mut this) -> Vector<u8> {
+        var rest = Vector<u8>.create();
+        swap(mut rest, mut this.buffer);
+        return rest;
+    }
 
     /// The handshake is over: INFOs no longer stop parsing.
     public fn handshakeDone(borrow mut this) {
@@ -429,6 +545,8 @@ public struct RouteSelf {
     public poolSize: i64;
     public poolIdx: u32;
     public account: String;
+    /// The compression mode its INFO names (nothing for not supported).
+    public compression: Compression;
 }
 
 public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
@@ -478,6 +596,13 @@ public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Resu
         jsonKey(mut out, "route_account", false)?;
         jsonText(mut out, s.account.view().bytes())?;
     }
+    match (s.compression) {
+        Compression.NotSupported => {}
+        _ => {
+            jsonKey(mut out, "compression", false)?;
+            jsonText(mut out, compressionName(s.compression).bytes())?;
+        }
+    }
     out.extend("}\r\n".bytes())?;
     return Ok();
 }
@@ -525,6 +650,8 @@ public struct RoutePeer {
     public poolSize: i64;
     public poolIdx: u32;
     public account: String;
+    /// The compression mode its INFO names (empty: none, a server before 2.10).
+    public compression: String;
 }
 
 fn peerText(v: (borrow JsonValue)?) -> String {
@@ -585,5 +712,6 @@ public fn routePeerFrom(json: Slice<u8>) -> RoutePeer? {
             null => 0,
         },
         account: peerText(doc.get("route_account")),
+        compression: peerText(doc.get("compression")),
     };
 }

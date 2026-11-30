@@ -1193,7 +1193,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 |---|---|---|
 | 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | **done** 2026-11-30 (1a, 1b) | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports`. 1b: `routes.cee` (gossip, duplicates, pings), `server.cee` (ClusterState, async INFO); suite `gossip` |
 | 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | **done** 2026-11-30 | `route.cee` (pool fields in INFO, account routes' parsing), `routes.cee` (pool keys, the solicitor's extra connections), `router.cee` (`carries`, `routePoolIdx`), `options.cee`; config `pinned.conf` |
-| 3. Route compression (s2), which needs an s2 codec in CeeSafe | | |
+| 3. Route compression (s2), which needs an s2 codec in CeeSafe | **done** 2026-11-30 | `nats_core/src/s2.cee` (the codec), `route.cee` (modes, negotiation rules), `routes.cee` (the switch, `RouteIn`, `routeWriter`), `options.cee` (`compression`); tests `s2_tests`, `compression_tests` |
 | 4. Route TLS and route permissions (import and export) | | |
 | 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | | |
 | 6. Leaf nodes | | |
@@ -1307,6 +1307,47 @@ What was run, 2026-11-30:
   `routes_imports` again with account A pinned (`configs/pinned.conf`); `gossip` in its three arrangements: the
   same as nats-server's clusters.
 - **Unit tests** (112: `poolIndexesAreNatsServers`, `accountRoutesLeaveTheAccountOut`) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,821 runs; every earlier suite is unchanged.
+
+**Step 3, compression** (recorded 2026-11-30 from nats-server 4d4596372's route.go, server.go and client.go, and
+github.com/klauspost/compress/s2 v1.20.4, the version its go.mod names):
+- **The codec** (`s2.cee`): S2 streams are Snappy's framing (a type byte, a 24-bit length, a body) with S2's blocks:
+  a stream identifier (`S2sTwO`, or Snappy's `sNaPpY`), data chunks with the masked CRC-32C of their uncompressed
+  bytes (std's `Crc32c`), skippable chunks 0x80 to 0xFE passed over, 0x02 to 0x7F refused. A block is a varint
+  length and literals and copies; S2 adds the repeat (a one-byte copy with offset 0). The reader takes a stream in
+  any pieces and checks every bound, the declared length and the checksum (4 MiB blocks at most, 64 KiB in a Snappy
+  stream). The writer does as nats-server's on each flush (`Reset`, `Write`, `Close`): an identifier, then 1 MiB
+  blocks, compressed by one greedy matcher (with repeats for long matches) where that saves a 32nd, else stored.
+  nats-server's levels (fast, better, best) differ only in how hard s2 looks for matches; this writer has the one.
+- **Negotiation** (negotiateRouteCompression, selectCompressionMode): each side's INFO names its mode
+  (`compression`: off, accept, s2_auto, s2_fast, s2_better, s2_best; none from a server before 2.10). accept and
+  accept, or off on either side, is no compression; accept takes the other's level (fast for s2_auto); otherwise each
+  side writes at its own level. s2_auto picks a level by round trip (thresholds 10, 50, 100 and 250 ms: uncompressed,
+  fast, better, best), first from the time since the connection began, then from each PING's PONG.
+- **The switch:** the soliciting server answers the first INFO with CONNECT and an INFO naming the settled mode, the
+  last plain bytes it sends; it then reads and writes S2, reads the other side's second INFO and sends its INFO again.
+  The accepting server switches after that first INFO from the solicitor, answers with its INFO compressed, and goes
+  by the solicitor's second INFO. The parser stops at each INFO during the handshake, so what follows one is handed to
+  the decoder.
+- **Config:** `compression` as a mode, a boolean (true is s2_fast) or `{mode, rtt_thresholds}`, normalised and
+  refused with nats-server's messages; the default is accept, as nats-server's.
+
+What was run, 2026-11-30:
+- **The codec against s2 itself** (a Go program outside this tree): its streams of six inputs at its four levels
+  (`tests/fixtures/s2_streams.txt`) decode here whole and seven bytes at a time; this codec's streams of the same
+  inputs decode with s2's reader to the same bytes and CRC-32. Changed bytes, a missing identifier and a reserved
+  chunk are refused; padding split across reads is skipped.
+- **Negotiation in mixed pairs** (nats-server's `/routez`): nine pairs of modes (fast/accept, accept/fast,
+  accept/accept, better/best, off/fast, fast/off, accept/auto, auto/accept, fast/not_supported), each with
+  nats-server dialing and with this server dialing: the same mode on all four connections of the pool as nats-server
+  reports for two nats-servers, and no connection closed before shutdown.
+- **Suites** `routes` and `routes_imports` with node 0 and node 1 compressed (s2_fast/accept, accept/s2_best,
+  s2_auto/s2_better, s2_better/s2_fast), mixed, soliciting and all nats-ceesafe: the same as nats-server's clusters
+  with the same settings.
+- **Large and bursty traffic** across a compressed mixed route both ways: a 3 MB random payload, a 3.5 MB repetitive
+  one and 2,000 small messages in one write arrive intact.
+- **Unit tests** (119: `s2_tests`, `compression_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 7,785 runs; every earlier suite is unchanged.
+- **Not run:** s2_auto's change of level on a PONG (route PINGs go every two minutes, and a local round trip stays
+  at the first level).
 
 ## Later phases
 

@@ -1,0 +1,173 @@
+// Tests of the S2 codec (src/s2.cee). tests/fixtures/s2_streams.txt holds streams written by
+// github.com/klauspost/compress/s2 v1.20.4, at each level nats-server's routes use, of the inputs s2Input makes (a Go
+// program outside this tree wrote them on 2026-11-30, with the same generator); every one must decode to its input,
+// whole or a few bytes at a time. This codec's own streams must decode here too; out/s2/ keeps them, for s2's reader
+// to check.
+
+/// The inputs of the fixture's streams: the Go program's generator.
+fn s2Input(name: StringView) -> Vector<u8> {
+    var b = Vector<u8>.create();
+    if (name == "ping") {
+        b.extend("PING\r\n".bytes())!;
+    } else if (name == "routed") {
+        for (i in 0..200) {
+            var line = String.create();
+            line.append("RMSG $G foo.bar.")!;
+            line.appendNumber(truncate<u64>(i % 7))!;
+            line.append(" 5\r\nhello\r\n")!;
+            b.extend(line.view().bytes())!;
+        }
+    } else if (name == "random") {
+        var x: u32 = 12345;
+        for (i in 0..3000) {
+            x = truncate<u32>((x as u64) * 1103515245 + 12345);
+            b.push(truncate<u8>(x >> 16))!;
+        }
+    } else if (name == "runs") {
+        for (i in 0..70000) {
+            b.push(97u8)!;
+        }
+        b.push(98u8)!;
+        for (i in 0..300000) {
+            b.push(97u8)!;
+        }
+        b.extend("xyzxyzxyzxyz".bytes())!;
+    } else if (name == "large") {
+        var i: u64 = 0;
+        while (b.length < 1100000) {
+            var line = String.create();
+            line.append("RMSG $G orders.")!;
+            line.appendNumber(i % 997)!;
+            line.append(" 12\r\nhello world!\r\n")!;
+            b.extend(line.view().bytes())!;
+            i += 1;
+        }
+    }
+    return b;
+}
+
+fn s2HexDigit(c: u8) -> u8 => if (c >= 97u8) c - 87u8 else c - 48u8;
+
+fn s2Hex(text: StringView) -> Vector<u8> {
+    let t = text.bytes();
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i + 1 < t.length) {
+        out.push((s2HexDigit(t[i]) << 4) | s2HexDigit(t[i + 1]))!;
+        i += 2;
+    }
+    return out;
+}
+
+fn s2Decoded(stream: Slice<u8>, step: usize) -> Result<Vector<u8>, S2Error> {
+    var r = S2Reader.create();
+    var out = Vector<u8>.create();
+    var at: usize = 0;
+    while (at < stream.length) {
+        let stop = if (stream.length - at > step) at + step else stream.length;
+        r.feed(stream[at..stop], mut out)?;
+        at = stop;
+    }
+    return Ok(out);
+}
+
+@test
+fn s2ReadsGoStreams() -> Result<void, TestFailure> {
+    let text = jwtFixture("s2_streams.txt");
+    var count: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.startsWith("#") || line.length() == 0) {
+            continue;
+        }
+        var fields = Vector<StringView>.create();
+        for (f in line.split(" ")) {
+            fields.push(f)!;
+        }
+        let want = s2Input(fields[0]);
+        let stream = s2Hex(fields[4]);
+        match (s2Decoded(stream.view(), stream.length + 1)) {
+            Ok(got) => { Check.isTrue(got.view() == want.view(), line)?; }
+            Err(_) => { return Check.fail(fields[0]); }
+        }
+        match (s2Decoded(stream.view(), 7)) {
+            Ok(got) => { Check.isTrue(got.view() == want.view(), "seven bytes at a time")?; }
+            Err(_) => { return Check.fail("seven bytes at a time"); }
+        }
+        count += 1;
+    }
+    Check.equalU64(22, count)?;
+    return Ok();
+}
+
+@test
+fn s2StreamsRoundTrip() -> Result<void, TestFailure> {
+    let _ = Directory.create("out");
+    let _ = Directory.create("out/s2");
+    let names = ["ping", "routed", "random", "runs", "large"];
+    for (k in 0..names.length) {
+        let input = s2Input(names[k]);
+        var packed = Vector<u8>.create();
+        s2Stream(input.view(), true, mut packed)!;
+        var plain = Vector<u8>.create();
+        s2Stream(input.view(), false, mut plain)!;
+        match (s2Decoded(packed.view(), 4096)) {
+            Ok(got) => { Check.isTrue(got.view() == input.view(), names[k])?; }
+            Err(_) => { return Check.fail(names[k]); }
+        }
+        match (s2Decoded(plain.view(), 4096)) {
+            Ok(got) => { Check.isTrue(got.view() == input.view(), "uncompressed")?; }
+            Err(_) => { return Check.fail("uncompressed"); }
+        }
+        // Text compresses; random bytes are stored as they are, in a chunk of their own.
+        if (names[k] == "random") {
+            Check.isTrue(packed.length == plain.length, "random bytes stored")?;
+        } else if (names[k] != "ping") {
+            Check.isTrue(packed.length * 4 < plain.length, "compressed")?;
+        }
+        var path = String.create();
+        path.append("out/s2/")!;
+        path.append(names[k])!;
+        path.append(".s2")!;
+        var file = File.create(path.view())!;
+        file.write(packed.view())!;
+    }
+    return Ok();
+}
+
+@test
+fn s2RefusesBrokenStreams() -> Result<void, TestFailure> {
+    let input = s2Input("routed");
+    var stream = Vector<u8>.create();
+    s2Stream(input.view(), true, mut stream)!;
+    // A changed byte in the block: its checksum, or the block itself, gives it away.
+    var changed = Vector<u8>.create();
+    changed.extend(stream.view())!;
+    changed[40] = changed[40] ^ 0x10u8;
+    Check.isTrue(s2Decoded(changed.view(), 4096).isErr(), "a changed byte")?;
+    // No stream identifier first.
+    Check.isTrue(s2Decoded(stream.view()[10..stream.length], 4096).isErr(), "no identifier")?;
+    // A reserved chunk type that cannot be skipped.
+    var reserved = Vector<u8>.create();
+    reserved.extend(stream.view()[0..10])!;
+    reserved.extend([2u8, 1u8, 0u8, 0u8, 0u8][..])!;
+    match (s2Decoded(reserved.view(), 4096)) {
+        Err(S2Error.Unsupported) => {}
+        _ => { return Check.fail("a reserved chunk"); }
+    }
+    // A skippable chunk, fed a byte at a time, is passed over.
+    var padded = Vector<u8>.create();
+    padded.extend(stream.view()[0..10])!;
+    padded.extend([0xFEu8, 5u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8][..])!;
+    padded.extend(stream.view()[10..stream.length])!;
+    match (s2Decoded(padded.view(), 1)) {
+        Ok(got) => { Check.isTrue(got.view() == input.view(), "padding skipped")?; }
+        Err(_) => { return Check.fail("padding"); }
+    }
+    // Snappy's identifier is taken too.
+    var snappy = Vector<u8>.create();
+    snappy.extend([0xFFu8, 6u8, 0u8, 0u8][..])!;
+    snappy.extend("sNaPpY".bytes())!;
+    snappy.extend(stream.view()[10..stream.length])!;
+    Check.isTrue(s2Decoded(snappy.view(), 4096).isOk(), "a Snappy stream")?;
+    return Ok();
+}

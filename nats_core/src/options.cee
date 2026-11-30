@@ -177,8 +177,184 @@ fn hostPort(v: borrow ConfValue, host: borrow mut String, port: borrow mut u16) 
     }
 }
 
-/// parseCluster: the keys a route as this server speaks it (PLAN.md, phase 3 step 1) can honour. Route TLS and
-/// permissions, pinned accounts, pools and compression are refused as not supported yet.
+/// time.Duration's String, for a whole number of milliseconds: "0s", "250ms", "1.5s", "1m30s", "1h0m0s".
+fn goDurationText(ms: i64) -> String {
+    var s = String.create();
+    if (ms == 0) {
+        let _ = s.append("0s");
+        return s;
+    }
+    if (ms < 0) {
+        let _ = s.append("-");
+    }
+    let m = if (ms < 0) truncate<u64>(-ms) else truncate<u64>(ms);
+    if (m < 1000) {
+        let _ = s.appendNumber(m);
+        let _ = s.append("ms");
+        return s;
+    }
+    let hours = m / 3600000;
+    let minutes = (m / 60000) % 60;
+    let seconds = (m / 1000) % 60;
+    let fraction = m % 1000;
+    if (hours > 0) {
+        let _ = s.appendNumber(hours);
+        let _ = s.append("h");
+    }
+    if (hours > 0 || minutes > 0) {
+        let _ = s.appendNumber(minutes);
+        let _ = s.append("m");
+    }
+    let _ = s.appendNumber(seconds);
+    if (fraction > 0) {
+        var digits = fraction;
+        var width: u64 = 3;
+        while (digits % 10 == 0) {
+            digits = digits / 10;
+            width -= 1;
+        }
+        let _ = s.append(".");
+        if (width == 3 && digits < 100) {
+            let _ = s.append("0");
+        }
+        if (width >= 2 && digits < 10) {
+            let _ = s.append("0");
+        }
+        let _ = s.appendNumber(digits);
+    }
+    let _ = s.append("s");
+    return s;
+}
+
+/// "[10ms 5ms]": a list of durations as Go prints it.
+fn goDurationList(list: borrow Vector<i64>) -> String {
+    var s = String.create();
+    let _ = s.append("[");
+    for (i in 0..list.length) {
+        if (i > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(goDurationText(list[i]).view());
+    }
+    let _ = s.append("]");
+    return s;
+}
+
+/// parseCompression, then validateAndNormalizeCompressionOption: "on", "enabled" or true mean s2_fast; s2_auto's
+/// thresholds go up (a 0 anywhere leaves a level out), trailing zeros dropped, one to four of them.
+fn clusterCompression(value: borrow ConfValue, cluster: borrow mut ClusterOptions) -> Result<void, ConfError> {
+    var mode = String.create();
+    var given = Vector<i64>.create();
+    var hasThresholds = false;
+    match (value) {
+        ConfValue.Str(s) => { let _ = mode.append(s.view()); }
+        ConfValue.Bool(b) => { let _ = mode.append(if (*b) "s2_fast" else "off"); }
+        ConfValue.Map(m) => {
+            for (i in 0..m.length()) {
+                let key = lowerKey(m.keyAt(i));
+                let k = key.view();
+                if (k == "mode") {
+                    mode = textValue(m.valueAt(i), k)?;
+                } else if (k == "rtt_thresholds" || k == "thresholds" || k == "rtts" || k == "rtt") {
+                    hasThresholds = true;
+                    match (m.valueAt(i)) {
+                        ConfValue.Array(list) => {
+                            for (j in 0..list.length) {
+                                let text = match (borrow list[j]) {
+                                    ConfValue.Str(s) => copyText(s.view()),
+                                    _ => String.create(),
+                                };
+                                let negative = text.view().startsWith("-");
+                                let body = if (negative) text.view().slice(1, text.view().length()) else text.view();
+                                match (parseDurationMs(body)) {
+                                    Some(ms) => {
+                                        let v = truncate<i64>(ms);
+                                        let _ = given.push(if (negative) -v else v);
+                                    }
+                                    null => {
+                                        return Err(configError("time: invalid duration ", q(text.view()).view(), ""));
+                                    }
+                                }
+                            }
+                        }
+                        _ => { return Err(configError("rtt_thresholds needs an array of durations", "", "")); }
+                    }
+                } else {
+                    return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
+                }
+            }
+        }
+        _ => {
+            return Err(
+                configError("field \"compression\" should be a boolean or a structure, got ", goTypeOf(value), ""),
+            );
+        }
+    }
+    if (mode.view().length() == 0) {
+        // Only thresholds: the mode stays nats-server's default, accept.
+        cluster.compression = Compression.Accept;
+        return Ok();
+    }
+    let lower = lowerKey(mode.view());
+    let l = lower.view();
+    let m = if (l == "on" || l == "enabled" || l == "true") "s2_fast" else l;
+    if (m == "not supported" || m == "not_supported") {
+        cluster.compression = Compression.NotSupported;
+    } else if (m == "disabled" || m == "off" || m == "false") {
+        cluster.compression = Compression.Off;
+    } else if (m == "accept") {
+        cluster.compression = Compression.Accept;
+    } else if (m == "auto" || m == "s2_auto") {
+        if (hasThresholds) {
+            var rtts = Vector<u64>.create();
+            for (i in 0..given.length) {
+                let n: u64 = if (given[i] < 0) 0 else truncate<u64>(given[i]);
+                if (rtts.length > 0 && n != 0) {
+                    for (j in 0..rtts.length) {
+                        if (n < rtts[j]) {
+                            return Err(configError(
+                                "RTT threshold values ",
+                                goDurationList(borrow given).view(),
+                                " should be in ascending order",
+                            ));
+                        }
+                    }
+                }
+                let _ = rtts.push(n);
+            }
+            while (rtts.length > 0 && rtts[rtts.length - 1] == 0) {
+                let _ = rtts.pop();
+            }
+            if (rtts.length > 4) {
+                var message = String.create();
+                let _ = message.append("compression mode ");
+                let _ = message.append(q(mode.view()).view());
+                let _ = message.append(" should have no more than 4 RTT thresholds: ");
+                let _ = message.append(goDurationList(borrow given).view());
+                return Err(ConfError { message: message });
+            }
+            if (rtts.length == 0) {
+                return Err(
+                    configError("compression mode ", q(mode.view()).view(), " requires at least one RTT threshold"),
+                );
+            }
+            cluster.rttThresholds = rtts;
+        }
+        cluster.compression = Compression.Auto;
+    } else if (m == "fast" || m == "s2_fast") {
+        cluster.compression = Compression.Fast;
+    } else if (m == "better" || m == "s2_better") {
+        cluster.compression = Compression.Better;
+    } else if (m == "best" || m == "s2_best") {
+        cluster.compression = Compression.Best;
+    } else {
+        return Err(configError("unsupported compression mode ", q(mode.view()).view(), ""));
+    }
+    return Ok();
+}
+
+/// parseCluster: the keys a route as this server speaks it (PLAN.md, phase 3) can honour. Route TLS and permissions
+/// are refused as not supported yet.
 fn clusterBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
     let m = match (v) {
         ConfValue.Map(m) => m,
@@ -270,14 +446,7 @@ fn clusterBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resul
                 _ => { return Err(configError("accounts needs an array of account names", "", "")); }
             }
         } else if (k == "compression") {
-            let off = match (value) {
-                ConfValue.Bool(b) => !*b,
-                ConfValue.Str(s) => lowerKey(s.view()).view() == "off" || lowerKey(s.view()).view() == "disabled",
-                _ => false,
-            };
-            if (!off) {
-                return Err(configError("route compression is not supported yet", "", ""));
-            }
+            clusterCompression(value, mut options.cluster)?;
         } else if (k == "connect_retries" || k == "connect_backoff" || k == "ping_interval" || k == "ping_max" ||
             k == "cluster_advertise" || k == "advertise") {
             // accepted; routes here keep nats-server's defaults for now

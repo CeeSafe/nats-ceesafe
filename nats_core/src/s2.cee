@@ -1,0 +1,493 @@
+// S2, the compression of nats-server's routes: github.com/klauspost/compress/s2 v1.20.4, as nats-server 4d4596372
+// uses it (s2.NewReader on a route's socket; s2.NewWriter, Reset, Write and Close on each flush).
+//
+// A stream is a run of chunks, each a type byte, a 24-bit little-endian length and a body (the framing format of
+// Snappy, which S2 extends). Data chunks begin with the masked CRC-32C of their uncompressed bytes; a compressed
+// chunk's body is then one block: the uncompressed length as a varint, and elements, literals and copies, whose low
+// two bits are the tag. S2 adds to Snappy's block a repeat (a one-byte copy with offset 0: the previous offset
+// again, its length extended by up to three bytes) and longer blocks.
+
+/// Why an S2 stream could not be read.
+public enum S2Error {
+    /// A chunk or a block is malformed, or the stream does not begin with its identifier.
+    Corrupt,
+    /// A chunk's checksum is not that of its bytes.
+    Checksum,
+    /// A chunk type that cannot be skipped, or a chunk larger than the reader takes.
+    Unsupported,
+    NoMemory,
+}
+
+/// maxBlockSize: the largest block a reader takes.
+const S2_MAX_BLOCK: usize = 4194304;
+/// MaxEncodedLen(maxBlockSize) and the checksum: the largest data chunk a reader takes.
+const S2_MAX_DATA_CHUNK: usize = 4194316;
+/// maxSnappyBlockSize: the largest block of a stream that called itself Snappy's.
+const S2_SNAPPY_BLOCK: usize = 65536;
+/// defaultBlockSize: the writer's blocks.
+const S2_WRITER_BLOCK: usize = 1048576;
+/// minNonLiteralBlockSize: a shorter block is not compressed.
+const S2_MIN_COMPRESSED: usize = 32;
+const S2_TABLE_BITS: u32 = 14;
+
+/// The checksum a data chunk carries: CRC-32C, rotated and offset (s2's crc).
+public fn s2Checksum(bytes: Slice<u8>) -> u32 {
+    let c = Crc32c.of(bytes);
+    let rotated = (c >> 15) | truncate<u32>((c as u64) << 17);
+    return truncate<u32>((rotated as u64) + 0xa282ead8);
+}
+
+fn s2Load16(b: Slice<u8>, at: usize) -> usize => (b[at] as usize) | ((b[at + 1] as usize) << 8);
+
+fn s2Load24(b: Slice<u8>, at: usize) -> usize => s2Load16(b, at) | ((b[at + 2] as usize) << 16);
+
+fn s2Load32(b: Slice<u8>, at: usize) -> u32 =>
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+
+/// A block's uncompressed length (binary.Uvarint, at most 32 bits) and where its elements begin.
+struct S2Length {
+    length: usize;
+    start: usize;
+}
+
+fn s2BlockLength(src: Slice<u8>) -> S2Length? {
+    var value: u64 = 0;
+    var shift: u64 = 0;
+    for (i in 0..src.length) {
+        if (i == 10) {
+            return null;
+        }
+        let b = src[i];
+        value = value | (((b & 0x7F) as u64) << shift);
+        if (b < 0x80) {
+            if (value > 0xFFFFFFFF) {
+                return null;
+            }
+            return S2Length { length: value as usize, start: i + 1 };
+        }
+        shift += 7;
+        if (shift > 35) {
+            return null;
+        }
+    }
+    return null;
+}
+
+/// Decodes one block onto `out` (s2Decode): every element checked against the block's bounds and its declared
+/// length, which must be no more than `limit` and must be met exactly.
+public fn s2DecodeBlock(src: Slice<u8>, limit: usize, out: borrow mut Vector<u8>) -> Result<void, S2Error> {
+    let header = match (s2BlockLength(src)) {
+        Some(h) => h,
+        null => { return Err(S2Error.Corrupt); }
+    };
+    let declared = header.length;
+    if (declared > limit) {
+        return Err(S2Error.Corrupt);
+    }
+    let base = out.length;
+    var s = header.start;
+    var d: usize = 0;
+    var offset: usize = 0;
+    while (s < src.length) {
+        let tag = src[s];
+        var length: usize = 0;
+        let kind = tag & 3;
+        if (kind == 0) {
+            // A literal: its length less one in the tag, or in the 1 to 4 bytes after it.
+            let x = (tag >> 2) as usize;
+            if (x < 60) {
+                s += 1;
+                length = x + 1;
+            } else {
+                let extra = x - 59;
+                if (s + 1 + extra > src.length) {
+                    return Err(S2Error.Corrupt);
+                }
+                var n: usize = 0;
+                for (k in 0..extra) {
+                    n = n | ((src[s + 1 + k] as usize) << (8 * k));
+                }
+                s += 1 + extra;
+                length = n + 1;
+            }
+            if (length > src.length - s || length > declared - d) {
+                return Err(S2Error.Corrupt);
+            }
+            if (!out.extend(src[s..s + length]).isOk()) {
+                return Err(S2Error.NoMemory);
+            }
+            s += length;
+            d += length;
+            continue;
+        }
+        if (kind == 1) {
+            if (s + 2 > src.length) {
+                return Err(S2Error.Corrupt);
+            }
+            length = ((tag >> 2) & 7) as usize;
+            let near = (((tag & 0xE0) as usize) << 3) | (src[s + 1] as usize);
+            s += 2;
+            if (near == 0) {
+                // A repeat: the previous offset again.
+                if (length == 5) {
+                    if (s + 1 > src.length) {
+                        return Err(S2Error.Corrupt);
+                    }
+                    length = (src[s] as usize) + 4;
+                    s += 1;
+                } else if (length == 6) {
+                    if (s + 2 > src.length) {
+                        return Err(S2Error.Corrupt);
+                    }
+                    length = s2Load16(src, s) + 256;
+                    s += 2;
+                } else if (length == 7) {
+                    if (s + 3 > src.length) {
+                        return Err(S2Error.Corrupt);
+                    }
+                    length = s2Load24(src, s) + 65536;
+                    s += 3;
+                }
+            } else {
+                offset = near;
+            }
+            length += 4;
+        } else if (kind == 2) {
+            if (s + 3 > src.length) {
+                return Err(S2Error.Corrupt);
+            }
+            length = 1 + ((tag >> 2) as usize);
+            offset = s2Load16(src, s + 1);
+            s += 3;
+        } else {
+            if (s + 5 > src.length) {
+                return Err(S2Error.Corrupt);
+            }
+            length = 1 + ((tag >> 2) as usize);
+            offset = s2Load32(src, s + 1) as usize;
+            s += 5;
+        }
+        if (offset == 0 || d < offset || length > declared - d) {
+            return Err(S2Error.Corrupt);
+        }
+        // A copy may overlap what it writes: byte by byte.
+        var from = base + d - offset;
+        for (k in 0..length) {
+            let b = out[from];
+            if (!out.push(b).isOk()) {
+                return Err(S2Error.NoMemory);
+            }
+            from += 1;
+        }
+        d += length;
+    }
+    if (d != declared) {
+        return Err(S2Error.Corrupt);
+    }
+    return Ok();
+}
+
+/// An S2 stream read as it arrives (s2.Reader): `feed` takes the bytes read, whole chunks or not, and appends what
+/// they decode to.
+public struct S2Reader {
+    pending: Vector<u8>;
+    started: bool;
+    snappy: bool;
+    /// What is left of a skippable chunk.
+    skipping: usize;
+    failed: bool;
+}
+
+impl S2Reader {
+    public fn create() -> S2Reader => S2Reader {
+        pending: Vector<u8>.create(),
+        started: false,
+        snappy: false,
+        skipping: 0,
+        failed: false,
+    };
+
+    public fn feed(borrow mut this, raw: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, S2Error> {
+        if (this.failed) {
+            return Err(S2Error.Corrupt);
+        }
+        match (this.consume(raw, out)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                this.failed = true;
+                return Err(e);
+            }
+        }
+    }
+
+    fn consume(borrow mut this, raw: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, S2Error> {
+        var input = raw;
+        if (this.skipping > 0) {
+            let n = if (input.length < this.skipping) input.length else this.skipping;
+            this.skipping -= n;
+            input = input[n..input.length];
+        }
+        if (!this.pending.extend(input).isOk()) {
+            return Err(S2Error.NoMemory);
+        }
+        var at: usize = 0;
+        loop {
+            let b = this.pending.view();
+            if (b.length - at < 4) {
+                break;
+            }
+            let kind = b[at];
+            let length = s2Load24(b, at + 1);
+            if (!this.started && kind != 0xFF) {
+                return Err(S2Error.Corrupt);
+            }
+            this.started = true;
+            if (kind == 0x00 || kind == 0x01) {
+                if (length < 4) {
+                    return Err(S2Error.Corrupt);
+                }
+                if (length > S2_MAX_DATA_CHUNK) {
+                    return Err(S2Error.Unsupported);
+                }
+            } else if (kind == 0xFF) {
+                if (length != 6) {
+                    return Err(S2Error.Corrupt);
+                }
+            } else if (kind <= 0x7F) {
+                return Err(S2Error.Unsupported);
+            } else {
+                // Skippable (padding, an index, any of 0x80 to 0xFE): dropped as it comes.
+                let here = b.length - at - 4;
+                if (here < length) {
+                    this.skipping = length - here;
+                    at = b.length;
+                    break;
+                }
+                at += 4 + length;
+                continue;
+            }
+            if (b.length - at - 4 < length) {
+                break;
+            }
+            let body = b[at + 4..at + 4 + length];
+            let limit = if (this.snappy) S2_SNAPPY_BLOCK else S2_MAX_BLOCK;
+            if (kind == 0xFF) {
+                if (body == "S2sTwO".bytes()) {
+                    this.snappy = false;
+                } else if (body == "sNaPpY".bytes()) {
+                    this.snappy = true;
+                } else {
+                    return Err(S2Error.Corrupt);
+                }
+            } else {
+                let checksum = s2Load32(body, 0);
+                let start = out.length;
+                if (kind == 0x00) {
+                    s2DecodeBlock(body[4..body.length], limit, out)?;
+                } else {
+                    if (length - 4 > limit) {
+                        return Err(S2Error.Corrupt);
+                    }
+                    if (!out.extend(body[4..body.length]).isOk()) {
+                        return Err(S2Error.NoMemory);
+                    }
+                }
+                if (s2Checksum(out.view()[start..out.length]) != checksum) {
+                    return Err(S2Error.Checksum);
+                }
+            }
+            at += 4 + length;
+        }
+        if (at > 0) {
+            var rest = Vector<u8>.create();
+            if (!rest.extend(this.pending.view()[at..this.pending.length]).isOk()) {
+                return Err(S2Error.NoMemory);
+            }
+            this.pending = rest;
+        }
+        return Ok();
+    }
+}
+
+fn s2Push(out: borrow mut Vector<u8>, b: u32) -> Result<void, S2Error> {
+    if (!out.push(truncate<u8>(b)).isOk()) {
+        return Err(S2Error.NoMemory);
+    }
+    return Ok();
+}
+
+fn s2Literal(out: borrow mut Vector<u8>, lit: Slice<u8>) -> Result<void, S2Error> {
+    if (lit.length == 0) {
+        return Ok();
+    }
+    let n = lit.length - 1;
+    if (n < 60) {
+        s2Push(out, truncate<u32>(n << 2))?;
+    } else {
+        let extra: usize = if (n < 256) 1 else if (n < 65536) 2 else if (n < 16777216) 3 else 4;
+        s2Push(out, truncate<u32>((59 + extra) << 2))?;
+        for (k in 0..extra) {
+            s2Push(out, truncate<u32>(n >> (8 * k)))?;
+        }
+    }
+    if (!out.extend(lit).isOk()) {
+        return Err(S2Error.NoMemory);
+    }
+    return Ok();
+}
+
+/// A repeat of the last copy's offset (emitRepeat): `length` of at least 4, its excess over a range's least in one
+/// to three bytes after the tag.
+fn s2Repeat(out: borrow mut Vector<u8>, length: usize) -> Result<void, S2Error> {
+    var left = length;
+    loop {
+        if (left <= 8) {
+            s2Push(out, truncate<u32>(1 | ((left - 4) << 2)))?;
+            return s2Push(out, 0);
+        }
+        if (left <= 263) {
+            s2Push(out, 1 | (5 << 2))?;
+            s2Push(out, 0)?;
+            return s2Push(out, truncate<u32>(left - 8));
+        }
+        if (left <= 65795) {
+            s2Push(out, 1 | (6 << 2))?;
+            s2Push(out, 0)?;
+            s2Push(out, truncate<u32>(left - 260))?;
+            return s2Push(out, truncate<u32>((left - 260) >> 8));
+        }
+        let most: usize = 16777215 + 65540;
+        // At most the longest repeat, leaving at least 4 for the next.
+        var n = left;
+        if (n > most) {
+            n = if (left - most < 4) left - 4 else most;
+        }
+        s2Push(out, 1 | (7 << 2))?;
+        s2Push(out, 0)?;
+        for (k in 0..3) {
+            s2Push(out, truncate<u32>((n - 65540) >> (8 * k)))?;
+        }
+        left -= n;
+        if (left == 0) {
+            return Ok();
+        }
+    }
+}
+
+/// A copy of `length` bytes from `offset` back: a one-byte copy where it fits, else two- or four-byte offsets for
+/// the first 64 bytes, then a repeat for the rest.
+fn s2Copy(out: borrow mut Vector<u8>, offset: usize, length: usize) -> Result<void, S2Error> {
+    if (length >= 4 && length <= 11 && offset < 2048) {
+        s2Push(out, truncate<u32>(1 | ((length - 4) << 2) | ((offset >> 8) << 5)))?;
+        return s2Push(out, truncate<u32>(offset));
+    }
+    var first = if (length > 64) 64 else length;
+    if (length - first > 0 && length - first < 4) {
+        first = length - 4;
+    }
+    if (offset <= 65535) {
+        s2Push(out, truncate<u32>(2 | ((first - 1) << 2)))?;
+        s2Push(out, truncate<u32>(offset))?;
+        s2Push(out, truncate<u32>(offset >> 8))?;
+    } else {
+        s2Push(out, truncate<u32>(3 | ((first - 1) << 2)))?;
+        for (k in 0..4) {
+            s2Push(out, truncate<u32>(offset >> (8 * k)))?;
+        }
+    }
+    if (length > first) {
+        s2Repeat(out, length - first)?;
+    }
+    return Ok();
+}
+
+fn s2Hash(v: u32) -> usize => (truncate<u32>((v as u64) * 0x1E35A7BD) >> (32 - S2_TABLE_BITS)) as usize;
+
+/// Compresses one block onto `out` (its length, then literals and copies, greedily from a table of where each
+/// four bytes were last seen). False, with `out` as it was, when the block would not come out smaller by a 32nd,
+/// as s2's encodeBlock gives up.
+public fn s2EncodeBlock(src: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, S2Error> {
+    if (src.length < S2_MIN_COMPRESSED) {
+        return Ok(false);
+    }
+    let base = out.length;
+    var n = src.length;
+    while (n >= 0x80) {
+        s2Push(out, truncate<u32>(n | 0x80))?;
+        n = n >> 7;
+    }
+    s2Push(out, truncate<u32>(n))?;
+    let limit = base + src.length - src.length / 32;
+    var table = Vector<u32>.create();
+    if (!table.resize(1 << S2_TABLE_BITS, 0).isOk()) {
+        return Err(S2Error.NoMemory);
+    }
+    var s: usize = 0;
+    var emitted: usize = 0;
+    let end = src.length - 8;
+    while (s + 4 <= end) {
+        let current = s2Load32(src, s);
+        let h = s2Hash(current);
+        let seen = table[h] as usize;
+        table[h] = truncate<u32>(s + 1);
+        if (seen > 0 && s2Load32(src, seen - 1) == current) {
+            let from = seen - 1;
+            var m: usize = 4;
+            while (s + m < src.length && src[from + m] == src[s + m]) {
+                m += 1;
+            }
+            s2Literal(out, src[emitted..s])?;
+            s2Copy(out, s - from, m)?;
+            s += m;
+            emitted = s;
+            if (out.length >= limit) {
+                out.truncate(base);
+                return Ok(false);
+            }
+        } else {
+            s += 1 + ((s - emitted) >> 5);
+        }
+    }
+    s2Literal(out, src[emitted..src.length])?;
+    if (out.length >= limit) {
+        out.truncate(base);
+        return Ok(false);
+    }
+    return Ok(true);
+}
+
+/// Appends `data` as one S2 stream, as nats-server's writer makes on each flush: the stream identifier, then a chunk
+/// for each block of 1 MiB, compressed where that makes it smaller (and never with `compress` false:
+/// s2_uncompressed).
+public fn s2Stream(data: Slice<u8>, compress: bool, out: borrow mut Vector<u8>) -> Result<void, S2Error> {
+    s2Push(out, 0xFF)?;
+    if (!out.extend([6u8, 0u8, 0u8][..]).isOk() || !out.extend("S2sTwO".bytes()).isOk()) {
+        return Err(S2Error.NoMemory);
+    }
+    var at: usize = 0;
+    while (at < data.length) {
+        let stop = if (data.length - at > S2_WRITER_BLOCK) at + S2_WRITER_BLOCK else data.length;
+        let block = data[at..stop];
+        let header = out.length;
+        // The header and checksum, filled in once the body's length is known.
+        if (!out.extend([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8][..]).isOk()) {
+            return Err(S2Error.NoMemory);
+        }
+        let packed = compress && s2EncodeBlock(block, out)?;
+        if (!packed && !out.extend(block).isOk()) {
+            return Err(S2Error.NoMemory);
+        }
+        let length = out.length - header - 4;
+        let checksum = s2Checksum(block);
+        out[header] = if (packed) 0u8 else 1u8;
+        out[header + 1] = truncate<u8>(length);
+        out[header + 2] = truncate<u8>(length >> 8);
+        out[header + 3] = truncate<u8>(length >> 16);
+        out[header + 4] = truncate<u8>(checksum);
+        out[header + 5] = truncate<u8>(checksum >> 8);
+        out[header + 6] = truncate<u8>(checksum >> 16);
+        out[header + 7] = truncate<u8>(checksum >> 24);
+        at = stop;
+    }
+    return Ok();
+}
