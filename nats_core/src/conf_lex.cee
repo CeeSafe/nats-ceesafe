@@ -1,0 +1,1085 @@
+// NATS Server's config lexer (`nats-server/conf/lex.go`), from the ported unit modules/config/src/lexer/conf_lex.cee
+// (checked there against Go's lexer), reshaped: its benchmark and digest helpers left out.
+
+public struct ConfToken {
+    public typ: i32; // matches Go itemType iota: 0=Error, 2=EOF, 3=Key, 4=Text, 5=String, 6=Bool, 7=Int, 8=Float, 9=Datetime, 10=ArrStart, 11=ArrEnd, 12=MapStart, 13=MapEnd, 14=CommentStart, 15=Var, 16=Include
+    public val: Vector<u8>;
+}
+
+enum LexState {
+    Done,
+    Top,
+    TopValueEnd,
+    BlockStart,
+    BlockValueEnd,
+    BlockEnd,
+    KeyStart,
+    Key,
+    DubQuotedKey,
+    QuotedKey,
+    KeyEnd,
+    IncludeStart,
+    Include,
+    IncludeQuotedString,
+    IncludeDubQuotedString,
+    IncludeString,
+    Value,
+    ArrayValue,
+    ArrayValueEnd,
+    ArrayEnd,
+    MapKeyStart,
+    MapKey,
+    MapQuotedKey,
+    MapDubQuotedKey,
+    MapKeyEnd,
+    MapValue,
+    MapValueEnd,
+    MapEnd,
+    QuotedString,
+    DubQuotedString,
+    RawString,
+    BlockString,
+    StringEscape,
+    StringBinary,
+    NumStart,
+    NumOrDateOrIP,
+    ConvenientNum,
+    DateAfterYear,
+    NegNumStart,
+    NegNum,
+    FloatStart,
+    Float,
+    IPAddr,
+    CommentStart,
+    Comment,
+}
+
+/// conf/lex.go as a tokenizer: the whole input to tokens, ending with EOF or an Error token.
+public struct ConfLexer {
+    fn isDigit(c: u8) -> bool => c >= 48 && c <= 57;
+    fn isWhitespace(c: u8) -> bool => c == 32 || c == 9;
+    fn isNL(c: u8) -> bool => c == 10 || c == 13;
+    fn isSpace(c: u8) -> bool => c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+    fn isKeySep(c: u8) -> bool => c == 61 || c == 58;
+    fn lowerAscii(c: u8) -> u8 => if (c >= 65 && c <= 90) c + 32 else c;
+
+    fn isNumSuffix(c: u8) -> bool =>
+        c == 107 || c == 75 || c == 109 || c == 77 || c == 103 || c == 71 ||
+            c == 116 || c == 84 || c == 112 || c == 80 || c == 101 || c == 69;
+
+    fn hexVal(c: u8) -> i32 {
+        if (c >= 48 && c <= 57) { return (c - 48) as i32; }
+        if (c >= 97 && c <= 102) { return (c - 87) as i32; }
+        if (c >= 65 && c <= 70) { return (c - 55) as i32; }
+        return -1;
+    }
+
+    fn eqLower(s: Slice<u8>, lit: StringView) -> bool {
+        let lb = lit.bytes();
+        if (s.length != lb.length) { return false; }
+        for (i in 0..s.length) {
+            if (ConfLexer.lowerAscii(s[i]) != lb[i]) { return false; }
+        }
+        return true;
+    }
+
+    fn isBoolSlice(s: Slice<u8>) -> bool =>
+        ConfLexer.eqLower(s, "true") || ConfLexer.eqLower(s, "false") ||
+            ConfLexer.eqLower(s, "on") || ConfLexer.eqLower(s, "off") ||
+            ConfLexer.eqLower(s, "yes") || ConfLexer.eqLower(s, "no");
+
+    fn pushBytes(dst: borrow mut Vector<u8>, src: Slice<u8>) {
+        for (i in 0..src.length) {
+            match (dst.push(src[i])) { Ok() => {} Err(_) => {} }
+        }
+    }
+
+    fn clearVec(v: borrow mut Vector<u8>) {
+        while (v.length > 0) {
+            let _ = v.pop();
+        }
+    }
+
+    fn popState(stack: borrow mut Vector<LexState>) -> LexState {
+        if (stack.length == 0) {
+            return LexState.Done;
+        }
+        let s = stack[stack.length - 1];
+        let _ = stack.pop();
+        return s;
+    }
+
+    fn pushState(stack: borrow mut Vector<LexState>, st: LexState) {
+        match (stack.push(st)) { Ok() => {} Err(_) => {} }
+    }
+
+    fn emitToken(
+        tokens: borrow mut Vector<ConfToken>,
+        typ: i32,
+        parts: borrow mut Vector<u8>,
+        input: Slice<u8>,
+        start: borrow mut usize,
+        pos: usize,
+        clearParts: bool,
+    ) {
+        var val = Vector<u8>.create();
+        ConfLexer.pushBytes(mut val, parts.view());
+        if (start <= pos && pos <= input.length) {
+            ConfLexer.pushBytes(mut val, input[start..pos]);
+        }
+        if (clearParts) {
+            ConfLexer.clearVec(mut parts);
+        }
+        match (tokens.push(ConfToken { typ: typ, val: val })) { Ok() => {} Err(_) => {} }
+        start = pos;
+    }
+
+    fn emitErr(tokens: borrow mut Vector<ConfToken>) -> LexState {
+        let empty = Vector<u8>.create();
+        match (tokens.push(ConfToken { typ: 0, val: empty })) { Ok() => {} Err(_) => {} }
+        return LexState.Done;
+    }
+
+    public fn tokenize(input: Slice<u8>) -> Vector<ConfToken> {
+        var tokens = Vector<ConfToken>.create();
+        var stack = Vector<LexState>.create();
+        var parts = Vector<u8>.create();
+        var state = LexState.Top;
+        var strRetState = LexState.RawString;
+        var start: usize = 0;
+        var pos: usize = 0;
+
+        loop {
+            match (state) {
+                LexState.Done => { break; }
+
+                LexState.Top => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 123) {
+                            pos += 1;
+                            start = pos;
+                            ConfLexer.pushState(mut stack, LexState.Top);
+                            state = LexState.BlockStart;
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.Top);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.Top);
+                            state = LexState.CommentStart;
+                        } else {
+                            ConfLexer.pushState(mut stack, LexState.TopValueEnd);
+                            state = LexState.KeyStart;
+                        }
+                    }
+                }
+
+                LexState.TopValueEnd => {
+                    if (pos >= input.length) {
+                        start = pos;
+                        state = LexState.Top;
+                    } else {
+                        let c = input[pos];
+                        if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.Top);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.Top);
+                            state = LexState.CommentStart;
+                        } else if (ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                        } else if (ConfLexer.isNL(c) || c == 59 || c == 44 || c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.Top;
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.BlockStart => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 123) {
+                            pos += 1;
+                            start = pos;
+                            ConfLexer.pushState(mut stack, LexState.BlockEnd);
+                        } else if (c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = ConfLexer.popState(mut stack);
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.BlockStart);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.BlockStart);
+                            state = LexState.CommentStart;
+                        } else {
+                            ConfLexer.pushState(mut stack, LexState.BlockValueEnd);
+                            state = LexState.KeyStart;
+                        }
+                    }
+                }
+
+                LexState.BlockValueEnd => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.BlockValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.BlockValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                        } else if (ConfLexer.isNL(c) || c == 59 || c == 44) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.BlockStart;
+                        } else if (c == 125) {
+                            state = LexState.BlockEnd;
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.BlockEnd => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.BlockStart);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.BlockStart);
+                            state = LexState.CommentStart;
+                        } else if (ConfLexer.isNL(c) || ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                        } else if (c == 59 || c == 44) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.BlockStart;
+                        } else if (c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.KeyStart => {
+                    if (pos >= input.length) {
+                        start = pos;
+                        state = LexState.Key;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isKeySep(c)) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 34) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.DubQuotedKey;
+                        } else if (c == 39) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.QuotedKey;
+                        } else {
+                            start = pos;
+                            pos += 1;
+                            state = LexState.Key;
+                        }
+                    }
+                }
+
+                LexState.DubQuotedKey => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else if (input[pos] == 34) {
+                        ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = LexState.KeyEnd;
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.QuotedKey => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else if (input[pos] == 39) {
+                        ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = LexState.KeyEnd;
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.Key => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                        state = LexState.KeyEnd;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            if (ConfLexer.eqLower(input[start..pos], "include")) {
+                                start = pos;
+                                state = LexState.IncludeStart;
+                            } else {
+                                ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                                state = LexState.KeyEnd;
+                            }
+                        } else if (ConfLexer.isKeySep(c)) {
+                            ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                            state = LexState.KeyEnd;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+
+                LexState.KeyEnd => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                        state = LexState.Done;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (ConfLexer.isKeySep(c)) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.Value;
+                        } else {
+                            state = LexState.Value;
+                        }
+                    }
+                }
+
+                LexState.IncludeStart => {
+                    if (pos < input.length && ConfLexer.isWhitespace(input[pos])) {
+                        pos += 1;
+                        start = pos;
+                    } else {
+                        state = LexState.Include;
+                    }
+                }
+
+                LexState.Include => {
+                    if (pos >= input.length) {
+                        state = LexState.IncludeString;
+                    } else {
+                        let c = input[pos];
+                        if (c == 39) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.IncludeQuotedString;
+                        } else if (c == 34) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.IncludeDubQuotedString;
+                        } else if (c == 91 || c == 123 || c == 40 || c == 45 || c == 92 ||
+                            ConfLexer.isDigit(c) || ConfLexer.isNL(c)) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            state = LexState.IncludeString;
+                        }
+                    }
+                }
+
+                LexState.IncludeQuotedString => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else if (input[pos] == 39) {
+                        ConfLexer.emitToken(mut tokens, 16, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.IncludeDubQuotedString => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else if (input[pos] == 34) {
+                        ConfLexer.emitToken(mut tokens, 16, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.IncludeString => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 16, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isNL(c) || c == 59 || c == 125 || ConfLexer.isWhitespace(c)) {
+                            ConfLexer.emitToken(mut tokens, 16, mut parts, input, mut start, pos, false);
+                            state = ConfLexer.popState(mut stack);
+                        } else if (c == 39) {
+                            ConfLexer.emitToken(mut tokens, 16, mut parts, input, mut start, pos, false);
+                            pos += 1;
+                            start = pos;
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+
+                LexState.Value => {
+                    if (pos >= input.length) {
+                        strRetState = LexState.RawString;
+                        state = LexState.RawString;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 91) {
+                            pos += 1;
+                            start = pos;
+                            ConfLexer.emitToken(mut tokens, 10, mut parts, input, mut start, pos, false);
+                            state = LexState.ArrayValue;
+                        } else if (c == 123) {
+                            pos += 1;
+                            start = pos;
+                            ConfLexer.emitToken(mut tokens, 12, mut parts, input, mut start, pos, false);
+                            state = LexState.MapKeyStart;
+                        } else if (c == 39) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.QuotedString;
+                        } else if (c == 34) {
+                            pos += 1;
+                            start = pos;
+                            strRetState = LexState.DubQuotedString;
+                            state = LexState.DubQuotedString;
+                        } else if (c == 45) {
+                            pos += 1;
+                            state = LexState.NegNumStart;
+                        } else if (c == 40) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.BlockString;
+                        } else if (ConfLexer.isDigit(c)) {
+                            state = LexState.NumStart;
+                        } else if (c == 46 || ConfLexer.isNL(c)) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            strRetState = LexState.RawString;
+                            state = LexState.RawString;
+                        }
+                    }
+                }
+
+                LexState.ArrayValue => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.ArrayValue);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.ArrayValue);
+                            state = LexState.CommentStart;
+                        } else if (c == 44) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else if (c == 93) {
+                            pos += 1;
+                            state = LexState.ArrayEnd;
+                        } else {
+                            ConfLexer.pushState(mut stack, LexState.ArrayValueEnd);
+                            state = LexState.Value;
+                        }
+                    }
+                }
+
+                LexState.ArrayValueEnd => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.ArrayValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.ArrayValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (c == 44 || ConfLexer.isNL(c)) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.ArrayValue;
+                        } else if (c == 93) {
+                            pos += 1;
+                            state = LexState.ArrayEnd;
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.ArrayEnd => {
+                    start = pos;
+                    ConfLexer.emitToken(mut tokens, 11, mut parts, input, mut start, pos, false);
+                    state = ConfLexer.popState(mut stack);
+                }
+
+                LexState.MapKeyStart => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isKeySep(c) || c == 93) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapEnd;
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.MapKeyStart);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.MapKeyStart);
+                            state = LexState.CommentStart;
+                        } else if (c == 39) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapQuotedKey;
+                        } else if (c == 34) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapDubQuotedKey;
+                        } else {
+                            start = pos;
+                            pos += 1;
+                            state = LexState.MapKey;
+                        }
+                    }
+                }
+
+                LexState.MapQuotedKey => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else if (input[pos] == 39) {
+                        ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = LexState.MapKeyEnd;
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.MapDubQuotedKey => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else if (input[pos] == 34) {
+                        ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = LexState.MapKeyEnd;
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.MapKey => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            if (ConfLexer.eqLower(input[start..pos], "include")) {
+                                start = pos;
+                                ConfLexer.pushState(mut stack, LexState.MapValueEnd);
+                                state = LexState.IncludeStart;
+                            } else {
+                                ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                                state = LexState.MapKeyEnd;
+                            }
+                        } else if (ConfLexer.isKeySep(c)) {
+                            ConfLexer.emitToken(mut tokens, 3, mut parts, input, mut start, pos, false);
+                            state = LexState.MapKeyEnd;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+
+                LexState.MapKeyEnd => {
+                    if (pos >= input.length) {
+                        state = LexState.MapValue;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (ConfLexer.isKeySep(c)) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapValue;
+                        } else {
+                            state = LexState.MapValue;
+                        }
+                    }
+                }
+
+                LexState.MapValue => {
+                    if (pos >= input.length) {
+                        ConfLexer.pushState(mut stack, LexState.MapValueEnd);
+                        state = LexState.Value;
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isSpace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 44) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else if (c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapEnd;
+                        } else {
+                            ConfLexer.pushState(mut stack, LexState.MapValueEnd);
+                            state = LexState.Value;
+                        }
+                    }
+                }
+
+                LexState.MapValueEnd => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isWhitespace(c)) {
+                            pos += 1;
+                            start = pos;
+                        } else if (c == 35) {
+                            pos += 1;
+                            ConfLexer.pushState(mut stack, LexState.MapValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (c == 47 && pos + 1 < input.length && input[pos + 1] == 47) {
+                            pos += 2;
+                            ConfLexer.pushState(mut stack, LexState.MapValueEnd);
+                            state = LexState.CommentStart;
+                        } else if (c == 59 || c == 44 || ConfLexer.isNL(c)) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapKeyStart;
+                        } else if (c == 125) {
+                            pos += 1;
+                            start = pos;
+                            state = LexState.MapEnd;
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.MapEnd => {
+                    start = pos;
+                    ConfLexer.emitToken(mut tokens, 13, mut parts, input, mut start, pos, false);
+                    state = ConfLexer.popState(mut stack);
+                }
+
+                LexState.QuotedString => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else if (input[pos] == 39) {
+                        ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, false);
+                        pos += 1;
+                        start = pos;
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.DubQuotedString => {
+                    if (pos >= input.length) {
+                        if (pos > start) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 2, mut parts, input, mut start, pos, false);
+                            state = LexState.Done;
+                        }
+                    } else if (input[pos] == 92) {
+                        ConfLexer.pushBytes(mut parts, input[start..pos]);
+                        pos += 1;
+                        start = pos;
+                        state = LexState.StringEscape;
+                    } else if (input[pos] == 34) {
+                        ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                        pos += 1;
+                        start = pos;
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.RawString => {
+                    if (pos >= input.length) {
+                        if (parts.length > 0) {
+                            ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                        } else if (ConfLexer.isBoolSlice(input[start..pos])) {
+                            ConfLexer.emitToken(mut tokens, 6, mut parts, input, mut start, pos, false);
+                        } else if (start < pos && input[start] == 36) {
+                            start += 1;
+                            ConfLexer.emitToken(mut tokens, 15, mut parts, input, mut start, pos, false);
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                        }
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        let c = input[pos];
+                        if (c == 92) {
+                            ConfLexer.pushBytes(mut parts, input[start..pos]);
+                            pos += 1;
+                            start = pos;
+                            state = LexState.StringEscape;
+                        } else if (ConfLexer.isNL(c) || c == 59 || c == 44 || c == 93 || c == 125 ||
+                            ConfLexer.isWhitespace(c)) {
+                            if (parts.length > 0) {
+                                ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                            } else if (ConfLexer.isBoolSlice(input[start..pos])) {
+                                ConfLexer.emitToken(mut tokens, 6, mut parts, input, mut start, pos, false);
+                            } else if (start < pos && input[start] == 36) {
+                                start += 1;
+                                ConfLexer.emitToken(mut tokens, 15, mut parts, input, mut start, pos, false);
+                            } else {
+                                ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                            }
+                            state = ConfLexer.popState(mut stack);
+                        } else if (c == 39) {
+                            ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, true);
+                            pos += 1;
+                            start = pos;
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+
+                LexState.BlockString => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else if (input[pos] == 41) {
+                        let prevNl = pos > 0 && input[pos - 1] == 10;
+                        let nextOk = (pos + 1 >= input.length) || input[pos + 1] == 10 || input[pos + 1] == 0;
+                        if (prevNl && nextOk) {
+                            ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, false);
+                            pos += 1;
+                            start = pos;
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            pos += 1;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+
+                LexState.StringEscape => {
+                    if (pos >= input.length) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let c = input[pos];
+                        pos += 1;
+                        if (c == 120) {
+                            state = LexState.StringBinary;
+                        } else if (c == 116) {
+                            match (parts.push(9u8)) { Ok() => {} Err(_) => {} }
+                            start = pos;
+                            state = strRetState;
+                        } else if (c == 110) {
+                            match (parts.push(10u8)) { Ok() => {} Err(_) => {} }
+                            start = pos;
+                            state = strRetState;
+                        } else if (c == 114) {
+                            match (parts.push(13u8)) { Ok() => {} Err(_) => {} }
+                            start = pos;
+                            state = strRetState;
+                        } else if (c == 34) {
+                            match (parts.push(34u8)) { Ok() => {} Err(_) => {} }
+                            start = pos;
+                            state = strRetState;
+                        } else if (c == 92) {
+                            match (parts.push(92u8)) { Ok() => {} Err(_) => {} }
+                            start = pos;
+                            state = strRetState;
+                        } else {
+                            state = ConfLexer.emitErr(mut tokens);
+                        }
+                    }
+                }
+
+                LexState.StringBinary => {
+                    if (pos + 1 >= input.length || ConfLexer.isNL(input[pos]) || ConfLexer.isNL(
+                        input[pos + 1],
+                    )) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        let hi = ConfLexer.hexVal(input[pos]);
+                        let lo = ConfLexer.hexVal(input[pos + 1]);
+                        if (hi < 0 || lo < 0) {
+                            state = ConfLexer.emitErr(mut tokens);
+                        } else {
+                            match (parts.push(truncate<u8>((hi * 16) + lo))) { Ok() => {} Err(_) => {} }
+                            pos += 2;
+                            start = pos;
+                            state = strRetState;
+                        }
+                    }
+                }
+
+                LexState.NumStart => {
+                    if (pos < input.length && ConfLexer.isDigit(input[pos])) {
+                        pos += 1;
+                        state = LexState.NumOrDateOrIP;
+                    } else {
+                        state = ConfLexer.emitErr(mut tokens);
+                    }
+                }
+
+                LexState.NumOrDateOrIP => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        let c = input[pos];
+                        if (c == 45) {
+                            pos += 1;
+                            if (pos - start != 5) {
+                                state = ConfLexer.emitErr(mut tokens);
+                            } else {
+                                state = LexState.DateAfterYear;
+                            }
+                        } else if (ConfLexer.isDigit(c)) {
+                            pos += 1;
+                        } else if (c == 46) {
+                            pos += 1;
+                            state = LexState.FloatStart;
+                        } else if (ConfLexer.isNumSuffix(c)) {
+                            pos += 1;
+                            state = LexState.ConvenientNum;
+                        } else if (ConfLexer.isNL(c) || c == 125 || c == 59 || c == 44 ||
+                            c == 93 || ConfLexer.isWhitespace(c)) {
+                            ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            pos += 1;
+                            strRetState = LexState.RawString;
+                            state = LexState.RawString;
+                        }
+                    }
+                }
+
+                LexState.ConvenientNum => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        let c = input[pos];
+                        if (c == 98 || c == 66 || c == 105 || c == 73) {
+                            pos += 1;
+                        } else if (ConfLexer.isNL(c) || c == 125 || c == 59 || c == 44 ||
+                            c == 93 || ConfLexer.isWhitespace(c)) {
+                            ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                            state = ConfLexer.popState(mut stack);
+                        } else {
+                            strRetState = LexState.RawString;
+                            state = LexState.RawString;
+                        }
+                    }
+                }
+
+                LexState.DateAfterYear => {
+                    let pat = "00-00T00:00:00Z".bytes();
+                    var ok = true;
+                    for (k in 0..pat.length) {
+                        if (pos >= input.length) { ok = false; break; }
+                        let c = input[pos];
+                        pos += 1;
+                        if (pat[k] == 48) {
+                            if (!ConfLexer.isDigit(c)) { ok = false; break; }
+                        } else if (c != pat[k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        state = ConfLexer.emitErr(mut tokens);
+                    } else {
+                        ConfLexer.emitToken(mut tokens, 9, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    }
+                }
+
+                LexState.NegNumStart => {
+                    if (pos < input.length && ConfLexer.isDigit(input[pos])) {
+                        pos += 1;
+                        state = LexState.NegNum;
+                    } else {
+                        state = ConfLexer.emitErr(mut tokens);
+                    }
+                }
+
+                LexState.NegNum => {
+                    if (pos >= input.length) {
+                        ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        let c = input[pos];
+                        if (ConfLexer.isDigit(c)) {
+                            pos += 1;
+                        } else if (c == 46) {
+                            pos += 1;
+                            state = LexState.FloatStart;
+                        } else if (ConfLexer.isNumSuffix(c)) {
+                            pos += 1;
+                            state = LexState.ConvenientNum;
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 7, mut parts, input, mut start, pos, false);
+                            state = ConfLexer.popState(mut stack);
+                        }
+                    }
+                }
+
+                LexState.FloatStart => {
+                    if (pos < input.length && ConfLexer.isDigit(input[pos])) {
+                        pos += 1;
+                        state = LexState.Float;
+                    } else {
+                        state = ConfLexer.emitErr(mut tokens);
+                    }
+                }
+
+                LexState.Float => {
+                    if (pos < input.length && ConfLexer.isDigit(input[pos])) {
+                        pos += 1;
+                    } else if (pos < input.length && input[pos] == 46) {
+                        pos += 1;
+                        state = LexState.IPAddr;
+                    } else {
+                        ConfLexer.emitToken(mut tokens, 8, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    }
+                }
+
+                LexState.IPAddr => {
+                    if (pos < input.length) {
+                        let c = input[pos];
+                        if (ConfLexer.isDigit(c) || c == 46 || c == 58 || c == 45) {
+                            pos += 1;
+                        } else {
+                            ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, false);
+                            state = ConfLexer.popState(mut stack);
+                        }
+                    } else {
+                        ConfLexer.emitToken(mut tokens, 5, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    }
+                }
+
+                LexState.CommentStart => {
+                    start = pos;
+                    ConfLexer.emitToken(mut tokens, 14, mut parts, input, mut start, pos, false);
+                    state = LexState.Comment;
+                }
+
+                LexState.Comment => {
+                    if (pos >= input.length || ConfLexer.isNL(input[pos])) {
+                        ConfLexer.emitToken(mut tokens, 4, mut parts, input, mut start, pos, false);
+                        state = ConfLexer.popState(mut stack);
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        return tokens;
+    }
+}

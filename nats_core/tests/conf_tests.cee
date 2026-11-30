@@ -1,0 +1,291 @@
+// Tests of the config parser against nats-server's own.
+//
+// tests/fixtures/conf_corpus.txt holds 49 config texts separated by "\n%%\n". It has the samples of Go's
+// conf/parse_test.go (TestSimpleTopLevel, TestBools, TestSimpleVariable, TestNestedVariable, TestMissingVariable,
+// TestConvenientNumbers, TestSample1, 3, 4 and 5) and common nats-server settings, edge cases and errors.
+// tests/fixtures/conf_expected_go.txt holds, line by line, what Go's conf.Parse (nats-server upstream 4d4596372)
+// made of each, in a canonical form: maps with sorted keys, s:"…" (strconv.Quote), i:N, f:N (strconv 'g' -1),
+// b:…, t:… and […], or ERROR. A small Go program (confdump, kept outside this tree) wrote it on 2026-11-30.
+
+fn readFixture(name: StringView) -> Vector<u8> {
+    var path = String.create();
+    path.append("tests/fixtures/")!;
+    path.append(name)!;
+    var file = File.open(path.view())!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            return out;
+        }
+        out.extend(buffer[0..n])!;
+    }
+}
+
+/// strconv.Quote for the ASCII these texts use: \a \b \f \n \r \t \v \\ \" escaped, other controls as \x.., the rest
+/// as it is.
+fn quote(out: borrow mut String, s: StringView) {
+    out.append("\"")!;
+    let b = s.bytes();
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (c == 34u8) {
+            out.append("\\\"")!;
+        } else if (c == 92u8) {
+            out.append("\\\\")!;
+        } else if (c == 10u8) {
+            out.append("\\n")!;
+        } else if (c == 13u8) {
+            out.append("\\r")!;
+        } else if (c == 9u8) {
+            out.append("\\t")!;
+        } else if (c == 7u8) {
+            out.append("\\a")!;
+        } else if (c == 8u8) {
+            out.append("\\b")!;
+        } else if (c == 12u8) {
+            out.append("\\f")!;
+        } else if (c == 11u8) {
+            out.append("\\v")!;
+        } else if (c < 32u8 || c == 127u8) {
+            out.append("\\x")!;
+            out.appendHex(c as u64, 2, false)!;
+        } else {
+            out.appendUtf8(b[i..i + 1])!;
+        }
+    }
+    out.append("\"")!;
+}
+
+/// strconv.FormatFloat(f, 'g', -1, 64) for the values the corpus has: the fewest decimals that read back the same.
+fn formatFloat(out: borrow mut String, f: f64) {
+    for (digits in 0..17u32) {
+        var trial = String.create();
+        trial.appendFixed(f, digits)!;
+        match (trial.view().parseFloat<f64>()) {
+            Some(back) => {
+                if (back == f) {
+                    out.append(trial.view())!;
+                    return;
+                }
+            }
+            null => {}
+        }
+    }
+    out.appendFixed(f, 17)!;
+}
+
+fn canon(out: borrow mut String, v: borrow ConfValue) {
+    match (v) {
+        ConfValue.Str(s) => {
+            out.append("s:")!;
+            quote(mut out, s.view());
+        }
+        ConfValue.Int(n) => {
+            out.append("i:")!;
+            if (n < 0) {
+                out.append("-")!;
+                out.appendNumber(truncate<u64>(-(n + 1)) + 1)!;
+            } else {
+                out.appendNumber(truncate<u64>(n))!;
+            }
+        }
+        ConfValue.Float(f) => {
+            out.append("f:")!;
+            formatFloat(mut out, f);
+        }
+        ConfValue.Bool(b) => { out.append(if (b) "b:true" else "b:false")!; }
+        ConfValue.Time(t) => {
+            out.append("t:")!;
+            out.append(t.view())!;
+        }
+        ConfValue.Array(items) => {
+            out.append("[")!;
+            for (i in 0..items.length) {
+                if (i > 0) {
+                    out.append(",")!;
+                }
+                canon(mut out, items[i]);
+            }
+            out.append("]")!;
+        }
+        ConfValue.Map(m) => { canonMap(mut out, m); }
+    }
+}
+
+fn canonMap(out: borrow mut String, m: borrow ConfMap) {
+    // Go's sort.Strings: byte order.
+    var order = Vector<usize>.create();
+    for (i in 0..m.length()) {
+        order.push(i)!;
+    }
+    for (i in 1..order.length) {
+        var j = i;
+        while (j > 0 && m.keyAt(order[j - 1]).compare(m.keyAt(order[j])) > 0) {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    out.append("{")!;
+    for (k in 0..order.length) {
+        if (k > 0) {
+            out.append(",")!;
+        }
+        quote(mut out, m.keyAt(order[k]));
+        out.append(":")!;
+        canon(mut out, m.valueAt(order[k]));
+    }
+    out.append("}")!;
+}
+
+@test
+fn parsesAsNatsServerDoes() -> Result<void, TestFailure> {
+    let corpus = readFixture("conf_corpus.txt");
+    let expected = readFixture("conf_expected_go.txt");
+    let corpusText = StringView.fromUtf8(corpus.view()) ?? "";
+    let expectedText = StringView.fromUtf8(expected.view()) ?? "";
+    var wants = Vector<StringView>.create();
+    for (line in expectedText.split("\n")) {
+        if (line.length() > 0) {
+            wants.push(line)!;
+        }
+    }
+    // Known differences, on purpose (src/conf.cee): Go's lexer rejects an integer right after '[' ("Expected an
+    // array value terminator ... but got ' '"), so "bar=[1,2]" and "bar=[1, 2, 3]" are errors there, while
+    // "bar=[ 1, 2 ]" is not. nats-ceesafe accepts all three.
+    let knownDifferences = [14usize, 15];
+    var index: usize = 0;
+    var differing: u64 = 0;
+    var report = String.create();
+    for (text in corpusText.split("\n%%\n")) {
+        var got = String.create();
+        match (parseConf(text.bytes(), "")) {
+            Ok(m) => { canonMap(mut got, borrow m); }
+            Err(_) => { got.append("ERROR")!; }
+        }
+        let want = if (index < wants.length) wants[index] else "<no expected line>";
+        var known = false;
+        for (k in 0..knownDifferences.length) {
+            if (knownDifferences[k] == index + 1) {
+                known = true;
+            }
+        }
+        if (known) {
+            if (got.view() == want) {
+                differing += 1;
+                report.append("text ")!;
+                report.appendNumber(index as u64 + 1)!;
+                report.append(" is listed as a known difference but now matches Go\n")!;
+            }
+        } else if (got.view() != want) {
+            differing += 1;
+            report.append("text ")!;
+            report.appendNumber(index as u64 + 1)!;
+            report.append(":\n  Go:    ")!;
+            report.append(want)!;
+            report.append("\n  ours:  ")!;
+            report.append(got.view())!;
+            report.append("\n")!;
+        }
+        index += 1;
+    }
+    Check.equalU64(wants.length as u64, index as u64)?;
+    if (differing > 0) {
+        return Check.fail(report.view());
+    }
+    return Ok();
+}
+
+/// TestIncludes' rule: an include is read relative to the including file, at the top level and inside a block.
+/// Expected: Go's conf.ParseFile of the same file (nats-server upstream 4d4596372, 2026-11-30).
+@test
+fn includesAsNatsServerDoes() -> Result<void, TestFailure> {
+    let m = match (parseFile("tests/fixtures/includes/main.conf")) {
+        Ok(m) => m,
+        Err(e) => { return Check.fail(e.text()); }
+    };
+    var got = String.create();
+    canonMap(mut got, borrow m);
+    return Check.equalText(
+        "{\"authorization\":{\"password\":s:\"$2a$10$QZ3Vh0ujjJG2G5BJWSKY3Ov0KqGxB509F8ajcQsFRGKGDOI7Y2CJ2\",\"user\":s:\"derek\"},\"limits\":{\"max_payload\":i:2097152,\"ping_max\":i:3},\"port\":i:4333,\"server_name\":s:\"with-include\"}",
+        got.view(),
+    );
+}
+
+@test
+fn missingIncludeIsAnError() -> Result<void, TestFailure> {
+    let r = parseConf("include ./nothere.conf".bytes(), "tests/fixtures");
+    return Check.isTrue(!r.isOk(), "a missing include file is an error, as in conf.ParseFile");
+}
+
+/// time.ParseDuration's results, in milliseconds (Go's own values for these strings).
+@test
+fn durations() -> Result<void, TestFailure> {
+    let texts = ["2m", "30s", "1h30m", "500ms", "1.5s", "0", "2m0s", "100us", "1h", "250ms500ms"];
+    let ms = [120000u64, 30000, 5400000, 500, 1500, 0, 120000, 0, 3600000, 750];
+    for (i in 0..texts.length) {
+        match (parseDurationMs(texts[i])) {
+            Some(v) => { Check.equalU64(ms[i], v)?; }
+            null => { return Check.fail(texts[i]); }
+        }
+    }
+    let bad = ["", "10", "s", "1x", "-1s", "1.2.3s"];
+    for (i in 0..bad.length) {
+        Check.isTrue(parseDurationMs(bad[i]).isNull(), bad[i])?;
+    }
+    return Ok();
+}
+
+fn applied(text: StringView) -> Result<ServerOptions, ConfError> {
+    let m = parseConf(text.bytes(), "")?;
+    var o = ServerOptions.defaults();
+    let _ = applyConfig(borrow m, mut o)?;
+    return Ok(o);
+}
+
+/// processConfigFileLine for the phase-1 settings; keys in any case, as opts.go lowers them.
+@test
+fn settingsReachTheOptions() -> Result<void, TestFailure> {
+    let o = match (applied(
+        "LISTEN: 127.0.0.1:5222\nServer_Name: edge\nmax_payload: 2MB\nmax_pending: 1GB\nmax_control_line: 8KB\nping_interval: \"30s\"\nping_max: 5\nauthorization { USER: a, Password: b, timeout: 0.5 }",
+    )) {
+        Ok(o) => o,
+        Err(e) => { return Check.fail(e.text()); }
+    };
+    Check.equalText("127.0.0.1", o.host.view())?;
+    Check.equalU64(5222, o.port as u64)?;
+    Check.equalText("edge", o.serverName.view())?;
+    Check.isTrue(o.maxPayload == 2097152, "max_payload 2MB")?;
+    Check.equalU64(1073741824, o.maxPending)?;
+    Check.equalU64(8192, o.maxControlLine as u64)?;
+    Check.equalU64(30000, o.pingIntervalMs)?;
+    Check.equalU64(5, o.maxPingsOut)?;
+    Check.equalText("a", o.auth.user.view())?;
+    Check.equalText("b", o.auth.pass.view())?;
+    Check.equalU64(500, o.authTimeoutMs)?;
+    match (applied("listen: 7222\nauthorization { token: t }\nping_interval: 45")) {
+        Ok(p) => {
+            Check.equalU64(7222, p.port as u64)?;
+            Check.equalText("t", p.auth.token.view())?;
+            Check.equalU64(45000, p.pingIntervalMs)?;
+        }
+        Err(e) => { return Check.fail(e.text()); }
+    }
+    return Ok();
+}
+
+/// nats-server refuses unknown fields (at the top level and in authorization), a wrong type, a server name with
+/// spaces and a too-big max_payload; nats-ceesafe also refuses what phase 1 does not support.
+@test
+fn settingsThatAreRefused() -> Result<void, TestFailure> {
+    let bad = [
+        "foo: 1", "port: \"abc\"", "server_name: \"a b\"", "max_payload: 4GB", "authorization { colour: red }",
+        "jetstream: enabled", "cluster { name: c }", "ping_interval: \"soon\"", "listen: \"nocolon\"",
+        "authorization { users: [] }",
+    ];
+    for (i in 0..bad.length) {
+        Check.isTrue(!applied(bad[i]).isOk(), bad[i])?;
+    }
+    return Ok();
+}

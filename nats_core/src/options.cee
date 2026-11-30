@@ -1,0 +1,268 @@
+// A config file's settings into ServerOptions: nats-server's `server/opts.go` (processConfigFileLine,
+// parseAuthorization, parseListen, parseDuration) for the settings phase 1 has.
+//
+// Keys are matched without regard to case, as opts.go lowers them. For keys nats-server knows but phase 1 does not
+// support:
+// - **Settings that change what the server does** (cluster, jetstream, tls, accounts, ...) are errors, so that a
+//   config is never quietly half applied.
+// - **Logging settings** (debug, trace, logtime, ...) are warnings, and are ignored.
+// - **Any other key** is an error, as nats-server's unknownConfigFieldErr is.
+
+public struct ConfigReport {
+    public warnings: Vector<String>;
+}
+
+fn note(list: borrow mut Vector<String>, a: StringView, b: StringView, c: StringView) {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    let _ = s.append(c);
+    let _ = list.push(s);
+}
+
+fn configError(a: StringView, b: StringView, c: StringView) -> ConfError {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    let _ = s.append(c);
+    return ConfError { message: s };
+}
+
+fn lowerKey(key: StringView) -> String {
+    var s = String.create();
+    let b = key.bytes();
+    for (i in 0..b.length) {
+        let c = b[i];
+        let one = [if (c >= 65u8 && c <= 90u8) c + 32u8 else c];
+        let _ = s.append(StringView.fromUtf8(one[..]) ?? "");
+    }
+    return s;
+}
+
+fn intOf(v: borrow ConfValue, key: StringView) -> Result<i64, ConfError> {
+    return match (v) {
+        ConfValue.Int(n) => Ok(n),
+        _ => Err(configError("'", key, "' needs an integer")),
+    };
+}
+
+fn textValue(v: borrow ConfValue, key: StringView) -> Result<String, ConfError> {
+    match (v) {
+        ConfValue.Str(s) => {
+            var copy = String.create();
+            let _ = copy.append(s.view());
+            return Ok(copy);
+        }
+        _ => { return Err(configError("'", key, "' needs a string")); }
+    }
+}
+
+/// time.ParseDuration, in milliseconds (rounded down): numbers with an optional fraction, each with a unit, ns, us
+/// (or µs), ms, s, m or h; "0" alone is zero.
+public fn parseDurationMs(text: StringView) -> u64? {
+    let b = text.bytes();
+    if (b.length == 0) {
+        return null;
+    }
+    if (b.length == 1 && b[0] == 48u8) {
+        return 0;
+    }
+    var totalNs: f64 = 0.0;
+    var i: usize = 0;
+    while (i < b.length) {
+        let start = i;
+        while (i < b.length && ((b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 46u8)) {
+            i += 1;
+        }
+        if (i == start) {
+            return null;
+        }
+        let number = (StringView.fromUtf8(b[start..i]) ?? "").parseFloat<f64>() ?? -1.0;
+        if (number < 0.0) {
+            return null;
+        }
+        let unitStart = i;
+        while (i < b.length && !((b[i] >= 48u8 && b[i] <= 57u8) || b[i] == 46u8)) {
+            i += 1;
+        }
+        let unit = StringView.fromUtf8(b[unitStart..i]) ?? "";
+        let scale: f64 = if (unit == "ns") 1.0
+            else if (unit == "us" || unit == "µs" || unit == "μs") 1000.0
+            else if (unit == "ms") 1000000.0
+            else if (unit == "s") 1000000000.0
+            else if (unit == "m") 60000000000.0
+            else if (unit == "h") 3600000000000.0
+            else { return null; };
+        totalNs = totalNs + number * scale;
+    }
+    return saturatingTruncate<u64>(totalNs / 1000000.0);
+}
+
+/// parseDuration: a duration string, or an integer of seconds (with nats-server's warning).
+fn durationMs(v: borrow ConfValue, key: StringView, warnings: borrow mut Vector<String>) -> Result<u64, ConfError> {
+    match (v) {
+        ConfValue.Str(s) => {
+            match (parseDurationMs(s.view())) {
+                Some(ms) => { return Ok(ms); }
+                null => { return Err(configError("error parsing ", key, ": not a duration")); }
+            }
+        }
+        ConfValue.Int(n) => {
+            note(mut warnings, key, " should be converted to a duration", "");
+            if (n < 0) {
+                return Err(configError("'", key, "' cannot be negative"));
+            }
+            return Ok(truncate<u64>(n) * 1000);
+        }
+        _ => { return Err(configError("'", key, "' needs a duration")); }
+    }
+}
+
+/// parseListen: a port, or host:port (net.SplitHostPort, with [..] for IPv6).
+fn listen(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    match (v) {
+        ConfValue.Int(n) => {
+            options.port = checkedTruncate<u16>(n) ?? 0;
+            return Ok();
+        }
+        ConfValue.Str(s) => {
+            let text = s.view();
+            let colon = match (text.lastIndexOf(":")) {
+                Some(c) => c,
+                null => { return Err(configError("could not parse address string \"", text, "\"")); }
+            };
+            var host = text.sliceTo(colon);
+            if (host.startsWith("[") && host.endsWith("]")) {
+                host = host.slice(1, host.length() - 1);
+            }
+            let port = match (text.sliceFrom(colon + 1).parseInt<u16>()) {
+                Some(p) => p,
+                null => { return Err(configError("could not parse port \"", text.sliceFrom(colon + 1), "\"")); }
+            };
+            options.host.clear();
+            let _ = options.host.append(host);
+            options.port = port;
+            return Ok();
+        }
+        _ => { return Err(configError("expected port or host:port", "", "")); }
+    }
+}
+
+/// parseAuthorization for a single user or a token.
+fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("authorization needs a block", "", "")); }
+    };
+    for (i in 0..block.length()) {
+        let key = lowerKey(block.keyAt(i));
+        let k = key.view();
+        let value = block.valueAt(i);
+        if (k == "user" || k == "username") {
+            options.auth.user.clear();
+            let _ = options.auth.user.append(textValue(value, k)?.view());
+        } else if (k == "pass" || k == "password") {
+            options.auth.pass.clear();
+            let _ = options.auth.pass.append(textValue(value, k)?.view());
+        } else if (k == "token") {
+            options.auth.token.clear();
+            let _ = options.auth.token.append(textValue(value, k)?.view());
+        } else if (k == "timeout") {
+            // Seconds, as an integer or a float.
+            options.authTimeoutMs = match (value) {
+                ConfValue.Int(n) => (checkedTruncate<u64>(n) ?? 0) * 1000,
+                ConfValue.Float(f) => saturatingTruncate<u64>(f * 1000.0),
+                _ => { return Err(configError("authorization timeout needs a number", "", "")); }
+            };
+        } else if (k == "users" ||
+            k == "nkeys" || k == "permissions" || k == "default_permissions" || k == "auth_callout") {
+            return Err(configError("authorization ", k, " is not supported yet (phase 2)"));
+        } else {
+            return Err(configError("unknown field \"", block.keyAt(i), "\" in authorization"));
+        }
+    }
+    return Ok();
+}
+
+fn isUnsupportedFeature(k: StringView) -> bool {
+    let keys = [
+        "cluster", "gateway", "leafnodes", "leaf", "websocket", "ws", "mqtt", "jetstream", "accounts", "system_account",
+        "tls", "http", "https", "http_port", "https_port", "monitor_port", "http_base_path", "operator", "operators",
+        "resolver", "max_connections", "max_conn", "max_subscriptions", "max_subs", "no_auth_user", "mappings", "maps",
+        "write_deadline", "lame_duck_duration", "lame_duck_grace_period", "proxy_protocol", "client_advertise",
+        "connect_error_reports", "reconnect_error_reports", "no_header_support", "max_traced_msg_len",
+    ];
+    for (i in 0..keys.length) {
+        if (keys[i] == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isLogging(k: StringView) -> bool {
+    let keys = [
+        "debug", "trace", "trace_verbose", "logtime", "logtime_utc", "log_file", "logfile", "log_size_limit",
+        "log_max_num", "syslog", "remote_syslog", "pid_file", "ports_file_dir",
+    ];
+    for (i in 0..keys.length) {
+        if (keys[i] == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// processConfigFileLine for each top-level key, in the file's order.
+public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions) -> Result<ConfigReport, ConfError> {
+    var report = ConfigReport { warnings: Vector<String>.create() };
+    for (i in 0..config.length()) {
+        let key = lowerKey(config.keyAt(i));
+        let k = key.view();
+        let v = config.valueAt(i);
+        if (k == "listen") {
+            listen(v, mut options)?;
+        } else if (k == "port") {
+            options.port = match (checkedTruncate<u16>(intOf(v, k)?)) {
+                Some(p) => p,
+                null => { return Err(configError("port", " is out of range", "")); }
+            };
+        } else if (k == "host" || k == "net") {
+            options.host.clear();
+            let _ = options.host.append(textValue(v, k)?.view());
+        } else if (k == "server_name") {
+            let owned = textValue(v, k)?;
+            let name = owned.view();
+            if (name.contains(" ")) {
+                return Err(configError("server name cannot contain spaces", "", ""));
+            }
+            options.serverName.clear();
+            let _ = options.serverName.append(name);
+        } else if (k == "max_payload" || k == "max_control_line") {
+            let n = intOf(v, k)?;
+            if (n > 2147483647) {
+                return Err(configError(k, " value is too big", ""));
+            }
+            if (k == "max_payload") {
+                options.maxPayload = n;
+            } else {
+                options.maxControlLine = checkedTruncate<usize>(n) ?? 0;
+            }
+        } else if (k == "max_pending") {
+            options.maxPending = checkedTruncate<u64>(intOf(v, k)?) ?? 0;
+        } else if (k == "ping_interval") {
+            options.pingIntervalMs = durationMs(v, k, mut report.warnings)?;
+        } else if (k == "ping_max") {
+            options.maxPingsOut = checkedTruncate<u64>(intOf(v, k)?) ?? 0;
+        } else if (k == "authorization") {
+            authorization(v, mut options)?;
+        } else if (isLogging(k)) {
+            note(mut report.warnings, "'", config.keyAt(i), "' is not supported yet and is ignored");
+        } else if (isUnsupportedFeature(k)) {
+            return Err(configError("'", config.keyAt(i), "' is not supported yet"));
+        } else {
+            return Err(configError("unknown field \"", config.keyAt(i), "\""));
+        }
+    }
+    return Ok(report);
+}

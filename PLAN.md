@@ -260,8 +260,8 @@ lifecycle in `server.go`, `opts.go` and `conf/` for the subset below, and `auth.
 | 3. Server core: the spike-4 design on the sublist and parser, CONNECT options, HPUB/HMSG, queue delivery, UNSUB max, PING timer, limits | **done** 2026-11-30 | `nats_core/src/{server,router,connect,subjects}.cee`, `server/` (the `nats-ceesafe` executable) |
 | 4. Conformance suite against nats-server | **done** 2026-11-30 | `conformance/` (36 cases) |
 | 5a. Auth: a single user, a token, bcrypt secrets, the auth timeout | **done** 2026-11-30 | `nats_core/src/auth.cee`, conformance suites `user` and `token` |
-| 5b. Config file (nats-server's format) and more flags | next | |
-| 5c. Minimal monitoring (`/varz`, `/connz`, `/healthz`) | | |
+| 5b. Config file (nats-server's format) and `-c` | **done** 2026-11-30 | `nats_core/src/{conf_lex,conf,options}.cee`, `nats_core/tests/conf_tests.cee` |
+| 5c. Minimal monitoring (`/varz`, `/connz`, `/healthz`) | next | |
 
 **Step 1, the sublist.** It has nats-server's semantics, from `server/sublist.go`:
 - **Subjects:** insert rejects empty tokens and tokens after `>`, and a published subject with an empty token
@@ -437,6 +437,45 @@ What was run, 2026-11-30:
   comparison (against the Go-made hash), and the simple-auth rules.
 - **nats.go:** with `nats://derek:s3cr3t@…` and the bcrypt hash configured, 5 × 50k × 256 B arrived verified.
   With a wrong password, the client reports `nats: Authorization Violation`.
+
+**Step 5b, config files.** nats-ceesafe reads nats-server's config format with `-c`:
+- **Lexer:** `conf/lex.go`, the ported `conf_lex` unit, reused as it is.
+- **Parser:** a port of `conf/parse.go` building a `ConfMap` tree. It covers size suffixes (k, kb, ki, kib … eb),
+  booleans (true/yes/on and false/no/off), Zulu datetimes, arrays and nested blocks, and variables looked up in
+  the enclosing blocks and then in the environment, parsed as config, with cycle detection. An unquoted bcrypt
+  hash is a value. `include` is read relative to the including file.
+- **Settings:** a port of the part of `opts.go` that phase 1 needs: listen, port, host/net, server_name (no
+  spaces), max_payload and max_control_line (at most 2³¹−1), max_pending, ping_interval (a duration, or seconds
+  with nats-server's warning), ping_max, and authorization (user/username, pass/password, token, timeout).
+- **Flags override the file,** as nats-server merges them.
+- **What is refused:** unknown keys are errors, as in nats-server. Features phase 1 does not have (cluster,
+  jetstream, tls, accounts, …) are errors here, where nats-server would run them, so a config is never quietly
+  half applied. Logging keys are warnings.
+
+How it differs from nats-server:
+- **Error messages carry no line numbers,** because the lexer port records none.
+- **Integer arrays:** Go's lexer rejects an integer right after `[` (`bar=[1, 2]`, while `[ 1, 2 ]` passes). That
+  is a lex.go quirk, not a rule of the format, and such arrays parse here.
+- **A size suffix that overflows 64 bits** is an error here; Go wraps around.
+- **The pedantic mode** (`ParseFileWithChecks`) is not ported.
+
+What was run, 2026-11-30:
+- **Parser against Go's parser:** a corpus of 49 config texts (Go's parse_test.go samples, common settings, edge
+  cases and errors) was parsed by nats-server's own `conf.Parse`, through a small Go program kept outside this tree,
+  into a canonical form (`tests/fixtures/conf_expected_go.txt`). nats-ceesafe gives the same for **47 of 49**. The
+  other 2 are the integer-array quirk above, listed in the test as known differences; the test fails if they
+  change.
+- **Includes:** `tests/fixtures/includes/main.conf`, with relative includes at the top level and inside a block,
+  matches Go's `conf.ParseFile`.
+- **The same config file to both servers,** with `-p` choosing each port:
+  - a user/bcrypt config with an include, the `user` conformance suite: 12 of 12 the same;
+  - a token config, the `token` suite: 5 of 5;
+  - in both, INFO's server_name, host, max_payload (2 MB from the include) and auth_required were the same.
+- **Starting up with a bad config:** both servers refuse to start on an unknown field (top level and inside
+  authorization) and on a port of the wrong type. Both start, with a warning, on an integer ping_interval.
+  `jetstream` starts nats-server but stops nats-ceesafe, as intended.
+- **Tests:** `ceesafec test` for `nats_core` gives 57 passed, and the `core` conformance suite still gives 36 of
+  36 the same.
 
 **Done when:**
 - Unchanged NATS clients connect and work, including nats.go and the `nats` CLI.
