@@ -15,18 +15,22 @@
 //   conformance <port-a> <port-b> [suite]    run the suite's cases against both servers on 127.0.0.1 and compare
 //   conformance <port> - [suite]             print each case's transcripts from one server
 // Suites: core (default; servers without auth), user (both run with --user derek --pass s3cr3t, plain or as a
-// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf), imports (-c configs/imports.conf), nkeys (-c configs/nkeys.conf).
+// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf), imports (-c configs/imports.conf), nkeys (-c configs/nkeys.conf), tls and tlsverify (-c configs/tls.conf and
+// configs/tlsverify.conf, run from conformance/: the certificates are CeeSafeLibs/tls's test fixtures).
 // The exit status is the number of cases that differ (0: all the same).
 
 import json.Json;
 import encoding.Base64;
 import pkey.PrivateKey;
+import tls.TlsConfig;
+import tls.TlsStream;
 
 const QUIET_MS: u64 = 150;
 
 enum ConfError {
     TimedOut,
     NoMemory,
+    Tls,
     @from Async(AsyncError),
     @from Io(IoError),
 }
@@ -63,18 +67,73 @@ fn steps(script: Slice<u8>) -> Vector<Step> {
     return out;
 }
 
-async fn readOnce(stream: borrow AsyncTcpStream, buf: borrow mut Vector<u8>) -> Result<usize, ConfError> {
-    return Ok(await stream.read(buf.viewMut())?);
+/// A connection to a server: plain, or TLS started after the server's INFO (the "tls" and "tlsverify" suites).
+enum Conn {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+}
+
+/// The tls library's test certificates: localhost.pem for the servers, client.pem for clients, both from ca.pem.
+const FIXTURES: StringView = "../../CeeSafeLibs/tls/tests/fixtures/";
+
+fn fixture(name: StringView) -> Vector<u8> {
+    var path = String.create();
+    path.append(FIXTURES)!;
+    path.append(name)!;
+    var out = Vector<u8>.create();
+    match (File.open(path.view())) {
+        Ok(f) => {
+            var file = f;
+            var buffer = [0u8; 4096];
+            loop {
+                let n = match (file.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                out.extend(buffer[0..n])!;
+            }
+        }
+        Err(_) => {}
+    }
+    return out;
+}
+
+async fn readOnce(conn: borrow mut Conn, buf: borrow mut Vector<u8>) -> Result<usize, ConfError> {
+    match (conn) {
+        Conn.Plain(s) => { return Ok(await s.read(buf.viewMut())?); }
+        Conn.Secure(t) => {
+            return match (await t.read(buf.viewMut())) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(ConfError.Tls),
+            };
+        }
+    }
+}
+
+async fn writeAll(conn: borrow mut Conn, bytes: Slice<u8>) -> Result<void, ConfError> {
+    match (conn) {
+        Conn.Plain(s) => { await s.write(bytes)?; }
+        Conn.Secure(t) => {
+            match (await t.write(bytes)) {
+                Ok() => {}
+                Err(_) => { return Err(ConfError.Tls); }
+            }
+        }
+    }
+    return Ok();
 }
 
 /// Reads what a connection sends until it is quiet for QUIET_MS; false once it has closed.
 async fn drain(
-    stream: borrow AsyncTcpStream,
+    stream: borrow mut Conn,
     buf: borrow mut Vector<u8>,
     transcript: borrow mut Vector<u8>,
 ) -> Result<bool, ConfError> {
     loop {
-        match (await Async.timeout(QUIET_MS, ConfError.TimedOut, async () => await readOnce(stream, buf))) {
+        match (await Async.timeout(QUIET_MS, ConfError.TimedOut, async () => await readOnce(mut stream, mut buf))) {
             Ok(0) => {
                 transcript.extend("<closed>\r\n".bytes())!;
                 return Ok(false);
@@ -205,7 +264,20 @@ fn withKeys(step: Slice<u8>, transcript: Slice<u8>) -> Vector<u8> {
 }
 
 /// Runs a script against the server on `port`: one transcript per connection.
-async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfError> {
+/// Runs a script against the server on `port`: one transcript per connection. With `secure` 1, each connection
+/// starts TLS after the INFO, trusting ca.pem; with 2, it also presents client.pem. A script that begins with
+/// "<NOTLS>" stays plain.
+async fn run(
+    port: u16,
+    script: Slice<u8>,
+    withCertificate: borrow (TlsConfig?),
+    withoutCertificate: borrow (TlsConfig?),
+) -> Result<Vector<Vector<u8>>, ConfError> {
+    let notls = "<NOTLS>".bytes();
+    let nocert = "<NOCERT>".bytes();
+    let plainOnly = script.length >= notls.length && script[0..notls.length] == notls;
+    let noCertificate = script.length >= nocert.length && script[0..nocert.length] == nocert;
+    let tlsConfig = if (noCertificate) withoutCertificate else withCertificate;
     let list = steps(script);
     var conns: usize = 0;
     for (i in 0..list.length) {
@@ -213,17 +285,36 @@ async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfErr
             conns = list[i].conn + 1;
         }
     }
-    var streams = Vector<AsyncTcpStream>.create();
+    var streams = Vector<Conn>.create();
     var open = Vector<bool>.create();
     var transcripts = Vector<Vector<u8>>.create();
     var buf = Vector<u8>.create();
     buf.resize(65536, 0u8)!;
     for (c in 0..conns) {
         let s = await AsyncTcpStream.connect("127.0.0.1", port)?;
-        streams.push(s)!;
-        open.push(true)!;
+        var conn = Conn.Plain(s);
         transcripts.push(Vector<u8>.create())!;
-        open[c] = await drain(borrow streams[c], mut buf, mut transcripts[c])?;
+        var isOpen = await drain(mut conn, mut buf, mut transcripts[c])?;
+        match (tlsConfig) {
+            Some(config) => {
+                if (isOpen && !plainOnly) {
+                    conn = match (conn) {
+                        Conn.Plain(tcp) => match (await TlsStream.connect(tcp, config, "localhost")) {
+                            Ok(t) => Conn.Secure(t),
+                            Err(_) => {
+                                transcripts[c].extend("<tls failed>\r\n".bytes())!;
+                                isOpen = false;
+                                Conn.Plain(await AsyncTcpStream.connect("127.0.0.1", port)?)
+                            }
+                        },
+                        other => other,
+                    };
+                }
+            }
+            null => {}
+        }
+        streams.push(conn)!;
+        open.push(isOpen)!;
     }
     for (i in 0..list.length) {
         let step = list[i];
@@ -234,7 +325,7 @@ async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfErr
         } else if (open[step.conn]) {
             let replied = withReply(script[step.start..step.end], borrow transcripts);
             let bytes = withKeys(replied.view(), transcripts[step.conn].view());
-            match (await streams[step.conn].write(bytes.view())) {
+            match (await writeAll(mut streams[step.conn], bytes.view())) {
                 Ok() => {}
                 Err(_) => {
                     transcripts[step.conn].extend("<send failed>\r\n".bytes())!;
@@ -244,7 +335,7 @@ async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfErr
         }
         for (c in 0..conns) {
             if (open[c]) {
-                open[c] = await drain(borrow streams[c], mut buf, mut transcripts[c])?;
+                open[c] = await drain(mut streams[c], mut buf, mut transcripts[c])?;
             }
         }
     }
@@ -275,6 +366,12 @@ fn infoSummary(json: Slice<u8>) -> String {
             out.appendNumber((v.asStr() ?? "").length() as u64)!;
         }
         null => {}
+    }
+    if (doc.get("tls_required").isSome()) {
+        out.append(" tls_required")!;
+    }
+    if (doc.get("tls_verify").isSome()) {
+        out.append(" tls_verify")!;
     }
     // The account a client is bound to is the same on any two servers with the same config.
     match (doc.get("remote_account")) {
@@ -485,7 +582,48 @@ fn main() {
             else if (suiteName == "accounts") 4
             else if (suiteName == "imports") 5
             else if (suiteName == "nkeys") 6
+            else if (suiteName == "tls") 7
+            else if (suiteName == "tlsverify") 8
             else 0;
+    // The tls suites' client: trusts ca.pem; for tlsverify, presents client.pem.
+    var clientConfig: TlsConfig? = null;
+    if (suite == 7 || suite == 8) {
+        var c = match (TlsConfig.clientWithoutRoots()) {
+            Ok(c) => c,
+            Err(_) => {
+                Console.writeError("conformance: no TLS client configuration\n");
+                Process.exit(2);
+            }
+        };
+        let ca = fixture("ca.pem");
+        let trusted = c.trustPem(ca.view()).isOk();
+        var withCertificate = true;
+        if (suite == 8) {
+            let chain = fixture("client.pem");
+            let key = fixture("client.key");
+            withCertificate = c.useCertificate(chain.view(), key.view()).isOk();
+        }
+        if (!trusted || !withCertificate) {
+            Console.writeError("conformance: cannot read the TLS fixtures in ");
+            Console.writeError(FIXTURES);
+            Console.writeError("\n");
+            Process.exit(2);
+        }
+        clientConfig = c;
+    }
+    // For "<NOCERT>" scripts: a TLS client that trusts ca.pem and has no certificate.
+    var plainTlsConfig: TlsConfig? = null;
+    if (suite == 8) {
+        match (TlsConfig.clientWithoutRoots()) {
+            Ok(c) => {
+                var config = c;
+                let ca = fixture("ca.pem");
+                let _ = config.trustPem(ca.view());
+                plainTlsConfig = config;
+            }
+            Err(_) => {}
+        }
+    }
     let first = match (a) {
         Some(p) => p,
         null => {
@@ -596,6 +734,18 @@ fn main() {
         "nkeys: an nkey and a user, the signature bad",
         "nkeys: no credentials",
         "nkeys: an nkey as a user name",
+        "tls: connect, sub, pub and ping over TLS",
+        "tls: verbose with headers",
+        "tls: two connections",
+        "tls: a 5000-byte message each way",
+        "tls: an error ends the connection",
+        "tls: max payload",
+        "tls: a plaintext CONNECT is dropped",
+        "tls: a client that never starts TLS",
+        "tlsverify: a client certificate and a user",
+        "tlsverify: a client certificate, a wrong password",
+        "tlsverify: no client certificate",
+        "tlsverify: plain text",
     ];
     let caseModes = [
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
@@ -647,6 +797,18 @@ fn main() {
         false,
         false,
         true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -771,6 +933,18 @@ fn main() {
         6,
         6,
         6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        8,
+        8,
+        8,
     ];
     let caseScripts = [
         "@0CONNECT {}\r\n@0PING\r\n",
@@ -875,6 +1049,18 @@ fn main() {
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"plain\",\"pass\":\"p\",\"nkey\":\"<NKEY:0>\",\"sig\":\"bad\"}\r\nPING\r\n",
         "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n",
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"<NKEY:0>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nSUB a 1\r\nPUB a 2\r\nhi\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":true,\"headers\":true}\r\nSUB h 1\r\nHPUB h 12 14\r\nNATS/1.0\r\n\r\nhh\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nSUB t 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1}\r\nPUB t 2\r\nyo\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nSUB big 1\r\nPUB big 5000\r\n<LONG>\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nFOO\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPUB x 2000000\r\n",
+        "<NOTLS>@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n",
+        "<NOTLS>@0@92500",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"u\",\"pass\":\"p\"}\r\nSUB a 1\r\nPUB a 1\r\nx\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"user\":\"u\",\"pass\":\"x\"}\r\n",
+        "<NOCERT>@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n",
+        "<NOTLS>@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n",
     ];
     var differing: u32 = 0;
     var ran: u32 = 0;
@@ -885,7 +1071,7 @@ fn main() {
         ran += 1;
         let expanded = expand(caseScripts[i].bytes());
         let script = expanded.view();
-        let ta = match (Async.run(run(first, script))) {
+        let ta = match (Async.run(run(first, script, borrow clientConfig, borrow plainTlsConfig))) {
             Ok(t) => t,
             Err(_) => {
                 Console.write("ERROR ");
@@ -901,7 +1087,7 @@ fn main() {
                 Console.write(describe(borrow ta, caseModes[i]).view());
             }
             Some(second) => {
-                let tb = match (Async.run(run(second, script))) {
+                let tb = match (Async.run(run(second, script, borrow clientConfig, borrow plainTlsConfig))) {
                     Ok(t) => t,
                     Err(_) => {
                         Console.write("ERROR ");

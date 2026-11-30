@@ -567,8 +567,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | **done** 2026-11-30 | `router.cee` (a sublist per account), `options.cee`; conformance suite `accounts` |
 | 3. Imports and exports: streams and services between accounts | **done** 2026-11-30 | `nats_core/src/imports.cee`, `router.cee` (shadow subscriptions, reply mappings), `options.cee`; conformance suite `imports` |
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
-| 5. TLS: client connections (the one-task design of spike 5), verify and certificates | next | |
-| 6. allow_responses, max_connections and max_subscriptions, no_auth_user | | |
+| 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
+| 6. allow_responses, max_connections and max_subscriptions, no_auth_user | next | |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | | |
 | 8. JWT and operator mode, resolver | | |
 
@@ -720,6 +720,52 @@ What was run, 2026-11-30:
 - **Unit tests:** `nats_core` gives 72 passed (key text from the seeds is Go's, Go's signatures verify, invalid
   keys and padded signatures are refused, the nkey config). `ceesafec test --sweep alloc` gave 0 failures in
   2,711 runs.
+
+**Step 5, TLS for clients.** Read from upstream `server/opts.go` (parseTLS, GenTLSConfig, getDefaultAuthTimeout)
+and `server/server.go` (the client TLS handshake); TLS is CeeSafeLibs' `tls` (OpenSSL).
+- **Config:** `tls { cert_file, key_file, ca_file, verify, timeout }`, and the flags `--tls`, `--tlscert`,
+  `--tlskey`, `--tlscacert`, `--tlsverify`. The files are read and the configuration made when the config is
+  applied, so a bad certificate is a config error, with nats-server's text. The timeout (2 s by default) is a
+  number of seconds or a duration. With TLS and no auth timeout set, the auth timeout is the TLS timeout plus 1 s.
+  nats-server's other TLS keys (cipher_suites, pinned_certs, handshake_first, verify_and_map, OCSP, ...) are
+  refused as not supported yet.
+- **The protocol:** INFO goes in plain text with `tls_required` (and `tls_verify`), after `auth_required`; then
+  the client has the TLS timeout to complete its handshake, or the connection closes without a reply, as
+  plaintext does. With verify, a client certificate signed by `ca_file` is required.
+- **The connection:** a TLS session reads and writes through `borrow mut`, so (spike 5) one task owns it and races
+  its read against the queue to send, as the writer does for a plain connection. The bytes it decrypts go to the
+  same reader over a channel (at most 16 KiB each), so parsing, the router and the pinger are unchanged. The
+  reader takes the socket or that channel; plain connections are as before.
+- **Known limit:** while the reader waits on a stalled subscriber, the TLS task can fill the channel (64 chunks)
+  and wait too, and then it does not write until the reader goes on; the stall's own 2 s limit bounds this.
+- **Differences kept:** nats-server starts with `tls { }` and no certificate, then fails every handshake;
+  nats-ceesafe refuses that config (missing 'key_file'). Certificate errors give nats-server's text up to the
+  colon; the reason after it is OpenSSL's, not Go's.
+
+What was run, 2026-11-30:
+- **Raw sessions against nats-server** with Python's `ssl` (the tls library's test certificates): INFO, a
+  session over TLS, a client certificate, a plaintext client, a silent client (closed at the 2 s timeout), and
+  with verify a client without a certificate (handshake failure). Both servers did the same, both at TLS 1.2 with
+  this client.
+- **The conformance harness** now speaks TLS: in the `tls` and `tlsverify` suites each connection starts TLS after
+  INFO (trusting `ca.pem`, presenting `client.pem` for tlsverify), unless the script starts with `<NOTLS>`, or
+  `<NOCERT>` for a TLS client without a certificate. INFO summaries show `tls_required` and `tls_verify`.
+- **The `tls` suite,** 8 cases, gave **8 of 8 the same**: a session over TLS, verbose with headers, two
+  connections, a 5,000-byte message, a protocol error and max payload ending the connection, a plaintext CONNECT
+  and a silent client. **The `tlsverify` suite,** 4 cases, gave **4 of 4 the same**: a certificate with a user,
+  with a wrong password, no certificate, and plain text.
+- **A harness gap the run showed:** a script with only a pause opens no connection, so the silent-client case
+  first compared nothing. It now opens one.
+- **Load over TLS** (natsbench with `-verify`, which checks every payload and its order, 300,000 messages of 128
+  bytes, one worker): nats-ceesafe 1.21 M msgs/s to one subscriber and 2.35 M deliveries/s to ten; nats-server
+  0.95 M and 0.93 M. Every message arrived intact.
+- **Config errors:** 10 invalid tls blocks; 8 gave nats-server's text exactly, 2 its text up to the reason. They
+  are unit tests.
+- **Plain connections:** interleaved runs against the step-2 build showed nats-ceesafe about 5% slower since step 3.
+  Ordinary subscriptions now skip the shadow-mapping call, which brings it to 2-4%, near this machine's noise.
+- **Other suites,** with freshly started servers: core 36, user 12, token 5, perms 12, accounts 8, imports 17 and
+  nkeys 12 are all still the same.
+- **Unit tests:** `nats_core` gives 73 passed; `ceesafec test --sweep alloc` gave 0 failures in 2,889 runs.
 
 ## Later phases
 

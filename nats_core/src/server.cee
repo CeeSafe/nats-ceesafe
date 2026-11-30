@@ -7,6 +7,9 @@
 // recorded from upstream 4d4596372 with raw protocol sessions (PLAN.md, step 3).
 
 import json.Json;
+import tls.TlsConfig;
+import tls.TlsStream;
+import tls.TlsError;
 
 /// The nats-server version these servers speak to clients as. Clients read it to decide what they may use.
 public const PROTOCOL_VERSION: StringView = "2.16.0";
@@ -29,6 +32,10 @@ public struct ServerOptions {
     public httpPort: u16;
     /// Its host; empty for the client host.
     public httpHost: String;
+    /// TLS for client connections (tls { ... }, --tls ...).
+    public tls: TlsOptions;
+    /// Whether the auth timeout was set; if not, with TLS it is the TLS timeout plus 1 s (getDefaultAuthTimeout).
+    public authTimeoutSet: bool;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -46,11 +53,15 @@ public struct ServerOptions {
         authTimeoutMs: 2000,
         httpPort: 0,
         httpHost: String.create(),
+        tls: TlsOptions.none(),
+        authTimeoutSet: false,
     };
 }
 
 public enum ServeError {
     NoMemory,
+    /// The TLS configuration could not be made (Server.serve checks it as the config is applied).
+    Tls,
     Closed,
     @from Async(AsyncError),
     @from Io(IoError),
@@ -70,6 +81,10 @@ struct Shared {
     authRequired: bool;
     nonceRequired: bool;
     authTimeoutMs: u64;
+    /// The server TLS configuration, when clients must use TLS.
+    tls: TlsConfig?;
+    tlsVerify: bool;
+    tlsTimeoutMs: u64;
 }
 
 fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
@@ -204,6 +219,12 @@ fn infoLine(
     w.extend(",\"headers\":true".bytes())?;
     if (shared.authRequired) {
         w.extend(",\"auth_required\":true".bytes())?;
+    }
+    if (shared.tls.isSome()) {
+        w.extend(",\"tls_required\":true".bytes())?;
+        if (shared.tlsVerify) {
+            w.extend(",\"tls_verify\":true".bytes())?;
+        }
     }
     w.extend(",\"max_payload\":".bytes())?;
     appendDecimal(mut w, truncate<u64>(shared.maxPayload))?;
@@ -556,7 +577,8 @@ async fn handle(
 }
 
 async fn reader(
-    stream: borrow AsyncTcpStream,
+    stream: (borrow AsyncTcpStream)?,
+    inbound: (borrow Channel<Vector<u8>>)?,
     shared: borrow Shared,
     id: u64,
     clientIp: Slice<u8>,
@@ -592,9 +614,23 @@ async fn reader(
     }
     var ending = false;
     while (!ending) {
-        let n = match (await stream.read(buf.viewMut())) {
-            Ok(n) => n,
-            Err(_) => 0,
+        // A plain connection's socket, or what a TLS connection's task decrypted (at most 16 KiB at a time).
+        let n = match (stream) {
+            Some(s) => match (await s.read(buf.viewMut())) {
+                Ok(n) => n,
+                Err(_) => 0,
+            },
+            null => match (inbound) {
+                Some(ch) => match (await ch.recvAsync()) {
+                    Ok(Some(chunk)) => {
+                        let k = if (chunk.length > buf.length) buf.length else chunk.length;
+                        buf.viewMut()[0..k].copyFrom(chunk.view()[0..k]);
+                        k
+                    }
+                    _ => 0,
+                },
+                null => 0,
+            },
         };
         if (n == 0) {
             break;
@@ -714,6 +750,95 @@ async fn writer(
     }
 }
 
+enum TlsEvent {
+    Read(usize),
+    Failed,
+    Out(Vector<u8>),
+    OutClosed,
+}
+
+async fn tlsRead(session: borrow mut TlsStream, buffer: borrow mut Vector<u8>) -> Result<TlsEvent, ServeError> {
+    return match (await session.read(buffer.viewMut())) {
+        Ok(n) => Ok(TlsEvent.Read(n)),
+        Err(_) => Ok(TlsEvent.Failed),
+    };
+}
+
+async fn tlsOut(out: borrow Channel<Vector<u8>>) -> Result<TlsEvent, ServeError> {
+    return match (await out.recvAsync()?) {
+        Some(v) => Ok(TlsEvent.Out(v)),
+        null => Ok(TlsEvent.OutClosed),
+    };
+}
+
+/// A TLS connection's one task (spike 5): a TlsStream reads and writes through `borrow mut`, so instead of a reader
+/// and a writer on the socket, this races the session's read against the queue to send. What it reads goes to the
+/// reader over `inbound`; a cancelled TLS read consumes nothing. As the writer does, it ends when the queue closes.
+async fn tlsPump(
+    session: borrow mut TlsStream,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    inbound: borrow Channel<Vector<u8>>,
+) -> Result<void, ServeError> {
+    var buffer = Vector<u8>.create();
+    match (buffer.resize(16384, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    var reading = true;
+    loop {
+        let event = if (reading) {
+            let raced: Result<Raced<TlsEvent>, ServeError> = await Async.race(
+                async () => await tlsRead(mut session, mut buffer),
+                async () => await tlsOut(out),
+            );
+            let r = raced?;
+            r.value
+        } else await tlsOut(out)?;
+        match (event) {
+            TlsEvent.Read(n) => {
+                if (n == 0) {
+                    reading = false;
+                    inbound.close();
+                    continue;
+                }
+                var chunk = Vector<u8>.create();
+                match (chunk.extend(buffer.view()[0..n])) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+                match (await inbound.sendAsync(chunk)) {
+                    Ok() => {}
+                    Err(_) => { reading = false; }
+                }
+            }
+            TlsEvent.Failed => {
+                reading = false;
+                inbound.close();
+            }
+            TlsEvent.Out(bytes) => {
+                let written = await session.write(bytes.view());
+                let _ = pending.get().fetchSub(bytes.length as u64);
+                if (!written.isOk()) {
+                    inbound.close();
+                    return Err(ServeError.Closed);
+                }
+            }
+            TlsEvent.OutClosed => {
+                // close_notify, as Go's tls.Conn.Close sends it.
+                let closed: Result<void, TlsError> = await Async.timeout(
+                    100,
+                    TlsError.Closed,
+                    async () => await session.shutdown(),
+                );
+                let _ = closed;
+                inbound.close();
+                return Err(ServeError.Closed);
+            }
+        }
+    }
+}
+
 enum Wake {
     Timer,
     Connected,
@@ -829,7 +954,8 @@ async fn pinger(
 
 /// A connection's reader and writer; it ends when both have.
 async fn readAndWrite(
-    stream: borrow AsyncTcpStream,
+    stream: borrow (AsyncTcpStream?),
+    session: borrow mut (TlsStream?),
     shared: borrow Shared,
     id: u64,
     clientIp: Slice<u8>,
@@ -843,26 +969,63 @@ async fn readAndWrite(
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
 ) -> Result<bool, ServeError> {
-    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
-        scope.spawn(
-            async () => await reader(
-                stream,
-                shared,
-                id,
-                clientIp,
-                nonce,
-                commands,
-                answer,
-                out,
-                pending,
-                pingsOut,
-                rttStart,
-                lastIn,
-                connected,
-            ),
-        );
-        scope.spawn(async () => await writer(stream, out, pending));
-    });
+    match (session) {
+        Some(tlsSession) => {
+            let inbound = match (Channel<Vector<u8>>.create(64)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                scope.spawn(
+                    async () => await reader(
+                        null,
+                        borrow inbound,
+                        shared,
+                        id,
+                        clientIp,
+                        nonce,
+                        commands,
+                        answer,
+                        out,
+                        pending,
+                        pingsOut,
+                        rttStart,
+                        lastIn,
+                        connected,
+                    ),
+                );
+                scope.spawn(async () => await tlsPump(mut tlsSession, out, pending, borrow inbound));
+            });
+        }
+        null => {
+            match (stream) {
+                Some(plain) => {
+                    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                        scope.spawn(
+                            async () => await reader(
+                                plain,
+                                null,
+                                shared,
+                                id,
+                                clientIp,
+                                nonce,
+                                commands,
+                                answer,
+                                out,
+                                pending,
+                                pingsOut,
+                                rttStart,
+                                lastIn,
+                                connected,
+                            ),
+                        );
+                        scope.spawn(async () => await writer(plain, out, pending));
+                    });
+                }
+                null => {}
+            }
+        }
+    }
     return Ok(true);
 }
 
@@ -903,6 +1066,22 @@ async fn connection(
     match (await stream.write(info.view())) {
         Ok() => {}
         Err(_) => { return Ok(); }
+    }
+    // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout.
+    var plain: AsyncTcpStream? = stream;
+    var secure: TlsStream? = null;
+    match (borrow shared.get().tls) {
+        Some(config) => {
+            let tcp = match (replace(mut plain, null)) {
+                Some(t) => t,
+                null => { return Ok(); }
+            };
+            secure = match (await TlsStream.acceptWithin(tcp, config, shared.get().tlsTimeoutMs)) {
+                Ok(session) => session,
+                Err(_) => { return Ok(); }
+            };
+        }
+        null => {}
     }
     let out = match (Channel<Vector<u8>>.create(65536)) {
         Ok(c) => c,
@@ -959,7 +1138,8 @@ async fn connection(
     // cut-off writer is the normal end of a connection, not a server error.
     let _ = await Async.race(
         async () => await readAndWrite(
-            borrow stream,
+            borrow plain,
+            mut secure,
             s,
             id,
             clientIp.view(),
@@ -1024,6 +1204,17 @@ public struct Server {
             }
         }
         let host = bytesOf(if (options.host.view().length() == 0) "0.0.0.0" else options.host.view())?;
+        let authTimeoutMs = if (options.tls.enabled && !options.authTimeoutSet) options.tls.timeoutMs + 1000
+            else options.authTimeoutMs;
+        var tlsConfig: TlsConfig? = null;
+        if (options.tls.enabled) {
+            let tlsOptions = borrow options.tls;
+            // The files are read on a worker thread: this is async code.
+            tlsConfig = match (await Async.blocking(() => serverTlsConfig(tlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.Tls); }
+            };
+        }
         let shared = match (Arc<Shared>.create(Shared {
             serverId: serverId,
             serverName: name,
@@ -1036,7 +1227,10 @@ public struct Server {
             auth: copyAuth(borrow options.auth)?,
             authRequired: options.auth.required(),
             nonceRequired: options.auth.hasNkeys(),
-            authTimeoutMs: options.authTimeoutMs,
+            authTimeoutMs: authTimeoutMs,
+            tls: tlsConfig,
+            tlsVerify: options.tls.verify,
+            tlsTimeoutMs: options.tls.timeoutMs,
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -1074,7 +1268,7 @@ public struct Server {
             maxControlLine: options.maxControlLine,
             pingIntervalMs: options.pingIntervalMs,
             maxPingsOut: options.maxPingsOut,
-            authTimeoutMs: options.authTimeoutMs,
+            authTimeoutMs: authTimeoutMs,
             startNs: nowNs(),
         })) {
             Ok(a) => a,
