@@ -15,7 +15,7 @@
 //   conformance <port-a> <port-b> [suite]    run the suite's cases against both servers on 127.0.0.1 and compare
 //   conformance <port> - [suite]             print each case's transcripts from one server
 // Suites: core (default; servers without auth), user (both run with --user derek --pass s3cr3t, plain or as a
-// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf).
+// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf), imports (-c configs/imports.conf).
 // The exit status is the number of cases that differ (0: all the same).
 
 import json.Json;
@@ -87,6 +87,43 @@ async fn drain(
     }
 }
 
+/// The step with each "<R>" replaced by the last `_R_.` reply subject any connection received, so a script can
+/// answer a request that came through a service import.
+fn withReply(step: Slice<u8>, transcripts: borrow Vector<Vector<u8>>) -> Vector<u8> {
+    var reply = Vector<u8>.create();
+    let prefix = "_R_.".bytes();
+    for (c in 0..transcripts.length) {
+        let t = transcripts[c].view();
+        var i: usize = 0;
+        while (i + prefix.length <= t.length) {
+            if (t[i..i + prefix.length] == prefix) {
+                var j = i;
+                while (j < t.length && t[j] != 32u8 && t[j] != 13u8) {
+                    j += 1;
+                }
+                reply.clear();
+                let _ = reply.extend(t[i..j]);
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    var out = Vector<u8>.create();
+    let marker = "<R>".bytes();
+    var i: usize = 0;
+    while (i < step.length) {
+        if (i + marker.length <= step.length && step[i..i + marker.length] == marker) {
+            let _ = out.extend(reply.view());
+            i += marker.length;
+        } else {
+            let _ = out.push(step[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
 /// Runs a script against the server on `port`: one transcript per connection.
 async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfError> {
     let list = steps(script);
@@ -115,7 +152,8 @@ async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfErr
             let ms = (StringView.fromUtf8(script[step.start..step.end]) ?? "0").trim().parseInt<u64>() ?? 0;
             await Timer.sleep(ms)?;
         } else if (open[step.conn]) {
-            match (await streams[step.conn].write(script[step.start..step.end])) {
+            let bytes = withReply(script[step.start..step.end], borrow transcripts);
+            match (await streams[step.conn].write(bytes.view())) {
                 Ok() => {}
                 Err(_) => {
                     transcripts[step.conn].extend("<send failed>\r\n".bytes())!;
@@ -166,10 +204,96 @@ fn text(s: StringView) -> String {
     return out;
 }
 
+/// The transcript with what differs between any two servers made the same: the round trip in each
+/// Nats-Request-Info header becomes 1, and the sizes on its HMSG line shrink to match.
+fn sameRtt(t: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let key = "\"rtt\":".bytes();
+    let hmsg = "HMSG ".bytes();
+    var lineStart: usize = 0;
+    var i: usize = 0;
+    while (i < t.length) {
+        if ((i == 0 || t[i - 1] == 10u8) && i + hmsg.length <= t.length && t[i..i + hmsg.length] == hmsg) {
+            lineStart = out.length;
+        }
+        if (i + key.length <= t.length && t[i..i + key.length] == key) {
+            let _ = out.extend(key);
+            var j = i + key.length;
+            while (j < t.length && t[j] >= 48u8 && t[j] <= 57u8) {
+                j += 1;
+            }
+            let removed = j - (i + key.length) - 1;
+            let _ = out.push(49u8);
+            i = j;
+            // The HMSG line's last two numbers, the header and total sizes, less what was removed.
+            var end = lineStart;
+            while (end < out.length && out[end] != 13u8) {
+                end += 1;
+            }
+            let line = StringView.fromUtf8(out.view()[lineStart..end]) ?? "";
+            var parts = Vector<StringView>.create();
+            for (p in line.split(" ")) {
+                let _ = parts.push(p);
+            }
+            if (parts.length >= 4) {
+                var fixed = Vector<u8>.create();
+                for (k in 0..parts.length) {
+                    if (k > 0) {
+                        let _ = fixed.push(32u8);
+                    }
+                    if (k + 2 >= parts.length) {
+                        let n = (parts[k].parseInt<u64>() ?? 0) - removed as u64;
+                        var s = String.create();
+                        let _ = s.appendNumber(n);
+                        let _ = fixed.extend(s.view().bytes());
+                    } else {
+                        let _ = fixed.extend(parts[k].bytes());
+                    }
+                }
+                var rebuilt = Vector<u8>.create();
+                let _ = rebuilt.extend(out.view()[0..lineStart]);
+                let _ = rebuilt.extend(fixed.view());
+                let _ = rebuilt.extend(out.view()[end..out.length]);
+                out = rebuilt;
+            }
+        } else {
+            let _ = out.push(t[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// A line with each generated `_R_.` reply subject written as `_R_.<reply>`.
+fn sameReplies(text: StringView) -> String {
+    var out = String.create();
+    let b = text.bytes();
+    let prefix = "_R_.".bytes();
+    var i: usize = 0;
+    var start: usize = 0;
+    while (i + prefix.length <= b.length) {
+        if (b[i..i + prefix.length] == prefix) {
+            let _ = out.append(StringView.fromUtf8(b[start..i]) ?? "");
+            let _ = out.append("_R_.<reply>");
+            var j = i;
+            while (j < b.length && b[j] != 32u8) {
+                j += 1;
+            }
+            i = j;
+            start = j;
+        } else {
+            i += 1;
+        }
+    }
+    let _ = out.append(StringView.fromUtf8(b[start..b.length]) ?? "");
+    return out;
+}
+
 /// The transcript as compared: one line each, INFO lines summarised; in "count" mode, the number of messages.
 fn normalise(t: borrow Vector<u8>, count: bool) -> String {
     var out = String.create();
-    let bytes = t.view();
+    let same = sameRtt(t.view());
+    let bytes = same.view();
     var messages: u64 = 0;
     var start: usize = 0;
     var i: usize = 0;
@@ -191,7 +315,7 @@ fn normalise(t: borrow Vector<u8>, count: bool) -> String {
                     out.append(infoSummary(line[5..line.length]).view())!;
                     out.append("\n")!;
                 } else {
-                    out.append(text)!;
+                    out.append(sameReplies(text).view())!;
                     out.append("\n")!;
                 }
             }
@@ -270,6 +394,7 @@ fn main() {
             else if (suiteName == "token") 2
             else if (suiteName == "perms") 3
             else if (suiteName == "accounts") 4
+            else if (suiteName == "imports") 5
             else 0;
     let first = match (a) {
         Some(p) => p,
@@ -352,6 +477,23 @@ fn main() {
         "accounts: permissions of a user in an account",
         "accounts: wrong password for an account user",
         "accounts: wildcards stay in the account",
+        "imports: stream with a prefix",
+        "imports: stream under its own subject keeps the reply",
+        "imports: a private stream reaches the allowed account only",
+        "imports: stream mapped with to, with headers",
+        "imports: wildcard subscriptions narrowed to the import",
+        "imports: the importer's own publish stays in its account",
+        "imports: unsubscribing ends the shadow",
+        "imports: an UNSUB maximum does not limit imported messages",
+        "imports: a queue group in the importing account (count)",
+        "imports: service request and a singleton response",
+        "imports: service on its own subject, with and without a reply",
+        "imports: a request with headers of its own",
+        "imports: a streamed response",
+        "imports: no responders through a service import",
+        "imports: a service the account may not import",
+        "imports: requester and responder without headers",
+        "imports: a response with a reply of its own",
     ];
     let caseModes = [
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
@@ -386,6 +528,23 @@ fn main() {
         false,
         false,
         false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
         false,
         false,
         false,
@@ -469,6 +628,23 @@ fn main() {
         4,
         4,
         4,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
     ];
     let caseScripts = [
         "@0CONNECT {}\r\n@0PING\r\n",
@@ -544,6 +720,23 @@ fn main() {
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b1\",\"pass\":\"b\"}\r\nPUB x.ok 1\r\nx\r\nPUB other 1\r\ny\r\nPING\r\n",
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a1\",\"pass\":\"nope\"}\r\n",
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a1\",\"pass\":\"a\"}\r\nSUB > 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"g\",\"pass\":\"g\"}\r\nPUB any.thing 1\r\nx\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a2\",\"pass\":\"a\"}\r\nPUB any.thing 1\r\ny\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB from_a.public.> 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB public.x 2\r\nhi\r\nPUB other 1\r\no\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB news.sport rep 2\r\nns\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB private.x 1\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"c\",\"pass\":\"c\",\"headers\":true,\"no_responders\":true}\r\nSUB private.x 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB private.x 2\r\npx\r\nPING\r\n@0PING\r\n@2PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"c\",\"pass\":\"c\",\"headers\":true,\"no_responders\":true}\r\nSUB pub_a.> 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB public.x 2\r\nhi\r\nHPUB public.h 12 14\r\nNATS/1.0\r\n\r\nhh\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB from_a.*.x 1\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b2\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB > 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB public.x 1\r\n1\r\nPUB public.y 1\r\n2\r\nPUB news.sport 1\r\n3\r\nPUB private.z 1\r\n4\r\nPUB secret 1\r\n5\r\nPING\r\n@0PING\r\n@2PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport 1\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b2\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nPUB news.sport 2\r\nbb\r\nPING\r\n@0PING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport 1\r\nUNSUB 1\r\nSUB news.sport 2\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB news.sport 1\r\nx\r\nPING\r\n@0UNSUB 2\r\nPING\r\n@1PUB news.sport 1\r\ny\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport 1\r\nUNSUB 1 2\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB news.sport 1\r\n1\r\nPUB news.sport 1\r\n2\r\nPUB news.sport 1\r\n3\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport q 1\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b2\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB news.sport q 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nPUB news.sport 1\r\n1\r\nPUB news.sport 1\r\n2\r\nPUB news.sport 1\r\n3\r\nPING\r\n@0PING\r\n@2PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB req.* 10\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB a.req inbox.1 3\r\nabc\r\nPING\r\n@1PUB <R> 3\r\nok1\r\nPUB <R> 3\r\nok2\r\nPING\r\n@0PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB req.* 10\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB req.bar inbox.2 1\r\nx\r\nPUB req.foo 1\r\ny\r\nPING\r\n@1PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB req.* 10\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nHPUB req.bar inbox.2 18 20\r\nNATS/1.0\r\nX: y\r\n\r\nhi\r\nPING\r\n@1PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB multi 11\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB multi inbox.3 1\r\nm\r\nPING\r\n@1PUB <R> 2\r\nr1\r\nPUB <R> 2\r\nr2\r\nPUB <R> 0\r\n\r\nPUB <R> 2\r\nr3\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB req.zip inbox.9 1\r\nz\r\nPING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB secret 12\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB secret inbox.1 1\r\ns\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"c\",\"pass\":\"c\",\"headers\":true,\"no_responders\":true}\r\nSUB cin 5\r\nPUB secret cin 1\r\nt\r\nPING\r\n@1PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\"}\r\nSUB req.* 10\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\"}\r\nSUB nhin 1\r\nPUB req.local nhin 2\r\nqq\r\nPING\r\n@1PUB <R> 2\r\nok\r\nPING\r\n@0PING\r\n",
+        "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB req.* 10\r\nSUB back 11\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB req.foo inbox.1 1\r\nq\r\nPING\r\n@1PUB <R> back 1\r\nr\r\nPING\r\n@0PUB <R> 1\r\nf\r\nPING\r\n@1PING\r\n",
     ];
     var differing: u32 = 0;
     var ran: u32 = 0;

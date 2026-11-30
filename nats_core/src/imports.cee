@@ -1,0 +1,292 @@
+// Imports between accounts (PLAN.md, phase 2 step 3): nats-server's stream and service imports, as `server/opts.go`
+// (parseAccounts) resolves them and `server/accounts.go` and `server/client.go` deliver them.
+//
+// - **A stream import** lets the importing account's subscribers receive what is published in the exporting account
+//   on the import's subject, under the subject the import gives it: the subject itself, the prefix and the subject,
+//   or the "to" mapping. The router does it as nats-server does, with a shadow subscription in the exporting
+//   account for each subscription in the importing one (addShadowSubscriptions).
+// - **A service import** sends what the importing account publishes on its subject to the exporting account, under
+//   the export's subject, with a `Nats-Request-Info` header naming the requesting account. A reply subject becomes
+//   a generated `_R_.` subject in the exporting account, mapped back to the requester's reply for one response
+//   (singleton) or for many (stream, chunked) until the response threshold passes.
+
+/// How many responses a service request may get (the export's response_type).
+public enum ResponseType {
+    Singleton,
+    Stream,
+    Chunked,
+}
+
+public struct StreamImport {
+    /// The importing account, whose subscribers receive.
+    public into: u32;
+    /// The exporting account, where the messages are published.
+    public from: u32;
+    /// The subject in the exporting account: the import's "subject".
+    public subject: String;
+    /// The subject in the importing account: the prefix and the subject, the "to", or the subject.
+    public to: String;
+}
+
+public struct ServiceImport {
+    /// The importing account, whose clients make the requests.
+    public into: u32;
+    /// The exporting account, whose clients answer them.
+    public dest: u32;
+    /// The subject requests are published on in the importing account: the import's "to", or its subject.
+    public from: String;
+    /// The subject they get in the exporting account: the import's "subject".
+    public to: String;
+    public responseType: ResponseType;
+    /// How long the response mapping lasts (response_threshold; nats-server's default is 2 minutes).
+    public thresholdMs: u64;
+}
+
+public struct Imports {
+    public streams: Vector<StreamImport>;
+    public services: Vector<ServiceImport>;
+
+    public fn none() -> Imports => Imports {
+        streams: Vector<StreamImport>.create(),
+        services: Vector<ServiceImport>.create(),
+    };
+
+    public fn copy(borrow this) -> Result<Imports, AllocError> {
+        var c = Imports.none();
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            c.streams.push(StreamImport {
+                into: s.into,
+                from: s.from,
+                subject: textCopy(s.subject.view())?,
+                to: textCopy(s.to.view())?,
+            })?;
+        }
+        for (i in 0..this.services.length) {
+            let s = borrow this.services[i];
+            c.services.push(ServiceImport {
+                into: s.into,
+                dest: s.dest,
+                from: textCopy(s.from.view())?,
+                to: textCopy(s.to.view())?,
+                responseType: s.responseType,
+                thresholdMs: s.thresholdMs,
+            })?;
+        }
+        return Ok(c);
+    }
+}
+
+fn textCopy(s: StringView) -> Result<String, AllocError> {
+    var c = String.create();
+    c.append(s)?;
+    return Ok(c);
+}
+
+/// The default response threshold, DEFAULT_SERVICE_EXPORT_RESPONSE_THRESHOLD.
+public const RESPONSE_THRESHOLD_MS: u64 = 120000;
+
+fn part(s: Slice<u8>, sp: Span) -> Slice<u8> => s[sp.start..sp.end];
+
+fn isStar(t: Slice<u8>) -> bool => t.length == 1 && t[0] == 42u8;
+
+fn isRest(t: Slice<u8>) -> bool => t.length == 1 && t[0] == 62u8;
+
+struct Span {
+    start: usize;
+    end: usize;
+}
+
+/// The subject's tokens, as offsets.
+fn tokens(s: Slice<u8>) -> Result<Vector<Span>, AllocError> {
+    var out = Vector<Span>.create();
+    var start: usize = 0;
+    for (i in 0..s.length + 1) {
+        if (i == s.length || s[i] == 46u8) {
+            out.push(Span { start: start, end: i })?;
+            start = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+/// Whether a mapping from `source` to `target` is one nats-server's strict transform takes, when both are written
+/// with plain wildcards: as many `*` in each, and `>` last in both or in neither.
+public fn wildcardsAgree(source: Slice<u8>, target: Slice<u8>) -> bool {
+    let a = match (tokens(source)) {
+        Ok(t) => t,
+        Err(_) => { return false; }
+    };
+    let b = match (tokens(target)) {
+        Ok(t) => t,
+        Err(_) => { return false; }
+    };
+    var starsA: usize = 0;
+    var starsB: usize = 0;
+    for (i in 0..a.length) {
+        if (isStar(part(source, a[i]))) {
+            starsA += 1;
+        }
+    }
+    for (i in 0..b.length) {
+        if (isStar(part(target, b[i]))) {
+            starsB += 1;
+        }
+    }
+    let restA = isRest(part(source, a[a.length - 1]));
+    let restB = isRest(part(target, b[b.length - 1]));
+    return starsA == starsB && restA == restB;
+}
+
+/// The subject `subject`, which `source` matches, mapped onto `target`: each `*` of the target takes the token the
+/// same-numbered `*` of the source matched, and `>` takes the rest (transformTokenize and a strict transform).
+/// A target without wildcards is the result as it is.
+public fn mapSubject(
+    source: Slice<u8>,
+    target: Slice<u8>,
+    subject: Slice<u8>,
+    out: borrow mut Vector<u8>,
+) -> Result<void, AllocError> {
+    out.clear();
+    let st = tokens(source)?;
+    let tt = tokens(target)?;
+    let subjectTokens = tokens(subject)?;
+    var stars = Vector<Span>.create();
+    var rest: Span? = null;
+    for (i in 0..st.length) {
+        if (i >= subjectTokens.length) {
+            break;
+        }
+        let t = part(source, st[i]);
+        if (isStar(t)) {
+            stars.push(subjectTokens[i])?;
+        } else if (isRest(t)) {
+            rest = Span { start: subjectTokens[i].start, end: subject.length };
+            break;
+        }
+    }
+    var star: usize = 0;
+    for (i in 0..tt.length) {
+        if (i > 0) {
+            out.push(46u8)?;
+        }
+        let t = part(target, tt[i]);
+        if (isStar(t)) {
+            if (star < stars.length) {
+                out.extend(part(subject, stars[star]))?;
+            }
+            star += 1;
+        } else if (isRest(t)) {
+            match (rest) {
+                Some(r) => { out.extend(part(subject, r))?; }
+                null => { out.push(62u8)?; }
+            }
+        } else {
+            out.extend(t)?;
+        }
+    }
+    return Ok();
+}
+
+/// The subject a shadow subscription takes in the exporting account for a subscription on `subject` in the
+/// importing one, or null when the import cannot deliver to it (addShadowSubscriptions and addShadowSub).
+public fn shadowSubject(
+    im: borrow StreamImport,
+    subject: Slice<u8>,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    out.clear();
+    let to = im.to.view().bytes();
+    let from = im.subject.view().bytes();
+    let mapped = hasWildcard(from);
+    // An exact match, or a subscription wider than the import: the import's own subject.
+    if (subject == to || (isWide(subject) && isSubset(to, subject))) {
+        out.extend(from)?;
+        return Ok(true);
+    }
+    var narrowed: Vector<u8>? = null;
+    if (isSubset(subject, to)) {
+        var n = Vector<u8>.create();
+        n.extend(subject)?;
+        narrowed = n;
+    } else if (isWide(subject)) {
+        // An overlap: the subscription's wildcards narrowed by the import's tokens.
+        let st = tokens(subject)?;
+        let it = tokens(to)?;
+        var parts = Vector<Slice<u8>>.create();
+        for (i in 0..st.length) {
+            let t = part(subject, st[i]);
+            if (i < it.length && isStar(t) && !isRest(part(to, it[i]))) {
+                parts.push(part(to, it[i]))?;
+            } else {
+                parts.push(t)?;
+            }
+        }
+        let last = parts.length - 1;
+        if (isRest(parts[last]) && it.length >= st.length) {
+            parts[last] = part(to, it[last]);
+            for (i in st.length..it.length) {
+                parts.push(part(to, it[i]))?;
+            }
+        }
+        var n = Vector<u8>.create();
+        for (i in 0..parts.length) {
+            if (i > 0) {
+                n.push(46u8)?;
+            }
+            n.extend(parts[i])?;
+        }
+        if (n.view() != subject && isSubset(n.view(), to)) {
+            narrowed = n;
+        }
+    }
+    match (narrowed) {
+        Some(n) => {
+            if (mapped) {
+                // The reverse of the import's mapping.
+                mapSubject(to, from, n.view(), mut out)?;
+            } else {
+                out.extend(from)?;
+            }
+            return Ok(true);
+        }
+        null => { return Ok(false); }
+    }
+}
+
+fn isWide(s: Slice<u8>) -> bool => hasWildcard(s);
+
+/// isSubsetMatch(subject, test): whether everything `subject` matches, `test` matches too.
+public fn isSubset(subject: Slice<u8>, test: Slice<u8>) -> bool {
+    let a = match (tokens(subject)) {
+        Ok(t) => t,
+        Err(_) => { return false; }
+    };
+    let b = match (tokens(test)) {
+        Ok(t) => t,
+        Err(_) => { return false; }
+    };
+    for (i in 0..b.length) {
+        if (i >= a.length) {
+            return false;
+        }
+        let t2 = part(test, b[i]);
+        if (isRest(t2)) {
+            return true;
+        }
+        let t1 = part(subject, a[i]);
+        if (isRest(t1)) {
+            return false;
+        }
+        if (isStar(t1)) {
+            if (!isStar(t2)) {
+                return false;
+            }
+            continue;
+        }
+        if (!isStar(t2) && t1 != t2) {
+            return false;
+        }
+    }
+    return a.length == b.length;
+}

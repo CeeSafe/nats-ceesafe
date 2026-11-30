@@ -282,6 +282,7 @@ fn users(v: borrow ConfValue, options: borrow mut ServerOptions, account: u32) -
 
 /// parseAccounts: a map of accounts, each with its users, or a list of account names.
 fn accounts(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    var links = Links { exports: Vector<ExportEntry>.create(), imports: Vector<ImportEntry>.create() };
     match (v) {
         ConfValue.Array(names) => {
             for (i in 0..names.length) {
@@ -299,8 +300,11 @@ fn accounts(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<vo
                             let name = key.view();
                             if (name == "users") {
                                 users(body.valueAt(k), mut options, index)?;
-                            } else if (name == "imports" ||
-                                name == "exports" || name == "jetstream" || name == "mappings" ||
+                            } else if (name == "exports") {
+                                exports(body.valueAt(k), index, mut links)?;
+                            } else if (name == "imports") {
+                                imports(body.valueAt(k), index, mut links)?;
+                            } else if (name == "jetstream" || name == "mappings" ||
                                 name == "maps" || name == "limits" || name == "default_permissions" || name == "nkey" ||
                                 name == "msg_trace" || name == "trace_dest") {
                                 return Err(configError("account '", body.keyAt(k), "' is not supported yet"));
@@ -315,7 +319,7 @@ fn accounts(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<vo
         }
         _ => { return Err(configError("Expected an array or map of account entries", "", "")); }
     }
-    return Ok();
+    return resolveLinks(borrow links, mut options);
 }
 
 fn addAccount(options: borrow mut ServerOptions, name: StringView) -> Result<u32, ConfError> {
@@ -473,4 +477,520 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         }
     }
     return Ok(report);
+}
+
+/// An account's export, as written (parseExportStreamOrService).
+struct ExportEntry {
+    account: u32;
+    subject: String;
+    service: bool;
+    /// The accounts allowed to import it; none: any account.
+    accounts: Vector<String>;
+    responseType: ResponseType;
+    thresholdMs: u64;
+}
+
+/// An account's import, as written (parseImportStreamOrService).
+struct ImportEntry {
+    account: u32;
+    service: bool;
+    source: String;
+    subject: String;
+    to: String;
+    prefix: String;
+}
+
+/// What the accounts block exports and imports, resolved once every account is known.
+struct Links {
+    exports: Vector<ExportEntry>;
+    imports: Vector<ImportEntry>;
+}
+
+/// Go's %q for config errors.
+fn q(s: StringView) -> String {
+    var out = String.create();
+    let _ = out.append("\"");
+    let b = s.bytes();
+    for (i in 0..b.length) {
+        if (b[i] == 34u8 || b[i] == 92u8) {
+            let _ = out.append("\\");
+        }
+        let one = [b[i]];
+        let _ = out.append(StringView.fromUtf8(one[..]) ?? "?");
+    }
+    let _ = out.append("\"");
+    return out;
+}
+
+fn error4(a: StringView, b: StringView, c: StringView, d: StringView) -> ConfError {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    let _ = s.append(c);
+    let _ = s.append(d);
+    return ConfError { message: s };
+}
+
+/// Go's %T for a config value.
+fn goType(v: borrow ConfValue) -> StringView => match (v) {
+    ConfValue.Str(_) => "string",
+    ConfValue.Int(_) => "int64",
+    ConfValue.Float(_) => "float64",
+    ConfValue.Bool(_) => "bool",
+    ConfValue.Time(_) => "time.Time",
+    ConfValue.Array(_) => "[]interface {}",
+    ConfValue.Map(_) => "map[string]interface {}",
+};
+
+fn textList(v: borrow ConfValue, key: StringView) -> Result<Vector<String>, ConfError> {
+    var out = Vector<String>.create();
+    match (v) {
+        ConfValue.Array(items) => {
+            for (i in 0..items.length) {
+                let _ = out.push(textValue(borrow items[i], key)?);
+            }
+        }
+        _ => { return Err(configError("'", key, "' needs an array")); }
+    }
+    return Ok(out);
+}
+
+/// parseAccountExports
+fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result<void, ConfError> {
+    let items = match (v) {
+        ConfValue.Array(a) => a,
+        _ => { return Err(configError("Exports should be an array, got ", goType(v), "")); }
+    };
+    for (i in 0..items.length) {
+        let m = match (borrow items[i]) {
+            ConfValue.Map(m) => m,
+            _ => {
+                return Err(
+                    configError("Export Items should be a map with type entry, got ", goType(borrow items[i]), ""),
+                );
+            }
+        };
+        var e = ExportEntry {
+            account: account,
+            subject: String.create(),
+            service: false,
+            accounts: Vector<String>.create(),
+            responseType: ResponseType.Singleton,
+            thresholdMs: RESPONSE_THRESHOLD_MS,
+        };
+        var kindSeen = false;
+        var responseSeen = false;
+        for (k in 0..m.length()) {
+            let key = lowerKey(m.keyAt(k));
+            let name = key.view();
+            if (name == "stream" || name == "service") {
+                let isService = name == "service";
+                let value = match (m.valueAt(k)) {
+                    ConfValue.Str(s) => s.view(),
+                    _ => {
+                        return Err(configError(
+                            if (isService) "Expected service name to be string"
+                                else "Expected stream name to be string",
+                            "",
+                            "",
+                        ));
+                    }
+                };
+                if (kindSeen && e.service != isService) {
+                    return Err(error4(
+                        if (isService) "Detected service " else "Detected stream ",
+                        q(value).view(),
+                        if (isService) " but already saw a stream" else " but already saw a service",
+                        "",
+                    ));
+                }
+                kindSeen = true;
+                e.service = isService;
+                e.subject = textValue(m.valueAt(k), name)?;
+            } else if (name == "response" || name == "response_type") {
+                responseSeen = true;
+                let text = match (m.valueAt(k)) {
+                    ConfValue.Str(s) => lowerKey(s.view()),
+                    _ => { return Err(configError("Expected response type to be string", "", "")); }
+                };
+                let t = text.view();
+                e.responseType = if (t == "single" || t == "singleton") ResponseType.Singleton
+                    else if (t == "stream") ResponseType.Stream
+                    else if (t == "chunk" || t == "chunked") ResponseType.Chunked
+                    else {
+                        return Err(
+                            configError("Unknown response type: ", q(textValue(m.valueAt(k), name)?.view()).view(), ""),
+                        );
+                    };
+            } else if (name == "threshold" || name == "response_threshold" || name == "response_max_time" ||
+                name == "response_time") {
+                responseSeen = true;
+                let text = match (m.valueAt(k)) {
+                    ConfValue.Str(s) => s.view(),
+                    _ => {
+                        return Err(configError("Expected response threshold to be a parseable time duration", "", ""));
+                    }
+                };
+                e.thresholdMs = match (parseDurationMs(text)) {
+                    Some(ms) => ms,
+                    null => {
+                        return Err(configError(
+                            "Expected response threshold to be a parseable time duration, got ",
+                            q(text).view(),
+                            "",
+                        ));
+                    }
+                };
+            } else if (name == "accounts") {
+                e.accounts = textList(m.valueAt(k), "accounts")?;
+            } else if (name == "latency" || name == "account_token_position" || name == "allow_trace") {
+                return Err(configError("export '", m.keyAt(k), "' is not supported yet"));
+            } else {
+                return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
+            }
+        }
+        if (!kindSeen) {
+            continue; // nats-server adds nothing for an entry with neither
+        }
+        if (responseSeen && !e.service) {
+            return Err(configError("Detected response directive on non-service", "", ""));
+        }
+        let _ = links.exports.push(e);
+    }
+    return Ok();
+}
+
+/// parseAccount: an import's {account, subject}.
+fn importSource(v: borrow ConfValue, service: bool, e: borrow mut ImportEntry) -> Result<void, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => {
+            return Err(configError(
+                if (service) "Service entry should be an account map" else "Stream entry should be an account map",
+                "",
+                "",
+            ));
+        }
+    };
+    for (k in 0..m.length()) {
+        let key = lowerKey(m.keyAt(k));
+        if (key.view() == "account") {
+            e.source = textValue(m.valueAt(k), "account")?;
+        } else if (key.view() == "subject") {
+            e.subject = textValue(m.valueAt(k), "subject")?;
+        } else {
+            return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
+        }
+    }
+    if (e.source.view().length() == 0 || e.subject.view().length() == 0) {
+        return Err(configError("Expect an account name and a subject", "", ""));
+    }
+    return Ok();
+}
+
+/// parseAccountImports
+fn imports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result<void, ConfError> {
+    let items = match (v) {
+        ConfValue.Array(a) => a,
+        _ => { return Err(configError("Imports should be an array, got ", goType(v), "")); }
+    };
+    let first = links.imports.length;
+    for (i in 0..items.length) {
+        let m = match (borrow items[i]) {
+            ConfValue.Map(m) => m,
+            _ => {
+                return Err(
+                    configError("Import Items should be a map with type entry, got ", goType(borrow items[i]), ""),
+                );
+            }
+        };
+        var e = ImportEntry {
+            account: account,
+            service: false,
+            source: String.create(),
+            subject: String.create(),
+            to: String.create(),
+            prefix: String.create(),
+        };
+        var kindSeen = false;
+        for (k in 0..m.length()) {
+            let key = lowerKey(m.keyAt(k));
+            let name = key.view();
+            if (name == "stream" || name == "service") {
+                let isService = name == "service";
+                if (kindSeen && e.service != isService) {
+                    return Err(configError(
+                        if (isService) "Detected service but already saw a stream"
+                            else "Detected stream but already saw a service",
+                        "",
+                        "",
+                    ));
+                }
+                kindSeen = true;
+                e.service = isService;
+                importSource(m.valueAt(k), isService, mut e)?;
+            } else if (name == "prefix") {
+                e.prefix = textValue(m.valueAt(k), "prefix")?;
+            } else if (name == "to") {
+                e.to = textValue(m.valueAt(k), "to")?;
+            } else if (name == "share") {
+                match (m.valueAt(k)) {
+                    ConfValue.Bool(false) => {}
+                    _ => { return Err(configError("import 'share' is not supported yet", "", "")); }
+                }
+            } else if (name == "allow_trace") {
+                return Err(configError("import 'allow_trace' is not supported yet", "", ""));
+            } else {
+                return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
+            }
+        }
+        if (!kindSeen) {
+            continue;
+        }
+        if (!e.service && e.prefix.view().length() > 0 && e.to.view().length() > 0) {
+            return Err(configError("Stream import can not have a 'prefix' and a 'to' property", "", ""));
+        }
+        if (e.service) {
+            // A service import's local subject: its "to", or its subject.
+            if (e.to.view().length() == 0) {
+                e.to = ownText(e.subject.view());
+            }
+            for (d in first..links.imports.length) {
+                let dup = borrow links.imports[d];
+                if (dup.service && dup.to.view() == e.to.view() && dup.source.view() == e.source.view()) {
+                    var s = String.create();
+                    let _ = s.append("Duplicate service import subject ");
+                    let _ = s.append(q(e.to.view()).view());
+                    let _ = s.append(", previously used in import for account ");
+                    let _ = s.append(q(dup.source.view()).view());
+                    let _ = s.append(", subject ");
+                    let _ = s.append(q(dup.subject.view()).view());
+                    return Err(ConfError { message: s });
+                }
+            }
+        }
+        let _ = links.imports.push(e);
+    }
+    return Ok();
+}
+
+fn ownText(s: StringView) -> String {
+    var c = String.create();
+    let _ = c.append(s);
+    return c;
+}
+
+fn accountIndex(options: borrow ServerOptions, name: StringView) -> u32? {
+    for (i in 0..options.auth.accounts.length) {
+        if (options.auth.accounts[i].view() == name) {
+            return truncate<u32>(i);
+        }
+    }
+    return null;
+}
+
+/// checkStreamExportApproved and checkServiceExportApproved: the export a subject may be imported through, when
+/// the importing account may: an export of that subject, or else the first one whose subject takes it in.
+fn approvedExport(
+    links: borrow Links,
+    exporter: u32,
+    service: bool,
+    subject: StringView,
+    importer: StringView,
+) -> usize? {
+    var found: usize? = null;
+    for (i in 0..links.exports.length) {
+        let e = borrow links.exports[i];
+        if (e.account == exporter && e.service == service && e.subject.view() == subject) {
+            found = i;
+            break;
+        }
+    }
+    if (found.isNull()) {
+        for (i in 0..links.exports.length) {
+            let e = borrow links.exports[i];
+            if (e.account == exporter && e.service == service && isSubset(subject.bytes(), e.subject.view().bytes())) {
+                found = i;
+                break;
+            }
+        }
+    }
+    let index = found?;
+    let e = borrow links.exports[index];
+    if (e.accounts.length == 0) {
+        return index;
+    }
+    for (i in 0..e.accounts.length) {
+        if (e.accounts[i].view() == importer) {
+            return index;
+        }
+    }
+    return null;
+}
+
+/// NewSubjectTransformStrict's complaint about a mapping whose wildcards do not agree, up to the destination.
+fn mappingProblem(source: Slice<u8>, target: Slice<u8>) -> String {
+    var a: usize = 0;
+    var b: usize = 0;
+    for (i in 0..source.length) {
+        if (source[i] == 42u8 || source[i] == 62u8) {
+            a += 1;
+        }
+    }
+    for (i in 0..target.length) {
+        if (target[i] == 42u8 || target[i] == 62u8) {
+            b += 1;
+        }
+    }
+    var s = String.create();
+    let _ = s.append(
+        if (b < a) ": invalid mapping destination: not using all of the token wildcard(s) in "
+            else ": invalid mapping destination: wildcard index out of range in ",
+    );
+    return s;
+}
+
+fn importError(service: bool, subject: StringView, reason: StringView) -> ConfError {
+    return error4(
+        if (service) "Error adding service import " else "Error adding stream import ",
+        q(subject).view(),
+        ": ",
+        reason,
+    );
+}
+
+/// The end of parseAccounts: exports first, then the imports, checked against them.
+fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    for (i in 0..links.exports.length) {
+        let e = borrow links.exports[i];
+        for (a in 0..e.accounts.length) {
+            if (accountIndex(options, e.accounts[a].view()).isNull()) {
+                return Err(configError(
+                    q(e.accounts[a].view()).view(),
+                    if (e.service) " account not defined for service export"
+                        else " account not defined for stream export",
+                    "",
+                ));
+            }
+        }
+        if (!isValidSubject(e.subject.view().bytes())) {
+            return Err(error4(
+                if (e.service) "Error adding service export " else "Error adding stream export ",
+                q(e.subject.view()).view(),
+                ": ",
+                "invalid subject",
+            ));
+        }
+    }
+    for (i in 0..links.imports.length) {
+        let e = borrow links.imports[i];
+        let subject = e.subject.view();
+        let exporter = match (accountIndex(options, e.source.view())) {
+            Some(x) => x,
+            null => {
+                return Err(configError(
+                    q(e.source.view()).view(),
+                    if (e.service) " account not defined for service import"
+                        else " account not defined for stream import",
+                    "",
+                ));
+            }
+        };
+        let importer = options.auth.accounts[e.account as usize].view();
+        if (!isValidSubject(subject.bytes()) || (e.service && !isValidSubject(e.to.view().bytes()))) {
+            return Err(importError(e.service, subject, "invalid subject"));
+        }
+        if (subject.contains(
+            "$",
+        ) || subject.contains("{{") || e.to.view().contains("$") || e.to.view().contains("{{")) {
+            return Err(importError(e.service, subject, "subject mapping functions are not supported yet"));
+        }
+        let export = match (approvedExport(links, exporter, e.service, subject, importer)) {
+            Some(x) => x,
+            null => {
+                return Err(importError(
+                    e.service,
+                    subject,
+                    if (e.service) "service import not authorized" else "stream import not authorized",
+                ));
+            }
+        };
+        if (e.service) {
+            // AddServiceImport(destination, from: the local subject, to: the export's subject).
+            let local = e.to.view();
+            if (hasWildcard(subject.bytes()) && local != subject && !wildcardsAgree(local.bytes(), subject.bytes())) {
+                var reason = String.create();
+                let _ = reason.append("failed to create mapping transform for service import subject from ");
+                let _ = reason.append(q(local).view());
+                let _ = reason.append(" to ");
+                let _ = reason.append(q(subject).view());
+                let _ = reason.append(mappingProblem(subject.bytes(), local.bytes()).view());
+                let _ = reason.append(local);
+                return Err(importError(true, subject, reason.view()));
+            }
+            if (!hasWildcard(subject.bytes()) && hasWildcard(local.bytes())) {
+                return Err(importError(true, subject, "a wildcard import onto a literal subject is not supported yet"));
+            }
+            let _ = options.auth.imports.services.push(ServiceImport {
+                into: e.account,
+                dest: exporter,
+                from: ownText(local),
+                to: ownText(subject),
+                responseType: links.exports[export].responseType,
+                thresholdMs: links.exports[export].thresholdMs,
+            });
+        } else {
+            var to = String.create();
+            let prefix = e.prefix.view();
+            if (prefix.length() > 0) {
+                if (hasWildcard(prefix.bytes())) {
+                    return Err(importError(false, subject, "stream import prefix can not contain wildcard tokens"));
+                }
+                let _ = to.append(prefix);
+                if (!prefix.endsWith(".")) {
+                    let _ = to.append(".");
+                }
+                let _ = to.append(subject);
+            } else if (e.to.view().length() > 0) {
+                let _ = to.append(e.to.view());
+            } else {
+                let _ = to.append(subject);
+            }
+            if (!isValidSubject(to.view().bytes())) {
+                return Err(importError(false, subject, "invalid subject"));
+            }
+            if (hasWildcard(subject.bytes()) && to.view() != subject && !wildcardsAgree(
+                subject.bytes(),
+                to.view().bytes(),
+            )) {
+                var reason = String.create();
+                let _ = reason.append("failed to create mapping transform for stream import subject from ");
+                let _ = reason.append(q(subject).view());
+                let _ = reason.append(" to ");
+                let _ = reason.append(q(to.view()).view());
+                let _ = reason.append(mappingProblem(subject.bytes(), to.view().bytes()).view());
+                let _ = reason.append(to.view());
+                return Err(importError(false, subject, reason.view()));
+            }
+            if (!hasWildcard(subject.bytes()) && hasWildcard(to.view().bytes())) {
+                return Err(
+                    importError(false, subject, "a wildcard import onto a literal subject is not supported yet"),
+                );
+            }
+            let streams = borrow options.auth.imports.streams;
+            for (d in 0..streams.length) {
+                if (streams[d].into == e.account && streams[d].from == exporter &&
+                    streams[d].subject.view() == subject) {
+                    return Err(importError(false, subject, "stream import already exists"));
+                }
+            }
+            let _ = options.auth.imports.streams.push(StreamImport {
+                into: e.account,
+                from: exporter,
+                subject: ownText(subject),
+                to: to,
+            });
+        }
+    }
+    return Ok();
 }

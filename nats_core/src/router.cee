@@ -37,6 +37,8 @@ public struct ConnOptions {
     name: String;
     lang: String;
     version: String;
+    /// The round trip estimated at CONNECT (the time since the connection was accepted), in nanoseconds.
+    rttNs: u64;
 }
 
 /// One connection, as /connz reports it.
@@ -97,6 +99,8 @@ public enum Cmd {
     /// conn, subject, reply, header size (-1: none), message
     Pub(u64, Vector<u8>, Vector<u8>?, i64, Vector<u8>),
     Gone(u64),
+    /// conn, the round trip its last PONG measured (nanoseconds)
+    Rtt(u64, u64),
 }
 
 public struct Batch {
@@ -132,6 +136,7 @@ struct Conn {
     /// The delivery deny filter (checkDenySub), once a wildcard subscription needed it.
     denyFilter: Sublist?;
     account: u32;
+    rttNs: u64;
 }
 
 struct Subscription {
@@ -145,6 +150,91 @@ struct Subscription {
     /// 0: no maximum
     max: u64;
     delivered: u64;
+    /// For a shadow subscription (a stream import's, in the exporting account): the import's index plus one, and
+    /// the subscription it shadows. 0 for a client's own subscription.
+    importOf: u32;
+    parent: u32;
+    /// A client subscription's shadows.
+    shadows: Vector<u32>;
+}
+
+/// A service reply mapping (addRespServiceImport): what a `_R_.` subject in one account goes back to.
+struct Response {
+    /// The requesting account and its reply subject.
+    dest: u32;
+    to: Vector<u8>;
+    responseType: ResponseType;
+    /// When it was made or last used (monotonic nanoseconds), and how long it lasts.
+    at: u64;
+    thresholdNs: u64;
+}
+
+/// The characters of generated reply subjects (nats-server's digits, base 62).
+const DIGITS: StringView = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn randomDigits(out: borrow mut Vector<u8>, count: usize) -> Result<void, AllocError> {
+    let digits = DIGITS.bytes();
+    var n: u64 = match (Random.below(18446744073709551615)) {
+        Ok(v) => v,
+        Err(_) => 0,
+    };
+    for (i in 0..count) {
+        out.push(digits[truncate<usize>(n % 62)])?;
+        n = n / 62;
+    }
+    return Ok();
+}
+
+/// encoding/json's string escaping, for an account name in a header.
+fn appendJsonText(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, AllocError> {
+    let hex = "0123456789abcdef".bytes();
+    out.push(34u8)?;
+    for (i in 0..s.length) {
+        let c = s[i];
+        if (c == 34u8 || c == 92u8) {
+            out.push(92u8)?;
+            out.push(c)?;
+        } else if (c < 32u8 || c == 60u8 || c == 62u8 || c == 38u8) {
+            out.extend("\\u00".bytes())?;
+            out.push(hex[(c / 16u8) as usize])?;
+            out.push(hex[(c % 16u8) as usize])?;
+        } else {
+            out.push(c)?;
+        }
+    }
+    out.push(34u8)?;
+    return Ok();
+}
+
+/// setHeader(ClientInfoHdr, ...): the message with a Nats-Request-Info header added; returns its header size.
+fn withRequestInfo(
+    out: borrow mut Vector<u8>,
+    hdr: i64,
+    message: Slice<u8>,
+    account: Slice<u8>,
+    rttNs: u64,
+) -> Result<i64, AllocError> {
+    out.clear();
+    var payload = message;
+    if (hdr > 2) {
+        // The original header without its blank line.
+        let h = truncate<usize>(hdr);
+        out.extend(message[0..h - 2])?;
+        payload = message[h..message.length];
+    } else {
+        if (hdr >= 0) {
+            payload = message[truncate<usize>(hdr)..message.length];
+        }
+        out.extend("NATS/1.0\r\n".bytes())?;
+    }
+    out.extend("Nats-Request-Info: {\"acc\":".bytes())?;
+    appendJsonText(mut out, account)?;
+    out.extend(",\"rtt\":".bytes())?;
+    appendDecimal(mut out, rttNs)?;
+    out.extend("}\r\n\r\n".bytes())?;
+    let size = out.length;
+    out.extend(payload)?;
+    return Ok(truncate<i64>(size));
 }
 
 public enum RouterError {
@@ -223,10 +313,33 @@ public struct Router {
     outMsgs: u64;
     outBytes: u64;
     slowConsumers: u64;
+    /// The accounts' names, for Nats-Request-Info.
+    names: Vector<String>;
+    imports: Imports;
+    /// Per account: its service reply mappings, by `_R_.` subject, and the prefix of the ones it makes.
+    responses: Vector<HashMap<Vector<u8>, Response>>;
+    replyPrefixes: Vector<Vector<u8>>;
+    madeResponses: u64;
+    scratch: Vector<u8>;
 
-    public fn create(maxPending: u64, accountCount: usize) -> Result<Router, RouterError> {
+    public fn create(
+        maxPending: u64,
+        names: borrow Vector<String>,
+        imports: borrow Imports,
+    ) -> Result<Router, RouterError> {
+        let accountCount = names.length;
         var accounts = Vector<Sublist>.create();
+        var nameList = Vector<String>.create();
+        var responses = Vector<HashMap<Vector<u8>, Response>>.create();
+        var replyPrefixes = Vector<Vector<u8>>.create();
         for (i in 0..(if (accountCount == 0) 1 else accountCount)) {
+            let name = if (i < accountCount) names[i].view() else "$G";
+            let ok = nameList.push(copyText(name)).isOk() &&
+                responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
+                replyPrefixes.push(Vector<u8>.create()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
             let sublist = match (Sublist.create()) {
                 Ok(s) => s,
                 Err(_) => { return Err(RouterError.NoMemory); }
@@ -251,6 +364,15 @@ public struct Router {
             outMsgs: 0,
             outBytes: 0,
             slowConsumers: 0,
+            names: nameList,
+            imports: match (imports.copy()) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            responses: responses,
+            replyPrefixes: replyPrefixes,
+            madeResponses: 0,
+            scratch: Vector<u8>.create(),
         });
     }
 
@@ -332,6 +454,7 @@ public struct Router {
                     version: String.create(),
                     denyFilter: null,
                     account: 0,
+                    rttNs: 0,
                 };
                 this.totalConnections += 1;
                 match (this.conns.put(id, conn)) {
@@ -349,6 +472,7 @@ public struct Router {
                         c.name = o.name;
                         c.lang = o.lang;
                         c.version = o.version;
+                        c.rttNs = o.rttNs;
                     }
                     null => {}
                 }
@@ -374,9 +498,41 @@ public struct Router {
             Cmd.Sub(id, subject, queue, sid) => { this.subscribe(id, subject, queue, sid)?; }
             Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
             Cmd.Gone(id) => { this.forget(id); }
+            Cmd.Rtt(id, ns) => {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => { c.rttNs = ns; }
+                    null => {}
+                }
+            }
             Cmd.Pub(_, _, _, _, _) => {}
         }
         return Ok();
+    }
+
+    /// A free slot in the subscription table.
+    fn newSlot(borrow mut this) -> Result<u32, RouterError> {
+        match (this.freeSubs.pop()) {
+            Some(s) => { return Ok(s); }
+            null => {}
+        }
+        let s = truncate<u32>(this.subs.length);
+        match (this.subs.push(Subscription {
+            used: false,
+            conn: 0,
+            account: 0,
+            subject: Vector<u8>.create(),
+            queue: Vector<u8>.create(),
+            hasQueue: false,
+            sid: Vector<u8>.create(),
+            max: 0,
+            delivered: 0,
+            importOf: 0,
+            parent: 0,
+            shadows: Vector<u32>.create(),
+        })) {
+            Ok() => { return Ok(s); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
     }
 
     fn subscribe(
@@ -398,27 +554,7 @@ public struct Router {
         }
         let hasQueue = queue.isSome();
         let queueBytes = queue ?? Vector<u8>.create();
-        let slot = match (this.freeSubs.pop()) {
-            Some(s) => s,
-            null => {
-                let s = truncate<u32>(this.subs.length);
-                match (this.subs.push(Subscription {
-                    used: false,
-                    conn: 0,
-                    account: 0,
-                    subject: Vector<u8>.create(),
-                    queue: Vector<u8>.create(),
-                    hasQueue: false,
-                    sid: Vector<u8>.create(),
-                    max: 0,
-                    delivered: 0,
-                })) {
-                    Ok() => {}
-                    Err(_) => { return Err(RouterError.NoMemory); }
-                }
-                s
-            }
-        };
+        let slot = this.newSlot()?;
         let q: Slice<u8>? = if (hasQueue) queueBytes.view() else null;
         match (this.accounts[account as usize].insert(subject.view(), q, slot)) {
             Ok() => {}
@@ -451,10 +587,78 @@ public struct Router {
             sid: sid,
             max: 0,
             delivered: 0,
+            importOf: 0,
+            parent: 0,
+            shadows: Vector<u32>.create(),
         };
+        this.addShadows(slot)?;
         return Ok();
     }
 
+    /// addShadowSubscriptions: for each stream import of the subscription's account that can deliver to it, a
+    /// shadow subscription in the exporting account, with the same connection, sid and queue.
+    fn addShadows(borrow mut this, slot: u32) -> Result<void, RouterError> {
+        let account = this.subs[slot as usize].account;
+        var shadowAt = Vector<u8>.create();
+        for (k in 0..this.imports.streams.length) {
+            if (this.imports.streams[k].into != account) {
+                continue;
+            }
+            let found = match (shadowSubject(
+                borrow this.imports.streams[k],
+                this.subs[slot as usize].subject.view(),
+                mut shadowAt,
+            )) {
+                Ok(f) => f,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (!found) {
+                continue;
+            }
+            let exporter = this.imports.streams[k].from;
+            let shadow = this.newSlot()?;
+            var subjectCopy = Vector<u8>.create();
+            var queueCopy = Vector<u8>.create();
+            var sidCopy = Vector<u8>.create();
+            let s = borrow this.subs[slot as usize];
+            let copied = subjectCopy.extend(shadowAt.view()).isOk() &&
+                queueCopy.extend(s.queue.view()).isOk() &&
+                sidCopy.extend(s.sid.view()).isOk();
+            if (!copied) {
+                let _ = this.freeSubs.push(shadow);
+                return Err(RouterError.NoMemory);
+            }
+            let hasQueue = s.hasQueue;
+            let conn = s.conn;
+            let q: Slice<u8>? = if (hasQueue) queueCopy.view() else null;
+            match (this.accounts[exporter as usize].insert(subjectCopy.view(), q, shadow)) {
+                Ok() => {}
+                Err(_) => {
+                    let _ = this.freeSubs.push(shadow);
+                    continue;
+                }
+            }
+            this.subs[shadow as usize] = Subscription {
+                used: true,
+                conn: conn,
+                account: exporter,
+                subject: subjectCopy,
+                queue: queueCopy,
+                hasQueue: hasQueue,
+                sid: sidCopy,
+                max: 0,
+                delivered: 0,
+                importOf: truncate<u32>(k + 1),
+                parent: slot,
+                shadows: Vector<u32>.create(),
+            };
+            match (this.subs[slot as usize].shadows.push(shadow)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return Ok();
+    }
     /// processUnsub: with a maximum above what was delivered, the subscription stays until it is reached.
     fn unsubscribe(borrow mut this, id: u64, sid: Slice<u8>, max: i64) {
         var key = Vector<u8>.create();
@@ -484,12 +688,19 @@ public struct Router {
         s.used = false;
         let q: Slice<u8>? = if (s.hasQueue) s.queue.view() else null;
         let _ = this.accounts[s.account as usize].remove(s.subject.view(), q, slot);
+        let _ = this.freeSubs.push(slot);
+        if (s.importOf != 0) {
+            return; // a shadow: its connection's sids name the subscription it shadows
+        }
         let conn = s.conn;
         match (this.conns.getMut(borrow conn)) {
             Some(c) => { let _ = c.sids.remove(borrow s.sid); }
             null => {}
         }
-        let _ = this.freeSubs.push(slot);
+        let shadows = replace(mut s.shadows, Vector<u32>.create());
+        for (i in 0..shadows.length) {
+            this.endSubscription(shadows[i]);
+        }
     }
 
     fn forget(borrow mut this, id: u64) {
@@ -549,14 +760,17 @@ public struct Router {
         hdr: i64,
         message: Slice<u8>,
     ) -> Result<void, RouterError> {
-        let s = borrow mut this.subs[slot as usize];
-        s.delivered += 1;
-        if (s.max > 0 && s.delivered >= s.max) {
+        // A shadow is a copy made at SUB time (addShadowSub), so UNSUB's maximum, set later on the subscription it
+        // shadows, does not limit it: nats-server delivers imported messages past the maximum.
+        let p = borrow mut this.subs[slot as usize];
+        p.delivered += 1;
+        if (p.max > 0 && p.delivered >= p.max) {
             match (this.ended.push(slot)) {
                 Ok() => {}
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
         }
+        let s = borrow this.subs[slot as usize];
         let conn = s.conn;
         match (this.conns.getMut(borrow conn)) {
             Some(c) => {
@@ -582,6 +796,93 @@ public struct Router {
             null => {}
         }
         return Ok();
+    }
+
+    /// The subject a shadow subscription delivers on, into `mapped`: its import's mapping of the published
+    /// subject. False for a client's own subscription, which delivers on the published subject.
+    fn shadowTarget(
+        borrow this,
+        slot: u32,
+        subject: Slice<u8>,
+        mapped: borrow mut Vector<u8>,
+    ) -> Result<bool, RouterError> {
+        let k = this.subs[slot as usize].importOf;
+        if (k == 0) {
+            return Ok(false);
+        }
+        let im = borrow this.imports.streams[(k - 1) as usize];
+        let from = im.subject.view().bytes();
+        let done = if (hasWildcard(from)) mapSubject(from, im.to.view().bytes(), subject, mut mapped).isOk() else {
+            mapped.clear();
+            mapped.extend(im.to.view().bytes()).isOk()
+        };
+        if (!done) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(true);
+    }
+
+    /// processMsgResults in one account: to its subscriptions that match, and one member of each queue group.
+    /// A message that came through a service import does not go on to stream imports (shadows).
+    fn deliverIn(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+        from: u64,
+        fromEcho: bool,
+        imported: bool,
+    ) -> Result<bool, RouterError> {
+        var result = replace(mut this.result, MatchResult.create());
+        match (this.accounts[account as usize].matchSubject(subject, mut result)) {
+            Ok() => {}
+            Err(_) => {
+                this.result = result;
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var delivered = false;
+        var mapped = Vector<u8>.create();
+        let plain = result.psubs();
+        for (i in 0..plain.length) {
+            let slot = plain[i];
+            if ((imported && this.subs[slot as usize].importOf != 0) || !this.canDeliver(slot, from, fromEcho)) {
+                continue;
+            }
+            let isShadow = this.shadowTarget(slot, subject, mut mapped)?;
+            let target = if (isShadow) mapped.view() else subject;
+            if (!this.deniedTo(slot, target)) {
+                this.deliver(slot, target, reply, hdr, message)?;
+                delivered = true;
+            }
+        }
+        for (g in 0..result.queueCount()) {
+            let members = result.queueMembers(g);
+            if (members.length == 0) {
+                continue;
+            }
+            let start: usize = match (Random.below(members.length as u64)) {
+                Ok(n) => truncate<usize>(n),
+                Err(_) => 0,
+            };
+            for (k in 0..members.length) {
+                let m = members[(start + k) % members.length];
+                if ((imported && this.subs[m as usize].importOf != 0) || !this.canDeliver(m, from, fromEcho)) {
+                    continue;
+                }
+                let isShadow = this.shadowTarget(m, subject, mut mapped)?;
+                let target = if (isShadow) mapped.view() else subject;
+                if (!this.deniedTo(m, target)) {
+                    this.deliver(m, target, reply, hdr, message)?;
+                    delivered = true;
+                    break;
+                }
+            }
+        }
+        this.result = result;
+        return Ok(delivered);
     }
 
     fn publish(
@@ -611,41 +912,18 @@ public struct Router {
             Some(v) => v.view(),
             null => null,
         };
-        var result = replace(mut this.result, MatchResult.create());
-        match (this.accounts[account as usize].matchSubject(subject, mut result)) {
-            Ok() => {}
-            Err(_) => {
-                this.result = result;
-                return Err(RouterError.NoMemory);
+        var delivered = this.deliverIn(account, subject, r, hdr, message, from, fromEcho, false)?;
+        // Service imports: the account's internal subscriptions on their subjects.
+        for (k in 0..this.imports.services.length) {
+            let si = borrow this.imports.services[k];
+            if (si.into == account && isSubset(subject, si.from.view().bytes())) {
+                delivered = this.serviceRequest(k, from, subject, r, hdr, message)? || delivered;
             }
         }
-        var delivered = false;
-        let plain = result.psubs();
-        for (i in 0..plain.length) {
-            if (this.canDeliver(plain[i], from, fromEcho) && !this.deniedTo(plain[i], subject)) {
-                this.deliver(plain[i], subject, r, hdr, message)?;
-                delivered = true;
-            }
+        // A response to a service request: the account's subscription on its `_R_.` prefix.
+        if (subject.length > 4 && subject[0..4] == "_R_.".bytes() && this.responses[account as usize].length() > 0) {
+            delivered = this.serviceResponse(account, from, subject, r, hdr, message)? || delivered;
         }
-        for (g in 0..result.queueCount()) {
-            let members = result.queueMembers(g);
-            if (members.length == 0) {
-                continue;
-            }
-            let start: usize = match (Random.below(members.length as u64)) {
-                Ok(n) => truncate<usize>(n),
-                Err(_) => 0,
-            };
-            for (k in 0..members.length) {
-                let m = members[(start + k) % members.length];
-                if (this.canDeliver(m, from, fromEcho) && !this.deniedTo(m, subject)) {
-                    this.deliver(m, subject, r, hdr, message)?;
-                    delivered = true;
-                    break;
-                }
-            }
-        }
-        this.result = result;
         while (this.ended.length > 0) {
             let slot = this.ended.pop() ?? 0;
             this.endSubscription(slot);
@@ -657,6 +935,184 @@ public struct Router {
             }
         }
         return Ok();
+    }
+
+    /// processServiceImport for a request: into the exporting account under the export's subject, with the
+    /// requester's account in a Nats-Request-Info header and a reply subject mapped back to the requester's.
+    fn serviceRequest(
+        borrow mut this,
+        k: usize,
+        from: u64,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        let into = this.imports.services[k].into;
+        let dest = this.imports.services[k].dest;
+        let responseType = this.imports.services[k].responseType;
+        let thresholdMs = this.imports.services[k].thresholdMs;
+        var to = Vector<u8>.create();
+        let si = borrow this.imports.services[k];
+        let pattern = si.to.view().bytes();
+        let mapped = if (hasWildcard(pattern)) mapSubject(si.from.view().bytes(), pattern, subject, mut to).isOk()
+            else to.extend(pattern).isOk();
+        if (!mapped) {
+            return Err(RouterError.NoMemory);
+        }
+        let newReply: Vector<u8>? = match (reply) {
+            Some(rp) => this.addResponse(dest, into, rp, responseType, thresholdMs)?,
+            null => null,
+        };
+        let rtt = match (this.conns.get(borrow from)) {
+            Some(c) => c.rttNs,
+            null => 0,
+        };
+        var msg = Vector<u8>.create();
+        let newHdr = match (withRequestInfo(mut msg, hdr, message, this.names[into as usize].view().bytes(), rtt)) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let nr: Slice<u8>? = match (borrow newReply) {
+            Some(v) => v.view(),
+            null => null,
+        };
+        let delivered = this.deliverIn(dest, to.view(), nr, newHdr, msg.view(), from, true, true)?;
+        if (!delivered) {
+            match (borrow newReply) {
+                Some(v) => { let _ = this.responses[dest as usize].remove(v); }
+                null => {}
+            }
+        }
+        return Ok(delivered);
+    }
+
+    /// addRespServiceImport: a new `_R_.` subject in `account` that leads back to `to` in `dest`.
+    fn addResponse(
+        borrow mut this,
+        account: u32,
+        dest: u32,
+        to: Slice<u8>,
+        responseType: ResponseType,
+        thresholdMs: u64,
+    ) -> Result<Vector<u8>, RouterError> {
+        let a = account as usize;
+        if (this.replyPrefixes[a].length == 0) {
+            var prefix = Vector<u8>.create();
+            let made = prefix.extend(
+                "_R_.".bytes(),
+            ).isOk() && randomDigits(mut prefix, 6).isOk() && prefix.push(46u8).isOk();
+            if (!made) {
+                return Err(RouterError.NoMemory);
+            }
+            this.replyPrefixes[a] = prefix;
+        }
+        var key = Vector<u8>.create();
+        var copy = Vector<u8>.create();
+        var target = Vector<u8>.create();
+        let made = key.extend(this.replyPrefixes[a].view()).isOk() && randomDigits(mut key, 6).isOk() &&
+            copy.extend(key.view()).isOk() && target.extend(to).isOk();
+        if (!made) {
+            return Err(RouterError.NoMemory);
+        }
+        let now = Clock.monotonicNanos();
+        this.madeResponses += 1;
+        if (this.madeResponses % 1024 == 0) {
+            this.expireResponses(now);
+        }
+        match (this.responses[a].put(copy, Response {
+            dest: dest,
+            to: target,
+            responseType: responseType,
+            at: now,
+            thresholdNs: thresholdMs * 1000000,
+        })) {
+            Ok(_) => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        return Ok(key);
+    }
+
+    /// checkExpiredResponses: mappings past their threshold go.
+    fn expireResponses(borrow mut this, now: u64) {
+        for (a in 0..this.responses.length) {
+            var old = Vector<Vector<u8>>.create();
+            let map = borrow this.responses[a];
+            for (i in 0..map.length()) {
+                let e = map.valueAt(i);
+                if (now - e.at > e.thresholdNs) {
+                    var key = Vector<u8>.create();
+                    if (key.extend(map.keyAt(i).view()).isOk()) {
+                        let _ = old.push(key);
+                    }
+                }
+            }
+            for (i in 0..old.length) {
+                let _ = this.responses[a].remove(borrow old[i]);
+            }
+        }
+    }
+
+    /// processServiceImport for a response: published in the exporting account on a `_R_.` subject it made, it
+    /// goes to the requester's reply subject. A singleton mapping ends with its first response; a stream or chunked
+    /// one with an empty message, or at its threshold.
+    fn serviceResponse(
+        borrow mut this,
+        account: u32,
+        from: u64,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        var key = Vector<u8>.create();
+        if (!key.extend(subject).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let now = Clock.monotonicNanos();
+        var dest: u32 = 0;
+        var to = Vector<u8>.create();
+        var responseType = ResponseType.Singleton;
+        var thresholdNs: u64 = 0;
+        var expired = false;
+        match (this.responses[account as usize].get(borrow key)) {
+            Some(e) => {
+                dest = e.dest;
+                responseType = e.responseType;
+                thresholdNs = e.thresholdNs;
+                expired = now - e.at > e.thresholdNs;
+                if (!to.extend(e.to.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => { return Ok(false); }
+        }
+        if (expired) {
+            let _ = this.responses[account as usize].remove(borrow key);
+            return Ok(false);
+        }
+        let newReply: Vector<u8>? = match (reply) {
+            Some(rp) => this.addResponse(dest, account, rp, responseType, thresholdNs / 1000000)?,
+            null => null,
+        };
+        let nr: Slice<u8>? = match (borrow newReply) {
+            Some(v) => v.view(),
+            null => null,
+        };
+        let delivered = this.deliverIn(dest, to.view(), nr, hdr, message, from, true, true)?;
+        let single = match (responseType) {
+            ResponseType.Singleton => true,
+            _ => false,
+        };
+        if (!delivered || single || (hdr < 0 && message.length == 0)) {
+            let _ = this.responses[account as usize].remove(borrow key);
+        } else {
+            match (this.responses[account as usize].getMut(borrow key)) {
+                Some(e) => { e.at = now; }
+                null => {}
+            }
+        }
+        return Ok(delivered);
     }
 
     /// nats-server's no responders message: HMSG to the publisher's own subscription on the reply subject.

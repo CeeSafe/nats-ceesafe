@@ -311,6 +311,11 @@ fn queueCmd(session: borrow mut Session, cmd: Cmd) -> Result<void, ServeError> {
     }
 }
 
+fn sinceAtLeastOne(start: u64) -> u64 {
+    let now = Clock.monotonicNanos();
+    return if (now > start) now - start else 1;
+}
+
 /// What the reader does after an operation: go on, or end the connection.
 enum Next {
     Go,
@@ -328,6 +333,7 @@ async fn handle(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
+    rttStart: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
 ) -> Result<Next, ServeError> {
     match (op) {
@@ -389,6 +395,8 @@ async fn handle(
                 name: copyText(o.name.view()),
                 lang: copyText(o.lang.view()),
                 version: copyText(o.version.view()),
+                // processConnect's estimate: the time since the connection was accepted (computeRTT, at least 1).
+                rttNs: sinceAtLeastOne(rttStart.get().load()),
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (o.protocol < 0 || o.protocol > 1) {
@@ -425,7 +433,11 @@ async fn handle(
                 }
             }
         }
-        Op.Pong => { pingsOut.get().store(0); }
+        Op.Pong => {
+            pingsOut.get().store(0);
+            // processPong: the round trip of the last PING.
+            queueCmd(session, Cmd.Rtt(session.id, sinceAtLeastOne(rttStart.get().load())))?;
+        }
         Op.Ok => {}
         Op.Err(_) => {}
         Op.Info(json) => {
@@ -540,6 +552,7 @@ async fn reader(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
+    rttStart: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
 ) -> Result<void, ServeError> {
@@ -620,6 +633,7 @@ async fn reader(
                     out,
                     pending,
                     pingsOut,
+                    rttStart,
                     connected,
                 )?) {
                     Next.Go => {}
@@ -720,6 +734,7 @@ async fn pinger(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
+    rttStart: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
 ) -> Result<bool, ServeError> {
@@ -728,7 +743,7 @@ async fn pinger(
     var pingAt = start + interval;
     var authAt: u64? = if (shared.authRequired) start + shared.authTimeoutMs * 1000000 else null;
     var isConnected = false;
-    var rttStart: u64 = 0;
+    var lastPing: u64 = 0;
     loop {
         let now = Clock.monotonicNanos();
         var next = pingAt;
@@ -773,7 +788,7 @@ async fn pinger(
                     null => {}
                 }
                 if (at >= pingAt) {
-                    let needRtt = rttStart == 0 || at - rttStart > 3600000000000;
+                    let needRtt = lastPing == 0 || at - lastPing > 3600000000000;
                     let idle = at - lastIn.get().load();
                     if (needRtt || idle >= interval) {
                         if (pingsOut.get().load() + 1 > shared.maxPingsOut) {
@@ -784,7 +799,8 @@ async fn pinger(
                             return await park();
                         }
                         let _ = pingsOut.get().fetchAdd(1);
-                        rttStart = at;
+                        lastPing = at;
+                        rttStart.get().store(at);
                         if (!sendText(out, pending, "PING\r\n")) {
                             return Ok(true);
                         }
@@ -807,6 +823,7 @@ async fn readAndWrite(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     pingsOut: borrow Arc<AtomicU64>,
+    rttStart: borrow Arc<AtomicU64>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
 ) -> Result<bool, ServeError> {
@@ -822,6 +839,7 @@ async fn readAndWrite(
                 out,
                 pending,
                 pingsOut,
+                rttStart,
                 lastIn,
                 connected,
             ),
@@ -877,6 +895,11 @@ async fn connection(
         Ok(a) => a,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    // When the last PING went out, and before it, when the connection was accepted: CONNECT's RTT estimate.
+    let rttStart = match (Arc<AtomicU64>.create(AtomicU64.create(Clock.monotonicNanos()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(Clock.monotonicNanos()))) {
         Ok(a) => a,
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -920,10 +943,19 @@ async fn connection(
             borrow out,
             borrow pending,
             borrow pingsOut,
+            borrow rttStart,
             borrow lastIn,
             borrow connectSignal,
         ),
-        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn, borrow connectSignal),
+        async () => await pinger(
+            s,
+            borrow out,
+            borrow pending,
+            borrow pingsOut,
+            borrow rttStart,
+            borrow lastIn,
+            borrow connectSignal,
+        ),
     );
     return Ok();
 }
@@ -986,7 +1018,11 @@ public struct Server {
             Ok(c) => c,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
-        var router = match (Router.create(options.maxPending, options.auth.accounts.length)) {
+        var router = match (Router.create(
+            options.maxPending,
+            borrow options.auth.accounts,
+            borrow options.auth.imports,
+        )) {
             Ok(r) => r,
             Err(_) => { return Err(ServeError.NoMemory); }
         };

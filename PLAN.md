@@ -565,8 +565,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 |---|---|---|
 | 1. Users lists with permissions: publish/subscribe allow and deny, queue entries, default_permissions, the delivery deny filter | **done** 2026-11-30 | `nats_core/src/auth.cee`, `options.cee`; conformance suite `perms` |
 | 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | **done** 2026-11-30 | `router.cee` (a sublist per account), `options.cee`; conformance suite `accounts` |
-| 3. Imports and exports: streams and services between accounts | next | |
-| 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | | |
+| 3. Imports and exports: streams and services between accounts | **done** 2026-11-30 | `nats_core/src/imports.cee`, `router.cee` (shadow subscriptions, reply mappings), `options.cee`; conformance suite `imports` |
+| 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | next | |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | | |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | | |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | | |
@@ -633,6 +633,61 @@ What was run, 2026-11-30:
   there.
 - **Other suites:** perms 12/12, core 36/36, user 12/12 and token 5/5 are still the same.
 - **Unit tests:** `nats_core` gives 63 passed; the new one is the account config, both forms and the refusals.
+
+**Step 3, imports and exports.** Read from upstream `server/opts.go` (parseAccounts, parseAccountExports,
+parseAccountImports, parseExportStreamOrService, parseImportStreamOrService), `server/accounts.go`
+(addStreamImportWithClaim, addMappedStreamImportWithClaim, addServiceImport, the export approval checks,
+newServiceReply, addRespServiceImport) and `server/client.go` (addShadowSubscriptions, addShadowSub,
+processServiceImport, processMsgResults).
+- **Config:** an account's `exports` (`stream` or `service`, optional `accounts` that may import it, a service's
+  `response` type and `threshold`) and `imports` (`stream` or `service` from `{account, subject}`, a stream's
+  `prefix` or `to`, a service's `to`). They are resolved once every account is known: the account must exist, an
+  export must allow the import (the same subject, or else an export that takes it in, then its accounts list),
+  a prefix must be literal, a mapping's wildcards must agree, duplicates are refused. The error texts are
+  nats-server's, apart from its line and column.
+- **Stream imports** are shadow subscriptions, as in nats-server: each subscription in the importing account that
+  an import can deliver to gets a copy in the exporting account's sublist, on the import's subject (exact or
+  wider subscriptions), the subscription mapped back (narrower ones), or the overlap of the two. A message that
+  matches a shadow goes to its connection under the import's subject: the prefix and subject, the `to` mapping,
+  or the subject. Queue groups work across both kinds, as the shadows sit in the same sublist.
+- **Service imports:** a publish in the importing account on the import's subject goes to the exporting account
+  under the export's subject, with a `Nats-Request-Info: {"acc":"<account>","rtt":<ns>}` header (setHeader,
+  getClientInfo). A reply subject becomes `_R_.<6 characters per account>.<6 random>`, mapped back to the
+  requester's reply: a singleton mapping ends with its first response, a stream or chunked one with an empty
+  message, and any at its threshold (2 minutes by default). A response with a reply of its own gets a mapping the
+  other way. If nothing in the exporting account takes a request, the requester gets no responders.
+- **RTT:** each connection's RTT is now measured as nats-server measures it, from accept to CONNECT, then from
+  each PING to its PONG, for the header.
+- **Behaviour kept from nats-server** that looks odd: a message that came through a service import does not go on
+  to stream imports, and an `UNSUB` maximum does not limit messages delivered through a stream import (the
+  shadow is a copy made at SUB time).
+- **Not yet:** service import chains (a request delivered through an import does not go through the exporting
+  account's own service imports), `share`, `allow_trace`, latency tracking, `account_token_position`, mapping
+  functions (`$1`, `{{...}}`), and the import cycle checks. The ones that can be configured are refused.
+
+What was run, 2026-11-30:
+- **First, raw sessions against nats-server** on a config with every kind of import: the stream and service
+  behaviour above, and its order of delivery to two subscriptions of one client, which varies from run to run on
+  nats-server itself. The cases avoid depending on it.
+- **The `imports` conformance suite,** 17 cases on `conformance/configs/imports.conf`, gave **17 of 17 the
+  same**. It covers streams with a prefix, under their own subject (the reply kept), private to one account, and
+  mapped with `to`; narrowed wildcard subscriptions; an importer's own publish staying local; UNSUB ending the
+  shadow; the UNSUB maximum; a queue group in the importing account (count); a request with a singleton response;
+  a service on its own subject with and without a reply; a request with headers of its own; a streamed response
+  ended by an empty message; no responders through an import; a service the account may not import; a requester
+  and responder without headers; and a response with a reply of its own.
+- **The harness** now has `<R>` in scripts, the last `_R_.` reply a connection received, so a case can answer a
+  request, and it writes generated reply subjects as `_R_.<reply>` and the RTT in Nats-Request-Info as 1
+  (adjusting the HMSG sizes).
+- **A difference the suite found:** nats-ceesafe counted shadow deliveries towards the UNSUB maximum; nats-server
+  does not. Fixed.
+- **Config errors:** 14 invalid configs gave nats-server's error text on both; they are unit tests now.
+- **Other suites,** each with freshly started servers: core 36/36, user 12/12, token 5/5, perms 12/12 and
+  accounts 8/8 are still the same.
+- **Unit tests:** `nats_core` gives 67 passed (the import config, the config errors, subject mapping and shadow
+  subjects). `ceesafec test --sweep alloc` gave 0 failures in 2,381 runs.
+- **Throughput** without imports: old and new builds run interleaved gave 2.04 to 2.24 M msgs/s with one
+  subscriber and 4.7 to 6.0 M deliveries/s with ten, the same within this machine's noise.
 
 ## Later phases
 
