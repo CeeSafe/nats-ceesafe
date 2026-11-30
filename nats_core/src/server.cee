@@ -25,6 +25,10 @@ public struct ServerOptions {
     public auth: AuthConfig;
     /// nats-server's AUTH_TIMEOUT: CONNECT must come within it when auth is required.
     public authTimeoutMs: u64;
+    /// The monitoring port (-m, http_port); 0, the default, serves no monitoring.
+    public httpPort: u16;
+    /// Its host; empty for the client host.
+    public httpHost: String;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -40,6 +44,8 @@ public struct ServerOptions {
         workers: 1,
         auth: AuthConfig.none(),
         authTimeoutMs: 2000,
+        httpPort: 0,
+        httpHost: String.create(),
     };
 }
 
@@ -304,7 +310,15 @@ async fn handle(
             session.protocol = o.protocol;
             session.connected = true;
             parser.setHeaders(o.headers);
-            queueCmd(session, Cmd.Options(session.id, o.echo, o.headers, o.noResponders))?;
+            let connOptions = ConnOptions {
+                echo: o.echo,
+                headers: o.headers,
+                noResponders: o.noResponders,
+                name: copyText(o.name.view()),
+                lang: copyText(o.lang.view()),
+                version: copyText(o.version.view()),
+            };
+            queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (o.protocol < 0 || o.protocol > 1) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'invalid client protocol'\r\n");
@@ -610,8 +624,13 @@ async fn connection(
 ) -> Result<void, ServeError> {
     let _ = stream.setNoDelay(true);
     var clientIp = Vector<u8>.create();
+    var clientPort: u16 = 0;
     match (stream.peerAddress()) {
         Ok(a) => {
+            clientPort = match (a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
             match (appendIp(mut clientIp, a)) {
                 Ok() => {}
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -652,7 +671,14 @@ async fn connection(
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     var register = Vector<Cmd>.create();
-    let handle = ConnHandle { out: out.clone(), pending: pending.clone(), answer: answer.clone() };
+    let handle = ConnHandle {
+        out: out.clone(),
+        pending: pending.clone(),
+        answer: answer.clone(),
+        ip: copyText(StringView.fromUtf8(clientIp.view()) ?? ""),
+        port: clientPort,
+        startNs: nowNs(),
+    };
     match (register.push(Cmd.Register(id, handle))) {
         Ok() => {}
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -750,6 +776,33 @@ public struct Server {
             Err(_) => { return Err(ServeError.NoMemory); }
         };
         let routerCommands = commands.clone();
+        // Monitoring, when an HTTP port is set.
+        let httpHost = copyText(if (options.httpHost.view().length() > 0) options.httpHost.view()
+            else if (options.host.view().length() > 0) options.host.view()
+            else "0.0.0.0");
+        let monitorListener: AsyncTcpListener? = if (options.httpPort > 0) AsyncTcpListener.bind(
+            httpHost.view(),
+            options.httpPort,
+        )? else null;
+        let info = match (Arc<MonitorInfo>.create(MonitorInfo {
+            serverId: copyText(StringView.fromUtf8(shared.get().serverId.view()) ?? ""),
+            serverName: copyText(StringView.fromUtf8(shared.get().serverName.view()) ?? ""),
+            host: copyText(StringView.fromUtf8(shared.get().host.view()) ?? ""),
+            port: port,
+            httpHost: copyText(httpHost.view()),
+            httpPort: options.httpPort,
+            maxPayload: options.maxPayload,
+            maxPending: options.maxPending,
+            maxControlLine: options.maxControlLine,
+            pingIntervalMs: options.pingIntervalMs,
+            maxPingsOut: options.maxPingsOut,
+            authTimeoutMs: options.authTimeoutMs,
+            startNs: nowNs(),
+        })) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let monitorCommands = commands.clone();
         await Async.scope(ServeError.NoMemory, (s) => {
             s.spawn(async () => match (await router.run(borrow routerCommands)) {
                 Ok() => Ok(),
@@ -762,6 +815,10 @@ public struct Server {
                     async (set) => await acceptLoop(listener, set, borrow shared, borrow commands),
                 ),
             );
+            s.spawn(async () => match (borrow monitorListener) {
+                Some(l) => await serveMonitor(l, info.clone(), monitorCommands.clone()),
+                null => Ok(),
+            });
         })?;
         return Ok();
     }

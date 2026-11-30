@@ -261,7 +261,7 @@ lifecycle in `server.go`, `opts.go` and `conf/` for the subset below, and `auth.
 | 4. Conformance suite against nats-server | **done** 2026-11-30 | `conformance/` (36 cases) |
 | 5a. Auth: a single user, a token, bcrypt secrets, the auth timeout | **done** 2026-11-30 | `nats_core/src/auth.cee`, conformance suites `user` and `token` |
 | 5b. Config file (nats-server's format) and `-c` | **done** 2026-11-30 | `nats_core/src/{conf_lex,conf,options}.cee`, `nats_core/tests/conf_tests.cee` |
-| 5c. Minimal monitoring (`/varz`, `/connz`, `/healthz`) | next | |
+| 5c. Minimal monitoring (`/varz`, `/connz`, `/healthz`) | **done** 2026-11-30 | `nats_core/src/monitor.cee`, router counters |
 
 **Step 1, the sublist.** It has nats-server's semantics, from `server/sublist.go`:
 - **Subjects:** insert rejects empty tokens and tokens after `>`, and a published subject with an empty token
@@ -476,6 +476,69 @@ What was run, 2026-11-30:
   `jetstream` starts nats-server but stops nats-ceesafe, as intended.
 - **Tests:** `ceesafec test` for `nats_core` gives 57 passed, and the `core` conformance suite still gives 36 of
   36 the same.
+
+**Step 5c, monitoring.** `-m`/`--http_port`, or `http_port`, `monitor_port` or `http` in a config file, serves
+HTTP. The router keeps nats-server's counters and answers `Cmd.Stats` with a snapshot.
+- **`/healthz`:** `{"status":"ok"}`.
+- **`/varz`:** 25 of nats-server's 58 fields, in its names and order: identity, limits, start, now, uptime,
+  connections, total connections, messages and bytes in and out, slow consumers, subscriptions.
+- **`/connz`:** with `?subs=1`, each connection's cid, kind, type, ip, port, start, last_activity, uptime, idle,
+  pending bytes, counters, subscriptions, and name/lang/version, plus `subscriptions_list`.
+- **Unknown paths:** `404 page not found`, as Go's `http.NotFound`.
+
+How it differs from nats-server (also in `monitor.cee`):
+- **Fields** phase 1 has no part of are left out, and so is rtt.
+- **`subscriptions`** counts clients' subscriptions only. nats-server's count also includes its system account's
+  internal ones (62 against 2 in the comparison below).
+- **Times are all UTC.**
+- **/connz takes only `subs`.**
+- **HTTP:** one request per connection, GET only.
+
+What was run, 2026-11-30:
+- **The same activity against both servers** (two named connections, a plain and a queue subscription, three
+  publishes), then their monitoring compared:
+  - `/healthz` identical, and unknown paths 404 on both;
+  - every `/varz` and `/connz` field nats-ceesafe gives exists in nats-server's with the same JSON type;
+  - the limits and all counters equal (in_msgs 3, in_bytes 10, out_msgs 2, out_bytes 8, two connections), apart
+    from the subscriptions count above;
+  - each connection's name, lang, version, counters and `subscriptions_list` equal, the list in the same order.
+- **Config:** `http_port` from a config file serves `/healthz`.
+- **Unit tests:** time stamps (Python's datetime as the expectation, leap days and nanoseconds included) and
+  myUptime's formats. `nats_core` gives 59 passed.
+- **Regression:** the `core` conformance suite is still 36 of 36 the same.
+- **Throughput,** delivered per second, 2 runs each, after the counters were added:
+
+  | Subscribers | Throughput |
+  |---:|---:|
+  | 1 × 1M × 128 B | 2.39–2.53 M/s |
+  | 10 × 200k | 5.51–6.44 M/s |
+  | 100 × 20k | 5.60–5.64 M/s |
+
+  That is higher than step 3's figures for the same server code paths, so most of the difference is run-to-run
+  variance on this machine. Comparing builds needs both measured in one session.
+
+### Phase 1: where it stands (2026-11-30)
+
+All five steps are done:
+- **The core server:** sublist, incremental parser, CONNECT, delivery with queue groups, headers, no responders,
+  auto-unsubscribe, slow consumers and stalls, ping timer.
+- **The conformance suite.**
+- **Auth:** a single user or a token, with bcrypt.
+- **Config files.**
+- **Monitoring.**
+
+Against the "done when" list:
+1. **Unchanged NATS clients connect and work:** nats.go v1.55.0, verified delivery, credentials. The `nats` CLI
+   was not tried; it is not installed here.
+2. **The conformance suite gives the same transcript against both servers:** core 36/36, user 12/12, token 5/5.
+3. **The throughput comparison was repeated end to end:** step 3 and above.
+
+Still open from phase 1 (none of them blocks phase 2):
+- **max_connections and max_subscriptions,** and `max_payload` above 64 MiB, which nats-server warns about.
+- **Lame-duck mode and signals** (reload, stop).
+- **Logging options.**
+- **The match cache,** and finding where single-subscriber throughput goes against nats-server.
+- **Scaling past one core,** measured with load from another machine.
 
 **Done when:**
 - Unchanged NATS clients connect and work, including nats.go and the `nats` CLI.

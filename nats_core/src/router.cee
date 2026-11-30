@@ -21,12 +21,70 @@ public struct ConnHandle {
     out: Channel<Vector<u8>>;
     pending: Arc<AtomicU64>;
     answer: Channel<Arc<AtomicU64>?>;
+    /// For /connz: the client's address and when it connected (Unix time, nanoseconds).
+    ip: String;
+    port: u16;
+    startNs: u64;
+}
+
+/// What CONNECT set that the router uses or reports.
+public struct ConnOptions {
+    echo: bool;
+    headers: bool;
+    noResponders: bool;
+    name: String;
+    lang: String;
+    version: String;
+}
+
+/// One connection, as /connz reports it.
+public struct ConnInfo {
+    public cid: u64;
+    public ip: String;
+    public port: u16;
+    public startNs: u64;
+    public lastNs: u64;
+    public pendingBytes: u64;
+    public inMsgs: u64;
+    public inBytes: u64;
+    public outMsgs: u64;
+    public outBytes: u64;
+    public subscriptions: u64;
+    public name: String;
+    public lang: String;
+    public version: String;
+    public subjects: Vector<String>;
+}
+
+/// The counters /varz and /connz report.
+public struct Snapshot {
+    public connections: Vector<ConnInfo>;
+    public totalConnections: u64;
+    public inMsgs: u64;
+    public inBytes: u64;
+    public outMsgs: u64;
+    public outBytes: u64;
+    public slowConsumers: u64;
+    public subscriptions: u64;
+}
+
+fn nowNs() -> u64 {
+    let t = Clock.now();
+    return (checkedTruncate<u64>(t.seconds) ?? 0) * 1000000000 + t.nanoseconds as u64;
+}
+
+fn copyText(s: StringView) -> String {
+    var c = String.create();
+    let _ = c.append(s);
+    return c;
 }
 
 public enum Cmd {
     Register(u64, ConnHandle),
-    /// echo, headers, no_responders: from CONNECT
-    Options(u64, bool, bool, bool),
+    /// What CONNECT set
+    Options(u64, ConnOptions),
+    /// A snapshot for monitoring, with each connection's subjects when the flag is set
+    Stats(Channel<Snapshot>, bool),
     /// conn, subject, queue, sid
     Sub(u64, Vector<u8>, Vector<u8>?, Vector<u8>),
     /// conn, sid, max (-1: none)
@@ -55,6 +113,17 @@ struct Conn {
     headers: bool;
     noResponders: bool;
     sids: HashMap<Vector<u8>, u32>;
+    ip: String;
+    port: u16;
+    startNs: u64;
+    lastNs: u64;
+    inMsgs: u64;
+    inBytes: u64;
+    outMsgs: u64;
+    outBytes: u64;
+    name: String;
+    lang: String;
+    version: String;
 }
 
 struct Subscription {
@@ -138,6 +207,12 @@ public struct Router {
     dirty: Vector<u64>;
     ended: Vector<u32>;
     maxPending: u64;
+    totalConnections: u64;
+    inMsgs: u64;
+    inBytes: u64;
+    outMsgs: u64;
+    outBytes: u64;
+    slowConsumers: u64;
 
     public fn create(maxPending: u64) -> Result<Router, RouterError> {
         let sublist = match (Sublist.create()) {
@@ -153,6 +228,12 @@ public struct Router {
             dirty: Vector<u64>.create(),
             ended: Vector<u32>.create(),
             maxPending: maxPending,
+            totalConnections: 0,
+            inMsgs: 0,
+            inBytes: 0,
+            outMsgs: 0,
+            outBytes: 0,
+            slowConsumers: 0,
         });
     }
 
@@ -165,6 +246,13 @@ public struct Router {
             };
             let from = batch.from;
             var fedSomeone = false;
+            if (from != 0) {
+                let now = nowNs();
+                match (this.conns.getMut(borrow from)) {
+                    Some(c) => { c.lastNs = now; }
+                    null => {}
+                }
+            }
             // pop() hands each command over by value; reversing first keeps the order the client sent.
             var lo: usize = 0;
             var hi = batch.cmds.length;
@@ -214,21 +302,40 @@ public struct Router {
                     headers: false,
                     noResponders: false,
                     sids: sids,
+                    ip: handle.ip,
+                    port: handle.port,
+                    startNs: handle.startNs,
+                    lastNs: handle.startNs,
+                    inMsgs: 0,
+                    inBytes: 0,
+                    outMsgs: 0,
+                    outBytes: 0,
+                    name: String.create(),
+                    lang: String.create(),
+                    version: String.create(),
                 };
+                this.totalConnections += 1;
                 match (this.conns.put(id, conn)) {
                     Ok(_) => {}
                     Err(_) => { return Err(RouterError.NoMemory); }
                 }
             }
-            Cmd.Options(id, echo, headers, noResponders) => {
+            Cmd.Options(id, o) => {
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
-                        c.echo = echo;
-                        c.headers = headers;
-                        c.noResponders = noResponders;
+                        c.echo = o.echo;
+                        c.headers = o.headers;
+                        c.noResponders = o.noResponders;
+                        c.name = o.name;
+                        c.lang = o.lang;
+                        c.version = o.version;
                     }
                     null => {}
                 }
+            }
+            Cmd.Stats(reply, withSubjects) => {
+                let snapshot = this.snapshot(withSubjects);
+                let _ = reply.trySend(snapshot);
             }
             Cmd.Sub(id, subject, queue, sid) => { this.subscribe(id, subject, queue, sid)?; }
             Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
@@ -397,6 +504,13 @@ public struct Router {
         let conn = s.conn;
         match (this.conns.getMut(borrow conn)) {
             Some(c) => {
+                let size = (if (hdr > 0 && !c.headers) message.length - truncate<usize>(
+                    hdr,
+                ) else message.length) as u64;
+                c.outMsgs += 1;
+                c.outBytes += size;
+                this.outMsgs += 1;
+                this.outBytes += size;
                 match (writeMessage(mut c.buf, subject, s.sid.view(), reply, hdr, message, c.headers)) {
                     Ok() => {}
                     Err(_) => { return Err(RouterError.NoMemory); }
@@ -424,13 +538,17 @@ public struct Router {
     ) -> Result<void, RouterError> {
         var fromEcho = true;
         var fromNoResponders = false;
-        match (this.conns.get(borrow from)) {
+        match (this.conns.getMut(borrow from)) {
             Some(c) => {
                 fromEcho = c.echo;
                 fromNoResponders = c.noResponders;
+                c.inMsgs += 1;
+                c.inBytes += message.length as u64;
             }
             null => {}
         }
+        this.inMsgs += 1;
+        this.inBytes += message.length as u64;
         let r: Slice<u8>? = match (borrow reply) {
             Some(v) => v.view(),
             null => null,
@@ -543,6 +661,49 @@ public struct Router {
         return Ok();
     }
 
+    fn snapshot(borrow this, withSubjects: bool) -> Snapshot {
+        var list = Vector<ConnInfo>.create();
+        var subscriptions: u64 = 0;
+        for (i in 0..this.conns.length()) {
+            let c = this.conns.valueAt(i);
+            var subjects = Vector<String>.create();
+            if (withSubjects) {
+                for (k in 0..c.sids.length()) {
+                    let slot = c.sids.valueAt(k);
+                    let _ = subjects.push(copyText(StringView.fromUtf8(this.subs[slot as usize].subject.view()) ?? ""));
+                }
+            }
+            subscriptions += c.sids.length() as u64;
+            let _ = list.push(ConnInfo {
+                cid: this.conns.keyAt(i),
+                ip: copyText(c.ip.view()),
+                port: c.port,
+                startNs: c.startNs,
+                lastNs: c.lastNs,
+                pendingBytes: c.pending.get().load(),
+                inMsgs: c.inMsgs,
+                inBytes: c.inBytes,
+                outMsgs: c.outMsgs,
+                outBytes: c.outBytes,
+                subscriptions: c.sids.length() as u64,
+                name: copyText(c.name.view()),
+                lang: copyText(c.lang.view()),
+                version: copyText(c.version.view()),
+                subjects: subjects,
+            });
+        }
+        return Snapshot {
+            connections: list,
+            totalConnections: this.totalConnections,
+            inMsgs: this.inMsgs,
+            inBytes: this.inBytes,
+            outMsgs: this.outMsgs,
+            outBytes: this.outBytes,
+            slowConsumers: this.slowConsumers,
+            subscriptions: subscriptions,
+        };
+    }
+
     /// Hands each buffer that grew to its writer, cutting off slow consumers; returns the most loaded connection's
     /// pending counter when it is past STALL_PENDING.
     fn flushAll(borrow mut this) -> Result<Arc<AtomicU64>?, RouterError> {
@@ -559,6 +720,7 @@ public struct Router {
                     }
                     let size = c.buf.length as u64;
                     if (c.pending.get().load() + size > this.maxPending) {
+                        this.slowConsumers += 1;
                         c.live = false; // a slow consumer
                         c.out.close();
                         c.buf.clear();
@@ -570,6 +732,7 @@ public struct Router {
                             let _ = c.pending.get().fetchAdd(size);
                         }
                         Err(_) => {
+                            this.slowConsumers += 1;
                             c.live = false;
                             c.out.close();
                             continue;

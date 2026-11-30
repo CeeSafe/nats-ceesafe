@@ -1,0 +1,413 @@
+// Monitoring over HTTP: nats-server's `server/monitor.go` for /healthz, /varz and /connz, with the fields phase 1
+// has, in nats-server's names and order. The router gives a snapshot of its counters (Cmd.Stats).
+//
+// Where it differs from nats-server:
+// - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, cluster, gateway,
+//   leaf, mqtt, websocket, jetstream, tls_timeout, write_deadline, http_req_stats, config_digest, feature_flags,
+//   system_account and the per-kind stats. /connz leaves out rtt.
+// - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
+//   system account's internal ones.
+// - **Times are all UTC** (…Z). nats-server writes /connz's start and last_activity in the server's local zone.
+// - **Query options:** /connz takes only subs=1 (or true); its sort, offset, limit, cid, state and auth options are
+//   not here.
+// - **HTTP:** one request per connection (Connection: close), GET only, 8 KiB of request at most.
+
+import json.JsonWriter;
+import json.JsonWriteError;
+
+const NS_PER_SECOND: u64 = 1000000000;
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's days_from_civil, inverted).
+struct Civil {
+    y: i64;
+    m: u32;
+    d: u32;
+}
+
+fn civil(days: i64) -> Civil {
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if (mp < 10) mp + 3 else mp - 9;
+    return Civil { y: if (m <= 2) y + 1 else y, m: truncate<u32>(m), d: truncate<u32>(d) };
+}
+
+fn pad(s: borrow mut String, n: u64, width: u32) {
+    var digits = String.create();
+    let _ = digits.appendNumber(n);
+    var len = digits.view().length();
+    while (len < width as usize) {
+        let _ = s.append("0");
+        len += 1;
+    }
+    let _ = s.append(digits.view());
+}
+
+/// time.Time's RFC3339Nano, in UTC: the fraction without trailing zeros, left out when zero.
+public fn formatTime(unixNs: u64) -> String {
+    let seconds = unixNs / NS_PER_SECOND;
+    let nanos = unixNs % NS_PER_SECOND;
+    let days = seconds / 86400;
+    let rest = seconds % 86400;
+    let date = civil(checkedTruncate<i64>(days) ?? 0);
+    let y = date.y;
+    let m = date.m;
+    let d = date.d;
+    var s = String.create();
+    pad(mut s, checkedTruncate<u64>(y) ?? 0, 4);
+    let _ = s.append("-");
+    pad(mut s, m as u64, 2);
+    let _ = s.append("-");
+    pad(mut s, d as u64, 2);
+    let _ = s.append("T");
+    pad(mut s, rest / 3600, 2);
+    let _ = s.append(":");
+    pad(mut s, (rest % 3600) / 60, 2);
+    let _ = s.append(":");
+    pad(mut s, rest % 60, 2);
+    if (nanos > 0) {
+        var fraction = nanos;
+        var width: u32 = 9;
+        while (fraction % 10 == 0) {
+            fraction = fraction / 10;
+            width -= 1;
+        }
+        let _ = s.append(".");
+        pad(mut s, fraction, width);
+    }
+    let _ = s.append("Z");
+    return s;
+}
+
+/// monitor.go's myUptime: whole seconds as [Ny][Nd][Nh][Nm]Ns, from the largest unit that is not zero.
+public fn formatUptime(ns: u64) -> String {
+    let secs = ns / NS_PER_SECOND;
+    let mins = secs / 60;
+    let hours = mins / 60;
+    let days = hours / 24;
+    let years = days / 365;
+    var s = String.create();
+    if (years > 0) {
+        let _ = s.appendNumber(years);
+        let _ = s.append("y");
+    }
+    if (days > 0) {
+        let _ = s.appendNumber(days % 365);
+        let _ = s.append("d");
+    }
+    if (hours > 0) {
+        let _ = s.appendNumber(hours % 24);
+        let _ = s.append("h");
+    }
+    if (mins > 0) {
+        let _ = s.appendNumber(mins % 60);
+        let _ = s.append("m");
+    }
+    let _ = s.appendNumber(secs % 60);
+    let _ = s.append("s");
+    return s;
+}
+
+/// What /varz reports besides the router's counters.
+public struct MonitorInfo {
+    public serverId: String;
+    public serverName: String;
+    public host: String;
+    public port: u16;
+    public httpHost: String;
+    public httpPort: u16;
+    public maxPayload: i64;
+    public maxPending: u64;
+    public maxControlLine: usize;
+    public pingIntervalMs: u64;
+    public maxPingsOut: u64;
+    public authTimeoutMs: u64;
+    public startNs: u64;
+}
+
+fn writeSeconds(w: borrow mut JsonWriter, ms: u64) -> Result<void, JsonWriteError> {
+    // Go marshals the float64 2 as 2, and 0.5 as 0.5.
+    if (ms % 1000 == 0) {
+        return w.u64(ms / 1000);
+    }
+    return w.f64(((checkedTruncate<u32>(ms) ?? 0) as f64) / 1000.0);
+}
+
+fn field(w: borrow mut JsonWriter, key: StringView, n: u64) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    return w.u64(n);
+}
+
+fn textField(w: borrow mut JsonWriter, key: StringView, text: StringView) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    return w.string(text);
+}
+
+public fn varzJson(info: borrow MonitorInfo, s: borrow Snapshot, nowNs: u64) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.pretty();
+    w.beginObject()?;
+    textField(mut w, "server_id", info.serverId.view())?;
+    textField(mut w, "server_name", info.serverName.view())?;
+    textField(mut w, "version", PROTOCOL_VERSION)?;
+    field(mut w, "proto", 1)?;
+    textField(mut w, "host", info.host.view())?;
+    field(mut w, "port", info.port as u64)?;
+    field(mut w, "ping_interval", info.pingIntervalMs * 1000000)?;
+    field(mut w, "ping_max", info.maxPingsOut)?;
+    textField(mut w, "http_host", info.httpHost.view())?;
+    field(mut w, "http_port", info.httpPort as u64)?;
+    w.key("auth_timeout")?;
+    writeSeconds(mut w, info.authTimeoutMs)?;
+    field(mut w, "max_control_line", info.maxControlLine as u64)?;
+    field(mut w, "max_payload", checkedTruncate<u64>(info.maxPayload) ?? 0)?;
+    field(mut w, "max_pending", info.maxPending)?;
+    textField(mut w, "start", formatTime(info.startNs).view())?;
+    textField(mut w, "now", formatTime(nowNs).view())?;
+    textField(mut w, "uptime", formatUptime(nowNs - info.startNs).view())?;
+    field(mut w, "connections", s.connections.length as u64)?;
+    field(mut w, "total_connections", s.totalConnections)?;
+    field(mut w, "in_msgs", s.inMsgs)?;
+    field(mut w, "in_bytes", s.inBytes)?;
+    field(mut w, "out_msgs", s.outMsgs)?;
+    field(mut w, "out_bytes", s.outBytes)?;
+    field(mut w, "slow_consumers", s.slowConsumers)?;
+    field(mut w, "subscriptions", s.subscriptions)?;
+    w.endObject()?;
+    return w.finish();
+}
+
+public fn connzJson(
+    info: borrow MonitorInfo,
+    s: borrow Snapshot,
+    nowNs: u64,
+    withSubjects: bool,
+) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.pretty();
+    w.beginObject()?;
+    textField(mut w, "server_id", info.serverId.view())?;
+    textField(mut w, "now", formatTime(nowNs).view())?;
+    field(mut w, "num_connections", s.connections.length as u64)?;
+    field(mut w, "total", s.connections.length as u64)?;
+    field(mut w, "offset", 0)?;
+    field(mut w, "limit", 1024)?;
+    w.key("connections")?;
+    w.beginArray()?;
+    // nats-server sorts by connection ID by default.
+    var order = Vector<usize>.create();
+    for (i in 0..s.connections.length) {
+        let _ = order.push(i);
+    }
+    for (i in 1..order.length) {
+        var j = i;
+        while (j > 0 && s.connections[order[j - 1]].cid > s.connections[order[j]].cid) {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    for (k in 0..order.length) {
+        let c = borrow s.connections[order[k]];
+        w.beginObject()?;
+        field(mut w, "cid", c.cid)?;
+        textField(mut w, "kind", "Client")?;
+        textField(mut w, "type", "nats")?;
+        textField(mut w, "ip", c.ip.view())?;
+        field(mut w, "port", c.port as u64)?;
+        textField(mut w, "start", formatTime(c.startNs).view())?;
+        textField(mut w, "last_activity", formatTime(c.lastNs).view())?;
+        textField(mut w, "uptime", formatUptime(nowNs - c.startNs).view())?;
+        textField(mut w, "idle", formatUptime(if (nowNs > c.lastNs) nowNs - c.lastNs else 0).view())?;
+        field(mut w, "pending_bytes", c.pendingBytes)?;
+        field(mut w, "in_msgs", c.inMsgs)?;
+        field(mut w, "out_msgs", c.outMsgs)?;
+        field(mut w, "in_bytes", c.inBytes)?;
+        field(mut w, "out_bytes", c.outBytes)?;
+        field(mut w, "subscriptions", c.subscriptions)?;
+        if (c.name.view().length() > 0) {
+            textField(mut w, "name", c.name.view())?;
+        }
+        if (c.lang.view().length() > 0) {
+            textField(mut w, "lang", c.lang.view())?;
+        }
+        if (c.version.view().length() > 0) {
+            textField(mut w, "version", c.version.view())?;
+        }
+        if (withSubjects && c.subjects.length > 0) {
+            w.key("subscriptions_list")?;
+            w.beginArray()?;
+            for (i in 0..c.subjects.length) {
+                w.string(c.subjects[i].view())?;
+            }
+            w.endArray()?;
+        }
+        w.endObject()?;
+    }
+    w.endArray()?;
+    w.endObject()?;
+    return w.finish();
+}
+
+fn response(status: StringView, contentType: StringView, body: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var r = Vector<u8>.create();
+    r.extend("HTTP/1.1 ".bytes())?;
+    r.extend(status.bytes())?;
+    r.extend("\r\nContent-Type: ".bytes())?;
+    r.extend(contentType.bytes())?;
+    r.extend("\r\nContent-Length: ".bytes())?;
+    appendDecimal(mut r, body.length as u64)?;
+    r.extend("\r\nConnection: close\r\n\r\n".bytes())?;
+    r.extend(body)?;
+    return Ok(r);
+}
+
+/// The first line of the request: "GET /varz?x=1 HTTP/1.1".
+fn firstLine(head: Slice<u8>) -> StringView {
+    let text = StringView.fromUtf8(head) ?? "";
+    return match (text.indexOf("\r\n")) {
+        Some(e) => text.sliceTo(e),
+        null => text,
+    };
+}
+
+fn requestMethod(line: StringView) -> StringView {
+    return match (line.indexOf(" ")) {
+        Some(i) => line.sliceTo(i),
+        null => "",
+    };
+}
+
+fn requestTarget(line: StringView) -> StringView {
+    let rest = match (line.indexOf(" ")) {
+        Some(i) => line.sliceFrom(i + 1),
+        null => { return ""; }
+    };
+    return match (rest.indexOf(" ")) {
+        Some(i) => rest.sliceTo(i),
+        null => rest,
+    };
+}
+
+fn wantsSubjects(query: StringView) -> bool {
+    for (part in query.split("&")) {
+        if (part == "subs=1" || part == "subs=true" || part == "subs=detail") {
+            return true;
+        }
+    }
+    return false;
+}
+
+async fn snapshotOf(commands: borrow Channel<Batch>, withSubjects: bool) -> Result<Snapshot, ServeError> {
+    let reply = match (Channel<Snapshot>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var cmds = Vector<Cmd>.create();
+    match (cmds.push(Cmd.Stats(reply.clone(), withSubjects))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.Closed); }
+    }
+    return match (await reply.recvAsync()?) {
+        Some(s) => Ok(s),
+        null => Err(ServeError.Closed),
+    };
+}
+
+async fn serveRequest(
+    stream: AsyncTcpStream,
+    info: Arc<MonitorInfo>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var head = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    loop {
+        let n = await stream.read(mut buf[..])?;
+        if (n == 0) {
+            return Ok();
+        }
+        match (head.extend(buf[0..n])) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        let text = StringView.fromUtf8(head.view()) ?? "";
+        if (text.contains("\r\n\r\n") || head.length > 8192) {
+            break;
+        }
+    }
+    let line = firstLine(head.view());
+    let method = requestMethod(line);
+    let target = requestTarget(line);
+    let path = match (target.indexOf("?")) {
+        Some(q) => target.sliceTo(q),
+        null => target,
+    };
+    let query = match (target.indexOf("?")) {
+        Some(q) => target.sliceFrom(q + 1),
+        null => "",
+    };
+    let now = nowNs();
+    let reply = if (method != "GET") {
+        response("405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed\n".bytes())
+    } else if (path == "/healthz") {
+        response("200 OK", "application/json", "{\"status\":\"ok\"}".bytes())
+    } else if (path == "/varz") {
+        let s = await snapshotOf(borrow commands, false)?;
+        match (varzJson(info.get(), borrow s, now)) {
+            Ok(body) => response("200 OK", "application/json", body.view()),
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    } else if (path == "/connz") {
+        let subjects = wantsSubjects(query);
+        let s = await snapshotOf(borrow commands, subjects)?;
+        match (connzJson(info.get(), borrow s, now, subjects)) {
+            Ok(body) => response("200 OK", "application/json", body.view()),
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    } else {
+        // Go's http.NotFound.
+        response("404 Not Found", "text/plain; charset=utf-8", "404 page not found\n".bytes())
+    };
+    match (reply) {
+        Ok(bytes) => { await stream.write(bytes.view())?; }
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    return Ok();
+}
+
+async fn monitorLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    info: borrow Arc<MonitorInfo>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let stream = await listener.accept()?;
+        let mine = commands.clone();
+        let infoHere = info.clone();
+        await set.spawnSend(async move () => {
+            // A failed request ends that request only.
+            let _ = await serveRequest(stream, infoHere, mine);
+            return Ok();
+        })?;
+    }
+}
+
+/// Serves monitoring on `listener` until cancelled.
+public async fn serveMonitor(
+    listener: borrow AsyncTcpListener,
+    info: Arc<MonitorInfo>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    return await Async.tasks(
+        1024,
+        ServeError.NoMemory,
+        async (set) => await monitorLoop(listener, set, borrow info, borrow commands),
+    );
+}
