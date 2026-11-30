@@ -404,16 +404,110 @@ fn leafBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<v
                 ConfValue.Bool(b) => *b,
                 _ => { return Err(configError("no_advertise needs a boolean", "", "")); }
             };
-        } else if (k == "remotes" || k == "tls" || k == "isolate_leafnode_interest" || k == "isolate" ||
+        } else if (k == "remotes") {
+            leafRemotes(value, mut options.leafnodes)?;
+        } else if (k == "reconnect" || k == "reconnect_delay" || k == "reconnect_interval") {
+            var notes = Vector<String>.create();
+            options.leafnodes.reconnectMs = durationMs(value, k, mut notes)?;
+        } else if (k == "tls" || k == "isolate_leafnode_interest" || k == "isolate" ||
             k == "min_version" || k == "minimum_version") {
             return Err(configError("leafnodes ", q(m.keyAt(i)).view(), " is not supported yet"));
-        } else if (k == "reconnect" || k == "reconnect_delay" || k == "reconnect_interval" || k == "dial_timeout" ||
+        } else if (k == "dial_timeout" ||
             k == "leafnode_advertise" || k == "advertise" || k == "write_deadline" || k == "write_timeout" ||
             k == "ping_interval" || k == "ping_max") {
             // accepted; leaf connections here keep nats-server's defaults for now
         } else {
             return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
         }
+    }
+    return Ok();
+}
+
+/// parseRemoteLeafNodes: each remote's URLs (with any user and password), its local account, hub and compression;
+/// credentials, nkeys, TLS, deny lists and websockets are refused as not supported yet.
+fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void, ConfError> {
+    let list = match (v) {
+        ConfValue.Array(l) => l,
+        _ => { return Err(configError("Expected remotes field to be an array, got ", goTypeOf(v), "")); }
+    };
+    for (i in 0..list.length) {
+        let m = match (borrow list[i]) {
+            ConfValue.Map(m) => m,
+            _ => { return Err(configError("Expected remote leafnode entry to be a map/struct", "", "")); }
+        };
+        var r = LeafRemote {
+            urls: Vector<String>.create(),
+            account: String.create(),
+            hub: false,
+            compression: Compression.Auto,
+            rttThresholds: defaultRttThresholds(),
+        };
+        var disabled = false;
+        for (k in 0..m.length()) {
+            let key = lowerKey(m.keyAt(k));
+            let name = key.view();
+            let value = m.valueAt(k);
+            if (name == "url" || name == "urls") {
+                match (value) {
+                    ConfValue.Array(us) => {
+                        for (u in 0..us.length) {
+                            let url = textValue(borrow us[u], name)?;
+                            leafUrl(url.view())?;
+                            if (!r.urls.push(url).isOk()) {
+                                return Err(configError("out of memory", "", ""));
+                            }
+                        }
+                    }
+                    _ => {
+                        let url = textValue(value, name)?;
+                        leafUrl(url.view())?;
+                        if (!r.urls.push(url).isOk()) {
+                            return Err(configError("out of memory", "", ""));
+                        }
+                    }
+                }
+            } else if (name == "account" || name == "local") {
+                r.account = textValue(value, name)?;
+            } else if (name == "hub") {
+                r.hub = match (value) {
+                    ConfValue.Bool(b) => *b,
+                    _ => { return Err(configError("hub needs a boolean", "", "")); }
+                };
+            } else if (name == "compression") {
+                compressionOf(value, mut r.compression, mut r.rttThresholds, "s2_auto", Compression.Auto)?;
+            } else if (name == "disabled") {
+                disabled = match (value) {
+                    ConfValue.Bool(b) => *b,
+                    _ => false,
+                };
+            } else if (name == "no_randomize" || name == "dont_randomize" || name == "first_info_timeout" ||
+                name == "dial_timeout" || name == "ignore_discovered_servers") {
+                // accepted; the URLs are tried in order, with nats-server's timeouts
+            } else if (name == "creds" || name == "credentials" || name == "nkey" || name == "seed" || name == "tls" ||
+                name == "deny_imports" || name == "deny_import" || name == "deny_exports" || name == "deny_export" ||
+                name == "ws_compress" || name == "ws_compression" || name == "websocket_compress" ||
+                name == "websocket_compression" || name == "ws_no_masking" || name == "websocket_no_masking" ||
+                name == "jetstream_cluster_migrate" || name == "js_cluster_migrate" || name == "isolate" ||
+                name == "isolate_leafnode_interest" || name == "request_isolation" || name == "proxy") {
+                return Err(configError("remote leafnode ", q(m.keyAt(k)).view(), " is not supported yet"));
+            } else {
+                return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
+            }
+        }
+        if (!disabled && !leaf.remotes.push(r).isOk()) {
+            return Err(configError("out of memory", "", ""));
+        }
+    }
+    return Ok();
+}
+
+/// A remote's URL: nats-leaf, nats or tls with a host and port (websockets are not supported yet).
+fn leafUrl(text: StringView) -> Result<void, ConfError> {
+    if (text.startsWith("ws://") || text.startsWith("wss://")) {
+        return Err(configError("websocket leafnode remotes are not supported yet", "", ""));
+    }
+    if (parseRouteUrl(text).isNull()) {
+        return Err(configError("error parsing leafnode url [", q(text).view(), "]"));
     }
     return Ok();
 }
@@ -1092,7 +1186,26 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         }
     }
     validateNoAuthUser(options)?;
+    validateLeafRemotes(options)?;
     return Ok(report);
+}
+
+/// A remote's local account must be one of the accounts (setLeafNodeNonExportedOptions; $G when none is named).
+fn validateLeafRemotes(options: borrow ServerOptions) -> Result<void, ConfError> {
+    for (r in 0..options.leafnodes.remotes.length) {
+        let name = options.leafnodes.remotes[r].account.view();
+        if (name.length() == 0 || name == "$G") {
+            continue;
+        }
+        var found = false;
+        for (a in 0..options.auth.accounts.length) {
+            found = found || options.auth.accounts[a].view() == name;
+        }
+        if (!found) {
+            return Err(configError("cannot find local account ", q(name).view(), " specified in leafnode remote"));
+        }
+    }
+    return Ok();
 }
 
 /// validateNoAuthUser: the no_auth_user must be one of the users or nkeys.

@@ -19,6 +19,16 @@ public struct LeafUser {
     public account: String;
 }
 
+/// A remote (RemoteLeafOpts): the hub this server connects to as a leaf, by its URLs (tried in turn), the local
+/// account the connection carries, whether that server is the spoke (hub: true), and the compression asked for.
+public struct LeafRemote {
+    public urls: Vector<String>;
+    public account: String;
+    public hub: bool;
+    public compression: Compression;
+    public rttThresholds: Vector<u64>;
+}
+
 /// The leafnodes block: the port leafs connect to, who may connect, and the compression offered.
 public struct LeafOptions {
     public host: String;
@@ -33,6 +43,27 @@ public struct LeafOptions {
     public compression: Compression;
     public rttThresholds: Vector<u64>;
     public noAdvertise: bool;
+    /// remotes, and the delay before connecting to one again (reconnect: 1 s).
+    public remotes: Vector<LeafRemote>;
+    public reconnectMs: u64;
+}
+
+public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
+    var urls = Vector<String>.create();
+    for (i in 0..r.urls.length) {
+        let _ = urls.push(copyText(r.urls[i].view()));
+    }
+    var rtts = Vector<u64>.create();
+    for (i in 0..r.rttThresholds.length) {
+        let _ = rtts.push(r.rttThresholds[i]);
+    }
+    return LeafRemote {
+        urls: urls,
+        account: copyText(r.account.view()),
+        hub: r.hub,
+        compression: r.compression,
+        rttThresholds: rtts,
+    };
 }
 
 public fn noLeafnodes() -> LeafOptions => LeafOptions {
@@ -45,6 +76,8 @@ public fn noLeafnodes() -> LeafOptions => LeafOptions {
     compression: Compression.Auto,
     rttThresholds: defaultRttThresholds(),
     noAdvertise: false,
+    remotes: Vector<LeafRemote>.create(),
+    reconnectMs: 1000,
 };
 
 public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
@@ -60,6 +93,10 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
     for (i in 0..o.rttThresholds.length) {
         let _ = rtts.push(o.rttThresholds[i]);
     }
+    var remotes = Vector<LeafRemote>.create();
+    for (i in 0..o.remotes.length) {
+        let _ = remotes.push(copyRemote(borrow o.remotes[i]));
+    }
     return LeafOptions {
         host: copyText(o.host.view()),
         port: o.port,
@@ -70,6 +107,8 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
         compression: o.compression,
         rttThresholds: rtts,
         noAdvertise: o.noAdvertise,
+        remotes: remotes,
+        reconnectMs: o.reconnectMs,
     };
 }
 
@@ -211,6 +250,8 @@ fn accountIndexOf(auth: borrow AuthConfig, account: StringView) -> u32? {
 enum LeafHello {
     Info(Vector<u8>),
     Connect(Vector<u8>),
+    /// An -ERR, with its text.
+    Refused(Vector<u8>),
 }
 
 async fn leafRead(
@@ -232,7 +273,7 @@ async fn leafRead(
                 RouteOp.Ping => {
                     let _ = await routeSend(wire, level, "PONG\r\n".bytes());
                 }
-                RouteOp.Err(_) => { return null; }
+                RouteOp.Err(text) => { return LeafHello.Refused(text); }
                 _ => {}
             }
         }
@@ -298,6 +339,7 @@ async fn leafConnection(
     }
     var connect = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
         Some(LeafHello.Connect(json)) => json,
+        Some(LeafHello.Refused(_)) => { return Ok(); }
         Some(LeafHello.Info(json)) => {
             // negotiateLeafCompression, as routes negotiate it.
             let chosen = match (negotiated(configured, json.view(), startNs, borrow thresholds)) {
@@ -343,6 +385,11 @@ async fn leafConnection(
     let settingsNow = settingsOf(shared.get());
     let now = settingsNow.get();
     let accountName = copyText(now.auth.accounts[account as usize].view());
+    // is_hub: the leaf is the hub here, so this connection is a spoke's.
+    let spoke = match (Json.parse(connect.view())) {
+        Ok(doc) => jsonFlag(borrow doc, "is_hub"),
+        Err(_) => false,
+    };
     let peerName = match (Json.parse(connect.view())) {
         Ok(doc) => match (doc.get("server_id")) {
             Some(v) => copyText(v.asStr() ?? ""),
@@ -370,6 +417,47 @@ async fn leafConnection(
         Ok() => {}
         Err(_) => { return Ok(); }
     }
+    let _ = await leafRun(
+        wire,
+        parser,
+        input,
+        ops,
+        id,
+        account,
+        spoke,
+        level,
+        configured,
+        thresholds,
+        peerName,
+        address,
+        shared,
+        commands,
+    );
+    return Ok();
+}
+
+/// A leaf connection after its handshake, accepted or made: registered with the router like a connection, then as a
+/// leaf of its account (a spoke's when this server made it), then its operations until it ends.
+async fn leafRun(
+    wire: RouteWire,
+    handshakeParser: RouteParser,
+    handshakeInput: RouteIn,
+    handshakeOps: Vector<RouteOp>,
+    id: u64,
+    account: u32,
+    spoke: bool,
+    level: u64,
+    configured: Compression,
+    thresholds: Vector<u64>,
+    peerName: String,
+    address: Result<SocketAddress, IoError>,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<u64, ServeError> {
+    let reconnect = shared.get().leafnodes.reconnectMs;
+    var parser = handshakeParser;
+    var input = handshakeInput;
+    var ops = handshakeOps;
     // Registered with the router like a connection, then as a leaf of its account.
     let out = match (Channel<Vector<u8>>.create(65536)) {
         Ok(c) => c,
@@ -412,7 +500,7 @@ async fn leafConnection(
         startNs: nowNs(),
     };
     var register = Vector<Cmd>.create();
-    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.LeafUp(id, account)).isOk()) {
+    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.LeafUp(id, account, spoke)).isOk()) {
         return Err(ServeError.NoMemory);
     }
     while (ops.length > 0) {
@@ -427,11 +515,11 @@ async fn leafConnection(
     }
     match (await commands.sendAsync(Batch { from: id, cmds: register })) {
         Ok() => {}
-        Err(_) => { return Ok(); }
+        Err(_) => { return Ok(reconnect); }
     }
     match (await answer.recvAsync()) {
         Ok(_) => {}
-        Err(_) => { return Ok(); }
+        Err(_) => { return Ok(reconnect); }
     }
     let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
         Ok(a) => a,
@@ -474,5 +562,223 @@ async fn leafConnection(
             RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
         ) else null,
     );
+    // handleLeafNodeLoop: the other side found a loop; this server waits 30 s before connecting again.
+    let text = StringView.fromUtf8(input.refused.view()) ?? "";
+    if (text.contains("Loop detected")) {
+        var line = String.create();
+        let _ = line.append("[ERR] Leafnode connection dropped: ");
+        let _ = line.append(text);
+        let _ = line.append("\n");
+        await log(line.view());
+        return Ok(30000);
+    }
+    return Ok(reconnect);
+}
+
+/// A leaf's CONNECT (sendLeafConnect): this server's id and name, whether it is the hub, its cluster, the compression
+/// it settled on, the local account the connection carries, and the user and password of the URL.
+fn leafConnectJson(
+    shared: borrow Shared,
+    hub: bool,
+    compression: Compression,
+    account: StringView,
+    url: borrow RouteUrl,
+) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend("CONNECT {".bytes())?;
+    jsonKey(mut out, "version", true)?;
+    jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    if (url.user.view().length() > 0) {
+        jsonKey(mut out, "user", false)?;
+        jsonText(mut out, url.user.view().bytes())?;
+        jsonKey(mut out, "pass", false)?;
+        jsonText(mut out, url.pass.view().bytes())?;
+    }
+    jsonKey(mut out, "server_id", false)?;
+    jsonText(mut out, shared.serverId.view())?;
+    jsonKey(mut out, "name", false)?;
+    jsonText(mut out, shared.serverName.view())?;
+    if (hub) {
+        out.extend(",\"is_hub\":true".bytes())?;
+    }
+    if (shared.cluster.port != 0) {
+        jsonKey(mut out, "cluster", false)?;
+        jsonText(mut out, clusterName(shared).view().bytes())?;
+    }
+    out.extend(",\"headers\":true".bytes())?;
+    jsonKey(mut out, "compress_mode", false)?;
+    jsonText(mut out, compressionName(compression).bytes())?;
+    jsonKey(mut out, "remote_account", false)?;
+    jsonText(mut out, account.bytes())?;
+    out.extend(",\"protocol\":1}\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// solicitLeafNodeRemotes: each remote in a task of its own.
+async fn solicitLeafs(
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    for (r in 0..shared.get().leafnodes.remotes.length) {
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await solicitLeaf(r, sharedHere, mine))?;
+    }
     return Ok();
+}
+
+/// connectToRemoteLeafNode: the remote's URLs in turn, again after each connection ends (the reconnect delay, or 30 s
+/// after a loop was detected).
+async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
+    var next: usize = 0;
+    loop {
+        let count = shared.get().leafnodes.remotes[index].urls.length;
+        if (count == 0) {
+            return Ok();
+        }
+        let here = shared.get();
+        let text = copyText(here.leafnodes.remotes[index].urls[next % count].view());
+        next += 1;
+        var delay = shared.get().leafnodes.reconnectMs;
+        match (parseRouteUrl(text.view())) {
+            Some(url) => {
+                match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+                    Ok(stream) => {
+                        let id = shared.get().nextRoute.fetchAdd(1);
+                        delay = await leafSolicited(stream, id, index, url, shared.clone(), commands.clone())?;
+                    }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        await Timer.sleep(delay)?;
+    }
+}
+
+/// One connection to a hub (createLeafNode, processLeafnodeInfo for the soliciting side): the hub's INFO; when the
+/// two compress, this server's INFO and the switch, then the hub's INFO again; CONNECT; the hub's INFO naming the
+/// account; then the leaf's operations until it ends. The delay before connecting again.
+async fn leafSolicited(
+    stream: AsyncTcpStream,
+    id: u64,
+    index: usize,
+    url: RouteUrl,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<u64, ServeError> {
+    let reconnect = shared.get().leafnodes.reconnectMs;
+    let _ = stream.setNoDelay(true);
+    let address = stream.peerAddress();
+    let startNs = nowNs();
+    let here = shared.get();
+    let remote = copyRemote(borrow here.leafnodes.remotes[index]);
+    let settings = settingsOf(shared.get());
+    let auth = borrow settings.get().auth;
+    let account = match (accountIndexOf(auth, remote.account.view())) {
+        Some(a) => a,
+        null => { return Ok(reconnect); }
+    };
+    let accountName = copyText(auth.accounts[account as usize].view());
+    var wire = RouteWire.Tcp(stream);
+    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
+    var input = RouteIn.create();
+    var ops = Vector<RouteOp>.create();
+    var level: u64 = 0;
+    var info = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
+        Some(LeafHello.Info(json)) => json,
+        _ => { return Ok(reconnect); }
+    };
+    // A leafnode port's INFO has a client id or info_on_connect: anything else is another port.
+    let first = match (Json.parse(info.view())) {
+        Ok(doc) => doc,
+        Err(_) => { return Ok(reconnect); }
+    };
+    if (first.get("client_id").isNull() && !jsonFlag(borrow first, "info_on_connect")) {
+        await log("[ERR] Attempted to connect to a port that is not a leafnode port\n");
+        return Ok(reconnect);
+    }
+    let chosen = match (negotiated(remote.compression, info.view(), startNs, borrow remote.rttThresholds)) {
+        Some(c) => c,
+        null => {
+            await refuseCompression(mut wire, info.view());
+            return Ok(reconnect);
+        }
+    };
+    if (writerLevel(chosen) > 0) {
+        level = writerLevel(chosen);
+        let mine = match (leafInfoJson(shared.get(), id, [], infoCompression(remote.compression, chosen), null)) {
+            Ok(i) => i,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        if (!await wire.write(mine.view())) {
+            return Ok(reconnect);
+        }
+        if (!input.start(mut parser, mut ops)) {
+            return Ok(reconnect);
+        }
+        info = match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
+            Some(LeafHello.Info(json)) => json,
+            _ => { return Ok(reconnect); }
+        };
+    }
+    let hubInfo = match (Json.parse(info.view())) {
+        Ok(doc) => doc,
+        Err(_) => { return Ok(reconnect); }
+    };
+    let peerName = match (hubInfo.get("server_id")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    let infoOnConnect = jsonFlag(borrow hubInfo, "info_on_connect");
+    let connect = match (leafConnectJson(shared.get(), remote.hub, chosen, accountName.view(), borrow url)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!await routeSend(mut wire, level, connect.view())) {
+        return Ok(reconnect);
+    }
+    // The hub's INFO naming the account (connect_info), or its refusal.
+    if (infoOnConnect) {
+        match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
+            Some(LeafHello.Info(_)) => {}
+            Some(LeafHello.Refused(text)) => {
+                var line = String.create();
+                let _ = line.append("[ERR] Leafnode Error ");
+                let _ = line.append(StringView.fromUtf8(text.view()) ?? "");
+                let _ = line.append("\n");
+                await log(line.view());
+                let looped = (StringView.fromUtf8(text.view()) ?? "").contains("Loop detected");
+                return Ok(if (looped) 30000 else reconnect);
+            }
+            _ => { return Ok(reconnect); }
+        }
+    }
+    match (parser.setLeaf(accountName.view().bytes())) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    parser.handshakeDone();
+    match (parser.parse([], mut ops)) {
+        Ok() => {}
+        Err(_) => { return Ok(reconnect); }
+    }
+    return await leafRun(
+        wire,
+        parser,
+        input,
+        ops,
+        id,
+        account,
+        !remote.hub,
+        level,
+        remote.compression,
+        copyU64s(borrow remote.rttThresholds),
+        peerName,
+        address,
+        shared,
+        commands,
+    );
+    return Ok(reconnect);
 }

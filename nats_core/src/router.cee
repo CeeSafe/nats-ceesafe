@@ -372,7 +372,7 @@ public enum Cmd {
     /// What CONNECT set
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
-    LeafUp(u64, u32),
+    LeafUp(u64, u32, bool),
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
     Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
@@ -481,6 +481,9 @@ struct Conn {
     /// "subject queue", to a count (a queue's, the members' weights).
     leaf: bool;
     leafMap: HashMap<Vector<u8>, i64>;
+    /// A leaf connection this server made to a hub (a spoke's, unless the remote says hub): it is told only local
+    /// interest, and messages from routes do not go up it.
+    spoke: bool;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
 }
@@ -1786,9 +1789,13 @@ public struct Router {
     /// updateRouteSubscriptionMap: a local subscription came or went; the routes hear of a subject's first and last
     /// listener, and of every change of a queue group's weight.
     fn noteInterest(borrow mut this, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64) {
-        // updateLeafNodes: every leaf of the account but the one this interest came from.
+        // updateLeafNodes: every leaf of the account but the one this interest came from; a hub's interest (over a
+        // spoke connection) goes no further, not to the routes.
         let source = this.interestSource;
         this.leafInterest(account, subject, queue, delta, source);
+        if (source != 0 && this.isSpoke(source)) {
+            return;
+        }
         let a = account as usize;
         if (a >= this.interest.length) {
             return;
@@ -1955,6 +1962,15 @@ public struct Router {
             null => { return Ok(); }
         };
         let leaf = this.isLeaf(id);
+        // A connection being closed reads no more (a leaf closed for a loop must not pass on what came after).
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.closing) {
+                    return Ok();
+                }
+            }
+            null => { return Ok(); }
+        }
         // canExport: interest the cluster's permissions do not export is ignored.
         if (!leaf && !this.canExport(subject.view())) {
             return Ok();
@@ -2068,6 +2084,20 @@ public struct Router {
         }
     }
 
+    fn isSpoke(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.leaf && c.spoke,
+        null => false,
+    };
+
+    /// Interest a spoke may be told of: a client's or the system's (no connection or a local one), or a leaf's whose
+    /// hub this server is.
+    fn localInterest(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => !c.route && !(c.leaf && c.spoke),
+        null => true,
+    };
+
+    fn isLds(subject: Slice<u8>) -> bool => subject.length > 5 && subject[0..5] == "$LDS.".bytes();
+
     fn isLeaf(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
         Some(c) => c.leaf,
         null => false,
@@ -2133,9 +2163,10 @@ public struct Router {
         if (!ok) {
             return;
         }
+        let local = this.localInterest(source) || Router.isLds(subject);
         for (i in 0..this.leafs.length) {
             let id = this.leafs[i];
-            if (id == source) {
+            if (id == source || (!local && this.isSpoke(id))) {
                 continue;
             }
             var line: Vector<u8>? = null;
@@ -2177,12 +2208,17 @@ public struct Router {
     /// initLeafNodeSmapAndSendSubs: a leaf bound to `account` is told all its interest but its own: every
     /// subscription (clients', routes', other leafs'), the service imports' subjects, the reply prefix's wildcard and
     /// the loop detection subject.
-    fn leafUp(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+    fn leafUp(borrow mut this, id: u64, account: u32, spoke: bool) -> Result<void, RouterError> {
         let lds = this.ldsOf(account)?;
         var map = HashMap<Vector<u8>, i64>.create();
         for (s in 0..this.subs.length) {
             let sub = borrow this.subs[s];
             if (!sub.used || sub.account != account || sub.conn == id) {
+                continue;
+            }
+            // localSubs: a spoke hears its server's own interest and that of the leafs connected to it, not the
+            // routes' or other spokes'.
+            if (spoke && !this.localInterest(sub.conn) && !Router.isLds(sub.subject.view())) {
                 continue;
             }
             var key = Vector<u8>.create();
@@ -2254,6 +2290,7 @@ public struct Router {
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
                 c.leaf = true;
+                c.spoke = spoke;
                 c.account = account;
                 c.leafMap = map;
             }
@@ -3822,6 +3859,7 @@ public struct Router {
                     noPool: true,
                     leaf: false,
                     leafMap: HashMap<Vector<u8>, i64>.create(),
+                    spoke: false,
                     protocol: 0,
                     buf: Vector<u8>.create(),
                     live: true,
@@ -3963,7 +4001,7 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
-            Cmd.LeafUp(id, account) => { this.leafUp(id, account)?; }
+            Cmd.LeafUp(id, account, spoke) => { this.leafUp(id, account, spoke)?; }
             Cmd.Shutdown(done) => {
                 this.shutdownEvent()?;
                 let _ = done.trySend(true);
@@ -4548,9 +4586,12 @@ public struct Router {
                 // A leaf's interest: one message per leaf, but never back to the leaf it came from; through a stream
                 // import, on the subject the import maps it to.
                 let conn = this.subs[slot as usize].conn;
-                if (conn != this.fromLeaf && !(imported && this.subs[slot as usize].importOf != 0) && this.shadowLive(
-                    slot,
-                )) {
+                // A route's message does not go up to a hub (a spoke connection), but for a service reply.
+                let upFromRoute = this.fromRoute && this.isSpoke(
+                    conn,
+                ) && !(subject.length > 4 && subject[0..4] == "_R_.".bytes());
+                if (conn != this.fromLeaf && !upFromRoute && !(imported && this.subs[slot as usize].importOf != 0) &&
+                    this.shadowLive(slot)) {
                     if (this.subs[slot as usize].importOf != 0) {
                         if (this.shadowTarget(slot, subject, mut mapped)?) {
                             var target = Vector<u8>.create();
@@ -4567,8 +4608,9 @@ public struct Router {
                 continue;
             }
             if (this.isRoute(this.subs[slot as usize].conn)) {
-                // Interest another server sent: one message per route, and none for what a route sent.
-                if (!this.fromRoute) {
+                // Interest another server sent: one message per route, and none for what a route or a hub (over a
+                // spoke connection) sent.
+                if (!this.fromRoute && !this.isSpoke(this.fromLeaf)) {
                     this.addRouteTarget(this.subs[slot as usize].conn, null)?;
                 }
                 continue;
@@ -4618,7 +4660,10 @@ public struct Router {
                 let m = members[(start + k) % members.length];
                 let viaLeaf = this.isLeaf(this.subs[m as usize].conn);
                 if (viaLeaf || this.isRoute(this.subs[m as usize].conn)) {
-                    if ((!viaLeaf && this.fromRoute) || (viaLeaf && this.subs[m as usize].conn == this.fromLeaf)) {
+                    let fromSpoke = this.isSpoke(this.fromLeaf);
+                    if ((!viaLeaf && (this.fromRoute || fromSpoke)) ||
+                        (viaLeaf && this.subs[m as usize].conn == this.fromLeaf) ||
+                        (viaLeaf && this.fromRoute && this.isSpoke(this.subs[m as usize].conn))) {
                         continue;
                     }
                     // A route picked: it gets the message, with the group named.

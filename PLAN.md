@@ -1453,7 +1453,7 @@ The plan:
 | Part | What | State |
 |---|---|---|
 | 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | **done** 2026-12-01: `nats_core/src/leafs.cee`, `router.cee` (`leafUp`, `leafInterest`, `linkInterest`, leaf targets), `route.cee` (leaf mode), `options.cee`; suites `leaf`, `leaf_accounts`, `leaf_cluster` |
-| 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | |
+| 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | **done** 2026-12-01 (user and password in the URL; credentials move to 6c): `leafs.cee` (`solicitLeaf`, `leafSolicited`, `leafRun`), `router.cee` (spokes), `options.cee` |
 | 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | |
 | 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | |
 
@@ -1492,6 +1492,39 @@ What was run, 2026-12-01 (always with nats-server 4d4596372 leafs, since this se
   advertises no `leafnode_urls` (nats-server lists its interfaces' addresses, which leafs then also dial).
 - **Unit tests** (124: `leaf_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,301 runs; every earlier suite is unchanged.
 - **Not run yet:** a loop (needs 6b), a leaf with more than one account.
+
+**Step 6b, the leaf** (2026-12-01; nats-server's connectToRemoteLeafNode, processLeafnodeInfo, sendLeafConnect,
+updateSmap, processLeafSub):
+- **Soliciting** (`leafs.cee`): each remote in a task of its own, its URLs in turn, again after the reconnect delay
+  (1 s; `reconnect`), or 30 s after the hub reported a loop. The hub's INFO (a leafnode port's: a client id or
+  info_on_connect), compression negotiated as the hub does (this server's INFO, the switch, the hub's INFO again),
+  CONNECT (`version`, the URL's user and password, `server_id`, `name`, `is_hub`, `cluster`, `headers`,
+  `compress_mode`, `remote_account`, `protocol`), the hub's `connect_info` INFO or its -ERR; then the same run as an
+  accepted leaf, the connection a spoke's unless the remote says `hub: true` (and an accepted leaf that says
+  `is_hub` is a spoke here).
+- **Spokes** (`router.cee`): a spoke connection is told only local interest (clients', the system's, and the leafs
+  this server is the hub of), never the routes' or other spokes', but `$LDS` subjects always; what a hub sends over
+  it goes to the other leafs but not to the routes; messages from routes do not go up it (but service replies);
+  messages from it do not go out on routes.
+- **Loops:** a leaf being closed reads nothing more, so a loop's interest is not passed on after the close.
+- **Config:** `remotes: [ { url | urls, account (local), hub, compression, disabled } ]`, `reconnect`; credentials,
+  nkeys, TLS, deny lists, websockets and proxies refused as not supported yet; a remote's unknown account and a URL
+  without a scheme refused with nats-server's errors.
+
+What was run, 2026-12-01:
+- **Traces:** this server as the leaf of a nats-server hub: the same lines as two nats-servers.
+- **Suites** `leaf`, `leaf_accounts` (hub with leaf credentials) and `leaf_cluster`, now with the leaf, the hub or
+  both nats-ceesafe (and in the cluster also the route peer): the same as all nats-server. Also with the leaf's
+  remote bound to a local account A (`no_auth_user` in A, `account: A`).
+- **Loops:** two servers each with a leafnode port and a remote to the other: loops are detected and reported as
+  nats-server reports them ("Loop detected for leafnode account=\"$G\". Delaying attempt to reconnect for 30s"), and
+  the connection that made the loop is closed. First found: after a loop error the dialer came back in 1 s (not 30
+  s), and a leaf closed for a loop still passed on its next LS+ (its own `$LDS`), which then closed the good
+  connection too. Which connection survives is timing dependent on nats-server too (one traced nats-server pair lost
+  both); in repeated runs messages crossed the surviving connection in 4 or 5 of 5 runs per arrangement, 5 of 5 for
+  two nats-servers.
+- **Unit tests** (125) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,494 runs; every earlier suite is
+  unchanged.
 
 ## Later phases
 
