@@ -1191,7 +1191,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 
 | Step | State | Where |
 |---|---|---|
-| 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | next | |
+| 1. Routes as a server before 2.10 speaks them: the `cluster` block (listen, name, seed routes, route authorization), INFO and CONNECT, RS+ and RS- with accounts and queue weights, RMSG and HMSG, one hop (a routed message is not routed again), duplicate routes, implicit routes from gossip, and the cluster's client URLs in INFO | 1a **done** 2026-11-30; 1b next | 1a: `nats_core/src/route.cee` (protocol), `routes.cee` (connections), `router.cee` (interest, route targets), `options.cee`, `cli.cee`; suites `routes`, `routes_imports` |
 | 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | | |
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | | |
 | 4. Route TLS and route permissions (import and export) | | |
@@ -1222,6 +1222,39 @@ nats-server 4d4596372; the script stays outside this tree):
 
 Step 1 is split: **1a**, route connections, the handshake, interest and messages both ways; **1b**, gossip and
 implicit routes, reconnects, duplicate routes, and the async INFO to clients when the cluster's URLs change.
+
+**Step 1a, routes.** What a two-node cluster needs, as a server before 2.10 speaks it:
+- **Config:** the `cluster` block's `name`, `listen` (or `host` and `port`), `routes`, `authorization` (one user and
+  password, plain or bcrypt; users lists and tokens refused as nats-server refuses them), `no_advertise`; and the
+  flags `--cluster`, `--routes` and `--cluster_name`. `pool_size` must be -1 and `compression` off; route `tls`,
+  `permissions` and pinned `accounts` are refused as not supported yet; the other keys are accepted.
+- **Connections** (`routes.cee`): accepted on the cluster port, or solicited to each configured route and again a
+  second after one ends; the handshake as recorded above, CONNECT's credentials checked; a route to this server
+  itself stops being solicited, a route to another cluster ends. PINGs are answered.
+- **Interest** (`router.cee`): a count per account and subject (and queue), changed by clients' subscriptions,
+  stream imports' shadows, the system account's internal subscriptions and an account's service reply prefix
+  (`_R_.xxxxxx.>`, as nats-server's createRespWildcard), but not service imports' subjects (nats-server subscribes
+  those with noForward). RS+ on a subject's first listener, RS- on its last, a queue group's RS+ again at each
+  weight; every count to a route that registers. A route's RS+ and RS- become its subscriptions in the account.
+- **Messages:** a publish sends one RMSG or HMSG to each route with interest, with the queue groups picked for it
+  (weighted by the route's queue weight); a routed message goes through the same path (imports, system answers) but
+  reaches only local subscribers and the queue groups it names. Clients' INFO gains `cluster`, `cluster_dynamic`
+  when the name was made up, and `connect_urls` (this server's first, then the routes').
+- **Not yet (1b):** gossip (servers met through a route's INFO, connected to as well), duplicate routes when two
+  servers solicit each other, the async INFO to clients when the cluster's URLs change, route PINGs and stale
+  routes, a made-up cluster name taking a named peer's.
+
+What was run, 2026-11-30:
+- **Suites `routes`** (13 cases: messages, replies, headers, wildcards, one copy per subscriber, unsubscribes and
+  maximums, request and reply, no responders, queue groups on both nodes and on one, plain and queue subscribers,
+  echo) and **`routes_imports`** (4: accounts kept apart, a stream import, a service import with its responder or
+  its requester on the other node), comparing a two-node nats-server cluster with a mixed one, three ways: nats-ceesafe
+  soliciting the route, nats-ceesafe accepting it, and both nodes nats-ceesafe. The same, in 4 looped runs of each
+  (24 runs). The harness takes each side's nodes as a port list, and `<NODE:k>` picks a connection's node.
+- **Found by comparing:** advertising service imports' subjects made nats-server route the original request too, so
+  the responder got it twice; nats-server does not advertise them.
+- **Unit tests** (108, `route_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 6,755 runs;
+  all earlier suites, the updates suite, the nats.go checks and the system comparisons are unchanged.
 
 ## Later phases
 

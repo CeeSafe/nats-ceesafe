@@ -210,6 +210,12 @@ public const CLAIMS_UPDATE: u8 = 22;
 public const CLAIMS_UPDATE_ANY: u8 = 23;
 public const CLAIMS_DELETE: u8 = 24;
 
+/// A route a publish found: the queue groups chosen for it.
+struct RouteTarget {
+    conn: u64;
+    queues: Vector<Vector<u8>>;
+}
+
 /// A claims update or delete, passed on by the router: its kind, subject, reply and payload.
 /// What a claims update or delete changed: the settings before and after, the store as it is now (for
 /// CLAIMS.LOOKUP and LIST), and the accounts whose JWT changed or was deleted.
@@ -371,6 +377,12 @@ public enum Cmd {
     Accounts(AccountsUpdate),
     /// The answer to a claims request: reply, account (empty: none), message, and the error, if it failed
     ClaimAnswer(Vector<u8>, String, String, String?),
+    /// A route registered (its INFO), interest it sent (account, subject, queue, weight; then the same, gone), and a
+    /// message it routed (account, subject, reply, the queue groups chosen, header size, message)
+    RouteUp(u64, RoutePeer),
+    RouteSub(u64, Vector<u8>, Vector<u8>, Vector<u8>?, i64),
+    RouteUnsub(u64, Vector<u8>, Vector<u8>, Vector<u8>?),
+    RoutedMsg(u64, Vector<u8>, Vector<u8>, Vector<u8>?, Vector<Vector<u8>>, i64, Vector<u8>),
     /// conn, the size of a message it published that its permissions refused: counted as received, then dropped
     Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
@@ -428,6 +440,9 @@ struct Conn {
     maxSubs: i64;
     /// The JWT a refused CONNECT offered, for its disconnect event.
     refusedJwt: Vector<u8>;
+    /// A route to another server of the cluster (its sids are the remote interest it sent), and that server.
+    route: bool;
+    peer: RoutePeer?;
 }
 
 struct ReplyGrant {
@@ -459,6 +474,8 @@ struct Subscription {
     parent: u32;
     /// A client subscription's shadows.
     shadows: Vector<u32>;
+    /// A route's queue subscription: how many members it stands for (its RS+ weight); 1 otherwise.
+    weight: i64;
 }
 
 /// A service reply mapping (addRespServiceImport): what a `_R_.` subject in one account goes back to.
@@ -694,6 +711,13 @@ public struct Router {
     claimsServed: bool;
     /// Claims requests waiting to be passed on.
     claimRequests: Vector<ClaimRequest>;
+    /// Per account: the local interest the routes are told of (updateRouteSubscriptionMap), by subject, or subject
+    /// and queue, with its count; the routes; and while a routed message is delivered, the queue groups it names.
+    interest: Vector<HashMap<Vector<u8>, i64>>;
+    routes: Vector<u64>;
+    fromRoute: bool;
+    routedQueues: Vector<Vector<u8>>;
+    routeTargets: Vector<RouteTarget>;
     /// Per account: its sublist's inserts, removes and matches (SublistStats).
     spaceStats: Vector<SpaceStats>;
     imports: Imports;
@@ -739,6 +763,7 @@ public struct Router {
         var counters = Vector<AccountCounters>.create();
         var heads = Vector<Vector<Vector<u8>>>.create();
         var wild = Vector<bool>.create();
+        var interest = Vector<HashMap<Vector<u8>, i64>>.create();
         for (i in 0..(if (accountCount == 0) 1 else accountCount)) {
             let name = if (i < accountCount) names[i].view() else "$G";
             let ok = nameList.push(copyText(name)).isOk() &&
@@ -751,7 +776,7 @@ public struct Router {
                     AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 },
                 ).isOk() &&
                 heads.push(Vector<Vector<u8>>.create()).isOk() &&
-                wild.push(false).isOk();
+                wild.push(false).isOk() && interest.push(HashMap<Vector<u8>, i64>.create()).isOk();
             if (!ok) {
                 return Err(RouterError.NoMemory);
             }
@@ -801,7 +826,7 @@ public struct Router {
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
         }
-        return Ok(Router {
+        var router = Router {
             conns: HashMap<u64, Conn>.create(),
             subs: Vector<Subscription>.create(),
             freeSubs: Vector<u32>.create(),
@@ -822,6 +847,11 @@ public struct Router {
             storedJwts: Vector<String>.create(),
             claimsServed: false,
             claimRequests: Vector<ClaimRequest>.create(),
+            interest: interest,
+            routes: Vector<u64>.create(),
+            fromRoute: false,
+            routedQueues: Vector<Vector<u8>>.create(),
+            routeTargets: Vector<RouteTarget>.create(),
             spaceStats: spaceStats,
             imports: match (imports.copy()) {
                 Ok(c) => c,
@@ -847,7 +877,8 @@ public struct Router {
             statszNext: 0,
             statszLast: 0,
             connsLast: Vector<u64>.create(),
-        });
+        };
+        return Ok(router);
     }
 
     /// The system account (initEventTracking): its client, and the subscriptions that answer the four services every
@@ -970,6 +1001,7 @@ public struct Router {
                 Ok() => { this.spaceStats[system as usize].inserts += 1; }
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
+            this.noteInterest(system, subjects[i].view().bytes(), null, 1);
             var subject = Vector<u8>.create();
             var sid = Vector<u8>.create();
             var sidText = String.create();
@@ -994,6 +1026,7 @@ public struct Router {
                 importOf: 0,
                 parent: 0,
                 shadows: Vector<u32>.create(),
+                weight: 1,
             };
         }
         return Ok();
@@ -1155,6 +1188,369 @@ public struct Router {
         return Ok();
     }
 
+    fn isRoute(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.route,
+        null => false,
+    };
+
+    fn memberWeight(borrow this, slot: u32) -> u64 {
+        let s = borrow this.subs[slot as usize];
+        return if (this.isRoute(s.conn) && s.weight > 1) truncate<u64>(s.weight) else 1;
+    }
+
+    fn routedNames(borrow this, queue: Slice<u8>) -> bool {
+        for (i in 0..this.routedQueues.length) {
+            if (this.routedQueues[i].view() == queue) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// addSubToRouteTargets: the route gets the message once, with every queue group chosen for it.
+    fn addRouteTarget(borrow mut this, conn: u64, queue: Vector<u8>?) -> Result<void, RouterError> {
+        for (i in 0..this.routeTargets.length) {
+            if (this.routeTargets[i].conn == conn) {
+                match (queue) {
+                    Some(q) => {
+                        if (!this.routeTargets[i].queues.push(q).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
+                return Ok();
+            }
+        }
+        var t = RouteTarget { conn: conn, queues: Vector<Vector<u8>>.create() };
+        match (queue) {
+            Some(q) => {
+                if (!t.queues.push(q).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        match (this.routeTargets.push(t)) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// msgHeaderForRouteOrLeaf: `RMSG <account> <subject> [+ reply queues | \| queues | reply] <size>`, or HMSG with
+    /// the header size, to each route the publish found.
+    fn sendRouteTargets(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        if (this.routeTargets.length == 0) {
+            return Ok(false);
+        }
+        let targets = replace(mut this.routeTargets, Vector<RouteTarget>.create());
+        for (i in 0..targets.length) {
+            var line = Vector<u8>.create();
+            let t = borrow targets[i];
+            let ok = line.extend(if (hdr >= 0) "HMSG ".bytes() else "RMSG ".bytes()).isOk() &&
+                line.extend(this.names[account as usize].view().bytes()).isOk() && line.push(32u8).isOk() &&
+                line.extend(subject).isOk() && line.push(32u8).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            if (t.queues.length > 0) {
+                match (reply) {
+                    Some(r) => {
+                        if (!line.extend("+ ".bytes()).isOk() || !line.extend(r).isOk() || !line.push(32u8).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => {
+                        if (!line.extend("| ".bytes()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                }
+                for (q in 0..t.queues.length) {
+                    if (!line.extend(t.queues[q].view()).isOk() || !line.push(32u8).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            } else {
+                match (reply) {
+                    Some(r) => {
+                        if (!line.extend(r).isOk() || !line.push(32u8).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
+            }
+            var sizes = String.create();
+            if (hdr >= 0) {
+                let _ = sizes.appendNumber(truncate<u64>(hdr));
+                let _ = sizes.append(" ");
+            }
+            let _ = sizes.appendNumber(message.length as u64);
+            let _ = sizes.append("\r\n");
+            let ok2 = line.extend(sizes.view().bytes()).isOk() && line.extend(message).isOk() &&
+                line.extend("\r\n".bytes()).isOk();
+            if (!ok2) {
+                return Err(RouterError.NoMemory);
+            }
+            match (this.conns.getMut(borrow t.conn)) {
+                Some(c) => {
+                    c.outMsgs += 1;
+                    c.outBytes += message.length as u64;
+                }
+                null => {}
+            }
+            this.outMsgs += 1;
+            this.outBytes += message.length as u64;
+            this.routeLine(t.conn, line.view())?;
+        }
+        return Ok(true);
+    }
+
+    /// Bytes for a route's connection, written with the others after this batch.
+    fn routeLine(borrow mut this, id: u64, line: Slice<u8>) -> Result<void, RouterError> {
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                if (!c.buf.extend(line).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                if (!c.dirty) {
+                    c.dirty = true;
+                    if (!this.dirty.push(id).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The interest line for a subject (and queue): `RS+ acc subject [queue weight]` or `RS- acc subject [queue]`.
+    fn interestLine(
+        borrow this,
+        account: u32,
+        subject: Slice<u8>,
+        queue: Slice<u8>?,
+        count: i64,
+        add: bool,
+    ) -> Vector<u8> {
+        var line = Vector<u8>.create();
+        let _ = line.extend(if (add) "RS+ ".bytes() else "RS- ".bytes());
+        let _ = line.extend(this.names[account as usize].view().bytes());
+        let _ = line.push(32u8);
+        let _ = line.extend(subject);
+        match (queue) {
+            Some(q) => {
+                let _ = line.push(32u8);
+                let _ = line.extend(q);
+                if (add) {
+                    var w = String.create();
+                    let _ = w.append(" ");
+                    let _ = w.appendNumber(truncate<u64>(count));
+                    let _ = line.extend(w.view().bytes());
+                }
+            }
+            null => {}
+        }
+        let _ = line.extend("\r\n".bytes());
+        return line;
+    }
+
+    /// updateRouteSubscriptionMap: a local subscription came or went; the routes hear of a subject's first and last
+    /// listener, and of every change of a queue group's weight.
+    fn noteInterest(borrow mut this, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64) {
+        let a = account as usize;
+        if (a >= this.interest.length) {
+            return;
+        }
+        var key = Vector<u8>.create();
+        let ok = key.extend(subject).isOk() && match (queue) {
+            Some(q) => key.push(32u8).isOk() && key.extend(q).isOk(),
+            null => true,
+        };
+        if (!ok) {
+            return;
+        }
+        let before = match (this.interest[a].get(borrow key)) {
+            Some(n) => *n,
+            null => 0,
+        };
+        let after = if (before + delta < 0) 0 else before + delta;
+        if (after == 0) {
+            let _ = this.interest[a].remove(borrow key);
+        } else {
+            var k2 = Vector<u8>.create();
+            if (!k2.extend(key.view()).isOk() || !this.interest[a].put(k2, after).isOk()) {
+                return;
+            }
+        }
+        let send = if (queue.isSome()) before != after else (before == 0) != (after == 0);
+        if (!send || this.routes.length == 0) {
+            return;
+        }
+        let line = this.interestLine(account, subject, queue, after, after > 0);
+        for (r in 0..this.routes.length) {
+            let id = this.routes[r];
+            let _ = this.routeLine(id, line.view());
+        }
+    }
+
+    /// The accounts' interest at once, for a route that just registered (sendSubsToRoute).
+    fn sendAllInterest(borrow mut this, id: u64) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        for (a in 0..this.interest.length) {
+            for (i in 0..this.interest[a].length()) {
+                let key = this.interest[a].keyAt(i).view();
+                let count = *this.interest[a].valueAt(i);
+                var space: usize? = null;
+                for (b in 0..key.length) {
+                    if (key[b] == 32u8) {
+                        space = b;
+                    }
+                }
+                let line = match (space) {
+                    Some(sp) => this.interestLine(truncate<u32>(a), key[0..sp], key[sp + 1..key.length], count, true),
+                    null => this.interestLine(truncate<u32>(a), key, null, count, true),
+                };
+                if (!out.extend(line.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        return this.routeLine(id, out.view());
+    }
+
+    /// A route registered: it is told of the interest here.
+    fn routeUp(borrow mut this, id: u64, peer: RoutePeer) -> Result<void, RouterError> {
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                c.route = true;
+                c.peer = peer;
+            }
+            null => { return Ok(); }
+        }
+        if (!this.routes.push(id).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.sendAllInterest(id);
+    }
+
+    fn accountNamed(borrow this, name: Slice<u8>) -> u32? {
+        for (a in 0..this.names.length) {
+            if (this.names[a].view().bytes() == name) {
+                return truncate<u32>(a);
+            }
+        }
+        return null;
+    }
+
+    /// processRemoteSub: interest a route sent, kept as its subscription in the account (a queue group's weight is
+    /// updated when it is sent again). An account unknown here is ignored, as nats-server logs it.
+    fn remoteSub(
+        borrow mut this,
+        id: u64,
+        accountName: Slice<u8>,
+        subject: Vector<u8>,
+        queue: Vector<u8>?,
+        weight: i64,
+    ) -> Result<void, RouterError> {
+        let account = match (this.accountNamed(accountName)) {
+            Some(a) => a,
+            null => { return Ok(); }
+        };
+        var key = Vector<u8>.create();
+        let ok = key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
+            match (borrow queue) {
+                Some(q) => key.push(32u8).isOk() && key.extend(q.view()).isOk(),
+                null => true,
+            };
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let existing = match (this.conns.get(borrow id)) {
+            Some(c) => match (c.sids.get(borrow key)) {
+                Some(s) => Some(*s),
+                null => null,
+            },
+            null => { return Ok(); }
+        };
+        match (existing) {
+            Some(slot) => {
+                this.subs[slot as usize].weight = weight;
+                return Ok();
+            }
+            null => {}
+        }
+        let slot = this.newSlot()?;
+        let hasQueue = queue.isSome();
+        let queueBytes = queue ?? Vector<u8>.create();
+        let q: Slice<u8>? = if (hasQueue) queueBytes.view() else null;
+        match (this.accounts[account as usize].insert(subject.view(), q, slot)) {
+            Ok() => { this.spaceStats[account as usize].inserts += 1; }
+            Err(_) => {
+                let _ = this.freeSubs.push(slot);
+                return Ok();
+            }
+        }
+        var sidKey = Vector<u8>.create();
+        if (!sidKey.extend(key.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                if (!c.sids.put(sidKey, slot).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        this.subs[slot as usize] = Subscription {
+            used: true,
+            conn: id,
+            account: account,
+            subject: subject,
+            queue: queueBytes,
+            hasQueue: hasQueue,
+            sid: key,
+            max: 0,
+            delivered: 0,
+            handler: 0,
+            importOf: 0,
+            parent: 0,
+            shadows: Vector<u32>.create(),
+            weight: weight,
+        };
+        return Ok();
+    }
+
+    fn remoteUnsub(borrow mut this, id: u64, accountName: Slice<u8>, subject: Vector<u8>, queue: Vector<u8>?) {
+        var key = Vector<u8>.create();
+        let ok = key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
+            match (borrow queue) {
+                Some(q) => key.push(32u8).isOk() && key.extend(q.view()).isOk(),
+                null => true,
+            };
+        if (!ok) {
+            return;
+        }
+        let slot = match (this.conns.get(borrow id)) {
+            Some(c) => match (c.sids.get(borrow key)) {
+                Some(s) => *s,
+                null => { return; }
+            },
+            null => { return; }
+        };
+        this.endSubscription(slot);
+    }
+
     /// A claims update or delete (DirAccResolver's changed and deleted callbacks, updateAccountClaimsWithRefresh):
     /// new accounts get their subject spaces, the imports are replaced and every client subscription's shadows made
     /// again, then the clients of the accounts that changed are checked as nats-server checks them.
@@ -1186,6 +1582,7 @@ public struct Router {
                 this.counters.push(AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 })
                     .isOk() &&
                 this.importHeads.push(Vector<Vector<u8>>.create()).isOk() && this.importWild.push(false).isOk() &&
+                this.interest.push(HashMap<Vector<u8>, i64>.create()).isOk() &&
                 (this.system == NO_SYSTEM || this.connsLast.push(0).isOk());
             if (!ok) {
                 return Err(RouterError.NoMemory);
@@ -2665,6 +3062,8 @@ public struct Router {
                     issuerKey: String.create(),
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
+                    route: false,
+                    peer: null,
                     buf: Vector<u8>.create(),
                     live: true,
                     dirty: false,
@@ -2789,6 +3188,24 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
+            Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
+            Cmd.RouteSub(id, account, subject, queue, weight) => {
+                this.remoteSub(id, account.view(), subject, queue, weight)?;
+            }
+            Cmd.RouteUnsub(id, account, subject, queue) => { this.remoteUnsub(id, account.view(), subject, queue); }
+            Cmd.RoutedMsg(id, account, subject, reply, queues, hdr, message) => {
+                match (this.accountNamed(account.view())) {
+                    Some(a) => {
+                        this.fromRoute = true;
+                        this.routedQueues = queues;
+                        let done = this.publishIn(id, a, subject.view(), reply, hdr, message.view());
+                        this.fromRoute = false;
+                        this.routedQueues.clear();
+                        done?;
+                    }
+                    null => {}
+                }
+            }
             Cmd.ClaimAnswer(reply, account, message, failure) => {
                 // respondToUpdate: ServerAPIClaimUpdateResponse, data or error, sent as a system message.
                 var body = Vector<u8>.create();
@@ -2842,6 +3259,7 @@ public struct Router {
             importOf: 0,
             parent: 0,
             shadows: Vector<u32>.create(),
+            weight: 1,
         })) {
             Ok() => { return Ok(s); }
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -2897,6 +3315,7 @@ public struct Router {
                 return Ok(); // the reader checked the subject; anything else is out of memory
             }
         }
+        this.noteInterest(account, subject.view(), q, 1);
         var key = Vector<u8>.create();
         match (key.extend(sid.view())) {
             Ok() => {}
@@ -2925,6 +3344,7 @@ public struct Router {
             importOf: 0,
             parent: 0,
             shadows: Vector<u32>.create(),
+            weight: 1,
         };
         this.addShadows(slot)?;
         return Ok();
@@ -2967,7 +3387,10 @@ public struct Router {
             let conn = s.conn;
             let q: Slice<u8>? = if (hasQueue) queueCopy.view() else null;
             match (this.accounts[exporter as usize].insert(subjectCopy.view(), q, shadow)) {
-                Ok() => { this.spaceStats[exporter as usize].inserts += 1; }
+                Ok() => {
+                    this.spaceStats[exporter as usize].inserts += 1;
+                    this.noteInterest(exporter, subjectCopy.view(), q, 1);
+                }
                 Err(_) => {
                     let _ = this.freeSubs.push(shadow);
                     continue;
@@ -2987,6 +3410,7 @@ public struct Router {
                 importOf: truncate<u32>(k + 1),
                 parent: slot,
                 shadows: Vector<u32>.create(),
+                weight: 1,
             };
             match (this.subs[slot as usize].shadows.push(shadow)) {
                 Ok() => {}
@@ -3026,16 +3450,31 @@ public struct Router {
         if (this.accounts[s.account as usize].remove(s.subject.view(), q, slot).isOk()) {
             this.spaceStats[s.account as usize].removes += 1;
         }
+        let remote = match (this.conns.get(borrow s.conn)) {
+            Some(c) => c.route,
+            null => false,
+        };
+        if (!remote) {
+            let account = s.account;
+            var subject = Vector<u8>.create();
+            var queue = Vector<u8>.create();
+            let copied = subject.extend(s.subject.view()).isOk() && queue.extend(s.queue.view()).isOk();
+            let hasQueue = s.hasQueue;
+            if (copied) {
+                this.noteInterest(account, subject.view(), if (hasQueue) queue.view() else null, -1);
+            }
+        }
         let _ = this.freeSubs.push(slot);
-        if (s.importOf != 0) {
+        let ending = borrow mut this.subs[slot as usize];
+        if (ending.importOf != 0) {
             return; // a shadow: its connection's sids name the subscription it shadows
         }
-        let conn = s.conn;
+        let conn = ending.conn;
         match (this.conns.getMut(borrow conn)) {
-            Some(c) => { let _ = c.sids.remove(borrow s.sid); }
+            Some(c) => { let _ = c.sids.remove(borrow ending.sid); }
             null => {}
         }
-        let shadows = replace(mut s.shadows, Vector<u32>.create());
+        let shadows = replace(mut ending.shadows, Vector<u32>.create());
         for (i in 0..shadows.length) {
             this.endSubscription(shadows[i]);
         }
@@ -3057,6 +3496,15 @@ public struct Router {
         match (this.conns.remove(borrow id)) {
             Some(c) => {
                 c.out.close();
+                if (c.route) {
+                    var kept = Vector<u64>.create();
+                    for (r in 0..this.routes.length) {
+                        if (this.routes[r] != id) {
+                            let _ = kept.push(this.routes[r]);
+                        }
+                    }
+                    this.routes = kept;
+                }
                 // removeClient's conns update, then saveClosedClient's disconnect event.
                 if (this.system != NO_SYSTEM) {
                     if (c.connected && c.account != 0) {
@@ -3253,6 +3701,13 @@ public struct Router {
                 delivered = true;
                 continue;
             }
+            if (this.isRoute(this.subs[slot as usize].conn)) {
+                // Interest another server sent: one message per route, and none for what a route sent.
+                if (!this.fromRoute) {
+                    this.addRouteTarget(this.subs[slot as usize].conn, null)?;
+                }
+                continue;
+            }
             if ((imported && this.subs[slot as usize].importOf != 0) || !this.shadowLive(slot) ||
                 !this.canDeliver(slot, from, fromEcho)) {
                 continue;
@@ -3270,12 +3725,44 @@ public struct Router {
             if (members.length == 0) {
                 continue;
             }
-            let start: usize = match (Random.below(members.length as u64)) {
-                Ok(n) => truncate<usize>(n),
+            // A routed message reaches only the queue groups it names, and only their local members.
+            if (this.fromRoute && !this.routedNames(this.subs[members[0] as usize].queue.view())) {
+                continue;
+            }
+            // weightedQSubIndex: a route's entry weighs its queue weight, a local member 1.
+            var total: u64 = 0;
+            for (k in 0..members.length) {
+                total += this.memberWeight(members[k]);
+            }
+            var pick: u64 = match (Random.below(if (total == 0) 1 else total)) {
+                Ok(n) => n,
                 Err(_) => 0,
             };
+            var start: usize = 0;
+            for (k in 0..members.length) {
+                let w = this.memberWeight(members[k]);
+                if (pick < w) {
+                    start = k;
+                    break;
+                }
+                pick -= w;
+            }
             for (k in 0..members.length) {
                 let m = members[(start + k) % members.length];
+                if (this.isRoute(this.subs[m as usize].conn)) {
+                    if (this.fromRoute) {
+                        continue;
+                    }
+                    // A route picked: it gets the message, with the group named.
+                    var name = Vector<u8>.create();
+                    if (!name.extend(this.subs[m as usize].queue.view()).isOk()) {
+                        this.result = result;
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.addRouteTarget(this.subs[m as usize].conn, name)?;
+                    delivered = true;
+                    break;
+                }
                 if ((imported && this.subs[m as usize].importOf != 0) || !this.shadowLive(m) ||
                     !this.canDeliver(m, from, fromEcho)) {
                     continue;
@@ -3290,7 +3777,8 @@ public struct Router {
             }
         }
         this.result = result;
-        return Ok(delivered);
+        let routed = this.sendRouteTargets(account, subject, reply, hdr, message)?;
+        return Ok(delivered || routed);
     }
 
     fn publish(
@@ -3301,12 +3789,27 @@ public struct Router {
         hdr: i64,
         message: Slice<u8>,
     ) -> Result<void, RouterError> {
+        let account = match (this.conns.get(borrow from)) {
+            Some(c) => c.account,
+            null => 0,
+        };
+        return this.publishIn(from, account, subject, reply, hdr, message);
+    }
+
+    /// A message published by `from` in `account` (a route's names its account).
+    fn publishIn(
+        borrow mut this,
+        from: u64,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Vector<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<void, RouterError> {
         var fromEcho = true;
         var fromNoResponders = false;
-        var account: u32 = 0;
         match (this.conns.getMut(borrow from)) {
             Some(c) => {
-                account = c.account;
                 fromEcho = c.echo;
                 fromNoResponders = c.noResponders;
                 c.inMsgs += 1;
@@ -3442,6 +3945,11 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
             this.replyPrefixes[a] = prefix;
+            // createRespWildcard: the account listens on its responses' prefix, routes included.
+            var wildcard = Vector<u8>.create();
+            if (wildcard.extend(this.replyPrefixes[a].view()).isOk() && wildcard.push(62u8).isOk()) {
+                this.noteInterest(account, wildcard.view(), null, 1);
+            }
         }
         var key = Vector<u8>.create();
         var copy = Vector<u8>.create();

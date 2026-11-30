@@ -42,6 +42,8 @@ public struct ServerOptions {
     public maxSubscriptions: i64;
     /// The config file (-c), which a reload reads again; empty without one.
     public configFile: String;
+    /// The cluster (PLAN.md, phase 3).
+    public cluster: ClusterOptions;
     /// system_account (empty: $SYS), and no_system_account.
     public systemAccount: String;
     public noSystemAccount: bool;
@@ -80,6 +82,7 @@ public struct ServerOptions {
         maxConnections: 65536,
         maxSubscriptions: 0,
         configFile: String.create(),
+        cluster: noCluster(),
         systemAccount: String.create(),
         noSystemAccount: false,
         operatorJwt: String.create(),
@@ -115,6 +118,68 @@ struct Shared {
     /// The settings a reload may change (PLAN.md, phase 2 step 7b), and how many reloads there have been.
     live: Mutex<Arc<Settings>>;
     generation: AtomicU64;
+    /// The cluster (PLAN.md, phase 3): its name (made up when the config gives none), whether it was made up, its
+    /// options, the client URLs it knows (this server's first), and the ids routes take.
+    clusterName: String;
+    clusterDynamic: bool;
+    cluster: ClusterOptions;
+    connectUrls: Mutex<Vector<String>>;
+    nextRoute: AtomicU64;
+    maxPayload: i64;
+}
+
+/// Route connections' ids, apart from the clients' (which count up from 1).
+const ROUTE_IDS: u64 = 0x1000000000000;
+
+fn knownUrls(shared: borrow Shared) -> Vector<String> {
+    loop {
+        match (shared.connectUrls.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let held = guard.data();
+                var out = Vector<String>.create();
+                for (i in 0..held.length) {
+                    let _ = out.push(copyText(held[i].view()));
+                }
+                return out;
+            }
+            null => {}
+        }
+    }
+}
+
+/// A route's client URLs added to (or, when `add` is false, taken from) the ones the cluster knows.
+fn learnUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) {
+    loop {
+        match (shared.connectUrls.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let held = guard.data();
+                for (u in 0..urls.length) {
+                    var at: usize? = null;
+                    for (i in 1..held.length) {
+                        if (held[i].view() == urls[u].view()) {
+                            at = i;
+                        }
+                    }
+                    match (at) {
+                        Some(i) => {
+                            if (!add) {
+                                let _ = held.remove(i);
+                            }
+                        }
+                        null => {
+                            if (add && held.length > 0 && held[0].view() != urls[u].view()) {
+                                let _ = held.push(copyText(urls[u].view()));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            null => {}
+        }
+    }
 }
 
 /// What a config reload can change. Connections read the current one when they need it: new connections at once,
@@ -259,6 +324,22 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
 }
 
 /// Copies for the settings: all or an error, as a list cut short could lose a revocation.
+fn copyCluster(c: borrow ClusterOptions) -> ClusterOptions {
+    var routes = Vector<String>.create();
+    for (i in 0..c.routes.length) {
+        let _ = routes.push(copyText(c.routes[i].view()));
+    }
+    return ClusterOptions {
+        name: copyText(c.name.view()),
+        host: copyText(c.host.view()),
+        port: c.port,
+        routes: routes,
+        user: copyText(c.user.view()),
+        pass: copyText(c.pass.view()),
+        noAdvertise: c.noAdvertise,
+    };
+}
+
 fn copyTexts(list: borrow Vector<String>) -> Result<Vector<String>, ServeError> {
     var out = Vector<String>.create();
     for (i in 0..list.length) {
@@ -412,6 +493,24 @@ fn infoLine(
     if (nonce.length > 0) {
         w.extend(",\"nonce\":".bytes())?;
         jsonString(mut w, nonce)?;
+    }
+    if (shared.cluster.port != 0) {
+        w.extend(",\"cluster\":".bytes())?;
+        jsonString(mut w, shared.clusterName.view().bytes())?;
+        if (shared.clusterDynamic) {
+            w.extend(",\"cluster_dynamic\":true".bytes())?;
+        }
+        if (!shared.cluster.noAdvertise) {
+            let urls = knownUrls(shared);
+            w.extend(",\"connect_urls\":[".bytes())?;
+            for (i in 0..urls.length) {
+                if (i > 0) {
+                    w.push(44u8)?;
+                }
+                jsonString(mut w, urls[i].view().bytes())?;
+            }
+            w.push(93u8)?;
+        }
     }
     if (connectInfo) {
         w.extend(",\"connect_info\":true,\"remote_account\":".bytes())?;
@@ -1721,6 +1820,20 @@ public struct Server {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
+        // The cluster's name, made up when the config has none (and taken from the first named peer later).
+        var clusterName = copyText(options.cluster.name.view());
+        let clusterDynamic = clusterName.view().length() == 0;
+        if (clusterDynamic) {
+            var made = Vector<u8>.create();
+            let _ = eventId(mut made);
+            let _ = clusterName.append(StringView.fromUtf8(made.view()) ?? "");
+        }
+        var ownUrls = Vector<String>.create();
+        var mine = String.create();
+        let _ = mine.append(if (options.host.view().length() == 0) "0.0.0.0" else options.host.view());
+        let _ = mine.append(":");
+        let _ = mine.appendNumber(port as u64);
+        let _ = ownUrls.push(mine);
         let shared = match (Arc<Shared>.create(Shared {
             serverId: serverId,
             serverName: name,
@@ -1735,6 +1848,15 @@ public struct Server {
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
             generation: AtomicU64.create(0),
+            clusterName: clusterName,
+            clusterDynamic: clusterDynamic,
+            cluster: copyCluster(borrow options.cluster),
+            connectUrls: match (Mutex<Vector<String>>.create(ownUrls)) {
+                Ok(m) => m,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            },
+            nextRoute: AtomicU64.create(ROUTE_IDS),
+            maxPayload: options.maxPayload,
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -1811,6 +1933,25 @@ public struct Server {
             }
         }
         let monitorCommands = commands.clone();
+        // The cluster port (startRouteAcceptLoop).
+        var routeListener: AsyncTcpListener? = null;
+        if (options.cluster.port != 0) {
+            let routeHost = if (options.cluster.host.view().length() == 0) "0.0.0.0" else options.cluster.host.view();
+            routeListener = match (AsyncTcpListener.bind(routeHost, options.cluster.port)) {
+                Ok(l) => l,
+                Err(_) => {
+                    await log("[ERR] Error listening on route port\n");
+                    return Err(ServeError.Closed);
+                }
+            };
+            var line = String.create();
+            let _ = line.append("[INF] Listening for route connections on ");
+            let _ = line.append(routeHost);
+            let _ = line.append(":");
+            let _ = line.appendNumber(options.cluster.port as u64);
+            let _ = line.append("\n");
+            await log(line.view());
+        }
         // Claims updates and deletes, from the router to the control task.
         let claims = match (Channel<ClaimRequest>.create(64)) {
             Ok(c) => c,
@@ -1832,6 +1973,26 @@ public struct Server {
                 Some(l) => await serveMonitor(l, info.clone(), monitorCommands.clone()),
                 null => Ok(),
             });
+            s.spawn(async () => match (borrow routeListener) {
+                Some(l) => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await routeAcceptLoop(l, set, borrow shared, borrow commands),
+                ),
+                null => Ok(),
+            });
+            s.spawn(
+                async () => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await solicitRoutes(
+                        borrow options.cluster.routes,
+                        set,
+                        borrow shared,
+                        borrow commands,
+                    ),
+                ),
+            );
             s.spawn(async () => await control(borrow shared, borrow commands, args, options, borrow claims));
             s.spawn(async () => await ticks(borrow commands));
         })?;

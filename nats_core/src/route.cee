@@ -1,0 +1,503 @@
+// Routes (PLAN.md, phase 3 step 1): the connections between the servers of a cluster, as nats-server's
+// `server/route.go` makes them, spoken as a server before 2.10 speaks them (one route to each server, no pool and no
+// compression), which nats-server still accepts.
+//
+// - **The handshake:** the accepting server sends its route INFO; the soliciting one answers CONNECT (its server id
+//   as `name`, the cluster's name, the credentials of the route's URL) and its own INFO.
+// - **Interest:** each side sends `RS+ <account> <subject> [<queue> <weight>]` for what its clients (and its system
+//   account) listen to, once per subject, and `RS-` when the last listener goes; a queue group's weight is its
+//   local member count.
+// - **Messages:** `RMSG <account> <subject> [reply] <size>` and `HMSG ... <header size> <size>`, the reply marked
+//   `+ reply q1 q2` or `| q1 q2` when queue groups were chosen for that route. A routed message is delivered
+//   locally and is not routed again.
+
+import json.Json;
+import json.JsonValue;
+
+/// The `cluster` block: its name (empty: one is made up and the first named peer's taken), where routes are
+/// accepted (port 0: not at all), the seed routes to solicit, and the credentials routes must present.
+public struct ClusterOptions {
+    public name: String;
+    public host: String;
+    public port: u16;
+    public routes: Vector<String>;
+    public user: String;
+    public pass: String;
+    /// no_advertise: the cluster's client URLs are not given to clients.
+    public noAdvertise: bool;
+}
+
+public fn noCluster() -> ClusterOptions => ClusterOptions {
+    name: String.create(),
+    host: String.create(),
+    port: 0,
+    routes: Vector<String>.create(),
+    user: String.create(),
+    pass: String.create(),
+    noAdvertise: false,
+};
+
+/// A route URL, `nats-route://[user:pass@]host:port`, read.
+public struct RouteUrl {
+    public host: String;
+    public port: u16;
+    public user: String;
+    public pass: String;
+}
+
+public fn parseRouteUrl(text: StringView) -> RouteUrl? {
+    var rest = text.trim();
+    let scheme = rest.indexOf("://")?;
+    rest = rest.sliceFrom(scheme + 3);
+    match (rest.indexOf("/")) {
+        Some(slash) => { rest = rest.sliceTo(slash); }
+        null => {}
+    }
+    var url = RouteUrl { host: String.create(), port: 0, user: String.create(), pass: String.create() };
+    match (rest.lastIndexOf("@")) {
+        Some(at) => {
+            let credentials = rest.sliceTo(at);
+            rest = rest.sliceFrom(at + 1);
+            match (credentials.indexOf(":")) {
+                Some(colon) => {
+                    if (!url.user.append(credentials.sliceTo(colon)).isOk()) {
+                        return null;
+                    }
+                    if (!url.pass.append(credentials.sliceFrom(colon + 1)).isOk()) {
+                        return null;
+                    }
+                }
+                null => {
+                    if (!url.user.append(credentials).isOk()) {
+                        return null;
+                    }
+                }
+            }
+        }
+        null => {}
+    }
+    let colon = rest.lastIndexOf(":")?;
+    if (!url.host.append(rest.sliceTo(colon)).isOk()) {
+        return null;
+    }
+    url.port = rest.sliceFrom(colon + 1).parseInt<u16>()?;
+    return url;
+}
+
+/// What a route sends.
+public enum RouteOp {
+    Info(Vector<u8>),
+    Connect(Vector<u8>),
+    Ping,
+    Pong,
+    Ok,
+    Err(Vector<u8>),
+    /// account, subject, queue, weight (1 without a queue)
+    Sub(Vector<u8>, Vector<u8>, Vector<u8>?, i64),
+    /// account, subject, queue
+    Unsub(Vector<u8>, Vector<u8>, Vector<u8>?),
+    /// account, subject, reply, the queue groups chosen, header size (-1: none), message (headers then payload)
+    Msg(Vector<u8>, Vector<u8>, Vector<u8>?, Vector<Vector<u8>>, i64, Vector<u8>),
+}
+
+public enum RouteParseError {
+    UnknownOperation,
+    MaxControlLine,
+    MaxPayload,
+    BadArguments,
+    NoMemory,
+}
+
+/// The route protocol, read from what arrives: control lines up to CRLF, then for RMSG and HMSG the message and
+/// its CRLF.
+public struct RouteParser {
+    buffer: Vector<u8>;
+    maxPayload: i64;
+    maxControlLine: usize;
+}
+
+/// Where each space-separated argument of a control line starts and ends: start, end, start, end...
+fn splitArgs(line: Slice<u8>, out: borrow mut Vector<usize>) -> Result<void, AllocError> {
+    out.clear();
+    var start: usize? = null;
+    for (i in 0..line.length) {
+        let c = line[i];
+        let space = c == 32u8 || c == 9u8;
+        match (start) {
+            Some(s) => {
+                if (space) {
+                    out.push(s)?;
+                    out.push(i)?;
+                    start = null;
+                }
+            }
+            null => {
+                if (!space) {
+                    start = i;
+                }
+            }
+        }
+    }
+    match (start) {
+        Some(s) => {
+            out.push(s)?;
+            out.push(line.length)?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+fn routeBytes(s: Slice<u8>) -> Result<Vector<u8>, RouteParseError> {
+    var v = Vector<u8>.create();
+    match (v.extend(s)) {
+        Ok() => { return Ok(v); }
+        Err(_) => { return Err(RouteParseError.NoMemory); }
+    }
+}
+
+fn upperIs(word: Slice<u8>, name: StringView) -> bool {
+    let n = name.bytes();
+    if (word.length != n.length) {
+        return false;
+    }
+    for (i in 0..n.length) {
+        let c = word[i];
+        let u = if (c >= 97u8 && c <= 122u8) c - 32u8 else c;
+        if (u != n[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+impl RouteParser {
+    public fn create(maxPayload: i64, maxControlLine: usize) -> RouteParser => RouteParser {
+        buffer: Vector<u8>.create(),
+        maxPayload: maxPayload,
+        maxControlLine: maxControlLine,
+    };
+
+    /// Adds what was read and gives every whole operation in it.
+    public fn parse(
+        borrow mut this,
+        data: Slice<u8>,
+        ops: borrow mut Vector<RouteOp>,
+    ) -> Result<void, RouteParseError> {
+        match (this.buffer.extend(data)) {
+            Ok() => {}
+            Err(_) => { return Err(RouteParseError.NoMemory); }
+        }
+        var at: usize = 0;
+        var spans = Vector<usize>.create();
+        loop {
+            let b = this.buffer.view();
+            var end: usize? = null;
+            var i = at;
+            while (i + 1 < b.length) {
+                if (b[i] == 13u8 && b[i + 1] == 10u8) {
+                    end = i;
+                    break;
+                }
+                i += 1;
+            }
+            let lineEnd = match (end) {
+                Some(e) => e,
+                null => {
+                    if (b.length - at > this.maxControlLine) {
+                        return Err(RouteParseError.MaxControlLine);
+                    }
+                    break;
+                }
+            };
+            let line = b[at..lineEnd];
+            match (splitArgs(line, mut spans)) {
+                Ok() => {}
+                Err(_) => { return Err(RouteParseError.NoMemory); }
+            }
+            let count = spans.length / 2;
+            if (count == 0) {
+                at = lineEnd + 2;
+                continue;
+            }
+            let op = line[spans[2 * (0)]..spans[2 * (0) + 1]];
+            var consumed = lineEnd + 2;
+            if (upperIs(op, "RMSG") || upperIs(op, "HMSG")) {
+                let headers = upperIs(op, "HMSG");
+                // RMSG acc subject [reply | + reply q.. | \| q..] size; HMSG ... hdr size
+                let fixed: usize = if (headers) 5 else 4;
+                if (count < fixed) {
+                    return Err(RouteParseError.BadArguments);
+                }
+                let size = parseSize(line[spans[2 * (count - 1)]..spans[2 * (count - 1) + 1]]);
+                let hdr: i64 = if (headers) parseSize(line[spans[2 * (count - 2)]..spans[2 * (count - 2) + 1]]) else -1;
+                if (size < 0 || (headers && (hdr < 0 || hdr > size))) {
+                    return Err(RouteParseError.BadArguments);
+                }
+                if (size > this.maxPayload) {
+                    return Err(RouteParseError.MaxPayload);
+                }
+                let need = truncate<usize>(size) + 2;
+                if (b.length - consumed < need) {
+                    break; // the message is not all here yet
+                }
+                let middle = count - fixed; // reply and queue words, between the subject and the sizes
+                var reply: Vector<u8>? = null;
+                var queues = Vector<Vector<u8>>.create();
+                if (middle == 1) {
+                    reply = routeBytes(line[spans[2 * (3)]..spans[2 * (3) + 1]])?;
+                } else if (middle > 1) {
+                    let marker = line[spans[2 * (3)]..spans[2 * (3) + 1]];
+                    let first: usize = if (marker.length == 1 && marker[0] == 43u8) {
+                        reply = routeBytes(line[spans[2 * (4)]..spans[2 * (4) + 1]])?;
+                        5
+                    } else if (marker.length == 1 && marker[0] == 124u8) {
+                        4
+                    } else {
+                        return Err(RouteParseError.BadArguments);
+                    };
+                    for (q in first..count - (fixed - 3)) {
+                        match (queues.push(routeBytes(line[spans[2 * (q)]..spans[2 * (q) + 1]])?)) {
+                            Ok() => {}
+                            Err(_) => { return Err(RouteParseError.NoMemory); }
+                        }
+                    }
+                }
+                let message = routeBytes(b[consumed..consumed + truncate<usize>(size)])?;
+                match (ops.push(
+                    RouteOp.Msg(
+                        routeBytes(line[spans[2 * (1)]..spans[2 * (1) + 1]])?,
+                        routeBytes(line[spans[2 * (2)]..spans[2 * (2) + 1]])?,
+                        reply,
+                        queues,
+                        hdr,
+                        message,
+                    ),
+                )) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+                consumed += need;
+            } else if (upperIs(op, "RS+") || upperIs(op, "RS-")) {
+                let add = upperIs(op, "RS+");
+                if (count < 3) {
+                    return Err(RouteParseError.BadArguments);
+                }
+                let queue: Vector<u8>? = if (count >= 4) routeBytes(
+                    line[spans[2 * (3)]..spans[2 * (3) + 1]],
+                )? else null;
+                let item = if (add) {
+                    var weight: i64 = 1;
+                    if (count >= 5) {
+                        weight = parseSize(line[spans[2 * (4)]..spans[2 * (4) + 1]]);
+                        if (weight < 1) {
+                            weight = 1;
+                        }
+                    }
+                    RouteOp.Sub(
+                        routeBytes(line[spans[2 * (1)]..spans[2 * (1) + 1]])?,
+                        routeBytes(line[spans[2 * (2)]..spans[2 * (2) + 1]])?,
+                        queue,
+                        weight,
+                    )
+                } else {
+                    RouteOp.Unsub(
+                        routeBytes(line[spans[2 * (1)]..spans[2 * (1) + 1]])?,
+                        routeBytes(line[spans[2 * (2)]..spans[2 * (2) + 1]])?,
+                        queue,
+                    )
+                };
+                match (ops.push(item)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+            } else if (upperIs(op, "PING")) {
+                match (ops.push(RouteOp.Ping)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+            } else if (upperIs(op, "PONG")) {
+                match (ops.push(RouteOp.Pong)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+            } else if (upperIs(op, "+OK")) {
+                match (ops.push(RouteOp.Ok)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+            } else if (upperIs(op, "INFO") || upperIs(op, "CONNECT") || upperIs(op, "-ERR")) {
+                let rest = line[op.length..line.length];
+                var j: usize = 0;
+                while (j < rest.length && (rest[j] == 32u8 || rest[j] == 9u8)) {
+                    j += 1;
+                }
+                let text = routeBytes(rest[j..rest.length])?;
+                let item = if (upperIs(
+                    op,
+                    "INFO",
+                )) RouteOp.Info(text) else if (upperIs(op, "CONNECT")) RouteOp.Connect(text)
+                    else RouteOp.Err(text);
+                match (ops.push(item)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouteParseError.NoMemory); }
+                }
+            } else {
+                return Err(RouteParseError.UnknownOperation);
+            }
+            at = consumed;
+        }
+        // Keep what is not parsed yet.
+        if (at > 0) {
+            var rest = Vector<u8>.create();
+            match (rest.extend(this.buffer.view()[at..this.buffer.length])) {
+                Ok() => {}
+                Err(_) => { return Err(RouteParseError.NoMemory); }
+            }
+            this.buffer = rest;
+        }
+        return Ok();
+    }
+}
+
+/// What this server says of itself on a route (generateRouteInitialInfoJSON, as a server before 2.10: no pool size,
+/// no compression, no leaf origin).
+public struct RouteSelf {
+    public id: String;
+    public name: String;
+    public host: String;
+    public port: u16;
+    public cluster: String;
+    public dynamic: bool;
+    public authRequired: bool;
+    public maxPayload: i64;
+    /// The client URLs this server knows: its own first.
+    public connectUrls: Vector<String>;
+}
+
+public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    out.extend("INFO {".bytes())?;
+    jsonKey(mut out, "server_id", true)?;
+    jsonText(mut out, s.id.view().bytes())?;
+    jsonKey(mut out, "server_name", false)?;
+    jsonText(mut out, s.name.view().bytes())?;
+    jsonKey(mut out, "version", false)?;
+    jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    out.extend(",\"proto\":1".bytes())?;
+    jsonKey(mut out, "host", false)?;
+    jsonText(mut out, s.host.view().bytes())?;
+    jsonKey(mut out, "port", false)?;
+    jsonNumber(mut out, s.port as u64)?;
+    if (s.authRequired) {
+        out.extend(",\"auth_required\":true".bytes())?;
+    }
+    out.extend(",\"headers\":true".bytes())?;
+    jsonKey(mut out, "max_payload", false)?;
+    jsonNumber(mut out, truncate<u64>(s.maxPayload))?;
+    jsonKey(mut out, "cluster", false)?;
+    jsonText(mut out, s.cluster.view().bytes())?;
+    if (s.dynamic) {
+        out.extend(",\"cluster_dynamic\":true".bytes())?;
+    }
+    if (s.connectUrls.length > 0) {
+        jsonKey(mut out, "connect_urls", false)?;
+        out.push(91u8)?;
+        for (i in 0..s.connectUrls.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsonText(mut out, s.connectUrls[i].view().bytes())?;
+        }
+        out.push(93u8)?;
+    }
+    out.extend("}\r\n".bytes())?;
+    return Ok();
+}
+
+/// sendRouteConnect: the soliciting server's CONNECT.
+public fn routeConnectJson(
+    s: borrow RouteSelf,
+    url: borrow RouteUrl,
+    out: borrow mut Vector<u8>,
+) -> Result<void, AllocError> {
+    out.extend("CONNECT {\"echo\":true,\"verbose\":false,\"pedantic\":false".bytes())?;
+    if (url.user.view().length() > 0) {
+        jsonKey(mut out, "user", false)?;
+        jsonText(mut out, url.user.view().bytes())?;
+        jsonKey(mut out, "pass", false)?;
+        jsonText(mut out, url.pass.view().bytes())?;
+    }
+    out.extend(",\"tls_required\":false".bytes())?;
+    jsonKey(mut out, "name", false)?;
+    jsonText(mut out, s.id.view().bytes())?;
+    out.extend(",\"headers\":true".bytes())?;
+    jsonKey(mut out, "cluster", false)?;
+    jsonText(mut out, s.cluster.view().bytes())?;
+    if (s.dynamic) {
+        out.extend(",\"dynamic\":true".bytes())?;
+    }
+    out.extend("}\r\n".bytes())?;
+    return Ok();
+}
+
+/// What a route's INFO says of its server.
+public struct RoutePeer {
+    public id: String;
+    public name: String;
+    public cluster: String;
+    public dynamic: bool;
+    public headers: bool;
+    public host: String;
+    public port: u16;
+    public connectUrls: Vector<String>;
+}
+
+fn peerText(v: (borrow JsonValue)?) -> String {
+    var s = String.create();
+    match (v) {
+        Some(x) => { let _ = s.append(x.asStr() ?? ""); }
+        null => {}
+    }
+    return s;
+}
+
+fn jsonFlag(doc: borrow JsonValue, key: StringView) -> bool => match (doc.get(key)) {
+    Some(x) => x.asBool() ?? false,
+    null => false,
+};
+
+public fn routePeerFrom(json: Slice<u8>) -> RoutePeer? {
+    let doc = match (Json.parse(json)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    var urls = Vector<String>.create();
+    match (doc.get("connect_urls")) {
+        Some(list) => {
+            for (i in 0..list.length()) {
+                match (list.at(i)) {
+                    Some(item) => {
+                        var s = String.create();
+                        let _ = s.append(item.asStr() ?? "");
+                        let _ = urls.push(s);
+                    }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    return RoutePeer {
+        id: peerText(doc.get("server_id")),
+        name: peerText(doc.get("server_name")),
+        cluster: peerText(doc.get("cluster")),
+        dynamic: jsonFlag(borrow doc, "cluster_dynamic"),
+        headers: jsonFlag(borrow doc, "headers"),
+        host: peerText(doc.get("host")),
+        port: match (doc.get("port")) {
+            Some(x) => truncate<u16>(x.asI64() ?? 0),
+            null => 0,
+        },
+        connectUrls: urls,
+    };
+}
