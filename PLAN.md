@@ -570,7 +570,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | next | |
+| 8. JWT and operator mode, resolver | 8a **done** 2026-11-30; 8b next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator` |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -963,6 +963,42 @@ What was run, 2026-11-30:
   hundred ms apart), and both accounts' conns updates at 30 s once the system account's was added.
 - **The first system comparison** (15 messages) is still 15 of 15. **All eleven suites,** both monitor comparisons
   and **unit tests** (82) pass; `ceesafec test --sweep alloc` gave 0 failures in 3,531 runs.
+
+**Step 8a, operator mode with the MEMORY resolver.** Accounts and users from JWTs, as nats-server's opts.go
+(operator, resolver, resolver_preload), server.go (configureResolver) and auth.go (the JWT part of
+processClientOrLeafAuthentication) trust them:
+- **JWTs** (`jwt.cee`): header, claims and an Ed25519 signature over `header.payload`; typ JWT, alg ed25519-nkey or
+  ed25519, `nats.version` 2; users issued by account keys (A), accounts and operators by operator keys (O).
+- **Config:** `operator` (a JWT, or a file holding one), `resolver: MEMORY` and `resolver_preload`. Each preloaded
+  account must be signed by the operator or one of its signing keys ("invalid account JWT"). nats-server's errors
+  for users or accounts configured directly, and for a missing operator file. Accounts are named by their keys, with
+  the JWT's name as name tag; `system_account` names one of them.
+- **Logins:** every INFO has a nonce. A user sends its JWT and its signature of the nonce (none for a bearer token,
+  unless the account disallows bearer). The JWT must be issued by its account or one of the account's signing keys
+  (then naming it as `issuer_account`), be within its times and not revoked, and the account not expired.
+  Permissions come from the JWT, else the account's default permissions; subs and payload are the lower of the
+  user's and the account's limits.
+- **Events:** the client object adds `jwt` and `issuer_key`; `name_tag`, statz `name` and user info's
+  `account_name` use the account's name tag. A denied publish is counted as received, as nats-server counts it; a
+  read error closes with "Read Error". Events are sent when the batch they come from is done, as nats-server's
+  internalSendLoop sends them, so a system user's SUB in the same read as its CONNECT sees its own connect event.
+- **Fails closed, for 8b:** account JWTs with imports or exports are refused when the config is read; users issued
+  by a scoped signing key, or limited to source networks, times or connection types, are refused; only MEMORY.
+- **Allocation failures fail closed:** a JWT's lists and the settings' copies of keys and revocations are all or an
+  error, and a permissions copy that fails allows nothing (before, a failed copy could drop a deny entry).
+
+What was run, 2026-11-30:
+- **JWTs made by Go** (jwt/v2 v2.8.3, nkeys v0.4.17; the program stays outside this tree): an operator, accounts
+  A, B and SYS, a signing key of A, and nine users (permissions, bearer, expired, not yet valid, limits, signed by
+  the signing key, of B, of SYS). `tests/fixtures/` and `conformance/configs/` hold them.
+- **Suite `operator`** (14 cases) against nats-server 4d4596372: the same. A Go probe (outside this tree) ran the
+  same logins with a system user watching: its sessions are the same, and its 12 events are the same once ids,
+  times and RTTs are set aside. **Bugs this found and fixed:** the settings copy left out the operator; the connect
+  event came before a system user's SUB was in place; a denied publish was not counted; a reset was "Client Closed".
+- **All twelve suites,** both system comparisons (15 of 15; all but the same 4 of 33) and **unit tests** (88,
+  among them `jwt_tests` and `operator_tests`) pass; `ceesafec test --sweep alloc` gave 0 failures in 4,576 runs,
+  after it found the parallel account lists going out of step when a push failed.
+- **Not compared yet:** `$SYS.REQ.USER.INFO` for a JWT user.
 
 ## Later phases
 

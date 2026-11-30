@@ -45,6 +45,11 @@ public struct ServerOptions {
     /// system_account (empty: $SYS), and no_system_account.
     public systemAccount: String;
     public noSystemAccount: bool;
+    /// Operator mode: the operator's JWT (or the file holding it), resolver: MEMORY, and resolver_preload.
+    public operatorJwt: String;
+    public resolverMemory: bool;
+    public preloadKeys: Vector<String>;
+    public preloadJwts: Vector<String>;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -69,6 +74,10 @@ public struct ServerOptions {
         configFile: String.create(),
         systemAccount: String.create(),
         noSystemAccount: false,
+        operatorJwt: String.create(),
+        resolverMemory: false,
+        preloadKeys: Vector<String>.create(),
+        preloadJwts: Vector<String>.create(),
     };
 }
 
@@ -185,6 +194,36 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
         }
     }
     c.system = a.system;
+    // Operator mode's trust and accounts.
+    c.operator = match (borrow a.operator) {
+        Some(o) => OperatorTrust { key: copyText(o.key.view()), signingKeys: copyTexts(borrow o.signingKeys)? },
+        null => null,
+    };
+    for (i in 0..a.jwtAccounts.length) {
+        let copy: AccountJwt? = match (borrow a.jwtAccounts[i]) {
+            Some(j) => AccountJwt {
+                signingKeys: copyTexts(borrow j.signingKeys)?,
+                scopedKeys: copyTexts(borrow j.scopedKeys)?,
+                revokedKeys: copyTexts(borrow j.revokedKeys)?,
+                revokedAt: copyNumbers(borrow j.revokedAt)?,
+                expires: j.expires,
+                disallowBearer: j.disallowBearer,
+                maxSubs: j.maxSubs,
+                maxPayload: j.maxPayload,
+                maxConnections: j.maxConnections,
+                defaultPermissions: match (borrow j.defaultPermissions) {
+                    Some(p) => copyPermissions(p),
+                    null => null,
+                },
+            },
+            null => null,
+        };
+        match (c.jwtAccounts.push(copy)) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
+    c.accountTags = copyTexts(borrow a.accountTags)?;
     if (!c.noAuthUser.append(a.noAuthUser.view()).isOk()) {
         return Err(ServeError.NoMemory);
     }
@@ -193,6 +232,28 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
         null => null,
     };
     return Ok(c);
+}
+
+/// Copies for the settings: all or an error, as a list cut short could lose a revocation.
+fn copyTexts(list: borrow Vector<String>) -> Result<Vector<String>, ServeError> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        var s = String.create();
+        if (!s.append(list[i].view()).isOk() || !out.push(s).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    return Ok(out);
+}
+
+fn copyNumbers(list: borrow Vector<i64>) -> Result<Vector<i64>, ServeError> {
+    var out = Vector<i64>.create();
+    for (i in 0..list.length) {
+        if (!out.push(list[i]).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    return Ok(out);
 }
 
 fn bytesOf(s: StringView) -> Result<Vector<u8>, ServeError> {
@@ -366,6 +427,9 @@ struct Session {
     refusedUser: Vector<u8>;
     /// The user's permissions as configured, for $SYS.REQ.USER.INFO.
     userPermissions: Permissions?;
+    /// A JWT user's issuer, and its own subscription limit (-1: none).
+    issuerKey: String;
+    maxSubs: i64;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -477,10 +541,11 @@ async fn handle(
                 let token = o.authToken.view().bytes();
                 let nkey = o.nkey.view().bytes();
                 let sig = o.sig.view().bytes();
+                let jwt = o.jwt.view().bytes();
                 let who = if (needsBcrypt) await Async.blocking(
-                    () => identify(auth, user, pass, token, nkey, sig, nonce),
+                    () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
                 )
-                    else identify(auth, user, pass, token, nkey, sig, nonce);
+                    else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
                 match (who) {
                     Identity.Denied => {
                         queueCmd(
@@ -497,6 +562,7 @@ async fn handle(
                                         nonce: Vector<u8>.create(),
                                         name: Vector<u8>.create(),
                                         nameIsNkey: false,
+                                        jwt: ownBytes(o.jwt.view().bytes())?,
                                     },
                                     account: 0,
                                     echo: o.echo,
@@ -509,6 +575,8 @@ async fn handle(
                                     responses: null,
                                     permissions: null,
                                     announce: false,
+                                    issuerKey: String.create(),
+                                    maxSubscriptions: -1,
                                 },
                             ),
                         )?;
@@ -521,6 +589,28 @@ async fn handle(
                         return Ok(Next.End);
                     }
                     Identity.Unrestricted => {}
+                    Identity.JwtUser(g) => {
+                        // A JWT user: its account, permissions and limits; its key is its name.
+                        session.account = g.account;
+                        session.nameIsNkey = true;
+                        session.name.clear();
+                        let _ = session.name.extend(g.user.view().bytes());
+                        session.issuerKey = copyText(g.issuer.view());
+                        session.maxSubs = g.maxSubs;
+                        if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
+                            parser.setMaxPayload(g.maxPayload);
+                        }
+                        match (borrow g.permissions) {
+                            Some(p) => {
+                                session.userPermissions = copyPermissions(p);
+                                match (ConnPermissions.create(p)) {
+                                    Ok(cp) => { session.permissions = cp; }
+                                    Err(_) => { return Err(ServeError.NoMemory); }
+                                }
+                            }
+                            null => {}
+                        }
+                    }
                     Identity.ListedUser(index) => {
                         session.account = auth.users[index].account;
                         // A no_auth_user stands in for the client's name, as nats-server writes it into c.opts.
@@ -568,6 +658,7 @@ async fn handle(
                     nonce: ownBytes(nonce)?,
                     name: ownBytes(session.name.view())?,
                     nameIsNkey: session.nameIsNkey,
+                    jwt: ownBytes(o.jwt.view().bytes())?,
                 },
                 account: session.account,
                 echo: o.echo,
@@ -590,6 +681,8 @@ async fn handle(
                     null => null,
                 },
                 announce: cfg.authRequired,
+                issuerKey: copyText(session.issuerKey.view()),
+                maxSubscriptions: session.maxSubs,
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (o.protocol < 0 || o.protocol > 1) {
@@ -741,6 +834,8 @@ async fn handle(
                     return Ok(Next.Go);
                 }
                 let _ = sendText(out, pending, text.view());
+                // nats-server counted it as received before refusing it.
+                queueCmd(session, Cmd.Dropped(session.id, message.length as u64))?;
                 return Ok(Next.Go);
             }
             if (session.verbose) {
@@ -793,6 +888,8 @@ async fn reader(
         closeReason: CLOSED_CLIENT,
         refusedUser: Vector<u8>.create(),
         userPermissions: null,
+        issuerKey: String.create(),
+        maxSubs: -1,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -805,7 +902,11 @@ async fn reader(
         let n = match (stream) {
             Some(s) => match (await s.read(buf.viewMut())) {
                 Ok(n) => n,
-                Err(_) => 0,
+                Err(_) => {
+                    // A reset, not an end: nats-server's ReadError.
+                    session.closeReason = CLOSED_READ_ERROR;
+                    0
+                }
             },
             null => match (inbound) {
                 Some(ch) => match (await ch.recvAsync()) {
@@ -1529,6 +1630,7 @@ public struct Server {
             Err(_) => { return Err(ServeError.NoMemory); }
         };
         router.limitSubscriptions(options.maxSubscriptions);
+        router.setTags(borrow options.auth.accountTags);
         let routerCommands = commands.clone();
         // Monitoring, when an HTTP port is set.
         let httpHost = copyText(if (options.httpHost.view().length() > 0) options.httpHost.view()

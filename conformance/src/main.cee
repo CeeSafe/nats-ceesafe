@@ -202,8 +202,9 @@ fn sign(n: usize, data: Slice<u8>, out: borrow mut Vector<u8>) -> bool {
         return false;
     }
     for (k in 0..32) {
+        // n*32+k+1 wraps every 8 keys: from key 8 on, each group of 8 is XORed with its own constant.
         let byte: usize = n * 32 + truncate<usize>(k) + 1;
-        if (!der.push(truncate<u8>(byte)).isOk()) {
+        if (!der.push(truncate<u8>(byte) ^ truncate<u8>((n / 8) * 0x5A)).isOk()) {
             return false;
         }
     }
@@ -216,7 +217,7 @@ fn sign(n: usize, data: Slice<u8>, out: borrow mut Vector<u8>) -> bool {
 
 /// The step with "<NKEY:n>" replaced by test key n's public key, and "<SIG:n>" ("<SIGSTD:n>") by its signature of
 /// the last nonce this connection's INFO sent, base64url without padding (standard base64).
-fn withKeys(step: Slice<u8>, transcript: Slice<u8>) -> Vector<u8> {
+fn withKeys(step: Slice<u8>, transcript: Slice<u8>, jwts: borrow Vector<String>) -> Vector<u8> {
     var nonce = Vector<u8>.create();
     let key = "\"nonce\":\"".bytes();
     var i: usize = 0;
@@ -234,17 +235,29 @@ fn withKeys(step: Slice<u8>, transcript: Slice<u8>) -> Vector<u8> {
         }
     }
     var out = Vector<u8>.create();
-    let markers = ["<NKEY:", "<SIG:", "<SIGSTD:"];
+    let markers = ["<NKEY:", "<SIG:", "<SIGSTD:", "<JWT:"];
     i = 0;
     while (i < step.length) {
         var done = false;
         for (m in 0..markers.length) {
             let marker = markers[m].bytes();
-            if (!done && i + marker.length + 2 <= step.length && step[i..i + marker.length] == marker &&
-                step[i + marker.length + 1] == 62u8) {
-                let n = (step[i + marker.length] - 48u8) as usize;
+            if (done || i + marker.length + 2 > step.length || step[i..i + marker.length] != marker) {
+                continue;
+            }
+            // The key's number: digits up to ">".
+            var end = i + marker.length;
+            var n: usize = 0;
+            while (end < step.length && step[end] >= 48u8 && step[end] <= 57u8) {
+                n = n * 10 + (step[end] - 48u8) as usize;
+                end += 1;
+            }
+            if (end < step.length && step[end] == 62u8) {
                 if (m == 0) {
                     let _ = out.extend(NKEYS[n].bytes());
+                } else if (m == 3) {
+                    if (n < jwts.length) {
+                        let _ = out.extend(jwts[n].view().bytes());
+                    }
                 } else {
                     var signature = Vector<u8>.create();
                     if (sign(n, nonce.view(), mut signature)) {
@@ -252,7 +265,7 @@ fn withKeys(step: Slice<u8>, transcript: Slice<u8>) -> Vector<u8> {
                             else Base64.encode(signature.view(), mut out);
                     }
                 }
-                i += marker.length + 2;
+                i = end + 1;
                 done = true;
             }
         }
@@ -273,6 +286,7 @@ async fn run(
     script: Slice<u8>,
     withCertificate: borrow (TlsConfig?),
     withoutCertificate: borrow (TlsConfig?),
+    jwts: borrow Vector<String>,
 ) -> Result<Vector<Vector<u8>>, ConfError> {
     let notls = "<NOTLS>".bytes();
     let nocert = "<NOCERT>".bytes();
@@ -325,7 +339,7 @@ async fn run(
             await Timer.sleep(ms)?;
         } else if (open[step.conn]) {
             let replied = withReply(script[step.start..step.end], borrow transcripts);
-            let bytes = withKeys(replied.view(), transcripts[step.conn].view());
+            let bytes = withKeys(replied.view(), transcripts[step.conn].view(), jwts);
             match (await writeAll(mut streams[step.conn], bytes.view())) {
                 Ok() => {}
                 Err(_) => {
@@ -590,7 +604,46 @@ fn main() {
             else if (suiteName == "tlsverify") 8
             else if (suiteName == "limits") 9
             else if (suiteName == "responses") 10
+            else if (suiteName == "operator") 11
             else 0;
+    // The operator suite's user JWTs, by test key number (configs/operator_users.txt: "n key jwt").
+    var jwts = Vector<String>.create();
+    match (File.open("configs/operator_users.txt")) {
+        Ok(f) => {
+            var file = f;
+            var bytes = Vector<u8>.create();
+            var buffer = [0u8; 4096];
+            loop {
+                let n = match (file.read(mut buffer[..])) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                if (n == 0) {
+                    break;
+                }
+                bytes.extend(buffer[0..n])!;
+            }
+            let text = StringView.fromUtf8(bytes.view()) ?? "";
+            for (line in text.split("\n")) {
+                if (line.startsWith("#")) {
+                    continue;
+                }
+                var fields = Vector<StringView>.create();
+                for (field in line.split(" ")) {
+                    fields.push(field)!;
+                }
+                if (fields.length == 3) {
+                    let n = fields[0].parseInt<usize>() ?? 0;
+                    while (jwts.length <= n) {
+                        jwts.push(String.create())!;
+                    }
+                    jwts[n].clear();
+                    jwts[n].append(fields[2])!;
+                }
+            }
+        }
+        Err(_) => {}
+    }
     // The tls suites' client: trusts ca.pem; for tlsverify, presents client.pem.
     var clientConfig: TlsConfig? = null;
     if (suite == 7 || suite == 8) {
@@ -768,6 +821,20 @@ fn main() {
         "responses: with a publish allow list too",
         "responses: verbose",
         "responses: a new request with the same reply grants it again",
+        "operator: a user of account A",
+        "operator: permissions from the JWT",
+        "operator: a bearer token needs no sig",
+        "operator: an expired JWT",
+        "operator: a JWT not yet valid",
+        "operator: limits from the JWT",
+        "operator: no sig, not a bearer",
+        "operator: the wrong key's sig",
+        "operator: user and password",
+        "operator: no credentials",
+        "operator: a garbage JWT",
+        "operator: a signing key's user",
+        "operator: account B does not see account A",
+        "operator: verbose",
     ];
     let caseModes = [
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
@@ -819,6 +886,20 @@ fn main() {
         false,
         false,
         true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -999,6 +1080,20 @@ fn main() {
         10,
         10,
         10,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
     ];
     let caseScripts = [
         "@0CONNECT {}\r\n@0PING\r\n",
@@ -1131,6 +1226,20 @@ fn main() {
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"svc3\",\"pass\":\"s\"}\r\nSUB req 1\r\nPUB ok 1\r\no\r\nPUB notok 1\r\nn\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"all\",\"pass\":\"a\"}\r\nSUB inbox.> 9\r\nPUB req inbox.7 1\r\nq\r\nPING\r\n@0PUB inbox.7 2\r\nb3\r\nPING\r\n@1PING\r\n",
         "@0CONNECT {\"verbose\":true,\"protocol\":1,\"user\":\"svc\",\"pass\":\"s\"}\r\nSUB req 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"all\",\"pass\":\"a\"}\r\nSUB inbox.> 9\r\nPUB req inbox.8 1\r\nq\r\nPING\r\n@0PUB inbox.8 2\r\nr1\r\nPUB inbox.8 2\r\nr2\r\nPING\r\n@1PING\r\n",
         "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"svc\",\"pass\":\"s\"}\r\nSUB req 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"all\",\"pass\":\"a\"}\r\nSUB inbox.> 9\r\nPUB req inbox.1 1\r\nq\r\nPING\r\n@0PUB inbox.1 2\r\nr1\r\nPING\r\n@1PUB req inbox.1 1\r\nq\r\nPING\r\n@0PUB inbox.1 2\r\nr2\r\nPUB inbox.1 2\r\nr3\r\nPING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:3>\",\"sig\":\"<SIG:3>\"}\r\nSUB t 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:10>\",\"sig\":\"<SIG:10>\"}\r\nPUB t 1\r\nB\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:7>\",\"sig\":\"<SIG:7>\"}\r\nPUB t 1\r\ns\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:4>\",\"sig\":\"<SIG:4>\"}\r\nPUB x 1\r\na\r\nPUB y 1\r\nb\r\nSUB y 2\r\nSUB x 3\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:3>\",\"sig\":\"<SIG:3>\"}\r\nSUB t 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:5>\"}\r\nPUB t 1\r\nb\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:6>\",\"sig\":\"<SIG:6>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:11>\",\"sig\":\"<SIG:11>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:8>\",\"sig\":\"<SIG:8>\"}\r\nSUB a 1\r\nSUB b 2\r\nPUB t 20\r\n01234567890123456789\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:3>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:3>\",\"sig\":\"<SIG:4>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"b\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"name\":\"x\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"not.a.jwt\",\"sig\":\"x\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:7>\",\"sig\":\"<SIG:7>\"}\r\nSUB s 1\r\nPUB s 1\r\nk\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:10>\",\"sig\":\"<SIG:10>\"}\r\nSUB t 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"jwt\":\"<JWT:3>\",\"sig\":\"<SIG:3>\"}\r\nPUB t 1\r\na\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":true,\"protocol\":1,\"jwt\":\"<JWT:3>\",\"sig\":\"<SIG:3>\"}\r\nSUB v 1\r\nPUB v 1\r\nv\r\nPING\r\n",
     ];
     var differing: u32 = 0;
     var ran: u32 = 0;
@@ -1141,7 +1250,7 @@ fn main() {
         ran += 1;
         let expanded = expand(caseScripts[i].bytes());
         let script = expanded.view();
-        let ta = match (Async.run(run(first, script, borrow clientConfig, borrow plainTlsConfig))) {
+        let ta = match (Async.run(run(first, script, borrow clientConfig, borrow plainTlsConfig, borrow jwts))) {
             Ok(t) => t,
             Err(_) => {
                 Console.write("ERROR ");
@@ -1157,7 +1266,9 @@ fn main() {
                 Console.write(describe(borrow ta, caseModes[i]).view());
             }
             Some(second) => {
-                let tb = match (Async.run(run(second, script, borrow clientConfig, borrow plainTlsConfig))) {
+                let tb = match (Async.run(
+                    run(second, script, borrow clientConfig, borrow plainTlsConfig, borrow jwts),
+                )) {
                     Ok(t) => t,
                     Err(_) => {
                         Console.write("ERROR ");

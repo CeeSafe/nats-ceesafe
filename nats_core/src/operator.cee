@@ -1,0 +1,404 @@
+// Operator mode (PLAN.md, phase 2 step 8): accounts and users from JWTs that a trusted operator signed, as
+// nats-server's `server/opts.go` (operator, resolver, resolver_preload), `server/server.go` (configureResolver) and
+// `server/auth.go` (processClientOrLeafAuthentication's JWT part) trust them.
+//
+// - **The operator:** its JWT (in the config, or in a file the config names), self-signed; its key and signing keys
+//   sign the accounts.
+// - **The accounts:** the MEMORY resolver's preloaded JWTs, each named by its public key, with its JWT's name as its
+//   name tag. Each must be signed by the operator.
+// - **A user** connects with its JWT and its signature of the nonce (none for a bearer token). The JWT must be signed
+//   by its account, or by one of the account's signing keys (and then name the account as issuer_account), be within
+//   its times, not be revoked, and the account not expired. Its permissions and limits come from the JWT (the
+//   account's default permissions when it has none), combined with the account's limits.
+//
+// What this server does not do yet fails closed: account JWTs with imports or exports are refused when the config is
+// read, and users issued by a scoped signing key, or restricted to source networks, times or connection types, are
+// refused.
+
+import json.JsonValue;
+
+/// A key's text, or an error: a key cut short would not match its revocation.
+fn keyText(s: StringView) -> Result<String, ConfError> {
+    var t = String.create();
+    if (!t.append(s).isOk()) {
+        return Err(opError("out of memory", ""));
+    }
+    return Ok(t);
+}
+
+fn opError(a: StringView, b: StringView) -> ConfError {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    return ConfError { message: s };
+}
+
+fn readFileText(path: StringView) -> Vector<u8>? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = match (file.read(mut buffer[..])) {
+            Ok(n) => n,
+            Err(_) => { return null; }
+        };
+        if (n == 0) {
+            return out;
+        }
+        if (!out.extend(buffer[0..n]).isOk()) {
+            return null;
+        }
+    }
+}
+
+/// A JSON list's strings. Every one or an error: a list cut short by a failed allocation could drop a deny entry.
+fn strings(v: (borrow JsonValue)?) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    match (v) {
+        Some(list) => {
+            for (i in 0..list.length()) {
+                match (list.at(i)) {
+                    Some(item) => {
+                        match (item.asStr()) {
+                            Some(s) => {
+                                var t = String.create();
+                                t.append(s)?;
+                                out.push(t)?;
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+fn numberOr(v: (borrow JsonValue)?, otherwise: i64) -> i64 => match (v) {
+    Some(x) => x.asI64() ?? otherwise,
+    null => otherwise,
+};
+
+/// A JWT's permissions: pub and sub allow and deny lists, and resp (max, ttl in ns).
+fn jwtPermissions(nats: borrow JsonValue) -> Result<Permissions?, AllocError> {
+    var p = Permissions.none();
+    var any = false;
+    let names = ["pub", "sub"];
+    for (k in 0..2) {
+        match (nats.get(names[k])) {
+            Some(side) => {
+                let allow = strings(side.get("allow"))?;
+                let deny = strings(side.get("deny"))?;
+                if (allow.length > 0 || deny.length > 0) {
+                    any = true;
+                }
+                let sp = SubjectPermission {
+                    allow: if (allow.length > 0) allow else null,
+                    deny: if (deny.length > 0) deny else null,
+                };
+                if (k == 0) {
+                    p.publish = sp;
+                } else {
+                    p.subscribe = sp;
+                }
+            }
+            null => {}
+        }
+    }
+    match (nats.get("resp")) {
+        Some(r) => {
+            let max = numberOr(r.get("max"), 0);
+            let ttlNs = numberOr(r.get("ttl"), 0);
+            p.responses = ResponsePermission {
+                maxMsgs: if (max == 0) 1 else max,
+                expiresMs: if (ttlNs == 0) 120000 else if (ttlNs < 0) -1 else ttlNs / 1000000,
+            };
+            if (p.publish.allow.isNull()) {
+                p.publish.allow = Vector<String>.create();
+            }
+            any = true;
+        }
+        null => {}
+    }
+    return Ok(if (any) p else null);
+}
+
+/// The operator's JWT: in the config, or in the file it names (an operator's JWT starts "eyJ", its header).
+fn operatorToken(text: StringView) -> Result<Vector<u8>, ConfError> {
+    var out = Vector<u8>.create();
+    if (text.startsWith("eyJ")) {
+        let _ = out.extend(text.bytes());
+        return Ok(out);
+    }
+    match (readFileText(text)) {
+        Some(b) => {
+            // A file of nsc's: the JWT may sit between "-----BEGIN ...-----" lines; take the line that is one.
+            let content = StringView.fromUtf8(b.view()) ?? "";
+            for (line in content.split("\n")) {
+                let t = line.trim();
+                if (t.startsWith("eyJ")) {
+                    let _ = out.extend(t.bytes());
+                    return Ok(out);
+                }
+            }
+            return Err(opError("error parsing operator JWT: no JWT in ", text));
+        }
+        null => {
+            var s = String.create();
+            let _ = s.append("error parsing operator JWT: open ");
+            let _ = s.append(text);
+            let _ = s.append(": no such file or directory");
+            return Err(ConfError { message: s });
+        }
+    }
+}
+
+/// configureResolver and the preloads: the operator, then each account. Nothing without an operator.
+public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    if (options.operatorJwt.view().length() == 0) {
+        return Ok();
+    }
+    let token = operatorToken(options.operatorJwt.view())?;
+    let op = match (decodeJwt(token.view())) {
+        Ok(j) => j,
+        Err(e) => { return Err(opError("error parsing operator JWT: ", e.view())); }
+    };
+    if (op.kind.view() != "operator" || op.issuer.view() != op.subject.view()) {
+        return Err(opError("error parsing operator JWT: not a self-signed operator JWT", ""));
+    }
+    if (options.auth.users.length > 0 ||
+        options.auth.user.view().length() > 0 || options.auth.token.view().length() > 0) {
+        return Err(opError("operators do not allow users to be configured directly", ""));
+    }
+    if (options.auth.accounts.length > 1) {
+        return Err(opError("operators do not allow Accounts to be configured directly", ""));
+    }
+    if (!options.resolverMemory) {
+        return Err(opError("operator mode needs resolver: MEMORY (other resolvers are not supported yet)", ""));
+    }
+    var trust = OperatorTrust { key: ownText(op.subject.view()), signingKeys: Vector<String>.create() };
+    match (op.claims.get("nats")) {
+        Some(n) => {
+            trust.signingKeys = match (strings(n.get("signing_keys"))) {
+                Ok(list) => list,
+                Err(_) => { return Err(opError("out of memory", "")); }
+            };
+        }
+        null => {}
+    }
+    // $G stays account 0, without a JWT.
+    options.auth.jwtAccounts.clear();
+    options.auth.accountTags.clear();
+    pushed(options.auth.jwtAccounts.push(null))?;
+    pushed(options.auth.accountTags.push(String.create()))?;
+    for (i in 0..options.preloadKeys.length) {
+        let key = options.preloadKeys[i].view();
+        let j = match (decodeJwt(options.preloadJwts[i].view().bytes())) {
+            Ok(j) => j,
+            Err(_) => { return Err(opError("invalid account JWT", "")); }
+        };
+        var trusted = j.issuer.view() == trust.key.view();
+        for (k in 0..trust.signingKeys.length) {
+            trusted = trusted || j.issuer.view() == trust.signingKeys[k].view();
+        }
+        if (j.kind.view() != "account" || !trusted) {
+            return Err(opError("invalid account JWT", ""));
+        }
+        let nats = match (j.claims.get("nats")) {
+            Some(n) => n,
+            null => { return Err(opError("invalid account JWT", "")); }
+        };
+        if (nats.get("imports").isSome() || nats.get("exports").isSome()) {
+            return Err(opError("account JWT imports and exports are not supported yet: ", key));
+        }
+        var acc = AccountJwt {
+            signingKeys: Vector<String>.create(),
+            scopedKeys: Vector<String>.create(),
+            revokedKeys: Vector<String>.create(),
+            revokedAt: Vector<i64>.create(),
+            expires: j.expires,
+            disallowBearer: false,
+            maxSubs: -1,
+            maxPayload: -1,
+            maxConnections: -1,
+            defaultPermissions: null,
+        };
+        // signing_keys: plain keys, or {kind: user_scope, key, template} objects.
+        match (nats.get("signing_keys")) {
+            Some(list) => {
+                for (k in 0..list.length()) {
+                    match (list.at(k)) {
+                        Some(item) => {
+                            match (item.asStr()) {
+                                Some(s) => { pushed(acc.signingKeys.push(ownText(s)))?; }
+                                null => {
+                                    match (item.get("key")) {
+                                        Some(kv) => { pushed(acc.scopedKeys.push(ownText(kv.asStr() ?? "")))?; }
+                                        null => {}
+                                    }
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
+        match (nats.get("revocations")) {
+            Some(r) => {
+                match (r.asObject()) {
+                    Some(obj) => {
+                        for (k in 0..obj.length()) {
+                            pushed(acc.revokedKeys.push(keyText(obj.keyAt(k))?))?;
+                            pushed(acc.revokedAt.push(obj.valueAt(k).asI64() ?? 0))?;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (nats.get("limits")) {
+            Some(l) => {
+                acc.maxSubs = numberOr(l.get("subs"), -1);
+                acc.maxPayload = numberOr(l.get("payload"), -1);
+                acc.maxConnections = numberOr(l.get("conn"), -1);
+                acc.disallowBearer = match (l.get("disallow_bearer")) {
+                    Some(v) => v.asBool() ?? false,
+                    null => false,
+                };
+            }
+            null => {}
+        }
+        match (nats.get("default_permissions")) {
+            Some(d) => {
+                acc.defaultPermissions = match (jwtPermissions(d)) {
+                    Ok(p) => p,
+                    Err(_) => { return Err(opError("out of memory", "")); }
+                };
+            }
+            null => {}
+        }
+        pushed(options.auth.accounts.push(ownText(key)))?;
+        pushed(options.auth.jwtAccounts.push(acc))?;
+        pushed(options.auth.accountTags.push(ownText(if (j.name.view().length() > 0) j.name.view() else key)))?;
+    }
+    options.auth.operator = trust;
+    return Ok();
+}
+
+/// A push's failure as the config's error.
+fn pushed(r: Result<void, AllocError>) -> Result<void, ConfError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(opError("out of memory", "")),
+};
+
+fn nowSeconds() -> i64 => Clock.now().seconds;
+
+/// minLimit: the lower of two limits, -1 being none.
+fn lowerLimit(user: i64, account: i64) -> i64 => if (user < 0) account else if (account < 0) user
+    else if (user < account) user else account;
+
+/// processClientOrLeafAuthentication for a user JWT.
+public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8>, nonce: Slice<u8>) -> Identity {
+    if (token.length == 0) {
+        return Identity.Denied;
+    }
+    let j = match (decodeJwt(token)) {
+        Ok(j) => j,
+        Err(_) => { return Identity.Denied; }
+    };
+    let now = nowSeconds();
+    if (j.kind.view() != "user" || !jwtTimesValid(borrow j, now)) {
+        return Identity.Denied;
+    }
+    let nats = match (j.claims.get("nats")) {
+        Some(n) => n,
+        null => { return Identity.Denied; }
+    };
+    // Restrictions this server does not check yet: refused rather than ignored.
+    let types = match (strings(nats.get("allowed_connection_types"))) {
+        Ok(list) => list,
+        Err(_) => { return Identity.Denied; }
+    };
+    if (types.length > 0 || nats.get("src").isSome() ||
+        nats.get("times").isSome()) {
+        return Identity.Denied;
+    }
+    let issuerAccount = match (nats.get("issuer_account")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let accountKey = if (issuerAccount.length() > 0) issuerAccount else j.issuer.view();
+    var index: usize? = null;
+    for (a in 0..config.accounts.length) {
+        if (a < config.jwtAccounts.length && config.jwtAccounts[a].isSome() &&
+            config.accounts[a].view() == accountKey) {
+            index = a;
+        }
+    }
+    let a = match (index) {
+        Some(i) => i,
+        null => { return Identity.Denied; }
+    };
+    let acc = match (borrow config.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return Identity.Denied; }
+    };
+    if (j.issuer.view() != accountKey) {
+        var signing = false;
+        for (k in 0..acc.signingKeys.length) {
+            signing = signing || acc.signingKeys[k].view() == j.issuer.view();
+        }
+        if (!signing) {
+            return Identity.Denied; // not this account's key: or a scoped one, which is not applied yet
+        }
+    }
+    if (acc.expires > 0 && now > acc.expires) {
+        return Identity.Denied;
+    }
+    // isRevoked: the user's key, or "*", revoked at or after the JWT was issued.
+    for (k in 0..acc.revokedKeys.length) {
+        let key = acc.revokedKeys[k].view();
+        if ((key == j.subject.view() || key == "*") && j.issuedAt <= acc.revokedAt[k]) {
+            return Identity.Denied;
+        }
+    }
+    let bearer = match (nats.get("bearer_token")) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+    if (bearer) {
+        if (acc.disallowBearer) {
+            return Identity.Denied;
+        }
+    } else if (sig.length == 0 || !verifyNonce(j.subject.view().bytes(), nonce, sig)) {
+        return Identity.Denied;
+    }
+    let fromUser = match (jwtPermissions(nats)) {
+        Ok(p) => p,
+        Err(_) => { return Identity.Denied; }
+    };
+    let permissions: Permissions? = match (fromUser) {
+        Some(p) => p,
+        null => match (borrow acc.defaultPermissions) {
+            Some(d) => copyPermissions(d),
+            null => null,
+        },
+    };
+    return Identity.JwtUser(JwtGrant {
+        account: truncate<u32>(a),
+        permissions: permissions,
+        maxSubs: lowerLimit(numberOr(nats.get("subs"), -1), acc.maxSubs),
+        maxPayload: lowerLimit(numberOr(nats.get("payload"), -1), acc.maxPayload),
+        user: ownText(j.subject.view()),
+        issuer: ownText(j.issuer.view()),
+    });
+}

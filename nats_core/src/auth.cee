@@ -20,6 +20,11 @@ public struct AuthConfig {
     public noAuthUser: String;
     /// The system account's index in `accounts`, or NO_SYSTEM.
     public system: u32;
+    /// Operator mode: the trusted operator's key and signing keys, and per account (as `accounts`) its JWT's
+    /// claims, when it has one, and its name tag (the JWT's name; empty for a config account).
+    public operator: OperatorTrust?;
+    public jwtAccounts: Vector<AccountJwt?>;
+    public accountTags: Vector<String>;
 
     public fn none() -> AuthConfig => AuthConfig {
         user: String.create(),
@@ -31,11 +36,17 @@ public struct AuthConfig {
         imports: Imports.none(),
         noAuthUser: String.create(),
         system: NO_SYSTEM,
+        operator: null,
+        jwtAccounts: Vector<AccountJwt?>.create(),
+        accountTags: Vector<String>.create(),
     };
 
     /// nats-server asks for auth when it has a token, a user or a users list (auth_required in INFO).
     /// nonceRequired: whether there are nkey users.
     public fn hasNkeys(borrow this) -> bool {
+        if (this.operator.isSome()) {
+            return true; // trustedKeys: every client gets a nonce
+        }
         for (i in 0..this.users.length) {
             if (this.users[i].nkey.view().length() > 0) {
                 return true;
@@ -44,7 +55,16 @@ public struct AuthConfig {
         return false;
     }
 
-    public fn required(borrow this) -> bool =>
+    /// An account's name tag: its JWT's name in operator mode, else its name.
+    public fn tagOf(borrow this, account: u32) -> StringView {
+        let a = account as usize;
+        if (a < this.accountTags.length && this.accountTags[a].view().length() > 0) {
+            return this.accountTags[a].view();
+        }
+        return this.accounts[a].view();
+    }
+
+    public fn required(borrow this) -> bool => this.operator.isSome() ||
         this.token.view().length() > 0 || this.user.view().length() > 0 || this.users.length > 0;
 }
 
@@ -148,35 +168,84 @@ public struct User {
     public account: u32;
 }
 
-fn copyList(list: borrow Vector<String>?) -> Vector<String>? {
+fn copyList(list: borrow Vector<String>?) -> Result<Vector<String>?, AllocError> {
     match (list) {
         Some(items) => {
             var out = Vector<String>.create();
             for (i in 0..items.length) {
                 var s = String.create();
-                let _ = s.append(items[i].view());
-                let _ = out.push(s);
+                s.append(items[i].view())?;
+                out.push(s)?;
             }
-            return out;
+            return Ok(out);
         }
-        null => { return null; }
+        null => { return Ok(null); }
     }
 }
 
-public fn copyPermissions(p: borrow Permissions) -> Permissions => Permissions {
-    publish: SubjectPermission { allow: copyList(borrow p.publish.allow), deny: copyList(borrow p.publish.deny) },
-    subscribe: SubjectPermission { allow: copyList(borrow p.subscribe.allow), deny: copyList(borrow p.subscribe.deny) },
+fn copyAll(p: borrow Permissions) -> Result<Permissions, AllocError> => Ok(Permissions {
+    publish: SubjectPermission { allow: copyList(borrow p.publish.allow)?, deny: copyList(borrow p.publish.deny)? },
+    subscribe: SubjectPermission {
+        allow: copyList(borrow p.subscribe.allow)?,
+        deny: copyList(borrow p.subscribe.deny)?,
+    },
     responses: match (borrow p.responses) {
         Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
         null => null,
     },
+});
+
+/// A copy of the permissions. When an allocation fails, permissions that allow nothing (empty allow lists, which
+/// need no allocation): a copy cut short could have lost a deny entry.
+public fn copyPermissions(p: borrow Permissions) -> Permissions => match (copyAll(p)) {
+    Ok(c) => c,
+    Err(_) => Permissions {
+        publish: SubjectPermission { allow: Vector<String>.create(), deny: null },
+        subscribe: SubjectPermission { allow: Vector<String>.create(), deny: null },
+        responses: null,
+    },
 };
 
-/// Who CONNECT authenticated as: no one, someone without permissions, or a user of the list.
+/// Who CONNECT authenticated as: no one, someone without permissions, a user of the list, or a JWT's user.
 public enum Identity {
     Denied,
     Unrestricted,
     ListedUser(usize),
+    JwtUser(JwtGrant),
+}
+
+/// The operator mode's trust: the operator's key and its signing keys.
+public struct OperatorTrust {
+    public key: String;
+    public signingKeys: Vector<String>;
+}
+
+/// What an account's JWT says that a user's login depends on.
+public struct AccountJwt {
+    public signingKeys: Vector<String>;
+    /// Signing keys with a scope (a template for their users), which this server does not apply yet: their users
+    /// are refused.
+    public scopedKeys: Vector<String>;
+    /// User keys (or "*") and the time before which their JWTs are revoked.
+    public revokedKeys: Vector<String>;
+    public revokedAt: Vector<i64>;
+    public expires: i64;
+    public disallowBearer: bool;
+    /// limits: subs and payload (-1: none), conn.
+    public maxSubs: i64;
+    public maxPayload: i64;
+    public maxConnections: i64;
+    public defaultPermissions: Permissions?;
+}
+
+/// A JWT user's login: its account, permissions and limits (-1: none), and for events, its key, issuer and JWT.
+public struct JwtGrant {
+    public account: u32;
+    public permissions: Permissions?;
+    public maxSubs: i64;
+    public maxPayload: i64;
+    public user: String;
+    public issuer: String;
 }
 
 /// isClientAuthorized for users lists as well. With nkey users, a CONNECT that names an nkey must be one of them
@@ -189,7 +258,12 @@ public fn identify(
     nkey: Slice<u8>,
     sig: Slice<u8>,
     nonce: Slice<u8>,
+    jwt: Slice<u8>,
 ) -> Identity {
+    // Operator mode: only users with a JWT (trustedKeys).
+    if (config.operator.isSome()) {
+        return identifyJwt(config, jwt, sig, nonce);
+    }
     let noAuth = config.noAuthUser.view().bytes();
     let bare = user.length == 0 && pass.length == 0 && token.length == 0;
     if (noAuth.length > 0 && bare && nkey.length == 0) {
@@ -370,7 +444,10 @@ public struct ConnPermissions {
             pubDeny: listSublist(borrow p.publish.deny, false)?,
             subAllow: listSublist(borrow p.subscribe.allow, true)?,
             subDeny: listSublist(borrow p.subscribe.deny, true)?,
-            denyList: copyList(borrow p.subscribe.deny) ?? Vector<String>.create(),
+            denyList: match (copyList(borrow p.subscribe.deny)) {
+                Ok(list) => list ?? Vector<String>.create(),
+                Err(_) => { return Err(SublistError.NoMemory); }
+            },
             result: MatchResult.create(),
             responses: match (borrow p.responses) {
                 Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },

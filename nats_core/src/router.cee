@@ -84,6 +84,7 @@ public struct Credentials {
     /// The user or nkey the client became (c.opts.Username or Nkey, after a no_auth_user), empty if none.
     public name: Vector<u8>;
     public nameIsNkey: bool;
+    public jwt: Vector<u8>;
 }
 
 /// The system account's own client (nats-server's internal system client): its messages are the events and the
@@ -103,6 +104,7 @@ public const CLOSED_MAX_CONTROL_LINE: u8 = 8;
 public const CLOSED_NO_RESPONDERS_HEADERS: u8 = 9;
 public const CLOSED_PARSE: u8 = 10;
 public const CLOSED_MAX_SUBSCRIPTIONS: u8 = 11;
+public const CLOSED_READ_ERROR: u8 = 12;
 
 fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) "Authentication Failure"
     else if (reason == CLOSED_AUTH_TIMEOUT) "Authentication Timeout"
@@ -115,6 +117,7 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_NO_RESPONDERS_HEADERS) "No Responders Requires Headers"
     else if (reason == CLOSED_PARSE) "Parse Error"
     else if (reason == CLOSED_MAX_SUBSCRIPTIONS) "Maximum Subscriptions Exceeded"
+    else if (reason == CLOSED_READ_ERROR) "Read Error"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -127,6 +130,12 @@ struct AccountCounters {
 }
 
 /// A request one of the system client's subscriptions took: answered once the publish that brought it is done.
+/// An event waiting for the end of the batch.
+struct DeferredEvent {
+    subject: Vector<u8>;
+    body: Vector<u8>;
+}
+
 struct InternalRequest {
     kind: u8;
     subject: Vector<u8>;
@@ -184,6 +193,9 @@ public struct ConnOptions {
     permissions: Permissions?;
     /// Whether the connection was authorized (auth is required): the system account's connect event.
     announce: bool;
+    /// A JWT user's issuer (for events), and its subscription limit (-1: the server's).
+    issuerKey: String;
+    maxSubscriptions: i64;
 }
 
 /// One connection, as /connz reports it.
@@ -291,6 +303,8 @@ public enum Cmd {
     Rtt(u64, u64),
     /// The system account's timers: the statsz heartbeat and the accounts' conns updates
     Tick,
+    /// conn, the size of a message it published that its permissions refused: counted as received, then dropped
+    Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
     Reload(Arc<Settings>),
 }
@@ -341,6 +355,11 @@ struct Conn {
     /// Whether CONNECT got through (Options), and why the router ended the connection, if it did.
     connected: bool;
     closeReason: u8;
+    issuerKey: String;
+    /// The connection's own subscription limit (a JWT user's), -1 for none.
+    maxSubs: i64;
+    /// The JWT a refused CONNECT offered, for its disconnect event.
+    refusedJwt: Vector<u8>;
 }
 
 struct ReplyGrant {
@@ -401,6 +420,9 @@ fn goQuote(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, AllocError>
 /// clientHasMovedToDifferentAccount: the client's user (or nkey) is not in the new config, or is in another account.
 /// A client that named none, a token or no auth, has not moved.
 fn movedAway(auth: borrow AuthConfig, cr: borrow Credentials, account: u32) -> bool {
+    if (auth.operator.isSome()) {
+        return false; // in operator mode the account comes from the JWT
+    }
     let name = cr.name.view();
     if (name.length == 0) {
         return false;
@@ -595,8 +617,9 @@ public struct Router {
     outMsgs: u64;
     outBytes: u64;
     slowConsumers: u64;
-    /// The accounts' names, for Nats-Request-Info.
+    /// The accounts' names, for Nats-Request-Info, and their name tags (a JWT's name; empty: the name).
     names: Vector<String>;
+    tags: Vector<String>;
     /// Per account: its sublist's inserts, removes and matches (SublistStats).
     spaceStats: Vector<SpaceStats>;
     imports: Imports;
@@ -613,6 +636,7 @@ public struct Router {
     eventSeq: u64;
     internalQueue: Vector<InternalRequest>;
     serving: bool;
+    deferred: Vector<DeferredEvent>;
     counters: Vector<AccountCounters>;
     /// Per account: the first tokens of its service imports' subjects, so a publish skips the imports at once when
     /// its subject cannot be one of them; and whether any import begins with a wildcard.
@@ -719,6 +743,7 @@ public struct Router {
             outBytes: 0,
             slowConsumers: 0,
             names: nameList,
+            tags: Vector<String>.create(),
             spaceStats: spaceStats,
             imports: match (imports.copy()) {
                 Ok(c) => c,
@@ -734,6 +759,7 @@ public struct Router {
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
             serving: false,
+            deferred: Vector<DeferredEvent>.create(),
             counters: counters,
             importHeads: heads,
             importWild: wild,
@@ -876,6 +902,22 @@ public struct Router {
         return Ok();
     }
 
+    /// The accounts' name tags (operator mode: their JWTs' names).
+    public fn setTags(borrow mut this, tags: borrow Vector<String>) {
+        this.tags.clear();
+        for (i in 0..tags.length) {
+            let _ = this.tags.push(copyText(tags[i].view()));
+        }
+    }
+
+    fn tagOf(borrow this, account: u32) -> Slice<u8> {
+        let a = account as usize;
+        if (a < this.tags.length && this.tags[a].view().length() > 0) {
+            return this.tags[a].view().bytes();
+        }
+        return this.names[a].view().bytes();
+    }
+
     /// max_subscriptions: how many subscriptions a connection may have (0: no limit).
     public fn limitSubscriptions(borrow mut this, max: i64) {
         this.maxSubscriptions = max;
@@ -923,9 +965,10 @@ public struct Router {
                                 let nkey = cr.nkey.view();
                                 let sig = cr.sig.view();
                                 let nonce = cr.nonce.view();
+                                let jwt = cr.jwt.view();
                                 who = if (needsBcrypt) await Async.blocking(
-                                    () => identify(auth, user, pass, token, nkey, sig, nonce),
-                                ) else identify(auth, user, pass, token, nkey, sig, nonce);
+                                    () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
+                                ) else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
                             }
                         }
                         null => {}
@@ -949,6 +992,7 @@ public struct Router {
                 }
                 Identity.Unrestricted => null,
                 Identity.ListedUser(index) => permissionsOf(auth, index),
+                Identity.JwtUser(g) => g.permissions,
             };
             this.applyPermissions(id, permissions)?;
         }
@@ -1058,7 +1102,33 @@ public struct Router {
     /// The system client publishes an event in the system account. It carries an empty reply rather than none, as
     /// sendInternalMsg's do, so its MSG line has two spaces before the size.
     fn systemPublish(borrow mut this, subject: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
-        return this.systemSend(subject, body, true);
+        // nats-server sends events from a queue (internalSendLoop), after what the client sent with them is done: a
+        // system user's SUB in the same read as its CONNECT is in place before its own connect event.
+        var s = Vector<u8>.create();
+        if (!s.extend(subject).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        match (this.deferred.push(DeferredEvent { subject: s, body: body })) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// The events queued during a batch, sent once it is done.
+    fn sendDeferred(borrow mut this) -> Result<void, RouterError> {
+        var rounds: u32 = 0;
+        while (this.deferred.length > 0 && rounds < 8) {
+            rounds += 1;
+            let events = replace(mut this.deferred, Vector<DeferredEvent>.create());
+            for (i in 0..events.length) {
+                var body = Vector<u8>.create();
+                if (!body.extend(events[i].body.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.systemSend(events[i].subject.view(), body, true)?;
+            }
+        }
+        return Ok();
     }
 
     /// An answer to a request (sendInternalResponse): no reply at all, so its MSG line has one space.
@@ -1093,7 +1163,7 @@ public struct Router {
         jsonKey(mut out, "acc", first)?;
         jsonText(mut out, name)?;
         jsonKey(mut out, "name", false)?;
-        jsonText(mut out, name)?;
+        jsonText(mut out, this.tagOf(account))?;
         jsonKey(mut out, "conns", false)?;
         jsonNumber(mut out, conns)?;
         out.extend(",\"leafnodes\":0,\"total_conns\":".bytes())?;
@@ -1187,8 +1257,21 @@ public struct Router {
             }
             null => {}
         }
+        // A JWT user's JWT and its issuer (a refused CONNECT's JWT too).
+        let jwt: Slice<u8> = match (borrow c.credentials) {
+            Some(cr) => cr.jwt.view(),
+            null => c.refusedJwt.view(),
+        };
+        if (jwt.length > 0) {
+            jsonKey(mut out, "jwt", false)?;
+            jsonText(mut out, jwt)?;
+        }
+        if (c.issuerKey.view().length() > 0) {
+            jsonKey(mut out, "issuer_key", false)?;
+            jsonText(mut out, c.issuerKey.view().bytes())?;
+        }
         jsonKey(mut out, "name_tag", false)?;
-        jsonText(mut out, account)?;
+        jsonText(mut out, this.tagOf(c.account))?;
         out.extend(",\"kind\":\"Client\",\"client_type\":\"nats\"}".bytes())?;
         return Ok();
     }
@@ -1825,7 +1908,7 @@ public struct Router {
                 jsonKey(mut out, "account", false)?;
                 jsonText(mut out, account)?;
                 jsonKey(mut out, "account_name", false)?;
-                jsonText(mut out, account)?;
+                jsonText(mut out, this.tagOf(c.account))?;
                 match (borrow c.permissions) {
                     Some(p) => {
                         jsonKey(mut out, "permissions", false)?;
@@ -2085,6 +2168,7 @@ public struct Router {
                     other => { this.apply(other)?; }
                 }
             }
+            this.sendDeferred()?;
             let worst = this.flushAll()?;
             // Answer the connection that sent the batch; it waits for this before reading on.
             match (this.conns.get(borrow from)) {
@@ -2112,6 +2196,9 @@ public struct Router {
                     permissions: null,
                     connected: false,
                     closeReason: CLOSED_CLIENT,
+                    issuerKey: String.create(),
+                    maxSubs: -1,
+                    refusedJwt: Vector<u8>.create(),
                     buf: Vector<u8>.create(),
                     live: true,
                     dirty: false,
@@ -2158,6 +2245,8 @@ public struct Router {
                         c.credentials = o.credentials;
                         c.permissions = o.permissions;
                         c.connected = true;
+                        c.issuerKey = o.issuerKey;
+                        c.maxSubs = o.maxSubscriptions;
                     }
                     null => {}
                 }
@@ -2209,6 +2298,7 @@ public struct Router {
                         c.lang = o.lang;
                         c.version = o.version;
                         c.rttNs = o.rttNs;
+                        c.refusedJwt = o.credentials.jwt;
                     }
                     null => {}
                 }
@@ -2223,6 +2313,23 @@ public struct Router {
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
             Cmd.Reload(_) => {}
             Cmd.Tick => { this.tick()?; }
+            Cmd.Dropped(id, size) => {
+                var account: u32 = 0;
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        c.inMsgs += 1;
+                        c.inBytes += size;
+                        account = c.account;
+                    }
+                    null => { return Ok(); }
+                }
+                this.inMsgs += 1;
+                this.inBytes += size;
+                if ((account as usize) < this.counters.length) {
+                    this.counters[account as usize].inMsgs += 1;
+                    this.counters[account as usize].inBytes += size;
+                }
+            }
         }
         return Ok();
     }
@@ -2271,6 +2378,8 @@ public struct Router {
                 // subsAtLimit: len(c.subs) >= msubs, unless msubs is jwt.NoLimit (0 is taken as no limit too).
                 let m = this.maxSubscriptions;
                 atLimit = m != 0 && m != -1 && truncate<i64>(c.sids.length()) >= m;
+                // A JWT user's own limit (the user's and its account's, already combined).
+                atLimit = atLimit || (c.maxSubs >= 0 && truncate<i64>(c.sids.length()) >= c.maxSubs);
                 duplicate = c.sids.contains(borrow sid);
                 account = c.account;
             }

@@ -1,0 +1,140 @@
+// JWTs (PLAN.md, phase 2 step 8): the claims nats-server trusts in operator mode, decoded and checked as
+// github.com/nats-io/jwt/v2 does (Decode, Header.Valid, ClaimsData.verify and Validate).
+//
+// A JWT is three base64url parts, `header.payload.signature`. The header's typ must be "JWT" and its alg
+// "ed25519-nkey" (or the older "ed25519"); the signature is the issuer's Ed25519 signature of `header.payload`, the
+// issuer being the claims' `iss`, an nkey whose prefix the claims' kind allows: an operator's self-signed claims and
+// an account's claims are signed by an operator key, a user's by an account key. Only version 2 claims (`nats.version`
+// 2) are read; version 1 tokens are refused.
+
+import json.Json;
+import json.JsonValue;
+import encoding.Base64;
+import pkey.Signatures;
+import pkey.isGood;
+
+/// A JWT whose signature checked out: its claims, and the fields every kind has.
+public struct Jwt {
+    public claims: JsonValue;
+    /// nats.type: "operator", "account" or "user".
+    public kind: String;
+    public issuer: String;
+    public subject: String;
+    public name: String;
+    public issuedAt: i64;
+    /// 0 when absent.
+    public expires: i64;
+    public notBefore: i64;
+}
+
+fn jwtText(v: (borrow JsonValue)?) -> String {
+    var s = String.create();
+    match (v) {
+        Some(x) => { let _ = s.append(x.asStr() ?? ""); }
+        null => {}
+    }
+    return s;
+}
+
+fn jwtError(a: StringView, b: StringView) -> String {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    return s;
+}
+
+/// decodeString: base64url without padding, or with it.
+fn base64Part(part: Slice<u8>) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    if (Base64.decodeUrl(part, mut out).isOk()) {
+        return out;
+    }
+    return null;
+}
+
+fn claimNumber(claims: borrow JsonValue, key: StringView) -> i64 => match (claims.get(key)) {
+    Some(v) => v.asI64() ?? 0,
+    null => 0,
+};
+
+/// Decode: the token's claims, once its header and signature check out, or why not.
+public fn decodeJwt(token: Slice<u8>) -> Result<Jwt, String> {
+    var dots = Vector<usize>.create();
+    for (i in 0..token.length) {
+        if (token[i] == 46u8) {
+            let _ = dots.push(i);
+        }
+    }
+    if (dots.length != 2) {
+        return Err(jwtError("expected 3 chunks", ""));
+    }
+    let headerBytes = match (base64Part(token[0..dots[0]])) {
+        Some(b) => b,
+        null => { return Err(jwtError("illegal base64 data in the header", "")); }
+    };
+    let header = match (Json.parse(headerBytes.view())) {
+        Ok(h) => h,
+        Err(_) => { return Err(jwtError("the header is not JSON", "")); }
+    };
+    let typ = jwtText(header.get("typ"));
+    let alg = jwtText(header.get("alg"));
+    if (typ.view() != "JWT" && typ.view() != "jwt") {
+        return Err(jwtError("not supported type ", typ.view()));
+    }
+    if (alg.view() != "ed25519-nkey" && alg.view() != "ed25519") {
+        return Err(jwtError("unexpected algorithm ", alg.view()));
+    }
+    let payload = match (base64Part(token[dots[0] + 1..dots[1]])) {
+        Some(b) => b,
+        null => { return Err(jwtError("illegal base64 data in the claims", "")); }
+    };
+    let claims = match (Json.parse(payload.view())) {
+        Ok(c) => c,
+        Err(_) => { return Err(jwtError("the claims are not JSON", "")); }
+    };
+    let nats = claims.get("nats");
+    let version = match (nats) {
+        Some(n) => match (n.get("version")) {
+            Some(v) => v.asI64() ?? 0,
+            null => 0,
+        },
+        null => 0,
+    };
+    if (version != 2) {
+        return Err(jwtError("only version 2 JWTs are supported", ""));
+    }
+    let kind = match (nats) {
+        Some(n) => jwtText(n.get("type")),
+        null => String.create(),
+    };
+    let issuer = jwtText(claims.get("iss"));
+    let prefix = if (kind.view() == "user") PREFIX_ACCOUNT else PREFIX_OPERATOR;
+    if (kind.view() != "user" && kind.view() != "account" && kind.view() != "operator") {
+        return Err(jwtError("unsupported claims type ", kind.view()));
+    }
+    let key = match (publicKeyBytes(issuer.view().bytes(), prefix)) {
+        Some(k) => k,
+        null => { return Err(jwtError("unable to validate expected prefixes", "")); }
+    };
+    let signature = match (base64Part(token[dots[1] + 1..token.length])) {
+        Some(b) => b,
+        null => { return Err(jwtError("illegal base64 data in the signature", "")); }
+    };
+    if (!isGood(Signatures.verifyEd25519(key.view(), token[0..dots[1]], signature.view()))) {
+        return Err(jwtError("claim failed V2 signature verification", ""));
+    }
+    return Ok(Jwt {
+        kind: kind,
+        issuer: issuer,
+        subject: jwtText(claims.get("sub")),
+        name: jwtText(claims.get("name")),
+        issuedAt: claimNumber(borrow claims, "iat"),
+        expires: claimNumber(borrow claims, "exp"),
+        notBefore: claimNumber(borrow claims, "nbf"),
+        claims: claims,
+    });
+}
+
+/// ClaimsData.Validate: expired, or not yet valid, at `now` (Unix seconds).
+public fn jwtTimesValid(j: borrow Jwt, now: i64) -> bool =>
+    !(j.expires > 0 && now > j.expires) && !(j.notBefore > 0 && j.notBefore > now);
