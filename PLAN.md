@@ -566,8 +566,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 1. Users lists with permissions: publish/subscribe allow and deny, queue entries, default_permissions, the delivery deny filter | **done** 2026-11-30 | `nats_core/src/auth.cee`, `options.cee`; conformance suite `perms` |
 | 2. Accounts: isolation (a subject space per account, `$G` by default), users in accounts | **done** 2026-11-30 | `router.cee` (a sublist per account), `options.cee`; conformance suite `accounts` |
 | 3. Imports and exports: streams and services between accounts | **done** 2026-11-30 | `nats_core/src/imports.cee`, `router.cee` (shadow subscriptions, reply mappings), `options.cee`; conformance suite `imports` |
-| 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | next | |
-| 5. TLS: client connections (the one-task design of spike 5), verify and certificates | | |
+| 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
+| 5. TLS: client connections (the one-task design of spike 5), verify and certificates | next | |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | | |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | | |
 | 8. JWT and operator mode, resolver | | |
@@ -688,6 +688,38 @@ What was run, 2026-11-30:
   subjects). `ceesafec test --sweep alloc` gave 0 failures in 2,381 runs.
 - **Throughput** without imports: old and new builds run interleaved gave 2.04 to 2.24 M msgs/s with one
   subscriber and 4.7 to 6.0 M deliveries/s with ten, the same within this machine's noise.
+
+**Step 4, nkeys.** Read from upstream `server/nkey.go`, `server/auth.go` (processClientOrLeafAuthentication) and
+`server/opts.go` (parseUsers, the duplicate checks), with github.com/nats-io/nkeys v0.4.17 for the key format.
+- **Config:** a users entry with `nkey` (in `authorization` or in an account) is an nkey user, with permissions as
+  any user. The key must be a valid public user key (base32 of the prefix byte "U", the Ed25519 key and a
+  CRC-16/XMODEM), and an nkey user takes no user name or password. User names and nkeys are checked for
+  duplicates together, as nats-server's one map of them does. The error texts are nats-server's.
+- **The nonce:** with nkey users, each client's first INFO has a `nonce` after `client_ip`: 11 random bytes,
+  base64url without padding (15 characters). The INFO after the first PING has none, as on nats-server.
+- **CONNECT:** a CONNECT with an `nkey` must name a configured nkey user and carry `sig`, that key's Ed25519
+  signature of the nonce, in base64url without padding or in padded standard base64; anything else is an
+  Authorization Violation. A CONNECT without an nkey goes on to the password users. The signature is checked
+  with CeeSafeLibs' `pkey`; base64 is CeeSafeLibs' `encoding`.
+- **Not yet:** `allowed_connection_types`, `proxy_required`, nkeys in `no_auth_user` (step 6), and account nkeys,
+  which belong to JWT (step 8). The ones that can be configured are refused.
+
+What was run, 2026-11-30:
+- **Test keys:** a small Go program with github.com/nats-io/nkeys made three user keys from fixed seeds and
+  signed a test nonce with each. These are the expected values of the unit tests and the keys of the suite.
+- **Raw sessions against nats-server,** from a Go probe that signs the nonce: 14 sessions (good keys, a key with
+  permissions, a key in an account, standard and padded signatures, another key's or nonce's signature, no or
+  bad signature, an unknown key, a password user, both an nkey and a user, nothing, a key as a user name) gave
+  the same output on nats-ceesafe once INFO's version, go, api_lvl and xkey were set aside.
+- **The `nkeys` conformance suite,** 12 cases on `conformance/configs/nkeys.conf`, gave **12 of 12 the same**.
+  The harness now signs: `<NKEY:n>` is test key n, `<SIG:n>` and `<SIGSTD:n>` its signature of the nonce the
+  connection received, and INFO lines show whether they have a nonce and its length.
+- **Config errors:** 8 invalid configs gave nats-server's error text; 5 of them are unit tests.
+- **Other suites,** with freshly started servers: core 36, user 12, token 5, perms 12, accounts 8 and imports 17
+  are all still the same.
+- **Unit tests:** `nats_core` gives 72 passed (key text from the seeds is Go's, Go's signatures verify, invalid
+  keys and padded signatures are refused, the nkey config). `ceesafec test --sweep alloc` gave 0 failures in
+  2,711 runs.
 
 ## Later phases
 

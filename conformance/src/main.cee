@@ -15,10 +15,12 @@
 //   conformance <port-a> <port-b> [suite]    run the suite's cases against both servers on 127.0.0.1 and compare
 //   conformance <port> - [suite]             print each case's transcripts from one server
 // Suites: core (default; servers without auth), user (both run with --user derek --pass s3cr3t, plain or as a
-// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf), imports (-c configs/imports.conf).
+// bcrypt hash), token (both run with --auth tok), perms (both run with -c configs/perms.conf), accounts (-c configs/accounts.conf), imports (-c configs/imports.conf), nkeys (-c configs/nkeys.conf).
 // The exit status is the number of cases that differ (0: all the same).
 
 import json.Json;
+import encoding.Base64;
+import pkey.PrivateKey;
 
 const QUIET_MS: u64 = 150;
 
@@ -124,6 +126,84 @@ fn withReply(step: Slice<u8>, transcripts: borrow Vector<Vector<u8>>) -> Vector<
     return out;
 }
 
+/// The test nkeys: key n's Ed25519 seed is the bytes n*32+1 to n*32+32. Their public user keys are what Go's
+/// github.com/nats-io/nkeys (v0.4.17) made of those seeds on 2026-11-30.
+const NKEYS: [StringView; 3] = [
+    "UB43KVROR7TFJ6KAPCYRF2FJROTZAH4FHLTJLPWX4DRZCC5NASLGJBFE",
+    "UDT7CYVBBPWFLGX6UGK6JXHIJNUVNDK5FSYJMPVUI3AGQXRLC7ZPBK2G",
+    "UCW4CQAR7AWRYVWZK2VE7HLT3CCYGYNGAYCIKJPA2CGGHDOHLXMMPNDB",
+];
+
+/// Key n's signature of `data`: Ed25519 from the seed, as PKCS#8 DER.
+fn sign(n: usize, data: Slice<u8>, out: borrow mut Vector<u8>) -> bool {
+    var der = Vector<u8>.create();
+    let prefix = [0x30u8, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    if (!der.extend(prefix[..]).isOk()) {
+        return false;
+    }
+    for (k in 0..32) {
+        let byte: usize = n * 32 + truncate<usize>(k) + 1;
+        if (!der.push(truncate<u8>(byte)).isOk()) {
+            return false;
+        }
+    }
+    let key = match (PrivateKey.fromDer(der.view())) {
+        Ok(k) => k,
+        Err(_) => { return false; }
+    };
+    return key.sign(data, mut out).isOk();
+}
+
+/// The step with "<NKEY:n>" replaced by test key n's public key, and "<SIG:n>" ("<SIGSTD:n>") by its signature of
+/// the last nonce this connection's INFO sent, base64url without padding (standard base64).
+fn withKeys(step: Slice<u8>, transcript: Slice<u8>) -> Vector<u8> {
+    var nonce = Vector<u8>.create();
+    let key = "\"nonce\":\"".bytes();
+    var i: usize = 0;
+    while (i + key.length <= transcript.length) {
+        if (transcript[i..i + key.length] == key) {
+            var j = i + key.length;
+            while (j < transcript.length && transcript[j] != 34u8) {
+                j += 1;
+            }
+            nonce.clear();
+            let _ = nonce.extend(transcript[i + key.length..j]);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    var out = Vector<u8>.create();
+    let markers = ["<NKEY:", "<SIG:", "<SIGSTD:"];
+    i = 0;
+    while (i < step.length) {
+        var done = false;
+        for (m in 0..markers.length) {
+            let marker = markers[m].bytes();
+            if (!done && i + marker.length + 2 <= step.length && step[i..i + marker.length] == marker &&
+                step[i + marker.length + 1] == 62u8) {
+                let n = (step[i + marker.length] - 48u8) as usize;
+                if (m == 0) {
+                    let _ = out.extend(NKEYS[n].bytes());
+                } else {
+                    var signature = Vector<u8>.create();
+                    if (sign(n, nonce.view(), mut signature)) {
+                        let _ = if (m == 1) Base64.encodeUrl(signature.view(), mut out)
+                            else Base64.encode(signature.view(), mut out);
+                    }
+                }
+                i += marker.length + 2;
+                done = true;
+            }
+        }
+        if (!done) {
+            let _ = out.push(step[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
 /// Runs a script against the server on `port`: one transcript per connection.
 async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfError> {
     let list = steps(script);
@@ -152,7 +232,8 @@ async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfErr
             let ms = (StringView.fromUtf8(script[step.start..step.end]) ?? "0").trim().parseInt<u64>() ?? 0;
             await Timer.sleep(ms)?;
         } else if (open[step.conn]) {
-            let bytes = withReply(script[step.start..step.end], borrow transcripts);
+            let replied = withReply(script[step.start..step.end], borrow transcripts);
+            let bytes = withKeys(replied.view(), transcripts[step.conn].view());
             match (await streams[step.conn].write(bytes.view())) {
                 Ok() => {}
                 Err(_) => {
@@ -187,6 +268,14 @@ fn infoSummary(json: Slice<u8>) -> String {
         null => false,
     };
     var out = text(if (connectInfo) "INFO connect_info" else "INFO");
+    // A nonce is random; its presence and length are what two servers share.
+    match (doc.get("nonce")) {
+        Some(v) => {
+            out.append(" nonce of ")!;
+            out.appendNumber((v.asStr() ?? "").length() as u64)!;
+        }
+        null => {}
+    }
     // The account a client is bound to is the same on any two servers with the same config.
     match (doc.get("remote_account")) {
         Some(v) => {
@@ -395,6 +484,7 @@ fn main() {
             else if (suiteName == "perms") 3
             else if (suiteName == "accounts") 4
             else if (suiteName == "imports") 5
+            else if (suiteName == "nkeys") 6
             else 0;
     let first = match (a) {
         Some(p) => p,
@@ -494,6 +584,18 @@ fn main() {
         "imports: a service the account may not import",
         "imports: requester and responder without headers",
         "imports: a response with a reply of its own",
+        "nkeys: a good signature",
+        "nkeys: a user with permissions",
+        "nkeys: users in two accounts",
+        "nkeys: a signature in standard base64",
+        "nkeys: another key's signature",
+        "nkeys: no signature",
+        "nkeys: a signature that is not base64",
+        "nkeys: an nkey that is not configured",
+        "nkeys: a password user beside them",
+        "nkeys: an nkey and a user, the signature bad",
+        "nkeys: no credentials",
+        "nkeys: an nkey as a user name",
     ];
     let caseModes = [
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
@@ -545,6 +647,18 @@ fn main() {
         false,
         false,
         true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -645,6 +759,18 @@ fn main() {
         5,
         5,
         5,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
     ];
     let caseScripts = [
         "@0CONNECT {}\r\n@0PING\r\n",
@@ -737,6 +863,18 @@ fn main() {
         "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB secret 12\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB secret inbox.1 1\r\ns\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"c\",\"pass\":\"c\",\"headers\":true,\"no_responders\":true}\r\nSUB cin 5\r\nPUB secret cin 1\r\nt\r\nPING\r\n@1PING\r\n",
         "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\"}\r\nSUB req.* 10\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\"}\r\nSUB nhin 1\r\nPUB req.local nhin 2\r\nqq\r\nPING\r\n@1PUB <R> 2\r\nok\r\nPING\r\n@0PING\r\n",
         "@1CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"a\",\"pass\":\"a\",\"headers\":true,\"no_responders\":true}\r\nSUB req.* 10\r\nSUB back 11\r\nPING\r\n@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"b\",\"pass\":\"b\",\"headers\":true,\"no_responders\":true}\r\nSUB inbox.> 20\r\nPUB req.foo inbox.1 1\r\nq\r\nPING\r\n@1PUB <R> back 1\r\nr\r\nPING\r\n@0PUB <R> 1\r\nf\r\nPING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\",\"sig\":\"<SIG:0>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:1>\",\"sig\":\"<SIG:1>\"}\r\nSUB x 1\r\nSUB y 2\r\nPUB x 1\r\na\r\nPUB y 1\r\nb\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\",\"sig\":\"<SIG:0>\"}\r\nSUB t 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:2>\",\"sig\":\"<SIG:2>\"}\r\nSUB t 1\r\nPUB t 1\r\na\r\nPING\r\n@2CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"plain\",\"pass\":\"p\"}\r\nPUB t 1\r\ng\r\nPING\r\n@0PING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\",\"sig\":\"<SIGSTD:0>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\",\"sig\":\"<SIG:1>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"<NKEY:0>\",\"sig\":\"!!!\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"nkey\":\"UAAAA\",\"sig\":\"<SIG:0>\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"plain\",\"pass\":\"p\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"plain\",\"pass\":\"p\",\"nkey\":\"<NKEY:0>\",\"sig\":\"bad\"}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":1,\"user\":\"<NKEY:0>\"}\r\nPING\r\n",
     ];
     var differing: u32 = 0;
     var ran: u32 = 0;

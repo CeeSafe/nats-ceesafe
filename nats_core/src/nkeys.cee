@@ -1,0 +1,161 @@
+// nkeys (PLAN.md, phase 2 step 4): users known by an Ed25519 public key, as nats-server authenticates them
+// (`server/auth.go`, processClientOrLeafAuthentication; `server/nkey.go`) with github.com/nats-io/nkeys.
+//
+// - **A public user key** is text: base32 (RFC 4648, no padding) of a prefix byte (20 << 3, "U"), the 32-byte
+//   Ed25519 key and a CRC-16/XMODEM of those 33 bytes, little-endian. 56 characters.
+// - **The nonce** nats-server puts in a client's first INFO when it has nkey users: 11 random bytes, base64url
+//   without padding, 15 characters.
+// - **CONNECT's sig** is the signature of the nonce's text, base64url without padding, or else standard base64.
+
+import encoding.Base64;
+import pkey.Signatures;
+import pkey.isGood;
+
+/// nkeys.PrefixByteUser
+const PREFIX_USER: u8 = 160;
+
+const BASE32: StringView = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// nkeys' crc16: CRC-16/XMODEM (polynomial 0x1021, initial 0).
+public fn crc16(data: Slice<u8>) -> u16 {
+    var crc: u32 = 0;
+    for (i in 0..data.length) {
+        crc = crc ^ ((data[i] as u32) << 8);
+        for (b in 0..8) {
+            crc = if ((crc & 0x8000) != 0) ((crc << 1) ^ 0x1021) & 0xFFFF else (crc << 1) & 0xFFFF;
+        }
+    }
+    return truncate<u16>(crc);
+}
+
+fn base32Value(c: u8) -> u8? {
+    if (c >= 65u8 && c <= 90u8) {
+        return c - 65u8;
+    }
+    if (c >= 50u8 && c <= 55u8) {
+        return c - 50u8 + 26u8;
+    }
+    return null;
+}
+
+/// base32.StdEncoding.WithPadding(NoPadding).Decode: null for a character outside the alphabet or a length no
+/// encoding has.
+public fn base32Decode(text: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, AllocError> {
+    out.clear();
+    let tail = text.length % 8;
+    if (tail == 1 || tail == 3 || tail == 6) {
+        return Ok(false);
+    }
+    var acc: u32 = 0;
+    var bits: u32 = 0;
+    for (i in 0..text.length) {
+        let v = match (base32Value(text[i])) {
+            Some(v) => v,
+            null => { return Ok(false); }
+        };
+        acc = ((acc << 5) | (v as u32)) & 0xFFFF;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push(truncate<u8>(acc >> bits))?;
+        }
+    }
+    return Ok(true);
+}
+
+/// base32 without padding, for writing keys (tests and the conformance harness).
+public fn base32Encode(data: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let alphabet = BASE32.bytes();
+    var acc: u32 = 0;
+    var bits: u32 = 0;
+    for (i in 0..data.length) {
+        acc = ((acc << 8) | (data[i] as u32)) & 0xFFFF;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            out.push(alphabet[((acc >> bits) & 31) as usize])?;
+        }
+    }
+    if (bits > 0) {
+        out.push(alphabet[((acc << (5 - bits)) & 31) as usize])?;
+    }
+    return Ok();
+}
+
+/// The 32-byte Ed25519 key of a public user key, or null when it is not one (IsValidPublicUserKey).
+public fn userKeyBytes(text: Slice<u8>) -> Vector<u8>? {
+    var raw = Vector<u8>.create();
+    match (base32Decode(text, mut raw)) {
+        Ok(true) => {}
+        _ => { return null; }
+    }
+    if (raw.length != 35 || raw[0] != PREFIX_USER) {
+        return null;
+    }
+    let crc = crc16(raw.view()[0..33]);
+    if (raw[33] != truncate<u8>(crc) || raw[34] != truncate<u8>(crc >> 8)) {
+        return null;
+    }
+    var key = Vector<u8>.create();
+    if (!key.extend(raw.view()[1..33]).isOk()) {
+        return null;
+    }
+    return key;
+}
+
+public fn isValidPublicUserKey(text: Slice<u8>) -> bool => userKeyBytes(text).isSome();
+
+/// The public user key text of a 32-byte Ed25519 key.
+public fn encodeUserKey(key: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    var raw = Vector<u8>.create();
+    raw.push(PREFIX_USER)?;
+    raw.extend(key)?;
+    let crc = crc16(raw.view());
+    raw.push(truncate<u8>(crc))?;
+    raw.push(truncate<u8>(crc >> 8))?;
+    return base32Encode(raw.view(), mut out);
+}
+
+/// generateNonce: 11 random bytes, base64url without padding.
+public fn newNonce() -> Result<Vector<u8>, AllocError> {
+    var raw = [0u8; 11];
+    match (Random.fill(mut raw[..])) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    var out = Vector<u8>.create();
+    Base64.encodeUrl(raw[..], mut out)?;
+    return Ok(out);
+}
+
+/// The CONNECT sig's bytes: base64.RawURLEncoding, or else base64.StdEncoding (padded).
+fn signatureBytes(sig: Slice<u8>) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    var padded = false;
+    for (i in 0..sig.length) {
+        if (sig[i] == 61u8) {
+            padded = true;
+        }
+    }
+    if (!padded && sig.length % 4 != 1 && Base64.decodeUrl(sig, mut out).isOk()) {
+        return out;
+    }
+    out.clear();
+    if (sig.length % 4 == 0 && Base64.decode(sig, mut out).isOk()) {
+        return out;
+    }
+    return null;
+}
+
+/// Whether `sig` is the user key's signature of the nonce (pub.Verify(c.nonce, sig)).
+public fn verifyNonce(userKey: Slice<u8>, nonce: Slice<u8>, sig: Slice<u8>) -> bool {
+    let key = match (userKeyBytes(userKey)) {
+        Some(k) => k,
+        null => { return false; }
+    };
+    let signature = match (signatureBytes(sig)) {
+        Some(s) => s,
+        null => { return false; }
+    };
+    return isGood(Signatures.verifyEd25519(key.view(), nonce, signature.view()));
+}
