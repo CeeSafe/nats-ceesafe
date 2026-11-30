@@ -222,6 +222,11 @@ const CLAIMS_LIST: u8 = 21;
 public const CLAIMS_UPDATE: u8 = 22;
 public const CLAIMS_UPDATE_ANY: u8 = 23;
 public const CLAIMS_DELETE: u8 = 24;
+/// Other servers' events (initEventTracking): account connection counts (remoteConnsUpdate), statsz
+/// (remoteServerUpdate), and shutdown or lame duck mode (remoteServerShutdown).
+const REMOTE_CONNS: u8 = 25;
+const REMOTE_STATSZ: u8 = 26;
+const REMOTE_SHUTDOWN: u8 = 27;
 
 /// A route a publish found: the queue groups chosen for it.
 struct RouteTarget {
@@ -364,6 +369,8 @@ public enum Cmd {
     Register(u64, ConnHandle),
     /// What CONNECT set
     Options(u64, ConnOptions),
+    /// The server is exiting: the shutdown event goes out, then the channel hears it has.
+    Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
     Stats(Channel<Snapshot>, bool),
     /// conn, its subscribe deny list: from now on, nothing matching it is delivered to that connection
@@ -761,6 +768,18 @@ public struct Router {
     /// The system account (NO_SYSTEM: none), its server info, and the sequence of its messages.
     system: u32;
     sysInfo: SystemInfo?;
+    /// Other servers' connections per account, "<account> <server id>" to its count (Account.strack).
+    remoteConns: HashMap<Vector<u8>, u64>;
+    /// The other servers heard from (s.sys.servers), to their last event's sequence.
+    servers: HashMap<Vector<u8>, u64>;
+    /// Each account's connection limit as its clients and its JWT last gave it (absent or -1: none).
+    accountLimits: HashMap<u64, i64>;
+    /// The JWT accounts whose counts the other servers were asked for (registration, which nats-server does at an
+    /// account's first use).
+    tracked: HashMap<u64, bool>;
+    /// The JWT accounts, which nats-server registers at their first use: until then the other servers' counts for
+    /// them are ignored ("no local interest in the account").
+    lazy: HashMap<u64, bool>;
     eventSeq: u64;
     internalQueue: Vector<InternalRequest>;
     serving: bool;
@@ -897,6 +916,11 @@ public struct Router {
             maxSubscriptions: 0,
             system: NO_SYSTEM,
             sysInfo: null,
+            remoteConns: HashMap<Vector<u8>, u64>.create(),
+            servers: HashMap<Vector<u8>, u64>.create(),
+            accountLimits: HashMap<u64, i64>.create(),
+            tracked: HashMap<u64, bool>.create(),
+            lazy: HashMap<u64, bool>.create(),
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
             serving: false,
@@ -991,6 +1015,17 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
         }
+        // Other servers' events, and the answers to this server's own requests for an account's counts.
+        var inbox = String.create();
+        let remote = inbox.append("$SYS._INBOX_.").isOk() && inbox.append(serverId.view()).isOk() &&
+            subjects.push(copyText("$SYS.SERVER.ACCOUNT.*.CONNS")).isOk() && kinds.push(REMOTE_CONNS).isOk() &&
+            subjects.push(inbox).isOk() && kinds.push(REMOTE_CONNS).isOk() &&
+            subjects.push(copyText("$SYS.SERVER.*.STATSZ")).isOk() && kinds.push(REMOTE_STATSZ).isOk() &&
+            subjects.push(copyText("$SYS.SERVER.*.SHUTDOWN")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk() &&
+            subjects.push(copyText("$SYS.SERVER.*.LAMEDUCK")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk();
+        if (!remote) {
+            return Err(RouterError.NoMemory);
+        }
         if (this.claimsServed) {
             let claimSubjects = [
                 "$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP", "$SYS.REQ.CLAIMS.LIST", "$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE",
@@ -1082,6 +1117,16 @@ public struct Router {
     }
 
     /// The accounts' name tags (operator mode: their JWTs' names).
+    /// Which accounts are JWT accounts (registered at their first use).
+    public fn setLazyAccounts(borrow mut this, jwtAccounts: borrow Vector<AccountJwt?>) -> Result<void, RouterError> {
+        for (a in 0..jwtAccounts.length) {
+            if (jwtAccounts[a].isSome() && !this.lazy.put(a as u64, true).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
     public fn setTags(borrow mut this, tags: borrow Vector<String>) {
         this.tags.clear();
         for (i in 0..tags.length) {
@@ -1238,6 +1283,224 @@ public struct Router {
         Some(c) => c.poolIdx,
         null => 0,
     };
+
+    /// The other servers' connections to an account (nrclients).
+    fn remoteCount(borrow this, account: u32) -> u64 {
+        let name = this.names[account as usize].view().bytes();
+        var n: u64 = 0;
+        for (i in 0..this.remoteConns.length()) {
+            let key = this.remoteConns.keyAt(i).view();
+            if (key.length > name.length && key[0..name.length] == name && key[name.length] == 32u8) {
+                n += *this.remoteConns.valueAt(i);
+            }
+        }
+        return n;
+    }
+
+    /// The `n`th dot-separated token of a subject (from 0), or nothing.
+    fn token(subject: Slice<u8>, n: usize) -> Slice<u8> {
+        var start: usize = 0;
+        var at: usize = 0;
+        for (k in 0..subject.length + 1) {
+            if (k == subject.length || subject[k] == 46u8) {
+                if (at == n) {
+                    return subject[start..k];
+                }
+                at += 1;
+                start = k + 1;
+            }
+        }
+        return [];
+    }
+
+    /// accNumConnsReq: an empty request, or one whose "acc" is the account its subject names.
+    fn namesAccount(body: Slice<u8>, name: StringView) -> bool {
+        if (body.length == 0) {
+            return true;
+        }
+        let doc = match (Json.parse(body)) {
+            Ok(d) => d,
+            Err(_) => { return false; }
+        };
+        return match (doc.get("acc")) {
+            Some(v) => (v.asStr() ?? "") == name,
+            null => false,
+        };
+    }
+
+    /// enableAccountTracking: $SYS.REQ.ACCOUNT.<acc>.CONNS, answered to $SYS._INBOX_.<id> by the servers with
+    /// connections to it.
+    fn connsRequest(borrow mut this, account: u32) -> Result<void, RouterError> {
+        let id = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => { return Ok(); }
+        };
+        var subject = Vector<u8>.create();
+        var reply = Vector<u8>.create();
+        var body = Vector<u8>.create();
+        let name = copyText(this.names[account as usize].view());
+        let ok = subject.extend("$SYS.REQ.ACCOUNT.".bytes()).isOk() && subject.extend(name.view().bytes()).isOk() &&
+            subject.extend(".CONNS".bytes()).isOk() && reply.extend("$SYS._INBOX_.".bytes()).isOk() &&
+            reply.extend(id.view().bytes()).isOk() && body.extend("{\"server\":".bytes()).isOk() &&
+            this.serverInfo(mut body).isOk() && body.extend(",\"acc\":".bytes()).isOk() &&
+            jsonText(mut body, name.view().bytes()).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.publish(SYSTEM_CONN, subject.view(), reply, -1, body.view())?;
+        return Ok();
+    }
+
+    /// Another server's event: its account counts (updateRemoteServer, then the clients over the limit closed, the
+    /// newest first), its statsz (the server noted), or its shutdown (its counts forgotten).
+    fn remoteEvent(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        let ours = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => { return Ok(); }
+        };
+        if (req.kind == REMOTE_SHUTDOWN) {
+            let sid = Router.token(req.subject.view(), 2);
+            if (sid.length == 0 || sid == ours.view().bytes()) {
+                return Ok();
+            }
+            var key = Vector<u8>.create();
+            if (!key.extend(sid).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            if (this.servers.get(borrow key).isSome()) {
+                this.forgetServer(sid)?;
+            }
+            return Ok();
+        }
+        let doc = match (Json.parse(req.body.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        var sid = Vector<u8>.create();
+        var seq: u64 = 0;
+        match (doc.get("server")) {
+            Some(s) => {
+                match (s.get("id")) {
+                    Some(v) => {
+                        if (!sid.extend((v.asStr() ?? "").bytes()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
+                match (s.get("seq")) {
+                    Some(v) => { seq = truncate<u64>(v.asI64() ?? 0); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (sid.length == 0 || sid.view() == ours.view().bytes()) {
+            return Ok();
+        }
+        var serverKey = Vector<u8>.create();
+        if (!serverKey.extend(sid.view()).isOk() || !this.servers.put(serverKey, seq).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (req.kind == REMOTE_STATSZ) {
+            return Ok();
+        }
+        let accName = match (doc.get("acc")) {
+            Some(v) => copyText(v.asStr() ?? ""),
+            null => String.create(),
+        };
+        let account = match (this.accountNamed(accName.view().bytes())) {
+            Some(a) => a,
+            null => { return Ok(); } // no local interest in the account
+        };
+        if (this.lazy.get(borrow (account as u64)).isSome() && this.tracked.get(borrow (account as u64)).isNull()) {
+            return Ok(); // a JWT account not used here yet: not registered, so not tracked
+        }
+        let conns = match (doc.get("conns")) {
+            Some(v) => truncate<u64>(v.asI64() ?? 0),
+            null => 0,
+        };
+        var key = Vector<u8>.create();
+        let made = key.extend(accName.view().bytes()).isOk() && key.push(32u8).isOk() && key.extend(sid.view()).isOk();
+        if (!made || !this.remoteConns.put(key, conns).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let limit = match (this.accountLimits.get(borrow (account as u64))) {
+            Some(l) => *l,
+            null => -1,
+        };
+        if (limit < 0) {
+            return Ok();
+        }
+        let total = this.accountConnections(account, 0) + this.remoteCount(account);
+        if (total <= truncate<u64>(limit)) {
+            return Ok();
+        }
+        // Over the limit: some snuck in elsewhere at the same time; the newest here go (maxAccountConnExceeded).
+        var over = total - truncate<u64>(limit);
+        var ids = Vector<u64>.create();
+        for (i in 0..this.conns.length()) {
+            let id = this.conns.keyAt(i);
+            let c = this.conns.valueAt(i);
+            if (id != SYSTEM_CONN && !c.route && c.live && c.connected && !c.closing && c.account == account) {
+                if (!ids.push(id).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        sortIds(mut ids);
+        var k = ids.length;
+        while (k > 0 && over > 0) {
+            k -= 1;
+            this.endClient(
+                ids[k], "-ERR 'maximum account active connections exceeded'\r\n",
+                CLOSED_MAX_ACCOUNT_CONNECTIONS,
+            )?;
+            over -= 1;
+        }
+        return Ok();
+    }
+
+    /// processRemoteServerShutdown: a server gone, its counts with it.
+    fn forgetServer(borrow mut this, sid: Slice<u8>) -> Result<void, RouterError> {
+        var gone = Vector<Vector<u8>>.create();
+        for (i in 0..this.remoteConns.length()) {
+            let key = this.remoteConns.keyAt(i).view();
+            if (key.length > sid.length && key[key.length - sid.length..key.length] == sid &&
+                key[key.length - sid.length - 1] == 32u8) {
+                var copy = Vector<u8>.create();
+                if (!copy.extend(key).isOk() || !gone.push(copy).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        for (i in 0..gone.length) {
+            let _ = this.remoteConns.remove(borrow gone[i]);
+        }
+        var key = Vector<u8>.create();
+        if (!key.extend(sid).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let _ = this.servers.remove(borrow key);
+        return Ok();
+    }
+
+    /// sendShutdownEvent: $SYS.SERVER.<id>.SHUTDOWN, the server's info, for the other servers.
+    fn shutdownEvent(borrow mut this) -> Result<void, RouterError> {
+        let id = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => { return Ok(); }
+        };
+        var subject = Vector<u8>.create();
+        var body = Vector<u8>.create();
+        let ok = subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(id.view().bytes()).isOk() &&
+            subject.extend(".SHUTDOWN".bytes()).isOk() && this.serverInfo(mut body).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.publish(SYSTEM_CONN, subject.view(), Vector<u8>.create(), -1, body.view())?;
+        return Ok();
+    }
 
     fn isAccountRoute(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
         Some(c) => c.routeAccount.length > 0,
@@ -1770,6 +2033,7 @@ public struct Router {
             }
         }
         this.setTags(borrow auth.accountTags);
+        this.setLazyAccounts(borrow auth.jwtAccounts)?;
         // The imports: every shadow ended, the imports replaced, the shadows made again.
         var clientSlots = Vector<u32>.create();
         for (s in 0..this.subs.length) {
@@ -1834,6 +2098,9 @@ public struct Router {
                 Some(j) => j.maxConnections,
                 null => -1,
             };
+            if (!this.accountLimits.put(account as u64, limit).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
             var count: i64 = 0;
             for (k in 0..ids.length) {
                 let id = ids[k];
@@ -2365,6 +2632,10 @@ public struct Router {
             let batch = replace(mut this.internalQueue, Vector<InternalRequest>.create());
             for (i in 0..batch.length) {
                 let req = borrow batch[i];
+                if (req.kind == REMOTE_CONNS || req.kind == REMOTE_STATSZ || req.kind == REMOTE_SHUTDOWN) {
+                    this.remoteEvent(req)?;
+                    continue;
+                }
                 if (req.reply.length == 0) {
                     continue;
                 }
@@ -2661,6 +2932,14 @@ public struct Router {
         if (kind == ACCOUNT_CONNS) {
             match (account) {
                 Some(a) => {
+                    // connsRequest: only an account with local connections answers, and a request that names
+                    // another account than its subject is not.
+                    if (this.accountConnections(a, 0) == 0 || !Router.namesAccount(
+                        req.body.view(),
+                        this.names[a as usize].view(),
+                    )) {
+                        return Ok(null);
+                    }
                     var body = Vector<u8>.create();
                     this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections")?;
                     this.accountStat(mut body, a, false)?;
@@ -3281,9 +3560,24 @@ public struct Router {
                 }
             }
             Cmd.Options(id, o) => {
-                // registerWithAccount: MaxTotalConnectionsReached refuses the connection.
+                // registerWithAccount: MaxTotalConnectionsReached refuses the connection, the other servers'
+                // connections counted too.
+                if (o.accountConnections >= 0) {
+                    if (!this.accountLimits.put(o.account as u64, o.accountConnections).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                // A JWT account's first client registers it: the other servers are asked for its counts
+                // (enableAccountTracking); their answers come after this check, as on nats-server.
+                if (o.issuerKey.view().length() > 0 && this.tracked.get(borrow (o.account as u64)).isNull()) {
+                    if (!this.tracked.put(o.account as u64, true).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.connsRequest(o.account)?;
+                }
                 if (o.accountConnections >= 0 &&
-                    this.accountConnections(o.account, id) >= truncate<u64>(o.accountConnections)) {
+                    this.accountConnections(o.account, id) + this.remoteCount(o.account) >=
+                        truncate<u64>(o.accountConnections)) {
                     match (this.conns.get(borrow id)) {
                         Some(c) => { c.permits.get().refused.store(1); }
                         null => {}
@@ -3374,6 +3668,10 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
+            Cmd.Shutdown(done) => {
+                this.shutdownEvent()?;
+                let _ = done.trySend(true);
+            }
             Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
             Cmd.AsyncInfo(parts) => { this.asyncInfo(borrow parts)?; }
             Cmd.ForwardInfo(from, json) => {

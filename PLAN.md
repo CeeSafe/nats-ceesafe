@@ -1195,7 +1195,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 | 2. Route pooling and per-account routes (`pool_size`, `accounts`), as 2.10 and later speak them | **done** 2026-11-30 | `route.cee` (pool fields in INFO, account routes' parsing), `routes.cee` (pool keys, the solicitor's extra connections), `router.cee` (`carries`, `routePoolIdx`), `options.cee`; config `pinned.conf` |
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | **done** 2026-11-30 | `nats_core/src/s2.cee` (the codec), `route.cee` (modes, negotiation rules), `routes.cee` (the switch, `RouteIn`, `routeWriter`), `options.cee` (`compression`); tests `s2_tests`, `compression_tests` |
 | 4. Route TLS and route permissions (import and export) | **done** 2026-11-30 | `secure.cee` (`RouteTls`), `routes.cee` (`RouteWire`, `routeTasks`, the TLS pump), `router.cee` (`canImport`, `canExport`), `options.cee`, `route.cee` (INFO); tests `cluster_tests`; suite `routes_perms`; certificates `conformance/configs/certs` |
-| 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | | |
+| 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | **done** 2026-12-01 | `router.cee` (`remoteEvent`, `remoteCount`, `connsRequest`, `shutdownEvent`, `Cmd.Shutdown`), `server.cee` (`announceShutdown`), `system.cee` (`cluster` in the server object) |
 | 6. Leaf nodes | | |
 | 7. Gateways | | |
 
@@ -1389,6 +1389,45 @@ What was run, 2026-11-30:
   could not allocate, a whole token included, so a deny list could come out empty with no error; and 18 config
   pushes ignored failure (users, routes, accounts, exports, imports, permission subjects). The lexer now reports a
   lost allocation and the config fails ("out of memory"), as do those pushes.
+
+**Step 5, the system account across the cluster** (recorded 2026-12-01 from nats-server 4d4596372's events.go,
+accounts.go and client.go, and from two-node clusters played by hand):
+- **Already working once routes were:** every request nats-server's servers all answer (`$SYS.REQ.SERVER.PING` and
+  its STATSZ, VARZ, CONNZ, ROUTEZ, SUBSZ, HEALTHZ, IDZ, ACCOUNTZ, JSZ; a server's own by id; an account's CONNZ) was
+  answered by each node of a mixed cluster, and the events (statsz heartbeats, account CONNECT, DISCONNECT and
+  CONNS) crossed the routes, the same as between two nats-servers.
+- **The account connection limit across the cluster** (remoteConnsUpdate, Account.updateRemoteServer,
+  MaxTotalConnectionsReached): each server keeps the other servers' counts per account from their
+  `$SYS.SERVER.ACCOUNT.<acc>.CONNS` events and from the answers to its own `$SYS.REQ.ACCOUNT.<acc>.CONNS`
+  (sent to `$SYS._INBOX_.<id>`). A connection is refused when the local and remote counts reach the account's
+  limit; a remote update that takes the total over closes the newest local clients ("maximum account active
+  connections exceeded"). A JWT account is registered, and its counts tracked and asked for, at its first client,
+  as nats-server registers it at first use; until then other servers' counts for it are ignored ("no local interest
+  in the account"). A CONNS request is answered only by a server with local connections to the account.
+- **Servers coming and going:** other servers are noted from their statsz and CONNS events; a
+  `$SYS.SERVER.<id>.SHUTDOWN` (or LAMEDUCK) from one of them drops its counts. On a signal this server sends its
+  own SHUTDOWN (its server object) before it exits, and gives the routes a moment to carry it.
+- **Events' server object** carries `cluster` when there is one, as nats-server's does.
+
+What was run, 2026-12-01:
+- **Who answers** (a system user on node 0, 16 requests): the same servers answer in a nats-server pair and a mixed
+  pair. First found: an account's CONNS request was answered by a server without connections to it.
+- **Events' fields** (every event and answer a system watcher on node 0 saw from node 1: statsz, CONNECT, DISCONNECT,
+  CONNS both ways, the CONNS request, SHUTDOWN, PING and VARZ answers): the same keys and order with node 1
+  nats-ceesafe as with node 1 nats-server, but for feature_flags (kept). First found: no `cluster`, and no SHUTDOWN.
+- **Account limits** (an operator, a JWT account L with `conn: 2`, bearer users; Go generator outside this tree),
+  four scenarios on fresh two-node clusters in all four arrangements: two clients on node 1 then a third on node 0
+  (the third admitted, then node 0 hears node 1's 2 and closes it, while node 1, hearing node 0's 1, closes its
+  newest); node 1 stopping (node 0 then admits two); node 0 joining after node 1's clients connected (its first
+  client admitted, then closed when node 1's answer comes); all the same as two nats-servers. First found: node 0
+  refused the third at once, having tracked L from the start. A race (two clients on each node at once) is timing
+  dependent on nats-server too, which over-compensates by design: in six runs of each arrangement, between none and
+  two survive, never more than the limit; nats-server pairs more often keep none.
+- **Unit tests** (122) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,075 runs; every earlier suite is unchanged.
+- **Kept:** a cluster name a node adopts from its peers after start is not in its events' server object (the name
+  configured or made up at start is); the single-server system comparisons are as they were (events 15 of 15; the
+  request answers differ as phase 2 recorded: no cpu, mem or gomaxprocs, no sublist cache statistics, Go's JSON
+  error text, account order, internal subscription counts).
 
 ## Later phases
 
