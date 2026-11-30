@@ -1452,10 +1452,46 @@ The plan:
 
 | Part | What | State |
 |---|---|---|
-| 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | |
+| 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | **done** 2026-12-01: `nats_core/src/leafs.cee`, `router.cee` (`leafUp`, `leafInterest`, `linkInterest`, leaf targets), `route.cee` (leaf mode), `options.cee`; suites `leaf`, `leaf_accounts`, `leaf_cluster` |
 | 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | |
 | 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | |
 | 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | |
+
+**Step 6a, the hub** (2026-12-01):
+- **Connections** (`leafs.cee`): the leafnode port; INFO (always `auth_required`, a nonce, the compression offered,
+  `info_on_connect`, `leafnode_urls` for a named host); a leaf's INFO when it compresses, then the switch as on routes
+  (the same S2 codec, negotiation and writer); its CONNECT; the account: a leafnode user's (users each with an
+  account, or one user), else the server's own users as a client's would be, else `$G` when there is no
+  authorization at all; the INFO naming that account; then the route machinery (reader, writer, pinger, TLS-ready
+  wire) with the parser in leaf mode (LS+, LS-, LMSG read for the bound account).
+- **Interest** (`router.cee`): each leaf keeps what it was told (nats-server's smap), counted without its own
+  subscriptions: at connect every subscription of its account (clients', routes', other leafs', stream import
+  shadows), the service imports' subjects, the reply wildcard and the account's `$LDS.<random>`; afterwards each
+  change, LS+ on a subject's first listener and LS- on its last, a queue's LS+ again at each weight. A leaf's own
+  interest goes to the routes (as this server's) and to the other leafs; a route's to the leafs. A leaf that sends
+  the account's `$LDS` back is closed ("Loop detected for leafnode account=...").
+- **Messages:** to a leaf, LMSG (HMSG with headers) without the account, with the queue groups chosen for it; never
+  back to the leaf it came from; from a route, also to leafs. A message from a leaf reaches local subscribers, routes
+  and other leafs, and only the queue groups it names. A leaf's subscriptions are its account's: stream imports
+  shadow them, and a shadowed message goes to the leaf on the subject the import maps it to.
+- **Config:** `leafnodes { listen | host, port, authorization { user, password, account, users }, compression
+  (s2_auto by default; on means s2_auto), no_advertise }`; remotes, tls, isolate and min_version are refused as not
+  supported yet; the keys that tune what is not here (reconnect, advertise, ping) are accepted.
+
+What was run, 2026-12-01 (always with nats-server 4d4596372 leafs, since this server does not solicit yet):
+- **Traces:** this server as the hub of a nats-server leaf: the same lines both ways as between two nats-servers
+  (LS+, `LS+ q.* grp 1`, `LMSG foo r 2`, `HMSG q.a | grp 12 14`, LS-), and the leaf's `/leafz` shows the same
+  compression (s2_uncompressed at a local round trip). First found: LMSG carried the account.
+- **Suite `leaf`** (the 13 route cases across hub and leaf), **`leaf_accounts`** (4: the leaf bound to A by its
+  credentials, B apart, a stream B exports reaching a leaf subscriber, a leaf's request to B's service), the latter
+  also with leafnode users: the same as a nats-server hub, three runs each. First found: no shadows for a leaf's
+  subscriptions, so the imported stream did not reach the leaf.
+- **Suite `leaf_cluster`** (4: a leaf hearing the hub's route peer, the peer hearing the leaf, a queue group on all
+  three, a request from the leaf answered on the peer) with the hub, the peer or both nats-ceesafe: the same.
+- **A refused leaf** (a wrong password): the same `Authorization Violation`. Kept: a hub listening on 0.0.0.0
+  advertises no `leafnode_urls` (nats-server lists its interfaces' addresses, which leafs then also dial).
+- **Unit tests** (124: `leaf_tests` among them) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,301 runs; every earlier suite is unchanged.
+- **Not run yet:** a loop (needs 6b), a leaf with more than one account.
 
 ## Later phases
 

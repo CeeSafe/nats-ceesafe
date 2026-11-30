@@ -1,0 +1,478 @@
+// Leaf nodes (PLAN.md, phase 3 step 6; nats-server's leafnode.go): this server as a hub, accepting leaf
+// connections on its leafnode port.
+//
+// A leaf connection is bound to one account: the account of the user it authenticated as, else `$G`. Its protocol is
+// a route's without the account: `LS+ subject [queue weight]`, `LS- subject [queue]`, `LMSG subject [reply] size`
+// (with `+ reply queues` or `| queues` for queue groups), `HMSG subject [reply] hsize size`. The hub tells each leaf
+// all the interest of its account but the leaf's own, its service imports' subjects and its loop detection subject,
+// `$LDS.<random>`; a leaf that sends that subject back has made a loop.
+
+import json.Json;
+import json.JsonValue;
+import tls.TlsStream;
+
+/// A user of the leafnode port (parseLeafAuthorization): its password, and the account it binds the leaf to (empty:
+/// `$G`).
+public struct LeafUser {
+    public user: String;
+    public pass: String;
+    public account: String;
+}
+
+/// The leafnodes block: the port leafs connect to, who may connect, and the compression offered.
+public struct LeafOptions {
+    public host: String;
+    /// 0: no leafnode port.
+    public port: u16;
+    /// authorization: one user (with its account), or users.
+    public user: String;
+    public pass: String;
+    public account: String;
+    public users: Vector<LeafUser>;
+    /// compression: s2_auto unless set (nats-server's default for leaf nodes), and s2_auto's thresholds.
+    public compression: Compression;
+    public rttThresholds: Vector<u64>;
+    public noAdvertise: bool;
+}
+
+public fn noLeafnodes() -> LeafOptions => LeafOptions {
+    host: String.create(),
+    port: 0,
+    user: String.create(),
+    pass: String.create(),
+    account: String.create(),
+    users: Vector<LeafUser>.create(),
+    compression: Compression.Auto,
+    rttThresholds: defaultRttThresholds(),
+    noAdvertise: false,
+};
+
+public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
+    var users = Vector<LeafUser>.create();
+    for (i in 0..o.users.length) {
+        let _ = users.push(LeafUser {
+            user: copyText(o.users[i].user.view()),
+            pass: copyText(o.users[i].pass.view()),
+            account: copyText(o.users[i].account.view()),
+        });
+    }
+    var rtts = Vector<u64>.create();
+    for (i in 0..o.rttThresholds.length) {
+        let _ = rtts.push(o.rttThresholds[i]);
+    }
+    return LeafOptions {
+        host: copyText(o.host.view()),
+        port: o.port,
+        user: copyText(o.user.view()),
+        pass: copyText(o.pass.view()),
+        account: copyText(o.account.view()),
+        users: users,
+        compression: o.compression,
+        rttThresholds: rtts,
+        noAdvertise: o.noAdvertise,
+    };
+}
+
+/// The hub's INFO to a leaf (copyLeafNodeInfo): always `auth_required`, with the nonce and the compression it offers;
+/// after CONNECT, `connect_info` and the account the leaf is bound to (sendPermsAndAccountInfo).
+fn leafInfoJson(
+    shared: borrow Shared,
+    cid: u64,
+    nonce: Slice<u8>,
+    compression: Compression,
+    remoteAccount: StringView?,
+) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend("INFO {".bytes())?;
+    jsonKey(mut out, "server_id", true)?;
+    jsonText(mut out, shared.serverId.view())?;
+    jsonKey(mut out, "server_name", false)?;
+    jsonText(mut out, shared.serverName.view())?;
+    jsonKey(mut out, "version", false)?;
+    jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    out.extend(",\"proto\":1".bytes())?;
+    let o = borrow shared.leafnodes;
+    let host = if (o.host.view().length() == 0) "0.0.0.0" else o.host.view();
+    jsonKey(mut out, "host", false)?;
+    jsonText(mut out, host.bytes())?;
+    jsonKey(mut out, "port", false)?;
+    jsonNumber(mut out, o.port as u64)?;
+    out.extend(",\"headers\":true,\"auth_required\":true".bytes())?;
+    jsonKey(mut out, "max_payload", false)?;
+    jsonNumber(mut out, truncate<u64>(shared.maxPayload))?;
+    jsonKey(mut out, "client_id", false)?;
+    jsonNumber(mut out, cid)?;
+    if (nonce.length > 0) {
+        jsonKey(mut out, "nonce", false)?;
+        jsonText(mut out, nonce)?;
+    }
+    match (compression) {
+        Compression.NotSupported => {}
+        _ => {
+            jsonKey(mut out, "compression", false)?;
+            jsonText(mut out, compressionName(compression).bytes())?;
+        }
+    }
+    match (remoteAccount) {
+        Some(name) => {
+            out.extend(",\"connect_info\":true".bytes())?;
+            jsonKey(mut out, "remote_account", false)?;
+            jsonText(mut out, name.bytes())?;
+        }
+        null => {}
+    }
+    out.extend(",\"info_on_connect\":true".bytes())?;
+    // leafnode_urls: where leafs may reconnect, when the port is on a named host.
+    if (!o.noAdvertise && host != "0.0.0.0" && host != "::") {
+        jsonKey(mut out, "leafnode_urls", false)?;
+        out.push(91u8)?;
+        var url = String.create();
+        url.append(host)?;
+        url.append(":")?;
+        url.appendNumber(o.port as u64)?;
+        jsonText(mut out, url.view().bytes())?;
+        out.push(93u8)?;
+    }
+    out.extend("}\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// The account a leaf's CONNECT binds it to (by index), or null when it is not authorized: the leafnode users
+/// (each with its account), else its one user, else the server's own users (as a client's), else `$G`.
+fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>) -> u32? {
+    let doc = match (Json.parse(connect)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    let user = leafField(borrow doc, "user");
+    let pass = leafField(borrow doc, "pass");
+    let settings = settingsOf(shared);
+    let auth = borrow settings.get().auth;
+    let o = borrow shared.leafnodes;
+    if (o.users.length > 0) {
+        for (i in 0..o.users.length) {
+            if (o.users[i].user.view() == user.view() &&
+                comparePasswords(o.users[i].pass.view().bytes(), pass.view().bytes())) {
+                return accountIndexOf(auth, o.users[i].account.view());
+            }
+        }
+        return null;
+    }
+    if (o.user.view().length() > 0) {
+        if (o.user.view() == user.view() && comparePasswords(o.pass.view().bytes(), pass.view().bytes())) {
+            return accountIndexOf(auth, o.account.view());
+        }
+        return null;
+    }
+    // No leafnode authorization, and none for clients either: the leaf is bound to $G.
+    if (!auth.required()) {
+        return 0;
+    }
+    let token = leafField(borrow doc, "auth_token");
+    let jwt = leafField(borrow doc, "jwt");
+    let sig = leafField(borrow doc, "sig");
+    let nkey = leafField(borrow doc, "nkey");
+    return match (identify(
+        auth,
+        user.view().bytes(),
+        pass.view().bytes(),
+        token.view().bytes(),
+        nkey.view().bytes(),
+        sig.view().bytes(),
+        nonce,
+        jwt.view().bytes(),
+    )) {
+        Identity.Denied => null,
+        Identity.Unrestricted => 0,
+        Identity.ListedUser(i) => auth.users[i].account,
+        Identity.JwtUser(g) => g.account,
+    };
+}
+
+fn leafField(doc: borrow JsonValue, name: StringView) -> String => match (doc.get(name)) {
+    Some(v) => copyText(v.asStr() ?? ""),
+    null => String.create(),
+};
+
+/// An account by name (empty: $G), or null when there is none.
+fn accountIndexOf(auth: borrow AuthConfig, account: StringView) -> u32? {
+    if (account.length() == 0) {
+        return 0;
+    }
+    for (a in 0..auth.accounts.length) {
+        if (auth.accounts[a].view() == account) {
+            return truncate<u32>(a);
+        }
+    }
+    return null;
+}
+
+/// A leaf's first words: its INFO (when it compresses) or its CONNECT.
+enum LeafHello {
+    Info(Vector<u8>),
+    Connect(Vector<u8>),
+}
+
+async fn leafRead(
+    wire: borrow mut RouteWire,
+    parser: borrow mut RouteParser,
+    input: borrow mut RouteIn,
+    ops: borrow mut Vector<RouteOp>,
+    level: u64,
+) -> LeafHello? {
+    var buffer = [0u8; 4096];
+    loop {
+        if (ops.length == 0 && !parser.parse([], ops).isOk()) {
+            return null;
+        }
+        while (ops.length > 0) {
+            match (ops.remove(0)) {
+                RouteOp.Info(json) => { return LeafHello.Info(json); }
+                RouteOp.Connect(json) => { return LeafHello.Connect(json); }
+                RouteOp.Ping => {
+                    let _ = await routeSend(wire, level, "PONG\r\n".bytes());
+                }
+                RouteOp.Err(_) => { return null; }
+                _ => {}
+            }
+        }
+        let n = await wire.read(mut buffer[..]);
+        if (n == 0) {
+            return null;
+        }
+        if (!input.feed(parser, buffer[0..n], ops)) {
+            return null;
+        }
+    }
+}
+
+/// startLeafNodeAcceptLoop: each connection on the leafnode port in its own task.
+async fn leafAcceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let stream = await listener.accept()?;
+        let id = shared.get().nextRoute.fetchAdd(1);
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => {
+            let _ = await leafConnection(stream, id, sharedHere, mine);
+            return Ok();
+        })?;
+    }
+}
+
+/// One leaf, accepted (createLeafNode, processLeafnodeInfo, processLeafNodeConnect): INFO; the leaf's INFO when it
+/// compresses (then both sides switch, and this server's INFO goes again, compressed); its CONNECT, checked; the INFO
+/// naming its account; then its operations to the router until it ends.
+async fn leafConnection(
+    stream: AsyncTcpStream,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let _ = stream.setNoDelay(true);
+    let address = stream.peerAddress();
+    let startNs = nowNs();
+    let configured = shared.get().leafnodes.compression;
+    let thresholds = copyU64s(borrow shared.get().leafnodes.rttThresholds);
+    let nonce = match (newNonce()) {
+        Ok(n) => n,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var wire = RouteWire.Tcp(stream);
+    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
+    parser.stopAtConnects();
+    var input = RouteIn.create();
+    var ops = Vector<RouteOp>.create();
+    var level: u64 = 0;
+    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null)) {
+        Ok(i) => i,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!await wire.write(info.view())) {
+        return Ok();
+    }
+    var connect = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
+        Some(LeafHello.Connect(json)) => json,
+        Some(LeafHello.Info(json)) => {
+            // negotiateLeafCompression, as routes negotiate it.
+            let chosen = match (negotiated(configured, json.view(), startNs, borrow thresholds)) {
+                Some(c) => c,
+                null => {
+                    await refuseCompression(mut wire, json.view());
+                    return Ok();
+                }
+            };
+            if (writerLevel(chosen) > 0) {
+                level = writerLevel(chosen);
+                if (!input.start(mut parser, mut ops)) {
+                    return Ok();
+                }
+                let again = match (leafInfoJson(
+                    shared.get(),
+                    id,
+                    nonce.view(),
+                    infoCompression(configured, chosen),
+                    null,
+                )) {
+                    Ok(i) => i,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                };
+                if (!await routeSend(mut wire, level, again.view())) {
+                    return Ok();
+                }
+            }
+            match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
+                Some(LeafHello.Connect(c)) => c,
+                _ => { return Ok(); }
+            }
+        }
+        null => { return Ok(); }
+    };
+    let account = match (leafAccount(shared.get(), connect.view(), nonce.view())) {
+        Some(a) => a,
+        null => {
+            let _ = await routeSend(mut wire, level, "-ERR 'Authorization Violation'\r\n".bytes());
+            return Ok();
+        }
+    };
+    let settingsNow = settingsOf(shared.get());
+    let now = settingsNow.get();
+    let accountName = copyText(now.auth.accounts[account as usize].view());
+    let peerName = match (Json.parse(connect.view())) {
+        Ok(doc) => match (doc.get("server_id")) {
+            Some(v) => copyText(v.asStr() ?? ""),
+            null => match (doc.get("name")) {
+                Some(v) => copyText(v.asStr() ?? ""),
+                null => String.create(),
+            },
+        },
+        Err(_) => String.create(),
+    };
+    match (parser.setLeaf(accountName.view().bytes())) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    parser.handshakeDone();
+    let bound = match (leafInfoJson(shared.get(), id, [], configured, Some(accountName.view()))) {
+        Ok(i) => i,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!await routeSend(mut wire, level, bound.view())) {
+        return Ok();
+    }
+    connect.clear();
+    match (parser.parse([], mut ops)) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    // Registered with the router like a connection, then as a leaf of its account.
+    let out = match (Channel<Vector<u8>>.create(65536)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let answer = match (Channel<Arc<AtomicU64>?>.create(4)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let permits = match (PermitSlot.create()) {
+        Ok(slot) => match (Arc<PermitSlot>.create(slot)) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var ip = Vector<u8>.create();
+    var remotePort: u16 = 0;
+    match (address) {
+        Ok(a) => {
+            remotePort = match (a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
+            let _ = appendIp(mut ip, a);
+        }
+        Err(_) => {}
+    }
+    let handle = ConnHandle {
+        permits: permits.clone(),
+        out: out.clone(),
+        pending: pending.clone(),
+        answer: answer.clone(),
+        ip: copyText(StringView.fromUtf8(ip.view()) ?? ""),
+        port: remotePort,
+        startNs: nowNs(),
+    };
+    var register = Vector<Cmd>.create();
+    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.LeafUp(id, account)).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    while (ops.length > 0) {
+        match (routeCommand(id, ops.remove(0))) {
+            Some(cmd) => {
+                if (!register.push(cmd).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            null => {}
+        }
+    }
+    match (await commands.sendAsync(Batch { from: id, cmds: register })) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    match (await answer.recvAsync()) {
+        Ok(_) => {}
+        Err(_) => { return Ok(); }
+    }
+    let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let writing = match (Arc<AtomicU64>.create(AtomicU64.create(level))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pingSent = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let auto = match (configured) {
+        Compression.Auto => level > 0,
+        _ => false,
+    };
+    var plain: AsyncTcpStream? = null;
+    var session: TlsStream? = null;
+    match (wire) {
+        RouteWire.Tcp(s) => { plain = s; }
+        RouteWire.Tls(s) => { session = s; }
+    }
+    let _ = await routeTasks(
+        borrow plain,
+        mut session,
+        mut parser,
+        mut input,
+        id,
+        peerName.view(),
+        shared.get(),
+        borrow commands,
+        borrow answer,
+        borrow out,
+        borrow pending,
+        borrow unanswered,
+        borrow writing,
+        borrow pingSent,
+        if (auto) Some(
+            RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
+        ) else null,
+    );
+    return Ok();
+}

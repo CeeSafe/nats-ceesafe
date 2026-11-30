@@ -242,13 +242,24 @@ fn goDurationList(list: borrow Vector<i64>) -> String {
 
 /// parseCompression, then validateAndNormalizeCompressionOption: "on", "enabled" or true mean s2_fast; s2_auto's
 /// thresholds go up (a 0 anywhere leaves a level out), trailing zeros dropped, one to four of them.
-fn clusterCompression(value: borrow ConfValue, cluster: borrow mut ClusterOptions) -> Result<void, ConfError> {
+fn clusterCompression(value: borrow ConfValue, cluster: borrow mut ClusterOptions) -> Result<void, ConfError> =>
+    compressionOf(value, mut cluster.compression, mut cluster.rttThresholds, "s2_fast", Compression.Accept);
+
+/// A compression option, where `on` is what "on", "enabled" and true mean (s2_fast for routes, s2_auto for leaf
+/// nodes) and `unset` the mode of a block that names none (the default).
+fn compressionOf(
+    value: borrow ConfValue,
+    into: borrow mut Compression,
+    thresholds: borrow mut Vector<u64>,
+    on: StringView,
+    unset: Compression,
+) -> Result<void, ConfError> {
     var mode = String.create();
     var given = Vector<i64>.create();
     var hasThresholds = false;
     match (value) {
         ConfValue.Str(s) => { let _ = mode.append(s.view()); }
-        ConfValue.Bool(b) => { let _ = mode.append(if (*b) "s2_fast" else "off"); }
+        ConfValue.Bool(b) => { let _ = mode.append(if (*b) on else "off"); }
         ConfValue.Map(m) => {
             for (i in 0..m.length()) {
                 let key = lowerKey(m.keyAt(i));
@@ -293,19 +304,19 @@ fn clusterCompression(value: borrow ConfValue, cluster: borrow mut ClusterOption
         }
     }
     if (mode.view().length() == 0) {
-        // Only thresholds: the mode stays nats-server's default, accept.
-        cluster.compression = Compression.Accept;
+        // Only thresholds: the mode stays the default.
+        into = unset;
         return Ok();
     }
     let lower = lowerKey(mode.view());
     let l = lower.view();
-    let m = if (l == "on" || l == "enabled" || l == "true") "s2_fast" else l;
+    let m = if (l == "on" || l == "enabled" || l == "true") on else l;
     if (m == "not supported" || m == "not_supported") {
-        cluster.compression = Compression.NotSupported;
+        into = Compression.NotSupported;
     } else if (m == "disabled" || m == "off" || m == "false") {
-        cluster.compression = Compression.Off;
+        into = Compression.Off;
     } else if (m == "accept") {
-        cluster.compression = Compression.Accept;
+        into = Compression.Accept;
     } else if (m == "auto" || m == "s2_auto") {
         if (hasThresholds) {
             var rtts = Vector<u64>.create();
@@ -342,17 +353,127 @@ fn clusterCompression(value: borrow ConfValue, cluster: borrow mut ClusterOption
                     configError("compression mode ", q(mode.view()).view(), " requires at least one RTT threshold"),
                 );
             }
-            cluster.rttThresholds = rtts;
+            thresholds = rtts;
         }
-        cluster.compression = Compression.Auto;
+        into = Compression.Auto;
     } else if (m == "fast" || m == "s2_fast") {
-        cluster.compression = Compression.Fast;
+        into = Compression.Fast;
     } else if (m == "better" || m == "s2_better") {
-        cluster.compression = Compression.Better;
+        into = Compression.Better;
     } else if (m == "best" || m == "s2_best") {
-        cluster.compression = Compression.Best;
+        into = Compression.Best;
     } else {
         return Err(configError("unsupported compression mode ", q(mode.view()).view(), ""));
+    }
+    return Ok();
+}
+
+/// parseLeafNodes, for this server as a hub (PLAN.md, phase 3 step 6a): the port, its authorization and
+/// compression; remotes and TLS are refused as not supported yet, and the keys that tune what is not here are
+/// accepted.
+fn leafBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected map to define leafnodes, got ", goTypeOf(v), "")); }
+    };
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        let value = m.valueAt(i);
+        if (k == "listen") {
+            hostPort(value, mut options.leafnodes.host, mut options.leafnodes.port)?;
+        } else if (k == "port") {
+            options.leafnodes.port = match (checkedTruncate<u16>(intOf(value, k)?)) {
+                Some(p) => p,
+                null => { return Err(configError("port", " is out of range", "")); }
+            };
+        } else if (k == "host" || k == "net") {
+            options.leafnodes.host = textValue(value, k)?;
+        } else if (k == "authorization") {
+            leafAuthorization(value, mut options.leafnodes)?;
+        } else if (k == "compression") {
+            compressionOf(
+                value,
+                mut options.leafnodes.compression,
+                mut options.leafnodes.rttThresholds,
+                "s2_auto",
+                Compression.Auto,
+            )?;
+        } else if (k == "no_advertise") {
+            options.leafnodes.noAdvertise = match (value) {
+                ConfValue.Bool(b) => *b,
+                _ => { return Err(configError("no_advertise needs a boolean", "", "")); }
+            };
+        } else if (k == "remotes" || k == "tls" || k == "isolate_leafnode_interest" || k == "isolate" ||
+            k == "min_version" || k == "minimum_version") {
+            return Err(configError("leafnodes ", q(m.keyAt(i)).view(), " is not supported yet"));
+        } else if (k == "reconnect" || k == "reconnect_delay" || k == "reconnect_interval" || k == "dial_timeout" ||
+            k == "leafnode_advertise" || k == "advertise" || k == "write_deadline" || k == "write_timeout" ||
+            k == "ping_interval" || k == "ping_max") {
+            // accepted; leaf connections here keep nats-server's defaults for now
+        } else {
+            return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
+        }
+    }
+    return Ok();
+}
+
+/// parseLeafAuthorization: one user and password (with an account), or users, each with its account.
+fn leafAuthorization(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(b) => b,
+        _ => { return Err(configError("Expected map to define authorization", "", "")); }
+    };
+    for (a in 0..block.length()) {
+        let ak = lowerKey(block.keyAt(a));
+        let k = ak.view();
+        if (k == "user" || k == "username") {
+            leaf.user = textValue(block.valueAt(a), "user")?;
+        } else if (k == "pass" || k == "password") {
+            leaf.pass = textValue(block.valueAt(a), "password")?;
+        } else if (k == "account") {
+            leaf.account = textValue(block.valueAt(a), "account")?;
+        } else if (k == "users") {
+            match (block.valueAt(a)) {
+                ConfValue.Array(list) => {
+                    for (u in 0..list.length) {
+                        let entry = match (borrow list[u]) {
+                            ConfValue.Map(e) => e,
+                            _ => { return Err(configError("Expected user entry to be a map/struct", "", "")); }
+                        };
+                        var user = LeafUser { user: String.create(), pass: String.create(), account: String.create() };
+                        for (f in 0..entry.length()) {
+                            let fk = lowerKey(entry.keyAt(f));
+                            if (fk.view() == "user" || fk.view() == "username") {
+                                user.user = textValue(entry.valueAt(f), "user")?;
+                            } else if (fk.view() == "pass" || fk.view() == "password") {
+                                user.pass = textValue(entry.valueAt(f), "password")?;
+                            } else if (fk.view() == "account") {
+                                user.account = textValue(entry.valueAt(f), "account")?;
+                            } else {
+                                return Err(
+                                    configError(
+                                        "Username/Password config only supports 'user', 'password' and 'account', got ",
+                                        q(entry.keyAt(f)).view(),
+                                        "",
+                                    ),
+                                );
+                            }
+                        }
+                        if (!leaf.users.push(user).isOk()) {
+                            return Err(configError("out of memory", "", ""));
+                        }
+                    }
+                }
+                _ => { return Err(configError("Expected users field to be an array", "", "")); }
+            }
+        } else if (k == "timeout" || k == "proxy_required") {
+            // accepted; the leaf's auth timeout here is the client one
+        } else if (k == "nkey") {
+            return Err(configError("leafnode authorization's \"nkey\" is not supported yet", "", ""));
+        } else {
+            return Err(configError("Unknown field ", q(block.keyAt(a)).view(), " parsing leafnode authorization"));
+        }
     }
     return Ok();
 }
@@ -834,7 +955,7 @@ fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resu
 
 fn isUnsupportedFeature(k: StringView) -> bool {
     let keys = [
-        "gateway", "leafnodes", "leaf", "websocket", "ws", "mqtt", "jetstream", "system_account",
+        "gateway", "websocket", "ws", "mqtt", "jetstream", "system_account",
         "https", "https_port", "http_base_path", "trusted", "trusted_keys", "mappings", "maps",
         "write_deadline", "lame_duck_duration", "lame_duck_grace_period", "proxy_protocol", "client_advertise",
         "connect_error_reports", "reconnect_error_reports", "no_header_support", "max_traced_msg_len",
@@ -869,6 +990,8 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         let v = config.valueAt(i);
         if (k == "listen") {
             listen(v, mut options)?;
+        } else if (k == "leafnodes" || k == "leaf") {
+            leafBlock(v, mut options)?;
         } else if (k == "cluster") {
             clusterBlock(v, mut options)?;
         } else if (k == "port") {
