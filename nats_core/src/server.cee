@@ -42,6 +42,9 @@ public struct ServerOptions {
     public maxSubscriptions: i64;
     /// The config file (-c), which a reload reads again; empty without one.
     public configFile: String;
+    /// system_account (empty: $SYS), and no_system_account.
+    public systemAccount: String;
+    public noSystemAccount: bool;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -64,6 +67,8 @@ public struct ServerOptions {
         maxConnections: 65536,
         maxSubscriptions: 0,
         configFile: String.create(),
+        systemAccount: String.create(),
+        noSystemAccount: false,
     };
 }
 
@@ -179,6 +184,7 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
             Err(_) => { return Err(ServeError.NoMemory); }
         }
     }
+    c.system = a.system;
     if (!c.noAuthUser.append(a.noAuthUser.view()).isOk()) {
         return Err(ServeError.NoMemory);
     }
@@ -355,6 +361,11 @@ struct Session {
     name: Vector<u8>;
     nameIsNkey: bool;
     permitVersion: u64;
+    /// Why the reader ended the connection (CLOSED_...), and the user a refused CONNECT named.
+    closeReason: u8;
+    refusedUser: Vector<u8>;
+    /// The user's permissions as configured, for $SYS.REQ.USER.INFO.
+    userPermissions: Permissions?;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -446,7 +457,10 @@ async fn handle(
         Op.Connect(json) => {
             let o = match (parseConnect(json.view())) {
                 Ok(o) => o,
-                Err(ConnectError.Invalid) => { return Ok(Next.End); }
+                Err(ConnectError.Invalid) => {
+                    session.closeReason = CLOSED_PROTOCOL;
+                    return Ok(Next.End);
+                }
                 Err(ConnectError.NoMemory) => { return Err(ServeError.NoMemory); }
             };
             if (cfg.authRequired && !session.connected) {
@@ -469,8 +483,41 @@ async fn handle(
                     else identify(auth, user, pass, token, nkey, sig, nonce);
                 match (who) {
                     Identity.Denied => {
+                        queueCmd(
+                            session,
+                            Cmd.Refused(
+                                session.id,
+                                ConnOptions {
+                                    credentials: Credentials {
+                                        user: Vector<u8>.create(),
+                                        pass: Vector<u8>.create(),
+                                        token: Vector<u8>.create(),
+                                        nkey: Vector<u8>.create(),
+                                        sig: Vector<u8>.create(),
+                                        nonce: Vector<u8>.create(),
+                                        name: Vector<u8>.create(),
+                                        nameIsNkey: false,
+                                    },
+                                    account: 0,
+                                    echo: o.echo,
+                                    headers: o.headers,
+                                    noResponders: o.noResponders,
+                                    name: copyText(o.name.view()),
+                                    lang: copyText(o.lang.view()),
+                                    version: copyText(o.version.view()),
+                                    rttNs: sinceAtLeastOne(rttStart.get().load()),
+                                    responses: null,
+                                    permissions: null,
+                                    announce: false,
+                                },
+                            ),
+                        )?;
                         await flush(session, commands, answer)?;
                         violation(out, pending);
+                        session.closeReason = CLOSED_AUTH_VIOLATION;
+                        let _ = session.refusedUser.extend(
+                            if (o.nkey.view().length() > 0) o.nkey.view().bytes() else o.user.view().bytes(),
+                        );
                         return Ok(Next.End);
                     }
                     Identity.Unrestricted => {}
@@ -487,6 +534,7 @@ async fn handle(
                         }
                         match (permissionsOf(auth, index)) {
                             Some(p) => {
+                                session.userPermissions = copyPermissions(borrow p);
                                 match (ConnPermissions.create(borrow p)) {
                                     Ok(cp) => { session.permissions = cp; }
                                     Err(_) => { return Err(ServeError.NoMemory); }
@@ -537,16 +585,23 @@ async fn handle(
                     },
                     null => null,
                 },
+                permissions: match (borrow session.userPermissions) {
+                    Some(p) => copyPermissions(p),
+                    null => null,
+                },
+                announce: cfg.authRequired,
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (o.protocol < 0 || o.protocol > 1) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'invalid client protocol'\r\n");
+                session.closeReason = CLOSED_BAD_PROTOCOL_VERSION;
                 return Ok(Next.End);
             }
             if (o.noResponders && !o.headers) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'no responders requires headers support'\r\n");
+                session.closeReason = CLOSED_NO_RESPONDERS_HEADERS;
                 return Ok(Next.End);
             }
             if (session.verbose) {
@@ -586,7 +641,10 @@ async fn handle(
             // nats-server reads a client's INFO as JSON and ends the connection when it is not.
             match (Json.parse(json.view())) {
                 Ok(_) => {}
-                Err(_) => { return Ok(Next.End); }
+                Err(_) => {
+                    session.closeReason = CLOSED_PROTOCOL;
+                    return Ok(Next.End);
+                }
             }
         }
         Op.Sub(subject, queue, sid) => {
@@ -732,6 +790,9 @@ async fn reader(
         name: Vector<u8>.create(),
         nameIsNkey: false,
         permitVersion: 0,
+        closeReason: CLOSED_CLIENT,
+        refusedUser: Vector<u8>.create(),
+        userPermissions: null,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -788,6 +849,7 @@ async fn reader(
                 parser.atStart() && first != 67u8 && first != 99u8) {
                 await flush(mut session, commands, answer)?;
                 violation(out, pending);
+                session.closeReason = CLOSED_AUTH_VIOLATION;
                 ending = true;
                 break;
             }
@@ -858,6 +920,11 @@ async fn reader(
                         Some(m) => { let _ = sendText(out, pending, m); }
                         null => {}
                     }
+                    session.closeReason = match (e) {
+                        ParseError.MaxControlLine => CLOSED_MAX_CONTROL_LINE,
+                        ParseError.MaxPayload(_) => CLOSED_MAX_PAYLOAD,
+                        _ => CLOSED_PROTOCOL,
+                    };
                     ending = true;
                 }
             }
@@ -869,7 +936,8 @@ async fn reader(
     }
     await flush(mut session, commands, answer)?;
     var gone = Vector<Cmd>.create();
-    match (gone.push(Cmd.Gone(id))) {
+    let refused = replace(mut session.refusedUser, Vector<u8>.create());
+    match (gone.push(Cmd.Gone(id, session.closeReason, refused))) {
         Ok() => {}
         Err(_) => { return Err(ServeError.NoMemory); }
     }
@@ -1024,6 +1092,7 @@ async fn pinger(
     permits: borrow Arc<PermitSlot>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
     let initial = settingsOf(shared);
     var interval = initial.get().pingIntervalMs * 1000000;
@@ -1069,6 +1138,7 @@ async fn pinger(
                     Some(a) => {
                         if (at >= a) {
                             let _ = sendText(out, pending, "-ERR 'Authentication Timeout'\r\n");
+                            endReason.get().store(CLOSED_AUTH_TIMEOUT as u64);
                             out.close();
                             return await park();
                         }
@@ -1085,6 +1155,7 @@ async fn pinger(
                     if (needRtt || idle >= interval) {
                         if (pingsOut.get().load() + 1 > maxPingsOut) {
                             let _ = sendText(out, pending, "-ERR 'Stale Connection'\r\n");
+                            endReason.get().store(CLOSED_STALE as u64);
                             out.close();
                             // The writer sends the -ERR last and then ends the connection, and with it this race;
                             // returning here would cancel the writer before it sent the -ERR.
@@ -1296,6 +1367,11 @@ async fn connectionBody(
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     var register = Vector<Cmd>.create();
+    // Why the pinger ended the connection, if it did (the disconnect event's reason).
+    let endReason = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     let permits = match (PermitSlot.create()) {
         Ok(slot) => match (Arc<PermitSlot>.create(slot)) {
             Ok(a) => a,
@@ -1354,12 +1430,13 @@ async fn connectionBody(
             borrow permits,
             borrow lastIn,
             borrow connectSignal,
+            borrow endReason,
         ),
     );
     // However the connection ended (the client, an error, or the router cutting it off), the router forgets it. When
     // the reader ended first it has done so already, and a second Gone changes nothing.
     var gone = Vector<Cmd>.create();
-    match (gone.push(Cmd.Gone(id))) {
+    match (gone.push(Cmd.Gone(id, truncate<u8>(endReason.get().load()), Vector<u8>.create()))) {
         Ok() => { let _ = await commands.sendAsync(Batch { from: id, cmds: gone }); }
         Err(_) => {}
     }
@@ -1452,6 +1529,17 @@ public struct Server {
             Err(_) => { return Err(ServeError.NoMemory); }
         };
         router.limitSubscriptions(options.maxSubscriptions);
+        if (options.auth.system != NO_SYSTEM) {
+            let info = SystemInfo {
+                name: copyText(StringView.fromUtf8(shared.get().serverName.view()) ?? ""),
+                host: copyText(StringView.fromUtf8(shared.get().host.view()) ?? ""),
+                id: copyText(StringView.fromUtf8(shared.get().serverId.view()) ?? ""),
+            };
+            match (router.enableSystem(options.auth.system, info)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
         let routerCommands = commands.clone();
         // Monitoring, when an HTTP port is set.
         let httpHost = copyText(if (options.httpHost.view().length() > 0) options.httpHost.view()
@@ -1487,6 +1575,10 @@ public struct Server {
                 Ok(c) => c,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
+            systemAccount: copyText(
+                if (options.auth.system != NO_SYSTEM) options.auth.accounts[options.auth.system as usize].view()
+                    else "",
+            ),
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }

@@ -569,7 +569,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
-| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a and 7b done 2026-11-30; 7c next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a, 7b and 7c (first part) done 2026-11-30; 7d next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
 | 8. JWT and operator mode, resolver | | |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
@@ -868,6 +868,54 @@ What was run, 2026-11-30:
 - **/connz after a reload** closed one of two clients: it showed 1, then 0 after the other left.
 - **All eleven suites** are still the same, and both monitor comparisons. **Unit tests:** 78 passed (flags and
   switches, refusals with nats-server's messages); `ceesafec test --sweep alloc` gave 0 failures in 3,440 runs.
+
+**Step 7c, the system account (first part).** Read from upstream `server/events.go` (initEventTracking,
+registerSystemImports, sendAccConnsUpdate, accountConnectEvent, accountDisconnectEvent, userInfoReq, zReq, the
+event structs), `server/opts.go` and `server/server.go` (system_account, no_system_account).
+- **The account:** `$SYS` always exists (as on nats-server), or the account `system_account` names, which must be
+  defined ("error resolving system account: account missing"); `no_system_account` turns it off. /accountz lists it,
+  with system_account and is_system.
+- **The four services every account imports** from it, so any client can ask about its own account:
+  `$SYS.REQ.USER.INFO` (its user, account and permissions, as publicPermissions writes them),
+  `$SYS.REQ.ACCOUNT.PING.CONNZ` and `$SYS.REQ.SERVER.PING.CONNZ` (the account's connz), and
+  `$SYS.REQ.ACCOUNT.PING.STATZ` (its account_statz). They are real service imports (/accountz shows them), answered
+  by the system client's internal subscriptions in the router through the reply mapping of step 3. Other `$SYS`
+  requests get no responders from an ordinary account, as on nats-server.
+- **Events** for clients of the system account: `$SYS.ACCOUNT.<acc>.CONNECT` (when auth is required, as nats-server
+  sends it from isClientAuthorized), `.DISCONNECT` (for every client, with its counts and reason: Client Closed,
+  Authentication Failure, Protocol Violation, Slow Consumer, Stale Connection, ...; a refused CONNECT still reports
+  its user, name, lang, version and RTT), and both conns updates, `$SYS.SERVER.ACCOUNT.<acc>.CONNS` and
+  `$SYS.ACCOUNT.<acc>.SERVER.CONNS`, when a client joins or leaves an account other than `$G`. Events are written
+  with an empty reply, so their MSG lines have two spaces before the size, as nats-server's do.
+- **The JSON** is encoding/json's: compact, in the structs' field order, with `<`, `>` and `&` escaped. The server
+  object has a sequence number per message; ids are nuids.
+- **Per-account counters** (what an account's clients sent and received, slow consumers) feed statz and the conns
+  events; an account's subscription count includes its service imports, which are subscriptions on nats-server.
+- **The cost of four imports in every account:** a publish now checks the subject's first token against its
+  account's import subjects before trying them (all the system ones begin with `$SYS`).
+- **/connz** has `rtt` now, as Go's time.Duration writes it ("273.333µs"), and leaves out the system client.
+- **Differences kept:** the server object has no `feature_flags` (JetStream capabilities this server does not have),
+  so each system message is 93 bytes shorter; its version is 2.16.0, as in INFO. nats-server writes some times in its
+  local zone; these are UTC. nats-server answers requests from a separate send loop, so its answers can come after
+  the PONG that follows the request; nats-ceesafe's come before it.
+- **Not yet (7d):** the system user's own requests (`$SYS.REQ.SERVER.PING`, `.VARZ`, `.SUBSZ`, ... and the
+  `$SYS.REQ.SERVER.<id>.*` and `$SYS.REQ.ACCOUNT.<acc>.*` ones), the STATSZ heartbeat and the conns heartbeat every
+  30 s, auth error events, and the rest of nats-server's internal `$SYS` subscriptions (so /subsz totals still
+  differ).
+
+What was run, 2026-11-30:
+- **A system-account comparison** (Python, outside this tree) ran the same sessions on both servers, a system user
+  subscribed to the events: a user of account A connecting, asking the four services and `$SYS.REQ.SERVER.PING`; a
+  `$G` user asking for its user info; a refused login; a protocol error; a client leaving. Every system message was
+  compared as JSON, with what differs between any two servers set aside (ids, times, sequence numbers, ports, client
+  ids, RTTs, the version, and byte counts, which differ by the feature_flags). With freshly started servers, **15 of
+  15 messages were the same**, in the same order. Two runs against one long-running nats-server first differed in
+  the account counters, which had kept counting; the comparison restarts both servers.
+- **A probe mistake:** the first runs reused one sid for every request's inbox, so later ones had no subscriber.
+- **All eleven suites,** both monitor comparisons (now with the `$SYS` imports in /accountz on both sides, A's and
+  `$G`'s details are the same too) and **unit tests:** 82 passed (Go's durations, JSON escaping, user info
+  permissions, the system account set-up and its error); `ceesafec test --sweep alloc` gave 0 failures in 3,531
+  runs.
 
 ## Later phases
 

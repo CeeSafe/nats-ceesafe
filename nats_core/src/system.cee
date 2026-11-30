@@ -1,0 +1,292 @@
+// The system account (PLAN.md, phase 2 step 7c): nats-server's `$SYS` account and its events (`server/events.go`).
+//
+// - **The account:** `$SYS`, or the one `system_account` names. Every other account imports four of its services,
+//   so any client may ask `$SYS.REQ.USER.INFO`, `$SYS.REQ.ACCOUNT.PING.CONNZ`, `$SYS.REQ.SERVER.PING.CONNZ` and
+//   `$SYS.REQ.ACCOUNT.PING.STATZ` about its own account (registerSystemImports).
+// - **The events** a client of the system account may subscribe to: `$SYS.ACCOUNT.<acc>.CONNECT` and `.DISCONNECT`,
+//   and the account's connection counts, `$SYS.ACCOUNT.<acc>.SERVER.CONNS` and `$SYS.SERVER.ACCOUNT.<acc>.CONNS`.
+//
+// The JSON is written as encoding/json writes it: compact, fields in the structs' order, and strings with `<`, `>`
+// and `&` escaped (< ...).
+
+/// The system account's name when none is configured (DEFAULT_SYSTEM_ACCOUNT).
+public const SYSTEM_ACCOUNT: StringView = "$SYS";
+
+/// The services each account imports from the system account: what its clients publish, and the subject it has
+/// there (`<acc>` is the account's name).
+public fn systemImports(
+    account: StringView,
+    out: borrow mut Vector<ServiceImport>,
+    into: u32,
+    dest: u32,
+) -> Result<void, AllocError> {
+    let local = [
+        "$SYS.REQ.ACCOUNT.PING.CONNZ", "$SYS.REQ.SERVER.PING.CONNZ", "$SYS.REQ.ACCOUNT.PING.STATZ",
+        "$SYS.REQ.USER.INFO",
+    ];
+    for (i in 0..local.length) {
+        var to = String.create();
+        if (i == 3) {
+            to.append("$SYS.REQ.USER.")?;
+            to.append(account)?;
+            to.append(".INFO")?;
+        } else {
+            to.append("$SYS.REQ.ACCOUNT.")?;
+            to.append(account)?;
+            to.append(if (i == 2) ".STATZ" else ".CONNZ")?;
+        }
+        var from = String.create();
+        from.append(local[i])?;
+        out.push(ServiceImport {
+            into: into,
+            dest: dest,
+            from: from,
+            to: to,
+            responseType: ResponseType.Singleton,
+            thresholdMs: RESPONSE_THRESHOLD_MS,
+            share: i == 3,
+        })?;
+    }
+    return Ok();
+}
+
+/// encoding/json's string: quoted, with `"`, `\`, control characters, and `<`, `>`, `&` escaped.
+public fn jsonText(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, AllocError> {
+    let hex = "0123456789abcdef".bytes();
+    out.push(34u8)?;
+    for (i in 0..s.length) {
+        let c = s[i];
+        if (c == 34u8 || c == 92u8) {
+            out.push(92u8)?;
+            out.push(c)?;
+        } else if (c == 10u8) {
+            out.extend("\\n".bytes())?;
+        } else if (c == 13u8) {
+            out.extend("\\r".bytes())?;
+        } else if (c == 9u8) {
+            out.extend("\\t".bytes())?;
+        } else if (c < 32u8 || c == 60u8 || c == 62u8 || c == 38u8) {
+            out.extend("\\u00".bytes())?;
+            out.push(hex[(c / 16u8) as usize])?;
+            out.push(hex[(c % 16u8) as usize])?;
+        } else {
+            out.push(c)?;
+        }
+    }
+    out.push(34u8)?;
+    return Ok();
+}
+
+/// `"key":` after a comma when `first` is false.
+public fn jsonKey(out: borrow mut Vector<u8>, key: StringView, first: bool) -> Result<void, AllocError> {
+    if (!first) {
+        out.push(44u8)?;
+    }
+    jsonText(mut out, key.bytes())?;
+    out.push(58u8)?;
+    return Ok();
+}
+
+public fn jsonNumber(out: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    var s = String.create();
+    s.appendNumber(n)?;
+    out.extend(s.view().bytes())?;
+    return Ok();
+}
+
+/// A nuid: 22 characters of base 62, as nats-server's event IDs are.
+public fn eventId(out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes();
+    var raw = [0u8; 22];
+    match (Random.fill(mut raw[..])) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    for (i in 0..22) {
+        out.push(digits[(raw[i] % 62u8) as usize])?;
+    }
+    return Ok();
+}
+
+fn trimmedFraction(out: borrow mut String, whole: u64, fraction: u64, width: u32) {
+    let _ = out.appendNumber(whole);
+    if (fraction == 0) {
+        return;
+    }
+    var digits = String.create();
+    var f = fraction;
+    var w = width;
+    // Leading zeros, then the digits without trailing zeros.
+    var div: u64 = 1;
+    for (i in 1..w) {
+        div = div * 10;
+    }
+    var text = String.create();
+    while (div > 0) {
+        let d = (f / div) % 10;
+        let _ = text.appendNumber(d);
+        div = div / 10;
+    }
+    let bytes = text.view().bytes();
+    var end = bytes.length;
+    while (end > 0 && bytes[end - 1] == 48u8) {
+        end -= 1;
+    }
+    let _ = digits.append(StringView.fromUtf8(bytes[0..end]) ?? "");
+    let _ = out.append(".");
+    let _ = out.append(digits.view());
+    w = 0;
+}
+
+/// time.Duration's String for durations under an hour: 853µs, 1.25ms, 2.5s, 1m30s.
+public fn goDuration(ns: u64) -> String {
+    var s = String.create();
+    if (ns == 0) {
+        let _ = s.append("0s");
+        return s;
+    }
+    if (ns < 1000) {
+        let _ = s.appendNumber(ns);
+        let _ = s.append("ns");
+    } else if (ns < 1000000) {
+        trimmedFraction(mut s, ns / 1000, ns % 1000, 3);
+        let _ = s.append("µs");
+    } else if (ns < 1000000000) {
+        trimmedFraction(mut s, ns / 1000000, ns % 1000000, 6);
+        let _ = s.append("ms");
+    } else {
+        let minutes = ns / 60000000000;
+        let rest = ns % 60000000000;
+        if (minutes >= 60) {
+            let _ = s.appendNumber(minutes / 60);
+            let _ = s.append("h");
+        }
+        if (minutes > 0) {
+            let _ = s.appendNumber(minutes % 60);
+            let _ = s.append("m");
+        }
+        trimmedFraction(mut s, rest / 1000000000, rest % 1000000000, 9);
+        let _ = s.append("s");
+    }
+    return s;
+}
+
+/// What the `server` object of every system message says (ServerInfo), without its seq and time.
+public struct SystemInfo {
+    public name: String;
+    public host: String;
+    public id: String;
+}
+
+/// The `"server":{...}` object: name, host, id, ver, jetstream, flags, seq and time (feature_flags, which describe
+/// JetStream's capabilities, are not written).
+public fn serverObject(
+    out: borrow mut Vector<u8>,
+    info: borrow SystemInfo,
+    seq: u64,
+    nowNs: u64,
+) -> Result<void, AllocError> {
+    out.push(123u8)?;
+    jsonKey(mut out, "name", true)?;
+    jsonText(mut out, info.name.view().bytes())?;
+    jsonKey(mut out, "host", false)?;
+    jsonText(mut out, info.host.view().bytes())?;
+    jsonKey(mut out, "id", false)?;
+    jsonText(mut out, info.id.view().bytes())?;
+    jsonKey(mut out, "ver", false)?;
+    jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    out.extend(",\"jetstream\":false,\"flags\":0".bytes())?;
+    jsonKey(mut out, "seq", false)?;
+    jsonNumber(mut out, seq)?;
+    jsonKey(mut out, "time", false)?;
+    jsonText(mut out, formatTime(nowNs).view().bytes())?;
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// DataStats: msgs and bytes, with the gateway, route and leaf counts nats-server adds (all 0 here) when `full`.
+public fn dataStats(out: borrow mut Vector<u8>, msgs: u64, bytes: u64, full: bool) -> Result<void, AllocError> {
+    out.extend("{\"msgs\":".bytes())?;
+    jsonNumber(mut out, msgs)?;
+    out.extend(",\"bytes\":".bytes())?;
+    jsonNumber(mut out, bytes)?;
+    if (full) {
+        out.extend(
+            ",\"gateways\":{\"msgs\":0,\"bytes\":0},\"routes\":{\"msgs\":0,\"bytes\":0},\"leafs\":{\"msgs\":0,\"bytes\":0}".bytes(),
+        )?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// A subject list for permissions JSON: `"allow":[...]` and `"deny":[...]`, each left out when absent or empty.
+fn subjectPermission(out: borrow mut Vector<u8>, p: borrow SubjectPermission) -> Result<void, AllocError> {
+    out.push(123u8)?;
+    var first = true;
+    match (borrow p.allow) {
+        Some(list) => {
+            if (list.length > 0) {
+                jsonKey(mut out, "allow", first)?;
+                first = false;
+                out.push(91u8)?;
+                for (i in 0..list.length) {
+                    if (i > 0) {
+                        out.push(44u8)?;
+                    }
+                    jsonText(mut out, list[i].view().trim().bytes())?;
+                }
+                out.push(93u8)?;
+            }
+        }
+        null => {}
+    }
+    match (borrow p.deny) {
+        Some(list) => {
+            if (list.length > 0) {
+                jsonKey(mut out, "deny", first)?;
+                out.push(91u8)?;
+                for (i in 0..list.length) {
+                    if (i > 0) {
+                        out.push(44u8)?;
+                    }
+                    jsonText(mut out, list[i].view().trim().bytes())?;
+                }
+                out.push(93u8)?;
+            }
+        }
+        null => {}
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// publicPermissions as JSON: publish, subscribe and, with allow_responses, responses (max, and ttl in ns).
+public fn permissionsJson(out: borrow mut Vector<u8>, p: borrow Permissions) -> Result<void, AllocError> {
+    out.extend("{\"publish\":".bytes())?;
+    subjectPermission(mut out, borrow p.publish)?;
+    out.extend(",\"subscribe\":".bytes())?;
+    subjectPermission(mut out, borrow p.subscribe)?;
+    match (borrow p.responses) {
+        Some(r) => {
+            out.extend(",\"responses\":{\"max\":".bytes())?;
+            var s = String.create();
+            if (r.maxMsgs < 0) {
+                s.append("-")?;
+                s.appendNumber(truncate<u64>(0 - r.maxMsgs))?;
+            } else {
+                s.appendNumber(truncate<u64>(r.maxMsgs))?;
+            }
+            out.extend(s.view().bytes())?;
+            out.extend(",\"ttl\":".bytes())?;
+            if (r.expiresMs < 0) {
+                out.extend("-1000000".bytes())?;
+            } else {
+                jsonNumber(mut out, truncate<u64>(r.expiresMs) * 1000000)?;
+            }
+            out.push(125u8)?;
+        }
+        null => {}
+    }
+    out.push(125u8)?;
+    return Ok();
+}
