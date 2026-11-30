@@ -569,7 +569,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
-| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | next | |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | 7a done 2026-11-30; 7b next | 7a: `monitor.cee`, `router.cee` (Cmd.Subs) |
 | 8. JWT and operator mode, resolver | | |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
@@ -804,6 +804,35 @@ What was run, 2026-11-30:
 - **Other suites,** with freshly started servers: core 36, user 12, token 5, perms 12, accounts 8, imports 17,
   nkeys 12, tls 8 and tlsverify 4 are all still the same.
 - **Unit tests:** `nats_core` gives 75 passed; `ceesafec test --sweep alloc` gave 0 failures in 3,195 runs.
+
+**Step 7 in three parts.** nats-server always runs a system account, `$SYS`, with about 70 internal
+subscriptions and service imports into every account, and /subsz and /accountz count them. So the step is split:
+7a the two endpoints for what clients make, 7b config reload, 7c the system account (its requests, events and
+internal subscriptions), after which the endpoints' totals can match too.
+
+**Step 7a, /subsz and /accountz.** Read from upstream `server/monitor.go` (Subsz, HandleSubsz, Accountz,
+accountInfo, newExtImport).
+- **/subsz** (and /subscriptionsz): the sublist stats of all accounts or of `acc`, and with `subs` the
+  subscriptions, shadows included (in the exporting account, for a client of the importing one), each with its
+  account, subject, queue, sid, delivered count, maximum and cid; filtered by `acc` and by `test` (a literal
+  subject they would match), sorted by cid, sid and subject, paged by `offset` and `limit` (1,024). Bad values are
+  400s with Go's strconv messages, and a non-literal test is nats-server's error.
+- **/accountz:** the account names, or with `acc` an account's details: connections, subscriptions, exports
+  (services then streams, with response_type and approved_accounts) and imports (streams with local_subject,
+  services with to and local_subject), name_tag and sublist_stats. An unknown account is a 400.
+- **Not the same yet:** without `$SYS`, the totals and the `$SYS` imports are missing (7c); without a match cache,
+  num_cache, cache_hit_rate and the fanouts are 0.
+
+What was run, 2026-11-30:
+- **A comparison script** (Python, kept outside this tree with the phase 1 monitor script) ran the same clients
+  on both servers (two accounts with a stream and a service import), set nats-server's `$SYS` entries and internal
+  clients aside, and compared. /subsz with no filter, `acc=A`, `acc=B`, `test=foo`, `test=pub.x`, an unknown
+  account, a wildcard test (400) and a bad `subs` (400) were **all the same**, including shadow subscriptions,
+  delivered counts and an UNSUB maximum. /accountz's list, B's details and an unknown account were the same; A's
+  and `$G`'s differ only in the `imports` key, which on nats-server holds only `$SYS` imports.
+- **The phase 1 monitor comparison** (/healthz, /varz, /connz) found no problems.
+- **All eleven suites** are still the same. **Unit tests:** 76 passed (the /subsz order, filters and paging);
+  `ceesafec test --sweep alloc` gave 0 failures in 3,369 runs.
 
 ## Later phases
 

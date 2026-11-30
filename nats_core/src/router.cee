@@ -85,7 +85,42 @@ fn copyText(s: StringView) -> String {
     return c;
 }
 
+/// One subscription for /subsz: in the subject space of `space` (a shadow sits in the exporting account's), for a
+/// client of `account`.
+public struct SubEntry {
+    public space: u32;
+    public account: u32;
+    public subject: String;
+    public queue: String;
+    public sid: String;
+    public msgs: u64;
+    public max: u64;
+    public cid: u64;
+}
+
+/// An account's subject space, for /subsz and /accountz (SublistStats without a cache; ClientCnt).
+public struct SpaceStats {
+    public subscriptions: u64;
+    public inserts: u64;
+    public removes: u64;
+    public matches: u64;
+    public clients: u64;
+}
+
+public struct SubsReport {
+    public subs: Vector<SubEntry>;
+    public spaces: Vector<SpaceStats>;
+}
+
+fn bytesText(b: Slice<u8>) -> String {
+    var s = String.create();
+    let _ = s.append(StringView.fromUtf8(b) ?? "");
+    return s;
+}
+
 public enum Cmd {
+    /// Every subscription, when the flag is set, and each account's counters
+    Subs(Channel<SubsReport>, bool),
     Register(u64, ConnHandle),
     /// What CONNECT set
     Options(u64, ConnOptions),
@@ -370,6 +405,8 @@ public struct Router {
     slowConsumers: u64;
     /// The accounts' names, for Nats-Request-Info.
     names: Vector<String>;
+    /// Per account: its sublist's inserts, removes and matches (SublistStats).
+    spaceStats: Vector<SpaceStats>;
     imports: Imports;
     /// Per account: its service reply mappings, by `_R_.` subject, and the prefix of the ones it makes.
     responses: Vector<HashMap<Vector<u8>, Response>>;
@@ -389,11 +426,13 @@ public struct Router {
         var nameList = Vector<String>.create();
         var responses = Vector<HashMap<Vector<u8>, Response>>.create();
         var replyPrefixes = Vector<Vector<u8>>.create();
+        var spaceStats = Vector<SpaceStats>.create();
         for (i in 0..(if (accountCount == 0) 1 else accountCount)) {
             let name = if (i < accountCount) names[i].view() else "$G";
             let ok = nameList.push(copyText(name)).isOk() &&
                 responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
-                replyPrefixes.push(Vector<u8>.create()).isOk();
+                replyPrefixes.push(Vector<u8>.create()).isOk() &&
+                spaceStats.push(SpaceStats { subscriptions: 0, inserts: 0, removes: 0, matches: 0, clients: 0 }).isOk();
             if (!ok) {
                 return Err(RouterError.NoMemory);
             }
@@ -422,6 +461,7 @@ public struct Router {
             outBytes: 0,
             slowConsumers: 0,
             names: nameList,
+            spaceStats: spaceStats,
             imports: match (imports.copy()) {
                 Ok(c) => c,
                 Err(_) => { return Err(RouterError.NoMemory); }
@@ -626,6 +666,10 @@ public struct Router {
                     null => {}
                 }
             }
+            Cmd.Subs(reply, withSubs) => {
+                let report = this.subsReport(withSubs);
+                let _ = reply.trySend(report);
+            }
             Cmd.Stats(reply, withSubjects) => {
                 let snapshot = this.snapshot(withSubjects);
                 let _ = reply.trySend(snapshot);
@@ -714,7 +758,7 @@ public struct Router {
         let slot = this.newSlot()?;
         let q: Slice<u8>? = if (hasQueue) queueBytes.view() else null;
         match (this.accounts[account as usize].insert(subject.view(), q, slot)) {
-            Ok() => {}
+            Ok() => { this.spaceStats[account as usize].inserts += 1; }
             Err(_) => {
                 let _ = this.freeSubs.push(slot);
                 return Ok(); // the reader checked the subject; anything else is out of memory
@@ -789,7 +833,7 @@ public struct Router {
             let conn = s.conn;
             let q: Slice<u8>? = if (hasQueue) queueCopy.view() else null;
             match (this.accounts[exporter as usize].insert(subjectCopy.view(), q, shadow)) {
-                Ok() => {}
+                Ok() => { this.spaceStats[exporter as usize].inserts += 1; }
                 Err(_) => {
                     let _ = this.freeSubs.push(shadow);
                     continue;
@@ -844,7 +888,9 @@ public struct Router {
         }
         s.used = false;
         let q: Slice<u8>? = if (s.hasQueue) s.queue.view() else null;
-        let _ = this.accounts[s.account as usize].remove(s.subject.view(), q, slot);
+        if (this.accounts[s.account as usize].remove(s.subject.view(), q, slot).isOk()) {
+            this.spaceStats[s.account as usize].removes += 1;
+        }
         let _ = this.freeSubs.push(slot);
         if (s.importOf != 0) {
             return; // a shadow: its connection's sids name the subscription it shadows
@@ -1004,6 +1050,7 @@ public struct Router {
         imported: bool,
     ) -> Result<bool, RouterError> {
         var result = replace(mut this.result, MatchResult.create());
+        this.spaceStats[account as usize].matches += 1;
         match (this.accounts[account as usize].matchSubject(subject, mut result)) {
             Ok() => {}
             Err(_) => {
@@ -1348,6 +1395,51 @@ public struct Router {
             null => {}
         }
         return Ok();
+    }
+
+    /// localSubs for every account, with each subscription's delivered count and maximum.
+    fn subsReport(borrow this, withSubs: bool) -> SubsReport {
+        var spaces = Vector<SpaceStats>.create();
+        for (a in 0..this.spaceStats.length) {
+            let st = borrow this.spaceStats[a];
+            let _ = spaces.push(SpaceStats {
+                subscriptions: this.accounts[a].count() as u64,
+                inserts: st.inserts,
+                removes: st.removes,
+                matches: st.matches,
+                clients: 0,
+            });
+        }
+        for (i in 0..this.conns.length()) {
+            let account = this.conns.valueAt(i).account as usize;
+            if (account < spaces.length) {
+                spaces[account].clients += 1;
+            }
+        }
+        var subs = Vector<SubEntry>.create();
+        if (withSubs) {
+            for (i in 0..this.subs.length) {
+                let s = borrow this.subs[i];
+                if (!s.used) {
+                    continue;
+                }
+                let clientAccount = match (this.conns.get(borrow s.conn)) {
+                    Some(c) => c.account,
+                    null => s.account,
+                };
+                let _ = subs.push(SubEntry {
+                    space: s.account,
+                    account: clientAccount,
+                    subject: bytesText(s.subject.view()),
+                    queue: bytesText(if (s.hasQueue) s.queue.view() else []),
+                    sid: bytesText(s.sid.view()),
+                    msgs: s.delivered,
+                    max: s.max,
+                    cid: s.conn,
+                });
+            }
+        }
+        return SubsReport { subs: subs, spaces: spaces };
     }
 
     fn snapshot(borrow this, withSubjects: bool) -> Snapshot {

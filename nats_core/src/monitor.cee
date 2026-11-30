@@ -1,7 +1,13 @@
-// Monitoring over HTTP: nats-server's `server/monitor.go` for /healthz, /varz and /connz, with the fields phase 1
-// has, in nats-server's names and order. The router gives a snapshot of its counters (Cmd.Stats).
+// Monitoring over HTTP: nats-server's `server/monitor.go` for /healthz, /varz, /connz, /subsz (/subscriptionsz) and
+// /accountz, in nats-server's names and order. The router gives a snapshot of its counters (Cmd.Stats) and of its
+// subscriptions (Cmd.Subs).
 //
 // Where it differs from nats-server:
+// - **No system account yet** (PLAN.md, phase 2 step 7c): nats-server's $SYS account, its internal clients'
+//   subscriptions and the $SYS service imports of every account are not in /subsz or /accountz, so their counts
+//   are the clients' only.
+// - **No match cache:** /subsz's num_cache, cache_hit_rate, max_fanout and avg_fanout are 0.
+// - **Order of /accountz lists:** accounts, exports and imports in config order; nats-server's come from maps.
 // - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, cluster, gateway,
 //   leaf, mqtt, websocket, jetstream, tls_timeout, write_deadline, http_req_stats, config_digest, feature_flags,
 //   system_account and the per-kind stats. /connz leaves out rtt.
@@ -128,6 +134,9 @@ public struct MonitorInfo {
     public maxPingsOut: u64;
     public authTimeoutMs: u64;
     public startNs: u64;
+    /// For /accountz: the accounts by name, their imports and exports.
+    public accountNames: Vector<String>;
+    public links: Imports;
 }
 
 fn writeSeconds(w: borrow mut JsonWriter, ms: u64) -> Result<void, JsonWriteError> {
@@ -251,6 +260,328 @@ public fn connzJson(
     return w.finish();
 }
 
+/// SublistStats without a match cache: num_cache, cache_hit_rate and the fanouts are 0.
+fn sublistStats(
+    w: borrow mut JsonWriter,
+    subscriptions: u64,
+    inserts: u64,
+    removes: u64,
+    matches: u64,
+) -> Result<void, JsonWriteError> {
+    field(mut w, "num_subscriptions", subscriptions)?;
+    field(mut w, "num_cache", 0)?;
+    field(mut w, "num_inserts", inserts)?;
+    field(mut w, "num_removes", removes)?;
+    field(mut w, "num_matches", matches)?;
+    field(mut w, "cache_hit_rate", 0)?;
+    field(mut w, "max_fanout", 0)?;
+    field(mut w, "avg_fanout", 0)?;
+    return Ok();
+}
+
+/// What /subsz asks for (SubszOptions).
+public struct SubszQuery {
+    public subs: bool;
+    public offset: u64;
+    public limit: u64;
+    public account: String;
+    public test: String;
+}
+
+fn nameIndex(names: borrow Vector<String>, name: StringView) -> u32? {
+    for (i in 0..names.length) {
+        if (names[i].view() == name) {
+            return truncate<u32>(i);
+        }
+    }
+    return null;
+}
+
+/// Subsz: the stats of the accounts asked for, and with subs, their subscriptions sorted by cid, sid and subject,
+/// paged by offset and limit.
+public fn subszJson(
+    info: borrow MonitorInfo,
+    r: borrow SubsReport,
+    q: borrow SubszQuery,
+    nowNs: u64,
+) -> Result<Vector<u8>, JsonWriteError> {
+    // An account that does not exist matches nothing.
+    let filter: u32 = nameIndex(borrow info.accountNames, q.account.view()) ?? 4294967295;
+    let filtered = q.account.view().length() > 0;
+    var subscriptions: u64 = 0;
+    var inserts: u64 = 0;
+    var removes: u64 = 0;
+    var matches: u64 = 0;
+    for (a in 0..r.spaces.length) {
+        if (filtered && filter != truncate<u32>(a)) {
+            continue;
+        }
+        subscriptions += r.spaces[a].subscriptions;
+        inserts += r.spaces[a].inserts;
+        removes += r.spaces[a].removes;
+        matches += r.spaces[a].matches;
+    }
+    var chosen = Vector<usize>.create();
+    if (q.subs) {
+        for (i in 0..r.subs.length) {
+            let s = borrow r.subs[i];
+            if (filtered && filter != s.space) {
+                continue;
+            }
+            if (q.test.view().length() > 0 && !isSubset(q.test.view().bytes(), s.subject.view().bytes())) {
+                continue;
+            }
+            let _ = chosen.push(i);
+        }
+        // Sorted by cid, then sid, then subject, as strings for the last two.
+        for (i in 1..chosen.length) {
+            var j = i;
+            while (j > 0 && subBefore(borrow r.subs[chosen[j]], borrow r.subs[chosen[j - 1]])) {
+                chosen.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
+    let limit: u64 = if (q.limit == 0) 1024 else q.limit;
+    var w = JsonWriter.pretty();
+    w.beginObject()?;
+    textField(mut w, "server_id", info.serverId.view())?;
+    textField(mut w, "now", formatTime(nowNs).view())?;
+    sublistStats(mut w, subscriptions, inserts, removes, matches)?;
+    field(mut w, "total", chosen.length as u64)?;
+    field(mut w, "offset", q.offset)?;
+    field(mut w, "limit", limit)?;
+    let total = chosen.length as u64;
+    let start = if (q.offset > total) total else q.offset;
+    let end = if (start + limit > total) total else start + limit;
+    if (end > start) {
+        w.key("subscriptions_list")?;
+        w.beginArray()?;
+        for (k in truncate<usize>(start)..truncate<usize>(end)) {
+            let s = borrow r.subs[chosen[k]];
+            let name = if ((s.account as usize) < info.accountNames.length) info.accountNames[s.account as usize].view()
+                else "";
+            w.beginObject()?;
+            textField(mut w, "account", name)?;
+            textField(mut w, "account_tag", name)?;
+            textField(mut w, "subject", s.subject.view())?;
+            if (s.queue.view().length() > 0) {
+                textField(mut w, "qgroup", s.queue.view())?;
+            }
+            textField(mut w, "sid", s.sid.view())?;
+            field(mut w, "msgs", s.msgs)?;
+            if (s.max > 0) {
+                field(mut w, "max", s.max)?;
+            }
+            field(mut w, "cid", s.cid)?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    w.endObject()?;
+    return w.finish();
+}
+
+fn subBefore(a: borrow SubEntry, b: borrow SubEntry) -> bool {
+    if (a.cid != b.cid) {
+        return a.cid < b.cid;
+    }
+    let sa = a.sid.view().bytes();
+    let sb = b.sid.view().bytes();
+    if (sa != sb) {
+        return bytesLess(sa, sb);
+    }
+    return bytesLess(a.subject.view().bytes(), b.subject.view().bytes());
+}
+
+fn bytesLess(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return a.length < b.length;
+}
+
+/// Accountz: the account names, or one account's details (accountInfo).
+public fn accountzJson(
+    info: borrow MonitorInfo,
+    r: borrow SubsReport,
+    account: StringView,
+    nowNs: u64,
+) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.pretty();
+    w.beginObject()?;
+    textField(mut w, "server_id", info.serverId.view())?;
+    textField(mut w, "now", formatTime(nowNs).view())?;
+    if (account.length() == 0) {
+        w.key("accounts")?;
+        w.beginArray()?;
+        for (i in 0..info.accountNames.length) {
+            w.string(info.accountNames[i].view())?;
+        }
+        w.endArray()?;
+        w.endObject()?;
+        return w.finish();
+    }
+    let a = nameIndex(borrow info.accountNames, account) ?? 0;
+    let space = borrow r.spaces[a as usize];
+    w.key("account_detail")?;
+    w.beginObject()?;
+    textField(mut w, "account_name", account)?;
+    textField(mut w, "update_time", formatTime(info.startNs).view())?;
+    w.key("expired")?;
+    w.bool(false)?;
+    w.key("complete")?;
+    w.bool(true)?;
+    w.key("jetstream_enabled")?;
+    w.bool(false)?;
+    field(mut w, "leafnode_connections", 0)?;
+    field(mut w, "client_connections", space.clients)?;
+    field(mut w, "subscriptions", space.subscriptions)?;
+    let links = borrow info.links;
+    // Exports: services, then streams.
+    var exportCount: usize = 0;
+    for (i in 0..links.exports.length) {
+        if (links.exports[i].account == a) {
+            exportCount += 1;
+        }
+    }
+    if (exportCount > 0) {
+        w.key("exports")?;
+        w.beginArray()?;
+        for (pass in 0..2) {
+            for (i in 0..links.exports.length) {
+                let e = borrow links.exports[i];
+                if (e.account != a || e.service != (pass == 0)) {
+                    continue;
+                }
+                w.beginObject()?;
+                textField(mut w, "subject", e.subject.view())?;
+                textField(mut w, "type", if (e.service) "service" else "stream")?;
+                if (e.service) {
+                    textField(mut w, "response_type", match (e.responseType) {
+                        ResponseType.Singleton => "Singleton",
+                        ResponseType.Stream => "Stream",
+                        ResponseType.Chunked => "Chunked",
+                    })?;
+                }
+                if (e.accounts.length > 0) {
+                    w.key("approved_accounts")?;
+                    w.beginArray()?;
+                    for (k in 0..e.accounts.length) {
+                        w.string(e.accounts[k].view())?;
+                    }
+                    w.endArray()?;
+                }
+                w.endObject()?;
+            }
+        }
+        w.endArray()?;
+    }
+    // Imports: streams, then services.
+    var importCount: usize = 0;
+    for (i in 0..links.streams.length) {
+        if (links.streams[i].into == a) {
+            importCount += 1;
+        }
+    }
+    for (i in 0..links.services.length) {
+        if (links.services[i].into == a) {
+            importCount += 1;
+        }
+    }
+    if (importCount > 0) {
+        w.key("imports")?;
+        w.beginArray()?;
+        for (i in 0..links.streams.length) {
+            let s = borrow links.streams[i];
+            if (s.into != a) {
+                continue;
+            }
+            w.beginObject()?;
+            textField(mut w, "subject", s.subject.view())?;
+            textField(mut w, "account", info.accountNames[s.from as usize].view())?;
+            textField(mut w, "local_subject", s.to.view())?;
+            textField(mut w, "type", "stream")?;
+            importFlags(mut w)?;
+            w.endObject()?;
+        }
+        for (i in 0..links.services.length) {
+            let s = borrow links.services[i];
+            if (s.into != a) {
+                continue;
+            }
+            w.beginObject()?;
+            textField(mut w, "subject", s.to.view())?;
+            textField(mut w, "account", info.accountNames[s.dest as usize].view())?;
+            textField(mut w, "to", s.from.view())?;
+            textField(mut w, "local_subject", s.from.view())?;
+            textField(mut w, "type", "service")?;
+            importFlags(mut w)?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    textField(mut w, "name_tag", account)?;
+    w.key("sublist_stats")?;
+    w.beginObject()?;
+    sublistStats(mut w, space.subscriptions, space.inserts, space.removes, space.matches)?;
+    w.endObject()?;
+    w.endObject()?;
+    w.endObject()?;
+    return w.finish();
+}
+
+fn importFlags(w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+    w.key("invalid")?;
+    w.bool(false)?;
+    w.key("share")?;
+    w.bool(false)?;
+    w.key("tracking")?;
+    w.bool(false)?;
+    return Ok();
+}
+
+/// A query parameter's value, as url.Values.Get gives it (without decoding escapes).
+fn queryValue(query: StringView, key: StringView) -> String? {
+    for (part in query.split("&")) {
+        match (part.indexOf("=")) {
+            Some(at) => {
+                if (part.sliceTo(at) == key) {
+                    var v = String.create();
+                    let _ = v.append(part.sliceFrom(at + 1));
+                    return v;
+                }
+            }
+            null => {
+                if (part == key) {
+                    return String.create();
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// strconv.ParseBool, as decodeBool uses it; an absent value is false.
+fn parseBool(text: StringView) -> bool? {
+    if (text.length() == 0) {
+        return false;
+    }
+    if (text == "1" || text == "t" || text == "T" || text == "TRUE" || text == "true" || text == "True") {
+        return true;
+    }
+    if (text == "0" || text == "f" || text == "F" || text == "FALSE" || text == "false" || text == "False") {
+        return false;
+    }
+    return null;
+}
+
+fn badRequest(message: borrow String) -> Result<Vector<u8>, AllocError> =>
+    response("400 Bad Request", "text/plain; charset=utf-8", message.view().bytes());
+
 fn response(status: StringView, contentType: StringView, body: Slice<u8>) -> Result<Vector<u8>, AllocError> {
     var r = Vector<u8>.create();
     r.extend("HTTP/1.1 ".bytes())?;
@@ -298,6 +629,103 @@ fn wantsSubjects(query: StringView) -> bool {
         }
     }
     return false;
+}
+
+async fn subsOf(commands: borrow Channel<Batch>, withSubs: bool) -> Result<SubsReport, ServeError> {
+    let reply = match (Channel<SubsReport>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var cmds = Vector<Cmd>.create();
+    match (cmds.push(Cmd.Subs(reply.clone(), withSubs))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.Closed); }
+    }
+    return match (await reply.recvAsync()?) {
+        Some(s) => Ok(s),
+        null => Err(ServeError.Closed),
+    };
+}
+
+fn goSyntaxError(function: StringView, text: StringView) -> String {
+    var s = String.create();
+    let _ = s.append("strconv.");
+    let _ = s.append(function);
+    let _ = s.append(": parsing \"");
+    let _ = s.append(text);
+    let _ = s.append("\": invalid syntax");
+    return s;
+}
+
+/// HandleSubsz's parameters: subs, offset, limit, test and acc; a bad value is a 400 with Go's message.
+async fn subsz(
+    info: borrow MonitorInfo,
+    commands: borrow Channel<Batch>,
+    query: StringView,
+    now: u64,
+) -> Result<Result<Vector<u8>, AllocError>, ServeError> {
+    let subsText = queryValue(query, "subs") ?? String.create();
+    let subs = match (parseBool(subsText.view())) {
+        Some(b) => b,
+        null => { return Ok(badRequest(borrow goSyntaxError("ParseBool", subsText.view()))); }
+    };
+    var numbers = [0u64, 0u64];
+    let names = ["offset", "limit"];
+    for (i in 0..2) {
+        let text = queryValue(query, names[i]) ?? String.create();
+        if (text.view().length() > 0) {
+            numbers[i] = match (text.view().parseInt<i64>()) {
+                Some(n) => if (n < 0) 0 else truncate<u64>(n),
+                null => { return Ok(badRequest(borrow goSyntaxError("Atoi", text.view()))); }
+            };
+        }
+    }
+    var q = SubszQuery {
+        subs: subs,
+        offset: numbers[0],
+        limit: numbers[1],
+        account: String.create(),
+        test: String.create(),
+    };
+    q.account = queryValue(query, "acc") ?? String.create();
+    q.test = queryValue(query, "test") ?? String.create();
+    if (q.test.view().length() > 0 && !isValidLiteralSubject(q.test.view().bytes())) {
+        var m = String.create();
+        let _ = m.append("invalid test subject, must be valid publish subject: ");
+        let _ = m.append(q.test.view());
+        return Ok(badRequest(borrow m));
+    }
+    let r = await subsOf(commands, subs)?;
+    return match (subszJson(info, borrow r, borrow q, now)) {
+        Ok(body) => Ok(response("200 OK", "application/json", body.view())),
+        Err(_) => Err(ServeError.NoMemory),
+    };
+}
+
+async fn accountz(
+    info: borrow MonitorInfo,
+    commands: borrow Channel<Batch>,
+    query: StringView,
+    now: u64,
+) -> Result<Result<Vector<u8>, AllocError>, ServeError> {
+    let accountText = queryValue(query, "acc") ?? String.create();
+    let account = accountText.view();
+    if (account.length() > 0 && nameIndex(borrow info.accountNames, account).isNull()) {
+        var m = String.create();
+        let _ = m.append("Account ");
+        let _ = m.append(account);
+        let _ = m.append(" does not exist");
+        return Ok(badRequest(borrow m));
+    }
+    let r = await subsOf(commands, false)?;
+    return match (accountzJson(info, borrow r, account, now)) {
+        Ok(body) => Ok(response("200 OK", "application/json", body.view())),
+        Err(_) => Err(ServeError.NoMemory),
+    };
 }
 
 async fn snapshotOf(commands: borrow Channel<Batch>, withSubjects: bool) -> Result<Snapshot, ServeError> {
@@ -370,6 +798,10 @@ async fn serveRequest(
             Ok(body) => response("200 OK", "application/json", body.view()),
             Err(_) => { return Err(ServeError.NoMemory); }
         }
+    } else if (path == "/subsz" || path == "/subscriptionsz") {
+        await subsz(info.get(), borrow commands, query, now)?
+    } else if (path == "/accountz") {
+        await accountz(info.get(), borrow commands, query, now)?
     } else {
         // Go's http.NotFound.
         response("404 Not Found", "text/plain; charset=utf-8", "404 page not found\n".bytes())
