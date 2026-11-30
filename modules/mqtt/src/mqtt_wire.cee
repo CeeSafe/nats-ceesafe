@@ -1,0 +1,232 @@
+// Pure CeeSafe port of nats-server/server/mqtt.go wire framing, varint codec,
+// fixed header validation, and SparkplugB birth/death topic classifier.
+// Zero unsafe.
+
+public struct MqttVarIntRes {
+    public val: i32;
+    public consumed: i32;
+    public status: i32;
+}
+
+public struct mqtt_wire {
+    public fn mqtt_check_fixed_header_flags(packet_type: u8, flags: u8) -> bool {
+        if (packet_type == 0x10 || packet_type == 0x40 || packet_type == 0x50 ||
+            packet_type == 0x70 || packet_type == 0xc0 || packet_type == 0xe0) {
+            return flags == 0u8;
+        }
+        if (packet_type == 0x60 || packet_type == 0x80 || packet_type == 0xa0) {
+            return flags == 0x02u8;
+        }
+        return true;
+    }
+
+    public fn mqtt_check_remaining_length(packet_type: u8, pl: i32) -> bool {
+        if (packet_type == 0x40 || packet_type == 0x50 || packet_type == 0x60 || packet_type == 0x70) {
+            return pl == 2;
+        }
+        if (packet_type == 0xc0 || packet_type == 0xe0) {
+            return pl == 0;
+        }
+        return true;
+    }
+
+    public fn mqtt_read_varint(b: Slice<u8>) -> MqttVarIntRes {
+        var m: i32 = 1;
+        var v: i32 = 0;
+        var pos: usize = 0;
+        while (pos < b.length) {
+            let cur = b[pos];
+            pos += 1;
+            v += ((cur & 0x7fu8) as i32) * m;
+            if ((cur & 0x80u8) == 0u8) {
+                return MqttVarIntRes { val: v, consumed: truncate<i32>(pos), status: 1 };
+            }
+            m *= 128;
+            if (m > 0x200000) {
+                return MqttVarIntRes { val: 0, consumed: 0, status: -1 };
+            }
+        }
+        return MqttVarIntRes { val: 0, consumed: 0, status: 0 };
+    }
+
+    public fn mqtt_write_varint(value: i32, out: SliceMut<u8>) -> usize {
+        var v: u32 = truncate<u32>(value);
+        var n: usize = 0;
+        while (true) {
+            var b: u8 = truncate<u8>(v & 0x7fu32);
+            v = v >> 7;
+            if (v > 0u32) {
+                b = b | 0x80u8;
+            }
+            out[n] = b;
+            n += 1;
+            if (v == 0u32) {
+                break;
+            }
+        }
+        return n;
+    }
+
+    fn hasPrefix(s: Slice<u8>, pre: Slice<u8>) -> bool {
+        if (s.length < pre.length) {
+            return false;
+        }
+        for (i in 0..pre.length) {
+            if (s[i] != pre[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn eqBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (i in 0..a.length) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public fn sparkb_parse_birth_death_topic(topic: Slice<u8>) -> i64 {
+        let certPre = "$sparkplug/certificates/".bytes();
+        let nsPre = "spBv1.0/".bytes();
+        var start: usize = 0;
+        var isCert: bool = false;
+        if (mqtt_wire.hasPrefix(topic, certPre)) {
+            isCert = true;
+            start = certPre.length;
+        }
+        let rest1 = topic[start..topic.length];
+        if (!mqtt_wire.hasPrefix(rest1, nsPre)) {
+            return 0;
+        }
+        let body = rest1[nsPre.length..rest1.length];
+
+        var parts: i32 = 1;
+        var p1Start: usize = 0;
+        var p1End: usize = 0;
+        for (i in 0..body.length) {
+            if (body[i] == 47u8) {
+                if (parts == 1) {
+                    p1Start = i + 1;
+                } else if (parts == 2) {
+                    p1End = i;
+                }
+                parts += 1;
+                if (parts > 4) {
+                    return 0;
+                }
+            }
+        }
+        if (parts < 3 || parts > 4) {
+            return 0;
+        }
+        let typ = body[p1Start..p1End];
+        var mask: i64 = 0;
+        if (mqtt_wire.eqBytes(typ, "NBIRTH".bytes()) || mqtt_wire.eqBytes(typ, "DBIRTH".bytes())) {
+            mask = 1;
+        } else if (mqtt_wire.eqBytes(typ, "NDEATH".bytes()) || mqtt_wire.eqBytes(typ, "DDEATH".bytes())) {
+            mask = 2;
+        } else {
+            return 0;
+        }
+        if (isCert) {
+            mask += 4;
+        }
+        return mask;
+    }
+
+    public fn mqtt_header_check(buf: Slice<u8>) -> i64 {
+        if (buf.length == 0) {
+            return -1;
+        }
+        let pt = buf[0] & 0xf0u8;
+        let flags = buf[0] & 0x0fu8;
+        if (!mqtt_wire.mqtt_check_fixed_header_flags(pt, flags)) {
+            return -10;
+        }
+        let vr = mqtt_wire.mqtt_read_varint(buf[1..buf.length]);
+        if (vr.status == -1) {
+            return -2;
+        }
+        if (vr.status == 0) {
+            return -1;
+        }
+        if (!mqtt_wire.mqtt_check_remaining_length(pt, vr.val)) {
+            return -11;
+        }
+        return (vr.val as i64) * 16 + ((1 + vr.consumed) as i64);
+    }
+
+    fn hexNibble(c: u8) -> i32 {
+        if (c >= 48 && c <= 57) { return (c - 48) as i32; }
+        if (c >= 97 && c <= 102) { return (c - 97 + 10) as i32; }
+        if (c >= 65 && c <= 70) { return (c - 65 + 10) as i32; }
+        return -1;
+    }
+
+    fn decodeHex(hex: Slice<u8>, out: SliceMut<u8>) -> i32 {
+        if (hex.length % 2 != 0) {
+            return -1;
+        }
+        let n = hex.length / 2;
+        if (n > out.length) {
+            return -1;
+        }
+        for (i in 0..n) {
+            let hi = mqtt_wire.hexNibble(hex[i * 2]);
+            let lo = mqtt_wire.hexNibble(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) {
+                return -1;
+            }
+            out[i] = truncate<u8>(hi * 16 + lo);
+        }
+        return truncate<i32>(n);
+    }
+
+    public fn varint_hex(hex: Slice<u8>) -> i64 {
+        var buf = [0u8; 32];
+        let n = mqtt_wire.decodeHex(hex, mut buf[..]);
+        if (n < 0) {
+            return -9;
+        }
+        let vr = mqtt_wire.mqtt_read_varint(buf[0..truncate<usize>(n)]);
+        if (vr.status == -1) {
+            return -2;
+        }
+        if (vr.status == 0) {
+            return -1;
+        }
+        return (vr.val as i64) * 8 + (vr.consumed as i64);
+    }
+
+    public fn header_check_hex(hex: Slice<u8>) -> i64 {
+        var buf = [0u8; 32];
+        let n = mqtt_wire.decodeHex(hex, mut buf[..]);
+        if (n < 0) {
+            return -9;
+        }
+        return mqtt_wire.mqtt_header_check(buf[0..truncate<usize>(n)]);
+    }
+}
+
+@test
+fn nats_mqtt_wire_smoke() -> Result<void, TestFailure> {
+    let b = [0x62u8, 0x02u8];
+    if (mqtt_wire.mqtt_header_check(b[..]) != 34) {
+        return Err(TestFailure.create("mqtt_header_check"));
+    }
+    if (mqtt_wire.sparkb_parse_birth_death_topic(
+        "$sparkplug/certificates/spBv1.0/group1/DBIRTH/node1/dev1".bytes(),
+    ) != 5) {
+        return Err(TestFailure.create("sparkb DBIRTH cert"));
+    }
+    if (mqtt_wire.sparkb_parse_birth_death_topic("spBv1.0/group1/NDEATH/node1".bytes()) != 2) {
+        return Err(TestFailure.create("sparkb NDEATH"));
+    }
+    return Ok();
+}

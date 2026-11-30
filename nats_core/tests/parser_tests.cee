@@ -1,0 +1,456 @@
+// Tests of the parser. Each test named after a nats-server one (server/parser_test.go and server/split_test.go,
+// upstream 4d4596372) checks what that test checks: the same input, the same states, arguments and errors. The
+// others say where their expectation comes from.
+
+fn feed(p: borrow mut Parser, text: StringView, ops: borrow mut Vector<Op>) -> Result<void, ParseError> {
+    return p.parse(text.bytes(), ops);
+}
+
+fn ok(r: Result<void, ParseError>, what: StringView) -> Result<void, TestFailure> {
+    return match (r) {
+        Ok() => Ok(),
+        Err(_) => Check.fail(what),
+    };
+}
+
+fn failed(r: Result<void, ParseError>) -> bool => match (r) {
+    Ok() => false,
+    Err(_) => true,
+};
+
+fn text(v: borrow Vector<u8>) -> StringView => StringView.fromUtf8(v.view()) ?? "<not utf-8>";
+
+/// One line per operation, to compare streams.
+fn describe(ops: borrow Vector<Op>) -> String {
+    var s = String.create();
+    for (i in 0..ops.length) {
+        match (borrow ops[i]) {
+            Op.Connect(json) => {
+                s.append("CONNECT ")!;
+                s.append(text(json))!;
+            }
+            Op.Info(json) => {
+                s.append("INFO ")!;
+                s.append(text(json))!;
+            }
+            Op.Ping => { s.append("PING")!; }
+            Op.Pong => { s.append("PONG")!; }
+            Op.Ok => { s.append("+OK")!; }
+            Op.Err(message) => {
+                s.append("-ERR ")!;
+                s.append(text(message))!;
+            }
+            Op.Sub(subject, queue, sid) => {
+                s.append("SUB ")!;
+                s.append(text(subject))!;
+                match (queue) {
+                    Some(q) => {
+                        s.append(" q=")!;
+                        s.append(text(q))!;
+                    }
+                    null => {}
+                }
+                s.append(" sid=")!;
+                s.append(text(sid))!;
+            }
+            Op.Unsub(sid, max) => {
+                s.append("UNSUB ")!;
+                s.append(text(sid))!;
+                s.append(" max=")!;
+                if (max < 0) {
+                    s.append("-1")!;
+                } else {
+                    s.appendNumber(truncate<u64>(max))!;
+                }
+            }
+            Op.Pub(subject, reply, hdr, message) => {
+                s.append("PUB ")!;
+                s.append(text(subject))!;
+                match (reply) {
+                    Some(r) => {
+                        s.append(" reply=")!;
+                        s.append(text(r))!;
+                    }
+                    null => {}
+                }
+                s.append(" hdr=")!;
+                if (hdr < 0) {
+                    s.append("-1")!;
+                } else {
+                    s.appendNumber(truncate<u64>(hdr))!;
+                }
+                s.append(" [")!;
+                s.append(text(message))!;
+                s.append("]")!;
+            }
+        }
+        s.append("\n")!;
+    }
+    return s;
+}
+
+@test
+fn parsePing() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    Check.isTrue(p.state is State.Start, "starts at OP_START")?;
+    let ping = "PING\r\n".bytes();
+    ok(p.parse(ping[0..1], mut ops), "P")?;
+    Check.isTrue(p.state is State.P, "OP_P")?;
+    ok(p.parse(ping[1..2], mut ops), "I")?;
+    Check.isTrue(p.state is State.Pi, "OP_PI")?;
+    ok(p.parse(ping[2..3], mut ops), "N")?;
+    Check.isTrue(p.state is State.Pin, "OP_PIN")?;
+    ok(p.parse(ping[3..4], mut ops), "G")?;
+    Check.isTrue(p.state is State.Ping, "OP_PING")?;
+    ok(p.parse(ping[4..5], mut ops), "CR")?;
+    Check.isTrue(p.state is State.Ping, "OP_PING after CR")?;
+    ok(p.parse(ping[5..6], mut ops), "LF")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    ok(p.parse(ping, mut ops), "whole")?;
+    Check.isTrue(p.state is State.Start, "OP_START after a whole PING")?;
+    // Should tolerate spaces
+    ok(feed(mut p, "PING  \r", mut ops), "spaces")?;
+    Check.isTrue(p.state is State.Ping, "OP_PING with spaces")?;
+    p.state = State.Start;
+    ok(feed(mut p, "PING  \r  \n", mut ops), "spaces and LF")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    return Check.equalU64(3, ops.length as u64);
+}
+
+@test
+fn parsePong() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let pong = "PONG\r\n".bytes();
+    for (i in 0..pong.length) {
+        ok(p.parse(pong[i..i + 1], mut ops), "byte")?;
+    }
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    ok(feed(mut p, "PONG  \r  \n", mut ops), "spaces")?;
+    return Check.equalText("PONG\nPONG\n", describe(borrow ops).view());
+}
+
+@test
+fn parsePub() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    ok(feed(mut p, "PUB foo 5\r\nhello\r", mut ops), "pub")?;
+    Check.isTrue(p.state is State.MsgEndN, "MSG_END_N")?;
+    Check.equalText("foo", text(borrow p.subject))?;
+    Check.isTrue(!p.hasReply, "no reply")?;
+    Check.isTrue(p.size == 5, "size 5")?;
+    ok(feed(mut p, "\n", mut ops), "LF")?;
+    Check.equalText("PUB foo hdr=-1 [hello]\n", describe(borrow ops).view())?;
+
+    var q = Parser.create();
+    ok(feed(mut q, "PUB foo.bar INBOX.22 11\r\nhello world\r", mut ops), "pub with reply")?;
+    Check.isTrue(q.state is State.MsgEndN, "MSG_END_N")?;
+    Check.equalText("foo.bar", text(borrow q.subject))?;
+    Check.isTrue(q.hasReply, "reply")?;
+    Check.equalText("INBOX.22", text(borrow q.reply))?;
+    Check.isTrue(q.size == 11, "size 11")?;
+
+    // This is the case when data has more bytes than expected by size.
+    var r = Parser.create();
+    return Check.isTrue(failed(feed(mut r, "PUB foo.bar 11\r\nhello world hello world\r", mut ops)), "longer body");
+}
+
+// https://www.twistlock.com/labs-blog/finding-dos-vulnerability-nats-go-fuzz-cve-2019-13126/
+@test
+fn parsePubSizeOverflow() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    return Check.isTrue(
+        failed(feed(mut p, "PUB foo 3333333333333333333333333333333333333333333333333333333333333333\r\n", mut ops)),
+        "overflowing size",
+    );
+}
+
+@test
+fn parsePubArg() -> Result<void, TestFailure> {
+    let args = ["a 2", "a 222", "foo 22", " foo 22", "foo 22 ", "foo   22", " foo 22 ", " foo   22 ", "foo bar 22", " foo bar 22", "foo bar 22 ", "foo  bar  22", " foo bar 22 ", "  foo   bar  22  ", "  foo   bar  2222  ", "  foo     2222  ", "a\t2", "a\t222", "foo\t22", "\tfoo\t22", "foo\t22\t", "foo\t\t\t22", "\tfoo\t22\t", "\tfoo\t\t\t22\t", "foo\tbar\t22", "\tfoo\tbar\t22", "foo\tbar\t22\t", "foo\t\tbar\t\t22", "\tfoo\tbar\t22\t", "\t \tfoo\t \t \tbar\t \t22\t \t", "\t\tfoo\t\t\tbar\t\t2222\t\t", "\t \tfoo\t \t \t\t\t2222\t \t"];
+    let subjects = ["a", "a", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "a", "a", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo", "foo"];
+    let replies = ["", "", "", "", "", "", "", "", "bar", "bar", "bar", "bar", "bar", "bar", "bar", "", "", "", "", "", "", "", "", "", "bar", "bar", "bar", "bar", "bar", "bar", "bar", ""];
+    let sizes = [2i64, 222, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 2222, 2222, 2, 222, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 2222, 2222];
+    for (i in 0..args.length) {
+        var p = Parser.create();
+        match (p.startPub(args[i].bytes(), false)) {
+            Ok() => {}
+            Err(_) => { return Check.fail(args[i]); }
+        }
+        Check.equalText(subjects[i], text(borrow p.subject))?;
+        Check.equalText(replies[i], if (p.hasReply) text(borrow p.reply) else "")?;
+        Check.isTrue(p.size == sizes[i], args[i])?;
+    }
+    return Ok();
+}
+
+@test
+fn parsePubBadSize() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    p.setMaxPayload(32768);
+    return Check.isTrue(!p.startPub("foo 2222222222222222".bytes(), false).isOk(), "size too large");
+}
+
+@test
+fn parseHeaderPub() -> Result<void, TestFailure> {
+    var ops = Vector<Op>.create();
+    var p = Parser.create();
+    p.setHeaders(true);
+    ok(feed(mut p, "HPUB foo 12 17\r\nname:derek\r\nHELLO\r", mut ops), "hpub")?;
+    Check.isTrue(p.state is State.MsgEndN, "MSG_END_N")?;
+    Check.equalText("foo", text(borrow p.subject))?;
+    Check.isTrue(!p.hasReply, "no reply")?;
+    Check.isTrue(p.hdr == 12 && p.size == 17, "hdr 12, size 17")?;
+
+    var q = Parser.create();
+    q.setHeaders(true);
+    ok(feed(mut q, "HPUB foo INBOX.22 12 17\r\nname:derek\r\nHELLO\r", mut ops), "hpub with reply")?;
+    Check.isTrue(q.state is State.MsgEndN, "MSG_END_N")?;
+    Check.equalText("INBOX.22", text(borrow q.reply))?;
+    Check.isTrue(q.hdr == 12 && q.size == 17, "hdr 12, size 17")?;
+
+    var r = Parser.create();
+    r.setHeaders(true);
+    ok(feed(mut r, "HPUB foo INBOX.22 0 5\r\nHELLO\r", mut ops), "empty headers")?;
+    Check.isTrue(r.state is State.MsgEndN, "MSG_END_N")?;
+    return Check.isTrue(r.hdr == 0 && r.size == 5, "hdr 0, size 5");
+}
+
+/// processHeaderPub: HPUB on a connection that did not ask for headers is ErrMsgHeadersNotSupported.
+@test
+fn headerPubNeedsHeaders() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let r = feed(mut p, "HPUB foo 12 17\r\nname:derek\r\nHELLO\r\n", mut ops);
+    return Check.isTrue(r is Err(ParseError.HeadersNotSupported), "headers not supported");
+}
+
+@test
+fn shouldFail() -> Result<void, TestFailure> {
+    // nats-server's list, without "CONNECT \r\n" and "INFO  \r\n": those fail on their JSON, which the server
+    // checks (processConnect, processInfo), not the parser.
+    let wrong = [
+        "xxx", "Px", "PIx", "PINx", " PING", "POx", "PONx", "+x", "+Ox", "-x", "-Ex", "-ERx", "-ERRx", "Cx", "COx",
+        "CONx", "CONNx", "CONNEx", "CONNECx", "CONNECx", "PUx", "PUB foo\r\n", "PUB  \r\n", "PUB foo bar       \r\n",
+        "PUB foo 2\r\nok \r\n", "PUB foo 2\r\nok\r \n", "Sx", "SUx", "SUB\r\n", "SUB  \r\n", "SUB foo\r\n",
+        "SUB foo bar baz 22\r\n", "Ux", "UNx", "UNSx", "UNSUx", "UNSUBx", "UNSUBUNSUB 1\r\n", "UNSUB_2\r\n",
+        "UNSUB_UNSUB_UNSUB 2\r\n", "UNSUB_\t2\r\n", "UNSUB\r\n", "UNSUB \r\n", "UNSUB          \t       \r\n", "Ix",
+        "INx", "INFx",
+        // MSG from a client: nats-server lets only routes, gateways and leaf nodes send it.
+        "Mx", "MSx", "MSGx", "MSG  \r\n",
+    ];
+    for (i in 0..wrong.length) {
+        var p = Parser.create();
+        var ops = Vector<Op>.create();
+        Check.isTrue(failed(feed(mut p, wrong[i], mut ops)), wrong[i])?;
+    }
+    return Ok();
+}
+
+@test
+fn parseOk() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let okProto = "+OK\r\n".bytes();
+    ok(p.parse(okProto[0..1], mut ops), "+")?;
+    Check.isTrue(p.state is State.Plus, "OP_PLUS")?;
+    ok(p.parse(okProto[1..2], mut ops), "O")?;
+    Check.isTrue(p.state is State.PlusO, "OP_PLUS_O")?;
+    ok(p.parse(okProto[2..3], mut ops), "K")?;
+    Check.isTrue(p.state is State.PlusOk, "OP_PLUS_OK")?;
+    ok(p.parse(okProto[3..4], mut ops), "CR")?;
+    Check.isTrue(p.state is State.PlusOk, "OP_PLUS_OK after CR")?;
+    ok(p.parse(okProto[4..5], mut ops), "LF")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    return Check.equalText("+OK\n", describe(borrow ops).view());
+}
+
+@test
+fn maxControlLine() -> Result<void, TestFailure> {
+    let pub = "PUB foo.bar.baz 2\r\nok\r\n".bytes();
+    // First try with a partial: PUB foo.bar.baz 2\r\nok\r\n, cut after "foo.bar.ba".
+    var p = Parser.create();
+    p.setMaxControlLine(8);
+    var ops = Vector<Op>.create();
+    Check.isTrue(p.parse(pub[0..14], mut ops) is Err(ParseError.MaxControlLine), "partial")?;
+    // Now with the full protocol (no split): still enforced.
+    var q = Parser.create();
+    q.setMaxControlLine(8);
+    return Check.isTrue(q.parse(pub, mut ops) is Err(ParseError.MaxControlLine), "whole");
+}
+
+@test
+fn splitBufferSubOp() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let sub = "SUB foo 1\r\n".bytes();
+    ok(p.parse(sub[0..6], mut ops), "first part")?;
+    Check.isTrue(p.state is State.SubArg, "SUB_ARG")?;
+    ok(p.parse(sub[6..sub.length], mut ops), "second part")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    return Check.equalText("SUB foo sid=1\n", describe(borrow ops).view());
+}
+
+@test
+fn splitBufferUnsubOp() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    ok(feed(mut p, "SUB foo 1024\r\n", mut ops), "sub")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    let unsub = "UNSUB 1024\r\n".bytes();
+    ok(p.parse(unsub[0..8], mut ops), "first part")?;
+    Check.isTrue(p.state is State.UnsubArg, "UNSUB_ARG")?;
+    ok(p.parse(unsub[8..unsub.length], mut ops), "second part")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    return Check.equalText("SUB foo sid=1024\nUNSUB 1024 max=-1\n", describe(borrow ops).view());
+}
+
+@test
+fn splitBufferPubOp() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let pub = "PUB foo.bar INBOX.22 11\r\nhello world\r".bytes();
+    ok(p.parse(pub[0..2], mut ops), "1")?;
+    Check.isTrue(p.state is State.Pu, "OP_PU")?;
+    ok(p.parse(pub[2..9], mut ops), "2")?;
+    Check.isTrue(p.state is State.PubArg, "PUB_ARG")?;
+    ok(p.parse(pub[9..15], mut ops), "3")?;
+    Check.isTrue(p.state is State.PubArg, "PUB_ARG")?;
+    ok(p.parse(pub[15..22], mut ops), "4")?;
+    Check.isTrue(p.state is State.PubArg, "PUB_ARG")?;
+    ok(p.parse(pub[22..25], mut ops), "5")?;
+    Check.isTrue(p.state is State.MsgPayload, "MSG_PAYLOAD")?;
+    Check.equalText("foo.bar", text(borrow p.subject))?;
+    Check.equalText("INBOX.22", text(borrow p.reply))?;
+    Check.isTrue(p.size == 11, "size 11")?;
+    ok(p.parse(pub[25..33], mut ops), "6")?;
+    Check.isTrue(p.state is State.MsgPayload, "MSG_PAYLOAD")?;
+    ok(p.parse(pub[33..pub.length], mut ops), "7")?;
+    return Check.isTrue(p.state is State.MsgEndN, "MSG_END_N");
+}
+
+@test
+fn splitBufferPubOp2() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let pub = "PUB foo.bar INBOX.22 11\r\nhello world\r\n".bytes();
+    ok(p.parse(pub[0..30], mut ops), "first part")?;
+    Check.isTrue(p.state is State.MsgPayload, "MSG_PAYLOAD")?;
+    ok(p.parse(pub[30..pub.length], mut ops), "second part")?;
+    Check.isTrue(p.state is State.Start, "OP_START")?;
+    return Check.equalText("PUB foo.bar reply=INBOX.22 hdr=-1 [hello world]\n", describe(borrow ops).view());
+}
+
+/// TestSplitBufferPubOp3 and 4: the arguments survive the next read overwriting the buffer.
+@test
+fn splitBufferPubOp3And4() -> Result<void, TestFailure> {
+    var ops = Vector<Op>.create();
+    var all = Vector<u8>.create();
+    all.extend("PUB foo bar 11\r\nhello world\r\n".bytes())!;
+    var p = Parser.create();
+    ok(p.parse(all.view()[0..16], mut ops), "pub 3")?;
+    for (i in 0..16) {
+        all[i] = 88u8; // the next read lands in the same buffer
+    }
+    Check.equalText("foo", text(borrow p.subject))?;
+    Check.equalText("bar", text(borrow p.reply))?;
+    Check.isTrue(p.size == 11, "size")?;
+
+    var again = Vector<u8>.create();
+    again.extend("PUB foo 11\r\nhello world\r\n".bytes())!;
+    var q = Parser.create();
+    ok(q.parse(again.view()[0..12], mut ops), "pub 4")?;
+    for (i in 0..12) {
+        again[i] = 88u8;
+    }
+    Check.equalText("foo", text(borrow q.subject))?;
+    Check.isTrue(!q.hasReply, "no reply")?;
+    return Check.isTrue(q.size == 11, "size");
+}
+
+/// TestSplitConnectArg: a CONNECT split in three keeps its whole JSON.
+@test
+fn splitConnectArg() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let connect = "CONNECT {\"verbose\":false,\"tls_required\":false,\"user\":\"test\",\"pedantic\":true,\"pass\":\"pass\"}\r\n".bytes();
+    ok(p.parse(connect[0..15], mut ops), "1")?;
+    Check.isTrue(p.state is State.ConnectArg, "CONNECT_ARG")?;
+    ok(p.parse(connect[15..40], mut ops), "2")?;
+    ok(p.parse(connect[40..connect.length], mut ops), "3")?;
+    return Check.equalText(
+        "CONNECT {\"verbose\":false,\"tls_required\":false,\"user\":\"test\",\"pedantic\":true,\"pass\":\"pass\"}\n",
+        describe(borrow ops).view(),
+    );
+}
+
+/// The parser keeps its state across reads, so any cut of a stream gives the same operations: every chunk size
+/// from 1 byte to the whole stream.
+@test
+fn anySplitGivesTheSameOperations() -> Result<void, TestFailure> {
+    let stream =
+        "CONNECT {\"headers\":true}\r\nSUB foo.* q 1\r\nSUB bar 2\r\nPUB foo.x 5\r\nhello\r\nPING\r\nHPUB bar INBOX.1 12 17\r\nname:derek\r\nHELLO\r\nPUB empty 0\r\n\r\nUNSUB 2 10\r\n+OK\r\n-ERR 'Unknown Protocol Operation'\r\nPONG\r\n".bytes();
+    var whole = Parser.create();
+    whole.setHeaders(true);
+    var expected = Vector<Op>.create();
+    ok(whole.parse(stream, mut expected), "whole stream")?;
+    let want = describe(borrow expected);
+    Check.equalU64(11, expected.length as u64)?;
+    for (chunk in 1..stream.length + 1) {
+        var p = Parser.create();
+        p.setHeaders(true);
+        var ops = Vector<Op>.create();
+        var at: usize = 0;
+        while (at < stream.length) {
+            let end = if (at + chunk < stream.length) at + chunk else stream.length;
+            ok(p.parse(stream[at..end], mut ops), "chunk")?;
+            at = end;
+        }
+        Check.isTrue(p.atStart(), "ends between operations")?;
+        Check.equalText(want.view(), describe(borrow ops).view())?;
+    }
+    return Ok();
+}
+
+/// A payload larger than any one read (1 MiB in 4 KiB reads) arrives whole.
+@test
+fn largePayloadAcrossReads() -> Result<void, TestFailure> {
+    var stream = Vector<u8>.create();
+    stream.extend("PUB big 1048576\r\n".bytes())!;
+    for (i in 0..1048576) {
+        stream.push(truncate<u8>(i % 251))!;
+    }
+    stream.extend("\r\n".bytes())!;
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    var at: usize = 0;
+    while (at < stream.length) {
+        let end = if (at + 4096 < stream.length) at + 4096 else stream.length;
+        ok(p.parse(stream.view()[at..end], mut ops), "read")?;
+        at = end;
+    }
+    Check.equalU64(1, ops.length as u64)?;
+    match (borrow ops[0]) {
+        Op.Pub(_, _, _, message) => {
+            Check.equalU64(1048576, message.length as u64)?;
+            for (i in 0..message.length) {
+                if (message[i] != truncate<u8>(i % 251)) {
+                    return Check.fail("payload byte differs");
+                }
+            }
+        }
+        _ => { return Check.fail("not a PUB"); }
+    }
+    return Ok();
+}
+
+/// processPub: a size over max_payload is ErrMaxPayload (maxPayloadViolation).
+@test
+fn maxPayload() -> Result<void, TestFailure> {
+    var p = Parser.create();
+    var ops = Vector<Op>.create();
+    let r = feed(mut p, "PUB foo 1048577\r\n", mut ops);
+    return Check.isTrue(r is Err(ParseError.MaxPayload(1048577)), "over the default 1 MiB");
+}

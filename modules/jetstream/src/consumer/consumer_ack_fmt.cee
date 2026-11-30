@@ -1,0 +1,239 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's JetStream consumer replica
+// calculation, ack-reply formatter, and subject delete marker detector
+// (`nats-server/server/consumer.go`, `nats-server/server/sdm.go`).
+
+public struct consumer_ack_fmt {
+    // Mirrors (consCfg *ConsumerConfig) replicas(strCfg *StreamConfig) int.
+    // retention == 0 => LimitsPolicy.
+    public fn consumer_replicas(cons_replicas: i64, str_replicas: i64, is_durable: bool, str_retention: i32) -> i64 {
+        if (cons_replicas == 0 || cons_replicas > str_replicas) {
+            if (!is_durable && str_retention == 0 && cons_replicas == 0) {
+                return 1;
+            }
+            return str_replicas;
+        }
+        return cons_replicas;
+    }
+
+    fn writeU64Dec(out: SliceMut<u8>, pos: usize, v: u64) -> i32 {
+        var tmp = [0u8; 24];
+        var n: usize = 0;
+        var x = v;
+        if (x == 0u64) {
+            tmp[0] = 48u8;
+            n = 1;
+        } else {
+            while (x > 0u64) {
+                tmp[n] = truncate<u8>(48u64 + (x % 10u64));
+                x = x / 10u64;
+                n = n + 1;
+            }
+        }
+        if (pos + n > out.length) {
+            return -1;
+        }
+        for (i in 0..n) {
+            out[pos + i] = tmp[n - 1 - i];
+        }
+        return truncate<i32>(pos + n);
+    }
+
+    fn writeI64Dec(out: SliceMut<u8>, pos: usize, v: i64) -> i32 {
+        var p = pos;
+        var u: u64 = 0u64;
+        if (v < 0) {
+            if (p >= out.length) {
+                return -1;
+            }
+            out[p] = 45u8;
+            p = p + 1;
+            u = truncate<u64>(-(v + 1)) + 1u64;
+        } else {
+            u = truncate<u64>(v);
+        }
+        return consumer_ack_fmt.writeU64Dec(out, p, u);
+    }
+
+    // Formats `fmt.Sprintf(tmpl, dc, sseq, dseq, ts, pending)` where tmpl ends with `.%d.%d.%d.%d.%d`.
+    // Returns bytes written, or -1 on invalid template / short buffer.
+    public fn format_ack_reply(
+        tmpl: Slice<u8>,
+        dc: u64,
+        sseq: u64,
+        dseq: u64,
+        ts: i64,
+        pending: u64,
+        out: SliceMut<u8>,
+    ) -> i32 {
+        // tmpl ends with ".%d.%d.%d.%d.%d" (15 bytes)
+        if (tmpl.length < 15) {
+            return -1;
+        }
+        let pre_len = tmpl.length - 15;
+        if (pre_len + 1 > out.length) {
+            return -1;
+        }
+        for (i in 0..pre_len) {
+            out[i] = tmpl[i];
+        }
+        var p: usize = pre_len;
+        out[p] = 46u8;
+        p = p + 1;
+        let p1 = consumer_ack_fmt.writeU64Dec(out, p, dc);
+        if (p1 < 0) { return -1; }
+        p = truncate<usize>(p1);
+        if (p >= out.length) { return -1; }
+        out[p] = 46u8;
+        p = p + 1;
+        let p2 = consumer_ack_fmt.writeU64Dec(out, p, sseq);
+        if (p2 < 0) { return -1; }
+        p = truncate<usize>(p2);
+        if (p >= out.length) { return -1; }
+        out[p] = 46u8;
+        p = p + 1;
+        let p3 = consumer_ack_fmt.writeU64Dec(out, p, dseq);
+        if (p3 < 0) { return -1; }
+        p = truncate<usize>(p3);
+        if (p >= out.length) { return -1; }
+        out[p] = 46u8;
+        p = p + 1;
+        let p4 = consumer_ack_fmt.writeI64Dec(out, p, ts);
+        if (p4 < 0) { return -1; }
+        p = truncate<usize>(p4);
+        if (p >= out.length) { return -1; }
+        out[p] = 46u8;
+        p = p + 1;
+        return consumer_ack_fmt.writeU64Dec(out, p, pending);
+    }
+
+    public fn format_ack_reply_hash(tmpl: Slice<u8>, dc: u64, sseq: u64, dseq: u64, ts: i64, pending: u64) -> i64 {
+        var buf = [0u8; 256];
+        let n = consumer_ack_fmt.format_ack_reply(tmpl, dc, sseq, dseq, ts, pending, mut buf[..]);
+        if (n < 0) {
+            return -1;
+        }
+        let m: i64 = 2147483647;
+        var h: i64 = 17;
+        h = (h * 131 + (n as i64)) % m;
+        let lim = truncate<usize>(n);
+        for (i in 0..lim) {
+            h = (h * 131 + (buf[i] as i64)) % m;
+        }
+        return h;
+    }
+
+    fn matchAt(hay: Slice<u8>, pos: usize, needle: Slice<u8>) -> bool {
+        for (j in 0..needle.length) {
+            if (hay[pos + j] != needle[j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn headerValSpan(key: Slice<u8>, hdr: Slice<u8>, out2: SliceMut<usize>) -> bool {
+        let hdrLen = hdr.length;
+        let keyLen = key.length;
+        if (keyLen == 0 || hdrLen < keyLen + 3) {
+            return false;
+        }
+        let k0 = key[0];
+        if (hdr[0] == k0 && consumer_ack_fmt.matchAt(hdr, 0, key)) {
+            return false;
+        }
+        if (hdr[1] == k0 && consumer_ack_fmt.matchAt(hdr, 1, key)) {
+            return false;
+        }
+        let kLast = key[keyLen - 1];
+        let limit = hdrLen - keyLen - 1;
+        var pos: usize = 1;
+        var found_idx: i32 = -1;
+        while (pos < limit) {
+            match (hdr[pos..limit].indexOfByte(10)) {
+                Some(rel) => {
+                    let lfPos = pos + rel;
+                    if (hdr[lfPos - 1] == 13) {
+                        let cand = lfPos + 1;
+                        if (hdr[cand + keyLen] == 58 && hdr[cand] == k0 &&
+                            hdr[cand + keyLen - 1] == kLast && consumer_ack_fmt.matchAt(hdr, cand, key)) {
+                            found_idx = truncate<i32>(cand);
+                            break;
+                        }
+                    }
+                    pos = lfPos + 1;
+                }
+                null => {
+                    break;
+                }
+            }
+        }
+        if (found_idx < 0) {
+            return false;
+        }
+        var idx = truncate<usize>(found_idx) + keyLen + 1;
+        while (idx < hdrLen && hdr[idx] == 32) {
+            idx = idx + 1;
+        }
+        let start = idx;
+        while (idx < hdrLen) {
+            match (hdr[idx..].indexOfByte(13)) {
+                Some(rel) => {
+                    let crPos = idx + rel;
+                    if (crPos + 1 < hdrLen && hdr[crPos + 1] == 10) {
+                        idx = crPos;
+                        break;
+                    }
+                    idx = crPos + 1;
+                }
+                null => {
+                    idx = hdrLen;
+                    break;
+                }
+            }
+        }
+        out2[0] = start;
+        out2[1] = idx;
+        return true;
+    }
+
+    // Mirrors isSubjectDeleteMarker(hdr []byte) bool (`server/sdm.go`).
+    public fn is_subject_delete_marker(hdr: Slice<u8>) -> bool {
+        var sp = [0usize; 2];
+        if (consumer_ack_fmt.headerValSpan("Nats-Marker-Reason".bytes(), hdr, mut sp[..]) && sp[1] > sp[0]) {
+            return true;
+        }
+        if (consumer_ack_fmt.headerValSpan("KV-Operation".bytes(), hdr, mut sp[..])) {
+            if (sp[1] - sp[0] == 5 && consumer_ack_fmt.matchAt(hdr, sp[0], "PURGE".bytes())) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+@test
+fn nats_consumer_ack_fmt_smoke() -> Result<void, TestFailure> {
+    if (consumer_ack_fmt.consumer_replicas(0, 3, false, 0) != 1) {
+        return Err(TestFailure.create("ephemeral limits replicas"));
+    }
+    if (consumer_ack_fmt.consumer_replicas(0, 3, true, 0) != 3) {
+        return Err(TestFailure.create("durable replicas"));
+    }
+    var buf = [0u8; 128];
+    let n = consumer_ack_fmt.format_ack_reply(
+        "$JS.ACK.ORDERS.C1.%d.%d.%d.%d.%d".bytes(),
+        1u64,
+        42u64,
+        10u64,
+        1700000000,
+        5u64,
+        mut buf[..],
+    );
+    if (n != 38) {
+        return Err(TestFailure.create("format_ack_reply"));
+    }
+    if (!consumer_ack_fmt.is_subject_delete_marker("NATS/1.0\r\nKV-Operation: PURGE\r\n\r\n".bytes())) {
+        return Err(TestFailure.create("is_subject_delete_marker purge"));
+    }
+    return Ok();
+}

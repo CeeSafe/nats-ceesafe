@@ -1,0 +1,303 @@
+// Safe, zero-unsafe CeeSafe port of NATS Server's HAProxy PROXY protocol v1 & v2 parser
+// (`nats-server/server/client_proxyproto.go`).
+
+public enum ProxyError {
+    Unrecognized,
+    Invalid,
+    Unsupported,
+    Truncated,
+}
+
+public struct ProxyParsed {
+    public hasAddr: bool;
+    public family: u64; // 4 for IPv4, 6 for IPv6, 0 for LOCAL/UNKNOWN/UNSPEC
+    public srcPort: u64;
+    public dstPort: u64;
+    public consumed: u64;
+}
+
+public struct proxyproto {
+    fn hexVal(c: u8) -> i32 {
+        if (c >= 48 && c <= 57) { return (c - 48) as i32; }
+        if (c >= 97 && c <= 102) { return (c - 87) as i32; }
+        if (c >= 65 && c <= 70) { return (c - 55) as i32; }
+        return -1;
+    }
+
+    fn isSpace(c: u8) -> bool => c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+
+    fn sliceEq(a: Slice<u8>, b: Slice<u8>) -> bool {
+        if (a.length != b.length) { return false; }
+        for (i in 0..a.length) {
+            if (a[i] != b[i]) { return false; }
+        }
+        return true;
+    }
+
+    fn parsePort(s: Slice<u8>) -> i32 {
+        if (s.length == 0 || s.length > 5) { return -1; }
+        var v: u64 = 0;
+        for (i in 0..s.length) {
+            let c = s[i];
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + ((c - 48) as u64);
+        }
+        if (v > 65535) { return -1; }
+        return truncate<i32>(v);
+    }
+
+    fn isValidIPv4(s: Slice<u8>) -> bool {
+        if (s.length < 7 || s.length > 15) { return false; }
+        var octets: usize = 0;
+        var start: usize = 0;
+        loop {
+            var end = start;
+            while (end < s.length && s[end] != 46) {
+                end += 1;
+            }
+            let len = end - start;
+            if (len == 0 || len > 3) { return false; }
+            var val: u64 = 0;
+            for (i in start..end) {
+                let c = s[i];
+                if (c < 48 || c > 57) { return false; }
+                val = val * 10 + ((c - 48) as u64);
+            }
+            if (val > 255) { return false; }
+            octets += 1;
+            if (end >= s.length) { break; }
+            start = end + 1;
+        }
+        return octets == 4;
+    }
+
+    fn isValidIPv6(s: Slice<u8>) -> bool {
+        if (s.length < 2 || s.length > 45) { return false; }
+        var hasColon = false;
+        var hasDot = false;
+        for (i in 0..s.length) {
+            let c = s[i];
+            if (c == 58) {
+                hasColon = true;
+            } else if (c == 46) {
+                hasDot = true;
+            } else if (proxyproto.hexVal(c) < 0) {
+                return false;
+            }
+        }
+        if (!hasColon) { return false; }
+        if (hasDot) {
+            // IPv4-mapped IPv6 suffix (e.g. ::ffff:192.0.2.1): validate trailing IPv4 part after last ':'.
+            var lastColon: usize = 0;
+            for (i in 0..s.length) {
+                if (s[i] == 58) { lastColon = i; }
+            }
+            if (lastColon + 1 >= s.length) { return false; }
+            return proxyproto.isValidIPv4(s[lastColon + 1..s.length]);
+        }
+        return true;
+    }
+
+    fn parseV1(raw: Slice<u8>) -> Result<ProxyParsed, ProxyError> {
+        let maxLine: usize = 107;
+        let searchLimit = if (raw.length < maxLine) raw.length else maxLine;
+        var crlfIdx: usize = 0;
+        var foundCrlf = false;
+        var i: usize = 6;
+        while (i + 1 < searchLimit) {
+            if (raw[i] == 13 && raw[i + 1] == 10) {
+                crlfIdx = i;
+                foundCrlf = true;
+                break;
+            }
+            i += 1;
+        }
+        if (!foundCrlf) {
+            return Err(ProxyError.Invalid);
+        }
+        let consumed = (crlfIdx + 2) as u64;
+        let line = raw[6..crlfIdx];
+
+        // Split whitespace-delimited fields.
+        var fStarts = [0usize; 6];
+        var fEnds = [0usize; 6];
+        var fCount: usize = 0;
+        var pos: usize = 0;
+        while (pos < line.length) {
+            while (pos < line.length && proxyproto.isSpace(line[pos])) { pos += 1; }
+            if (pos >= line.length) { break; }
+            let st = pos;
+            while (pos < line.length && !proxyproto.isSpace(line[pos])) { pos += 1; }
+            if (fCount < 6) {
+                fStarts[fCount] = st;
+                fEnds[fCount] = pos;
+            }
+            fCount += 1;
+        }
+        if (fCount < 1) {
+            return Err(ProxyError.Invalid);
+        }
+        let proto = line[fStarts[0]..fEnds[0]];
+        if (proxyproto.sliceEq(proto, "UNKNOWN".bytes())) {
+            return Ok(ProxyParsed { hasAddr: false, family: 0, srcPort: 0, dstPort: 0, consumed: consumed });
+        }
+        if (fCount != 5) {
+            return Err(ProxyError.Invalid);
+        }
+        let srcIp = line[fStarts[1]..fEnds[1]];
+        let dstIp = line[fStarts[2]..fEnds[2]];
+        let sp = proxyproto.parsePort(line[fStarts[3]..fEnds[3]]);
+        let dp = proxyproto.parsePort(line[fStarts[4]..fEnds[4]]);
+        if (sp < 0 || dp < 0) {
+            return Err(ProxyError.Invalid);
+        }
+        if (proxyproto.sliceEq(proto, "TCP4".bytes())) {
+            if (!proxyproto.isValidIPv4(srcIp) || !proxyproto.isValidIPv4(dstIp)) {
+                return Err(ProxyError.Invalid);
+            }
+            return Ok(ProxyParsed {
+                hasAddr: true,
+                family: 4,
+                srcPort: truncate<u64>(sp),
+                dstPort: truncate<u64>(dp),
+                consumed: consumed,
+            });
+        }
+        if (proxyproto.sliceEq(proto, "TCP6".bytes())) {
+            if (!proxyproto.isValidIPv6(srcIp) || !proxyproto.isValidIPv6(dstIp)) {
+                return Err(ProxyError.Invalid);
+            }
+            return Ok(ProxyParsed {
+                hasAddr: true,
+                family: 6,
+                srcPort: truncate<u64>(sp),
+                dstPort: truncate<u64>(dp),
+                consumed: consumed,
+            });
+        }
+        return Err(ProxyError.Invalid);
+    }
+
+    fn be16(b: Slice<u8>, off: usize) -> u64 => ((b[off] as u64) << 8) | (b[off + 1] as u64);
+
+    fn parseV2(raw: Slice<u8>) -> Result<ProxyParsed, ProxyError> {
+        if (raw.length < 16) {
+            return Err(ProxyError.Truncated);
+        }
+        let sig = [13u8, 10u8, 13u8, 10u8, 0u8, 13u8, 10u8, 81u8, 85u8, 73u8, 84u8, 10u8];
+        for (i in 0..12) {
+            if (raw[i] != sig[i]) {
+                return Err(ProxyError.Invalid);
+            }
+        }
+        let verCmd = raw[12];
+        let version = verCmd & 240u8;
+        let command = verCmd & 15u8;
+        if (version != 32u8) {
+            return Err(ProxyError.Invalid);
+        }
+        let famProto = raw[13];
+        let family = famProto & 240u8;
+        let protocol = famProto & 15u8;
+        let addrLen = proxyproto.be16(raw, 14);
+        let total = 16u64 + addrLen;
+        if ((raw.length as u64) < total) {
+            return Err(ProxyError.Truncated);
+        }
+        if (command == 0u8) {
+            return Ok(ProxyParsed { hasAddr: false, family: 0, srcPort: 0, dstPort: 0, consumed: total });
+        }
+        if (command != 1u8) {
+            return Err(ProxyError.Invalid);
+        }
+        if (protocol != 1u8) {
+            return Err(ProxyError.Unsupported);
+        }
+        if (family == 16u8) {
+            if (addrLen < 12) { return Err(ProxyError.Invalid); }
+            let sp = proxyproto.be16(raw, 24);
+            let dp = proxyproto.be16(raw, 26);
+            return Ok(ProxyParsed { hasAddr: true, family: 4, srcPort: sp, dstPort: dp, consumed: total });
+        }
+        if (family == 32u8) {
+            if (addrLen < 36) { return Err(ProxyError.Invalid); }
+            let sp = proxyproto.be16(raw, 48);
+            let dp = proxyproto.be16(raw, 50);
+            return Ok(ProxyParsed { hasAddr: true, family: 6, srcPort: sp, dstPort: dp, consumed: total });
+        }
+        if (family == 0u8) {
+            return Ok(ProxyParsed { hasAddr: false, family: 0, srcPort: 0, dstPort: 0, consumed: total });
+        }
+        return Err(ProxyError.Unsupported);
+    }
+
+    public fn parse(raw: Slice<u8>) -> Result<ProxyParsed, ProxyError> {
+        if (raw.length < 6) {
+            return Err(ProxyError.Truncated);
+        }
+        if (proxyproto.sliceEq(raw[0..6], "PROXY ".bytes())) {
+            return proxyproto.parseV1(raw);
+        }
+        let v2Pre = [13u8, 10u8, 13u8, 10u8, 0u8, 13u8];
+        var isV2 = true;
+        for (i in 0..6) {
+            if (raw[i] != v2Pre[i]) { isV2 = false; break; }
+        }
+        if (isV2) {
+            return proxyproto.parseV2(raw);
+        }
+        return Err(ProxyError.Unrecognized);
+    }
+
+    public fn parse_hex(hexInput: Slice<u8>) -> i64 {
+        if ((hexInput.length % 2) != 0) {
+            return -1;
+        }
+        var raw = Vector<u8>.create();
+        var i: usize = 0;
+        while (i + 1 < hexInput.length) {
+            let hi = proxyproto.hexVal(hexInput[i]);
+            let lo = proxyproto.hexVal(hexInput[i + 1]);
+            if (hi < 0 || lo < 0) { return -1; }
+            match (raw.push(truncate<u8>((hi * 16) + lo))) {
+                Ok() => {}
+                Err(_) => { return -1; }
+            }
+            i += 2;
+        }
+        match (proxyproto.parse(raw.view())) {
+            Ok(p) => {
+                if (!p.hasAddr) { return 0; }
+                let packed: u64 = (p.family << 48) | (p.consumed << 32) | (p.srcPort << 16) | p.dstPort;
+                return truncate<i64>(packed);
+            }
+            Err(_) => { return -1; }
+        }
+    }
+}
+
+@test
+fn nats_proxyproto_smoke() -> Result<void, TestFailure> {
+    let v1 = "PROXY TCP4 192.168.1.50 10.0.0.1 12345 4222\r\n".bytes();
+    match (proxyproto.parse(v1)) {
+        Ok(p) => {
+            if (!p.hasAddr || p.family != 4 || p.srcPort != 12345 || p.dstPort != 4222 || p.consumed != 45) {
+                return Err(TestFailure.create("v1 TCP4 mismatch"));
+            }
+        }
+        Err(_) => { return Err(TestFailure.create("v1 TCP4 failed")); }
+    }
+    let v1Unk = "PROXY UNKNOWN\r\n".bytes();
+    match (proxyproto.parse(v1Unk)) {
+        Ok(p) => {
+            if (p.hasAddr) { return Err(TestFailure.create("v1 UNKNOWN should have no addr")); }
+        }
+        Err(_) => { return Err(TestFailure.create("v1 UNKNOWN failed")); }
+    }
+    let bad = "PROXY TCP4 2001:db8::1 2001:db8::2 12345 443\r\n".bytes();
+    match (proxyproto.parse(bad)) {
+        Ok(_) => { return Err(TestFailure.create("TCP4 with IPv6 should fail")); }
+        Err(_) => {}
+    }
+    return Ok();
+}

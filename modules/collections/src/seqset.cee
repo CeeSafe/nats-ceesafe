@@ -1,0 +1,534 @@
+// Safe, zero-unsafe, arena-backed CeeSafe port of JetStream's AVL SequenceSet
+// (`nats-server/server/avl/seqset.go`).
+
+struct AvlNode {
+    base: u64;
+    bits: [u64; 32];
+    left: i32;
+    right: i32;
+    h: i32;
+}
+
+public struct SequenceSet {
+    pool: Vector<AvlNode>;
+    root: i32;
+    lastIdx: i32;
+    lastBase: u64;
+    size: u64;
+    nodes: u64;
+    changed: bool;
+
+    public fn create() -> SequenceSet => SequenceSet {
+        pool: Vector<AvlNode>.create(),
+        root: -1,
+        lastIdx: -1,
+        lastBase: 0,
+        size: 0,
+        nodes: 0,
+        changed: false,
+    };
+
+    fn ctz64(v: u64) -> u64 {
+        if (v == 0) { return 64; }
+        var x = v;
+        var n: u64 = 0;
+        if ((x & 4294967295u64) == 0) { n += 32; x = x >> 32; }
+        if ((x & 65535u64) == 0) { n += 16; x = x >> 16; }
+        if ((x & 255u64) == 0) { n += 8; x = x >> 8; }
+        if ((x & 15u64) == 0) { n += 4; x = x >> 4; }
+        if ((x & 3u64) == 0) { n += 2; x = x >> 2; }
+        if ((x & 1u64) == 0) { n += 1; }
+        return n;
+    }
+
+    fn clz64(v: u64) -> u64 {
+        if (v == 0) { return 64; }
+        var x = v;
+        var n: u64 = 0;
+        if ((x >> 32) == 0) { n += 32; x = x << 32; }
+        if ((x >> 48) == 0) { n += 16; x = x << 16; }
+        if ((x >> 56) == 0) { n += 8; x = x << 8; }
+        if ((x >> 60) == 0) { n += 4; x = x << 4; }
+        if ((x >> 62) == 0) { n += 2; x = x << 2; }
+        if ((x >> 63) == 0) { n += 1; }
+        return n;
+    }
+
+    fn allocNode(borrow mut this, base: u64) -> i32 {
+        let idx = truncate<i32>(this.pool.length);
+        let n = AvlNode {
+            base: base,
+            bits: [0u64; 32],
+            left: -1,
+            right: -1,
+            h: 1,
+        };
+        match (this.pool.push(n)) {
+            Ok() => { return idx; }
+            Err(_) => { return -1; }
+        }
+    }
+
+    fn heightOf(borrow this, idx: i32) -> i32 {
+        if (idx < 0) { return 0; }
+        return this.pool[truncate<usize>(idx)].h;
+    }
+
+    fn maxH(borrow this, idx: i32) -> i32 {
+        if (idx < 0) { return 0; }
+        let u = truncate<usize>(idx);
+        let lh = this.heightOf(this.pool[u].left);
+        let rh = this.heightOf(this.pool[u].right);
+        return if (lh > rh) lh else rh;
+    }
+
+    fn balanceF(borrow this, idx: i32) -> i32 {
+        if (idx < 0) { return 0; }
+        let u = truncate<usize>(idx);
+        return this.heightOf(this.pool[u].left) - this.heightOf(this.pool[u].right);
+    }
+
+    fn rotateL(borrow mut this, idx: i32) -> i32 {
+        let u = truncate<usize>(idx);
+        let r = this.pool[u].right;
+        if (r >= 0) {
+            let ru = truncate<usize>(r);
+            this.pool[u].right = this.pool[ru].left;
+            this.pool[ru].left = idx;
+            this.pool[u].h = this.maxH(idx) + 1;
+            this.pool[ru].h = this.maxH(r) + 1;
+            return r;
+        }
+        this.pool[u].right = -1;
+        this.pool[u].h = this.maxH(idx) + 1;
+        return -1;
+    }
+
+    fn rotateR(borrow mut this, idx: i32) -> i32 {
+        let u = truncate<usize>(idx);
+        let l = this.pool[u].left;
+        if (l >= 0) {
+            let lu = truncate<usize>(l);
+            this.pool[u].left = this.pool[lu].right;
+            this.pool[lu].right = idx;
+            this.pool[u].h = this.maxH(idx) + 1;
+            this.pool[lu].h = this.maxH(l) + 1;
+            return l;
+        }
+        this.pool[u].left = -1;
+        this.pool[u].h = this.maxH(idx) + 1;
+        return -1;
+    }
+
+    fn rebalance(borrow mut this, idx: i32) -> i32 {
+        if (idx < 0) { return -1; }
+        let u = truncate<usize>(idx);
+        this.pool[u].h = this.maxH(idx) + 1;
+        let bf = this.balanceF(idx);
+        if (bf > 1) {
+            let l = this.pool[u].left;
+            if (this.balanceF(l) < 0) {
+                this.pool[u].left = this.rotateL(l);
+            }
+            return this.rotateR(idx);
+        } else if (bf < -1) {
+            let r = this.pool[u].right;
+            if (this.balanceF(r) > 0) {
+                this.pool[u].right = this.rotateR(r);
+            }
+            return this.rotateL(idx);
+        }
+        return idx;
+    }
+
+    fn setBit(borrow mut this, idx: i32, seq: u64) {
+        let u = truncate<usize>(idx);
+        let off = seq - this.pool[u].base;
+        let bi = truncate<usize>(off >> 6);
+        let mask = 1u64 << (off & 63u64);
+        let old = this.pool[u].bits[bi];
+        if ((old & mask) == 0) {
+            this.pool[u].bits[bi] = old | mask;
+            this.changed = true;
+        }
+    }
+
+    fn insertAt(borrow mut this, idx: i32, seq: u64) -> i32 {
+        let numEntries: u64 = 2048;
+        if (idx < 0) {
+            let base = (seq >> 11) << 11;
+            let nid = this.allocNode(base);
+            if (nid < 0) { return -1; }
+            this.setBit(nid, seq);
+            this.nodes += 1;
+            this.lastIdx = nid;
+            this.lastBase = base;
+            return nid;
+        }
+        let u = truncate<usize>(idx);
+        let base = this.pool[u].base;
+        if (seq < base) {
+            let nl = this.insertAt(this.pool[u].left, seq);
+            this.pool[u].left = nl;
+        } else if (seq >= base + numEntries) {
+            let nr = this.insertAt(this.pool[u].right, seq);
+            this.pool[u].right = nr;
+        } else {
+            this.setBit(idx, seq);
+            this.lastIdx = idx;
+            this.lastBase = base;
+            return idx;
+        }
+        return this.rebalance(idx);
+    }
+
+    public fn insert(borrow mut this, seq: u64) {
+        let numEntries: u64 = 2048;
+        if (this.lastIdx >= 0 && seq >= this.lastBase && seq - this.lastBase < numEntries) {
+            let u = truncate<usize>(this.lastIdx);
+            let off = seq - this.lastBase;
+            let bi = truncate<usize>(off >> 6);
+            let mask = 1u64 << (off & 63u64);
+            let old = this.pool[u].bits[bi];
+            if ((old & mask) == 0) {
+                this.pool[u].bits[bi] = old | mask;
+                this.size += 1;
+            }
+            return;
+        }
+        var cur = this.root;
+        while (cur >= 0) {
+            let u = truncate<usize>(cur);
+            let base = this.pool[u].base;
+            if (seq < base) {
+                cur = this.pool[u].left;
+            } else if (seq - base >= numEntries) {
+                cur = this.pool[u].right;
+            } else {
+                this.lastIdx = cur;
+                this.lastBase = base;
+                let off = seq - base;
+                let bi = truncate<usize>(off >> 6);
+                let mask = 1u64 << (off & 63u64);
+                let old = this.pool[u].bits[bi];
+                if ((old & mask) == 0) {
+                    this.pool[u].bits[bi] = old | mask;
+                    this.size += 1;
+                }
+                return;
+            }
+        }
+        this.root = this.insertAt(this.root, seq);
+        if (this.changed) {
+            this.changed = false;
+            this.size += 1;
+        }
+    }
+
+    public fn exists(borrow this, seq: u64) -> bool {
+        let numEntries: u64 = 2048;
+        if (this.lastIdx >= 0 && seq >= this.lastBase && seq - this.lastBase < numEntries) {
+            let u = truncate<usize>(this.lastIdx);
+            let off = seq - this.lastBase;
+            let bi = truncate<usize>(off >> 6);
+            return (this.pool[u].bits[bi] & (1u64 << (off & 63u64))) != 0;
+        }
+        var cur = this.root;
+        while (cur >= 0) {
+            let u = truncate<usize>(cur);
+            let base = this.pool[u].base;
+            if (seq < base) {
+                cur = this.pool[u].left;
+            } else if (seq - base >= numEntries) {
+                cur = this.pool[u].right;
+            } else {
+                let off = seq - base;
+                let bi = truncate<usize>(off >> 6);
+                return (this.pool[u].bits[bi] & (1u64 << (off & 63u64))) != 0;
+            }
+        }
+        return false;
+    }
+
+    fn clearBit(borrow mut this, idx: i32, seq: u64) -> bool {
+        let u = truncate<usize>(idx);
+        let off = seq - this.pool[u].base;
+        let bi = truncate<usize>(off >> 6);
+        let mask = 1u64 << (off & 63u64);
+        let old = this.pool[u].bits[bi];
+        if ((old & mask) == 0) {
+            return false;
+        }
+        let next = old & (mask ^ 18446744073709551615u64);
+        this.pool[u].bits[bi] = next;
+        this.changed = true;
+        if (next != 0) {
+            return false;
+        }
+        for (i in 0..32) {
+            if (this.pool[u].bits[i] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn insertNodePrev(borrow mut this, idx: i32, nn: i32) -> i32 {
+        let u = truncate<usize>(idx);
+        if (this.pool[u].left < 0) {
+            this.pool[u].left = nn;
+        } else {
+            let nl = this.insertNodePrev(this.pool[u].left, nn);
+            this.pool[u].left = nl;
+        }
+        return this.rebalance(idx);
+    }
+
+    fn deleteAt(borrow mut this, idx: i32, seq: u64) -> i32 {
+        if (idx < 0) { return -1; }
+        let numEntries: u64 = 2048;
+        let nn = this.nodes;
+        let u = truncate<usize>(idx);
+        let base = this.pool[u].base;
+        var res = idx;
+        if (seq < base) {
+            let nl = this.deleteAt(this.pool[u].left, seq);
+            this.pool[u].left = nl;
+        } else if (seq >= base + numEntries) {
+            let nr = this.deleteAt(this.pool[u].right, seq);
+            this.pool[u].right = nr;
+        } else if (this.clearBit(idx, seq)) {
+            this.nodes -= 1;
+            this.lastIdx = -1;
+            let l = this.pool[u].left;
+            let r = this.pool[u].right;
+            if (l < 0) {
+                res = r;
+            } else if (r < 0) {
+                res = l;
+            } else {
+                res = this.insertNodePrev(r, l);
+            }
+        }
+        if (this.nodes == nn) {
+            return res;
+        }
+        return this.rebalance(res);
+    }
+
+    public fn delete(borrow mut this, seq: u64) -> bool {
+        if (this.root < 0) { return false; }
+        this.root = this.deleteAt(this.root, seq);
+        if (this.changed) {
+            this.changed = false;
+            this.size -= 1;
+            if (this.size == 0) {
+                this.root = -1;
+                this.lastIdx = -1;
+                this.nodes = 0;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public fn minVal(borrow this) -> u64 {
+        if (this.root < 0) { return 0; }
+        var cur = this.root;
+        while (this.pool[truncate<usize>(cur)].left >= 0) {
+            cur = this.pool[truncate<usize>(cur)].left;
+        }
+        let u = truncate<usize>(cur);
+        for (i in 0..32) {
+            let b = this.pool[u].bits[i];
+            if (b != 0) {
+                return this.pool[u].base + ((i as u64) << 6) + SequenceSet.ctz64(b);
+            }
+        }
+        return 0;
+    }
+
+    public fn maxVal(borrow this) -> u64 {
+        if (this.root < 0) { return 0; }
+        var cur = this.root;
+        while (this.pool[truncate<usize>(cur)].right >= 0) {
+            cur = this.pool[truncate<usize>(cur)].right;
+        }
+        let u = truncate<usize>(cur);
+        var i: usize = 32;
+        while (i > 0) {
+            i -= 1;
+            let b = this.pool[u].bits[i];
+            if (b != 0) {
+                return this.pool[u].base + ((i as u64) << 6) + (64u64 - SequenceSet.clz64(b >> 1));
+            }
+        }
+        return 0;
+    }
+
+    public fn spanEnd(borrow this, startSeq: u64) -> i64 {
+        let numEntries: u64 = 2048;
+        let allOnes: u64 = 18446744073709551615u64;
+        var parents = [0i32; 64];
+        var pLen: usize = 0;
+        var cur = this.root;
+        while (cur >= 0) {
+            let u = truncate<usize>(cur);
+            let base = this.pool[u].base;
+            if (startSeq < base) {
+                if (pLen < 64) {
+                    parents[pLen] = cur;
+                    pLen += 1;
+                }
+                cur = this.pool[u].left;
+            } else if (startSeq - base >= numEntries) {
+                cur = this.pool[u].right;
+            } else {
+                break;
+            }
+        }
+        if (cur < 0) { return -1; }
+        let firstU = truncate<usize>(cur);
+        let initOff = startSeq - this.pool[firstU].base;
+        let initBi = truncate<usize>(initOff >> 6);
+        let initBit = initOff & 63u64;
+        if ((this.pool[firstU].bits[initBi] & (1u64 << initBit)) == 0) {
+            return -1;
+        }
+
+        var seq = startSeq;
+        var bucket = initBi;
+        var bit = initBit;
+        loop {
+            let u = truncate<usize>(cur);
+            while (bucket < 32) {
+                let inv = this.pool[u].bits[bucket] ^ allOnes;
+                let missing = inv & (allOnes << bit);
+                if (missing != 0) {
+                    let delta = SequenceSet.ctz64(missing) - bit;
+                    return truncate<i64>(seq + delta - 1);
+                }
+                seq += 64u64 - bit;
+                bit = 0;
+                bucket += 1;
+            }
+            if (this.pool[u].right >= 0) {
+                cur = this.pool[u].right;
+                while (this.pool[truncate<usize>(cur)].left >= 0) {
+                    if (pLen < 64) {
+                        parents[pLen] = cur;
+                        pLen += 1;
+                    }
+                    cur = this.pool[truncate<usize>(cur)].left;
+                }
+            } else if (pLen > 0) {
+                pLen -= 1;
+                cur = parents[pLen];
+            } else {
+                return truncate<i64>(seq - 1);
+            }
+            let nu = truncate<usize>(cur);
+            let nb = this.pool[nu].base;
+            if (nb > seq || seq - nb >= numEntries) {
+                return truncate<i64>(seq - 1);
+            }
+            let off = seq - nb;
+            bucket = truncate<usize>(off >> 6);
+            bit = off & 63u64;
+        }
+    }
+}
+
+public struct seqset {
+    fn parseU64(s: Slice<u8>, start: usize, end: usize) -> u64 {
+        var v: u64 = 0;
+        for (i in start..end) {
+            let c = s[i];
+            if (c >= 48 && c <= 57) {
+                v = v * 10 + ((c - 48) as u64);
+            }
+        }
+        return v;
+    }
+
+    // Compact script evaluator for differential verification against `nats-server/server/avl`:
+    // Comma-separated ops:
+    //   I:<n>        -> insert n
+    //   R:<a>-<b>    -> insert range [a..b)
+    //   D:<n>        -> delete n
+    //   EX:<n>       -> return 1 if exists(n) else 0
+    //   SE:<n>       -> return spanEnd(n) (or -1 if not found)
+    //   SZ           -> return size
+    //   ND           -> return nodes
+    //   MIN          -> return min
+    //   MAX          -> return max
+    public fn eval_script(script: Slice<u8>) -> i64 {
+        var ss = SequenceSet.create();
+        var start: usize = 0;
+        while (start < script.length) {
+            var end = start;
+            while (end < script.length && script[end] != 44) {
+                end += 1;
+            }
+            let len = end - start;
+            if (len >= 2) {
+                let c0 = script[start];
+                let c1 = script[start + 1];
+                if (c0 == 73 && c1 == 58) {
+                    // I:<n>
+                    ss.insert(seqset.parseU64(script, start + 2, end));
+                } else if (c0 == 82 && c1 == 58) {
+                    // R:<a>-<b>
+                    var dash = start + 2;
+                    while (dash < end && script[dash] != 45) { dash += 1; }
+                    let a = seqset.parseU64(script, start + 2, dash);
+                    let b = seqset.parseU64(script, dash + 1, end);
+                    var cur = a;
+                    while (cur < b) {
+                        ss.insert(cur);
+                        cur += 1;
+                    }
+                } else if (c0 == 68 && c1 == 58) {
+                    // D:<n>
+                    let _ = ss.delete(seqset.parseU64(script, start + 2, end));
+                } else if (c0 == 69 && c1 == 88 && len >= 3) {
+                    // EX:<n>
+                    return if (ss.exists(seqset.parseU64(script, start + 3, end))) 1 else 0;
+                } else if (c0 == 83 && c1 == 69 && len >= 3) {
+                    // SE:<n>
+                    return ss.spanEnd(seqset.parseU64(script, start + 3, end));
+                } else if (c0 == 83 && c1 == 90) {
+                    return truncate<i64>(ss.size);
+                } else if (c0 == 78 && c1 == 68) {
+                    return truncate<i64>(ss.nodes);
+                } else if (c0 == 77 && c1 == 73) {
+                    return truncate<i64>(ss.minVal());
+                } else if (c0 == 77 && c1 == 65) {
+                    return truncate<i64>(ss.maxVal());
+                }
+            }
+            start = end + 1;
+        }
+        return truncate<i64>(ss.size);
+    }
+}
+
+@test
+fn nats_seqset_smoke() -> Result<void, TestFailure> {
+    if (seqset.eval_script("I:22,I:222,I:2000,I:2,I:2,I:4,SZ".bytes()) != 5) {
+        return Err(TestFailure.create("basic size"));
+    }
+    if (seqset.eval_script("I:22,I:222,I:2222,MIN".bytes()) != 22) {
+        return Err(TestFailure.create("min"));
+    }
+    if (seqset.eval_script("I:22,I:222,I:2222,MAX".bytes()) != 2222) {
+        return Err(TestFailure.create("max"));
+    }
+    if (seqset.eval_script("R:0-5000,D:2500,SE:0".bytes()) != 2499) {
+        return Err(TestFailure.create("spanEnd across nodes"));
+    }
+    if (seqset.eval_script("R:0-8192,ND".bytes()) != 4) {
+        return Err(TestFailure.create("nodes count"));
+    }
+    return Ok();
+}

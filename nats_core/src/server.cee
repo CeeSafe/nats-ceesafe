@@ -1,0 +1,669 @@
+// The server: listener, connections and the router (PLAN.md, phase 1 step 3).
+//
+// Each connection is three tasks: a reader (parse, then hand commands to the router in batches), a writer (what
+// the router and the reader queue for it) and a pinger (nats-server's ping timer). Replies a connection makes
+// itself (+OK, PONG, -ERR, INFO) go to its writer in order with what the router delivers: before writing one,
+// the reader hands the router what it has so far and waits for the answer. What clients see is nats-server's,
+// recorded from upstream 4d4596372 with raw protocol sessions (PLAN.md, step 3).
+
+import json.Json;
+
+/// The nats-server version these servers speak to clients as. Clients read it to decide what they may use.
+public const PROTOCOL_VERSION: StringView = "2.16.0";
+
+public struct ServerOptions {
+    public host: String;
+    public port: u16;
+    public serverName: String;
+    public maxPayload: i64;
+    public maxPending: u64;
+    public maxControlLine: usize;
+    public pingIntervalMs: u64;
+    public maxPingsOut: u64;
+    public workers: u32;
+
+    /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
+    /// ping_interval 2 minutes, ping_max 2.
+    public fn defaults() -> ServerOptions => ServerOptions {
+        host: String.create(),
+        port: 4222,
+        serverName: String.create(),
+        maxPayload: MAX_PAYLOAD,
+        maxPending: 67108864,
+        maxControlLine: MAX_CONTROL_LINE,
+        pingIntervalMs: 120000,
+        maxPingsOut: 2,
+        workers: 1,
+    };
+}
+
+public enum ServeError {
+    NoMemory,
+    Closed,
+    @from Async(AsyncError),
+    @from Io(IoError),
+}
+
+/// What every connection shares: the INFO fields and the limits.
+struct Shared {
+    serverId: Vector<u8>;
+    serverName: Vector<u8>;
+    host: Vector<u8>;
+    port: u16;
+    maxPayload: i64;
+    maxControlLine: usize;
+    pingIntervalMs: u64;
+    maxPingsOut: u64;
+}
+
+fn bytesOf(s: StringView) -> Result<Vector<u8>, ServeError> {
+    var v = Vector<u8>.create();
+    match (v.extend(s.bytes())) {
+        Ok() => { return Ok(v); }
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+}
+
+/// A server ID shaped as nats-server's: "N" and 55 characters of base32.
+fn newServerId() -> Result<Vector<u8>, ServeError> {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".bytes();
+    var random = [0u8; 55];
+    match (Random.fill(mut random[..])) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    var id = bytesOf("N")?;
+    for (i in 0..55) {
+        match (id.push(alphabet[(random[i] % 32u8) as usize])) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
+    return Ok(id);
+}
+
+fn appendIp(v: borrow mut Vector<u8>, address: SocketAddress) -> Result<void, AllocError> {
+    match (address) {
+        SocketAddress.V4(ip, _) => {
+            for (i in 0..4) {
+                if (i > 0) {
+                    v.push(46u8)?;
+                }
+                appendDecimal(mut v, ip[i] as u64)?;
+            }
+        }
+        SocketAddress.V6(ip, _, _) => {
+            // Written in full, without nats-server's (Go's) shortening of zero groups.
+            for (i in 0..8) {
+                if (i > 0) {
+                    v.push(58u8)?;
+                }
+                v.appendHex((ip[2 * i] as u64) * 256 + ip[2 * i + 1] as u64, 1, false)?;
+            }
+        }
+    }
+    return Ok();
+}
+
+fn jsonString(w: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, AllocError> {
+    w.push(34u8)?;
+    for (i in 0..s.length) {
+        let c = s[i];
+        if (c == 34u8 || c == 92u8) {
+            w.push(92u8)?;
+            w.push(c)?;
+        } else if (c < 32u8) {
+            w.extend("\\u00".bytes())?;
+            w.appendHex(c as u64, 2, false)?;
+        } else {
+            w.push(c)?;
+        }
+    }
+    w.push(34u8)?;
+    return Ok();
+}
+
+/// INFO as nats-server writes it: its fields in its order, then " \r\n". After the first PING of a client that
+/// speaks protocol 1, it sends it again with connect_info and remote_account.
+fn infoLine(
+    shared: borrow Shared,
+    clientId: u64,
+    clientIp: Slice<u8>,
+    connectInfo: bool,
+) -> Result<Vector<u8>, AllocError> {
+    var w = Vector<u8>.create();
+    w.extend("INFO {\"server_id\":".bytes())?;
+    jsonString(mut w, shared.serverId.view())?;
+    w.extend(",\"server_name\":".bytes())?;
+    jsonString(mut w, shared.serverName.view())?;
+    w.extend(",\"version\":\"".bytes())?;
+    w.extend(PROTOCOL_VERSION.bytes())?;
+    w.extend("\",\"proto\":1,\"host\":".bytes())?;
+    jsonString(mut w, shared.host.view())?;
+    w.extend(",\"port\":".bytes())?;
+    appendDecimal(mut w, shared.port as u64)?;
+    w.extend(",\"headers\":true,\"max_payload\":".bytes())?;
+    appendDecimal(mut w, truncate<u64>(shared.maxPayload))?;
+    w.extend(",\"client_id\":".bytes())?;
+    appendDecimal(mut w, clientId)?;
+    w.extend(",\"client_ip\":".bytes())?;
+    jsonString(mut w, clientIp)?;
+    if (connectInfo) {
+        w.extend(",\"connect_info\":true,\"remote_account\":\"$G\"".bytes())?;
+    }
+    w.extend("} \r\n".bytes())?;
+    return Ok(w);
+}
+
+/// Queues bytes for the writer, as nats-server's enqueueProto; false when the connection is going away.
+fn send(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>, bytes: Vector<u8>) -> bool {
+    let size = bytes.length as u64;
+    let _ = pending.get().fetchAdd(size);
+    match (out.trySend(bytes)) {
+        Ok() => { return true; }
+        Err(_) => {
+            let _ = pending.get().fetchSub(size);
+            return false;
+        }
+    }
+}
+
+fn sendText(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>, text: StringView) -> bool {
+    var v = Vector<u8>.create();
+    if (!v.extend(text.bytes()).isOk()) {
+        return false;
+    }
+    return send(out, pending, v);
+}
+
+/// What the reader of one connection keeps.
+struct Session {
+    id: u64;
+    verbose: bool;
+    pedantic: bool;
+    protocol: i64;
+    connected: bool;
+    firstPongSent: bool;
+    batch: Vector<Cmd>;
+}
+
+/// Hands the router what the reader has gathered and waits for its answer; when the answer names a subscriber
+/// that is far behind, waits (up to 2 s) for it to drain to half of STALL_PENDING: nats-server's stall.
+async fn flush(
+    session: borrow mut Session,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+) -> Result<void, ServeError> {
+    if (session.batch.length == 0) {
+        return Ok();
+    }
+    let cmds = replace(mut session.batch, Vector<Cmd>.create());
+    match (await commands.sendAsync(Batch { from: session.id, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.Closed); }
+    }
+    match (await answer.recvAsync()?) {
+        Some(reply) => {
+            match (reply) {
+                Some(target) => {
+                    var waited: u64 = 0;
+                    while (target.get().load() > STALL_PENDING / 2 && waited < 2000) {
+                        await Timer.sleep(1)?;
+                        waited += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => { return Err(ServeError.Closed); }
+    }
+    return Ok();
+}
+
+fn queueCmd(session: borrow mut Session, cmd: Cmd) -> Result<void, ServeError> {
+    match (session.batch.push(cmd)) {
+        Ok() => { return Ok(); }
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+}
+
+/// What the reader does after an operation: go on, or end the connection.
+enum Next {
+    Go,
+    End,
+}
+
+async fn handle(
+    op: Op,
+    session: borrow mut Session,
+    parser: borrow mut Parser,
+    shared: borrow Shared,
+    clientIp: Slice<u8>,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    pingsOut: borrow Arc<AtomicU64>,
+) -> Result<Next, ServeError> {
+    match (op) {
+        Op.Connect(json) => {
+            let o = match (parseConnect(json.view())) {
+                Ok(o) => o,
+                Err(ConnectError.Invalid) => { return Ok(Next.End); }
+                Err(ConnectError.NoMemory) => { return Err(ServeError.NoMemory); }
+            };
+            session.verbose = o.verbose;
+            session.pedantic = o.pedantic;
+            session.protocol = o.protocol;
+            session.connected = true;
+            parser.setHeaders(o.headers);
+            queueCmd(session, Cmd.Options(session.id, o.echo, o.headers, o.noResponders))?;
+            if (o.protocol < 0 || o.protocol > 1) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "-ERR 'invalid client protocol'\r\n");
+                return Ok(Next.End);
+            }
+            if (o.noResponders && !o.headers) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "-ERR 'no responders requires headers support'\r\n");
+                return Ok(Next.End);
+            }
+            if (session.verbose) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "+OK\r\n");
+            }
+        }
+        Op.Ping => {
+            await flush(session, commands, answer)?;
+            let _ = sendText(out, pending, "PONG\r\n");
+            if (session.connected && !session.firstPongSent) {
+                session.firstPongSent = true;
+                if (session.protocol >= 1) {
+                    match (infoLine(shared, session.id, clientIp, true)) {
+                        Ok(line) => { let _ = send(out, pending, line); }
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                }
+            }
+        }
+        Op.Pong => { pingsOut.get().store(0); }
+        Op.Ok => {}
+        Op.Err(_) => {}
+        Op.Info(json) => {
+            // nats-server reads a client's INFO as JSON and ends the connection when it is not.
+            match (Json.parse(json.view())) {
+                Ok(_) => {}
+                Err(_) => { return Ok(Next.End); }
+            }
+        }
+        Op.Sub(subject, queue, sid) => {
+            if (!isValidSubject(subject.view())) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "-ERR 'Invalid Subject'\r\n");
+                return Ok(Next.Go);
+            }
+            queueCmd(session, Cmd.Sub(session.id, subject, queue, sid))?;
+            if (session.verbose) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "+OK\r\n");
+            }
+        }
+        Op.Unsub(sid, max) => {
+            queueCmd(session, Cmd.Unsub(session.id, sid, max))?;
+            if (session.verbose) {
+                await flush(session, commands, answer)?;
+                let _ = sendText(out, pending, "+OK\r\n");
+            }
+        }
+        Op.Pub(subject, reply, hdr, message) => {
+            // processInboundClientMsg answers +OK first, then delivers; pedantic mode reports a subject with
+            // wildcards and still delivers.
+            if (session.verbose || (session.pedantic && !isValidLiteralSubject(subject.view()))) {
+                await flush(session, commands, answer)?;
+                if (session.pedantic && !isValidLiteralSubject(subject.view())) {
+                    let _ = sendText(out, pending, "-ERR 'Invalid Publish Subject'\r\n");
+                }
+                if (session.verbose) {
+                    let _ = sendText(out, pending, "+OK\r\n");
+                }
+            }
+            queueCmd(session, Cmd.Pub(session.id, subject, reply, hdr, message))?;
+        }
+    }
+    return Ok(Next.Go);
+}
+
+async fn reader(
+    stream: borrow AsyncTcpStream,
+    shared: borrow Shared,
+    id: u64,
+    clientIp: Slice<u8>,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    pingsOut: borrow Arc<AtomicU64>,
+    lastIn: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    var parser = Parser.create();
+    parser.setMaxPayload(shared.maxPayload);
+    parser.setMaxControlLine(shared.maxControlLine);
+    var session = Session {
+        id: id,
+        verbose: true,
+        pedantic: true,
+        protocol: 0,
+        connected: false,
+        firstPongSent: false,
+        batch: Vector<Cmd>.create(),
+    };
+    var buf = Vector<u8>.create();
+    match (buf.resize(65536, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    var ending = false;
+    while (!ending) {
+        let n = match (await stream.read(buf.viewMut())) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        lastIn.get().store(Clock.monotonicNanos());
+        var ops = Vector<Op>.create();
+        let parsed = parser.parse(buf.view()[0..n], mut ops);
+        // The operations before an error are handled first, as nats-server handles them while it parses.
+        var lo: usize = 0;
+        var hi = ops.length;
+        while (lo + 1 < hi) {
+            hi -= 1;
+            ops.swap(lo, hi);
+            lo += 1;
+        }
+        loop {
+            let op = match (ops.pop()) {
+                Some(o) => o,
+                null => { break; }
+            };
+            match (await handle(
+                op,
+                mut session,
+                mut parser,
+                shared,
+                clientIp,
+                commands,
+                answer,
+                out,
+                pending,
+                pingsOut,
+            )?) {
+                Next.Go => {}
+                Next.End => {
+                    ending = true;
+                    break;
+                }
+            }
+        }
+        if (ending) {
+            break;
+        }
+        await flush(mut session, commands, answer)?;
+        match (parsed) {
+            Ok() => {}
+            Err(e) => {
+                let message: StringView? = match (e) {
+                    ParseError.UnknownOperation => "-ERR 'Unknown Protocol Operation'\r\n",
+                    ParseError.MaxControlLine => "-ERR 'maximum control line exceeded'\r\n",
+                    ParseError.MaxPayload(_) => "-ERR 'Maximum Payload Violation'\r\n",
+                    // processPub's and processHeaderPub's errors, and HPUB without headers: closed without a reply.
+                    _ => null,
+                };
+                match (message) {
+                    Some(m) => { let _ = sendText(out, pending, m); }
+                    null => {}
+                }
+                break;
+            }
+        }
+    }
+    await flush(mut session, commands, answer)?;
+    var gone = Vector<Cmd>.create();
+    match (gone.push(Cmd.Gone(id))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    let _ = await commands.sendAsync(Batch { from: id, cmds: gone });
+    out.close();
+    return Ok();
+}
+
+/// Writes what is queued; when the queue closes (the reader ended, or the router cut a slow consumer off), the
+/// connection ends, the reader with it.
+async fn writer(
+    stream: borrow AsyncTcpStream,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    loop {
+        match (await out.recvAsync()?) {
+            Some(bytes) => {
+                await stream.write(bytes.view())?;
+                let _ = pending.get().fetchSub(bytes.length as u64);
+            }
+            null => { return Err(ServeError.Closed); }
+        }
+    }
+}
+
+/// nats-server's ping timer: every ping interval, unless the client sent something within it, a PING; with
+/// ping_max PINGs unanswered, "Stale Connection" and the end.
+async fn pinger(
+    shared: borrow Shared,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    pingsOut: borrow Arc<AtomicU64>,
+    lastIn: borrow Arc<AtomicU64>,
+) -> Result<bool, ServeError> {
+    let interval = shared.pingIntervalMs;
+    loop {
+        await Timer.sleep(interval)?;
+        let idleNs = Clock.monotonicNanos() - lastIn.get().load();
+        if (idleNs < interval * 1000000) {
+            continue;
+        }
+        if (pingsOut.get().load() + 1 > shared.maxPingsOut) {
+            let _ = sendText(out, pending, "-ERR 'Stale Connection'\r\n");
+            out.close();
+            // The writer sends what is queued, the -ERR last, and then ends the connection, which ends this race.
+            // Returning here would win the race and cancel the writer before it sent the -ERR.
+            loop {
+                await Timer.sleep(3600000)?;
+            }
+        }
+        let _ = pingsOut.get().fetchAdd(1);
+        if (!sendText(out, pending, "PING\r\n")) {
+            return Ok(true);
+        }
+    }
+}
+
+/// A connection's reader and writer; it ends when both have.
+async fn readAndWrite(
+    stream: borrow AsyncTcpStream,
+    shared: borrow Shared,
+    id: u64,
+    clientIp: Slice<u8>,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    pingsOut: borrow Arc<AtomicU64>,
+    lastIn: borrow Arc<AtomicU64>,
+) -> Result<bool, ServeError> {
+    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+        scope.spawn(
+            async () => await reader(stream, shared, id, clientIp, commands, answer, out, pending, pingsOut, lastIn),
+        );
+        scope.spawn(async () => await writer(stream, out, pending));
+    });
+    return Ok(true);
+}
+
+async fn connection(
+    stream: AsyncTcpStream,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let _ = stream.setNoDelay(true);
+    var clientIp = Vector<u8>.create();
+    match (stream.peerAddress()) {
+        Ok(a) => {
+            match (appendIp(mut clientIp, a)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
+        Err(_) => {}
+    }
+    let info = match (infoLine(shared.get(), id, clientIp.view(), false)) {
+        Ok(line) => line,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    match (await stream.write(info.view())) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    let out = match (Channel<Vector<u8>>.create(65536)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let answer = match (Channel<Arc<AtomicU64>?>.create(4)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pingsOut = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(Clock.monotonicNanos()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var register = Vector<Cmd>.create();
+    let handle = ConnHandle { out: out.clone(), pending: pending.clone(), answer: answer.clone() };
+    match (register.push(Cmd.Register(id, handle))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    match (await commands.sendAsync(Batch { from: id, cmds: register })) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    match (await answer.recvAsync()) {
+        Ok(_) => {}
+        Err(_) => { return Ok(); }
+    }
+    let s = shared.get();
+    // The connection ends with its reader and writer; the race then cancels the pinger. A closed socket or a
+    // cut-off writer is the normal end of a connection, not a server error.
+    let _ = await Async.race(
+        async () => await readAndWrite(
+            borrow stream,
+            s,
+            id,
+            clientIp.view(),
+            borrow commands,
+            borrow answer,
+            borrow out,
+            borrow pending,
+            borrow pingsOut,
+            borrow lastIn,
+        ),
+        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow lastIn),
+    );
+    return Ok();
+}
+
+async fn acceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    var next: u64 = 1;
+    loop {
+        let stream = await listener.accept()?;
+        let id = next;
+        next += 1;
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await connection(stream, id, sharedHere, mine))?;
+    }
+}
+
+public struct Server {
+    /// Runs a server with `options` until it fails or is cancelled.
+    public async fn serve(
+        options: borrow ServerOptions,
+        listener: borrow AsyncTcpListener,
+    ) -> Result<void, ServeError> {
+        let port = listener.port()?;
+        var name = Vector<u8>.create();
+        let serverId = newServerId()?;
+        if (options.serverName.view().length() == 0) {
+            match (name.extend(serverId.view())) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        } else {
+            match (name.extend(options.serverName.view().bytes())) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
+        let host = bytesOf(if (options.host.view().length() == 0) "0.0.0.0" else options.host.view())?;
+        let shared = match (Arc<Shared>.create(Shared {
+            serverId: serverId,
+            serverName: name,
+            host: host,
+            port: port,
+            maxPayload: options.maxPayload,
+            maxControlLine: options.maxControlLine,
+            pingIntervalMs: options.pingIntervalMs,
+            maxPingsOut: options.maxPingsOut,
+        })) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let commands = match (Channel<Batch>.create(1024)) {
+            Ok(c) => c,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        var router = match (Router.create(options.maxPending)) {
+            Ok(r) => r,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let routerCommands = commands.clone();
+        await Async.scope(ServeError.NoMemory, (s) => {
+            s.spawn(async () => match (await router.run(borrow routerCommands)) {
+                Ok() => Ok(),
+                Err(_) => Err(ServeError.NoMemory),
+            });
+            s.spawn(
+                async () => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await acceptLoop(listener, set, borrow shared, borrow commands),
+                ),
+            );
+        })?;
+        return Ok();
+    }
+}

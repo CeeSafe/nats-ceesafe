@@ -1,0 +1,234 @@
+// Pure, zero-allocation (on raw decode), zero-unsafe CeeSafe port of JetStream's binary
+// ConsumerState decoder (`nats-server/server/filestore.go`: `checkConsumerHeader` +
+// `decodeConsumerState` v1 & v2).
+
+struct CsVarint {
+    val: u64;
+    n: usize;
+}
+
+public struct consumer_state {
+    fn hexNibble(b: u8) -> i32 {
+        if (b >= 48 && b <= 57) { return (b - 48) as i32; }
+        if (b >= 97 && b <= 102) { return (b - 97) as i32 + 10; }
+        if (b >= 65 && b <= 70) { return (b - 65) as i32 + 10; }
+        return -1;
+    }
+
+    fn decodeHex(hexIn: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        var i: usize = 0;
+        while (i + 1 < hexIn.length) {
+            let hi = consumer_state.hexNibble(hexIn[i]);
+            let lo = consumer_state.hexNibble(hexIn[i + 1]);
+            if (hi >= 0 && lo >= 0) {
+                let byteVal = truncate<u8>(hi * 16 + lo);
+                match (out.push(byteVal)) { Ok() => {} Err(_) => {} }
+            }
+            i += 2;
+        }
+        return out;
+    }
+
+    fn readUvarint(buf: Slice<u8>, pos: usize) -> CsVarint {
+        var x: u64 = 0;
+        var s: u64 = 0;
+        var i: usize = 0;
+        let rem = buf.length - pos;
+        while (i < rem) {
+            let b = buf[pos + i];
+            if (i == 9 && b > 1) {
+                return CsVarint { val: 0, n: 0 };
+            }
+            if (b < 128) {
+                return CsVarint { val: x | ((b as u64) << s), n: i + 1 };
+            }
+            x = x | (((b & 127) as u64) << s);
+            s += 7;
+            i += 1;
+        }
+        return CsVarint { val: 0, n: 0 };
+    }
+
+    fn decodeZigZag(ux: u64) -> i64 {
+        let half = ux >> 1;
+        if ((ux & 1u64) != 0) {
+            return truncate<i64>(half ^ 18446744073709551615u64);
+        }
+        return truncate<i64>(half);
+    }
+
+    public fn decode_consumer_state(buf: Slice<u8>) -> i64 {
+        if (buf.length < 2 || buf[0] != 22) {
+            return -1;
+        }
+        let version = buf[1];
+        if (version != 1 && version != 2) {
+            return -1;
+        }
+
+        var pos: usize = 2;
+        var failed = false;
+
+        let r0 = consumer_state.readUvarint(buf, pos);
+        if (r0.n == 0) { failed = true; } else { pos += r0.n; }
+        let ackConsumer = r0.val;
+
+        var ackStream: u64 = 0;
+        if (!failed) {
+            let r1 = consumer_state.readUvarint(buf, pos);
+            if (r1.n == 0) { failed = true; } else { pos += r1.n; ackStream = r1.val; }
+        }
+
+        var delConsumer: u64 = 0;
+        if (!failed) {
+            let r2 = consumer_state.readUvarint(buf, pos);
+            if (r2.n == 0) { failed = true; } else { pos += r2.n; delConsumer = r2.val; }
+        }
+
+        var delStream: u64 = 0;
+        if (!failed) {
+            let r3 = consumer_state.readUvarint(buf, pos);
+            if (r3.n == 0) { failed = true; } else { pos += r3.n; delStream = r3.val; }
+        }
+
+        if (failed) {
+            return -1;
+        }
+
+        if (version == 1) {
+            if (ackConsumer > 1) {
+                delConsumer = delConsumer + (ackConsumer - 1);
+            }
+            if (ackStream > 1) {
+                delStream = delStream + (ackStream - 1);
+            }
+        }
+
+        let hbit: u64 = 9223372036854775808u64;
+        if ((ackStream & hbit) != 0 || (delStream & hbit) != 0) {
+            return -1;
+        }
+
+        let m: u64 = 2147483647;
+        var pendingCount: u64 = 0;
+        var pendingSum: u64 = 0;
+
+        var numPending: u64 = 0;
+        let rp = consumer_state.readUvarint(buf, pos);
+        if (rp.n == 0) { failed = true; } else { pos += rp.n; numPending = rp.val; }
+
+        if (numPending > 0) {
+            var mints: i64 = -1;
+            if (!failed) {
+                let rm = consumer_state.readUvarint(buf, pos);
+                if (rm.n == 0) {
+                    failed = true;
+                } else {
+                    pos += rm.n;
+                    mints = consumer_state.decodeZigZag(rm.val);
+                }
+            }
+            var i: u64 = 0;
+            while (i < numPending) {
+                var sseq: u64 = 0;
+                if (!failed) {
+                    let rs = consumer_state.readUvarint(buf, pos);
+                    if (rs.n == 0) { failed = true; } else { pos += rs.n; sseq = rs.val; }
+                }
+                var dseq: u64 = 0;
+                if (version == 2 && !failed) {
+                    let rd = consumer_state.readUvarint(buf, pos);
+                    if (rd.n == 0) { failed = true; } else { pos += rd.n; dseq = rd.val; }
+                }
+                var ts: i64 = -1;
+                if (!failed) {
+                    let rt = consumer_state.readUvarint(buf, pos);
+                    if (rt.n == 0) {
+                        failed = true;
+                    } else {
+                        pos += rt.n;
+                        ts = consumer_state.decodeZigZag(rt.val);
+                    }
+                }
+                if (failed) {
+                    return -1;
+                }
+                sseq = sseq + ackStream;
+                if (sseq == 0) {
+                    return -1;
+                }
+                if (version == 2) {
+                    dseq = dseq + ackConsumer;
+                }
+                let tsSec = if (version == 1) (ts + mints) else (mints - ts);
+                let tsU = truncate<u64>(tsSec);
+                let ph = ((sseq % m) * 23 + (dseq % m) * 29 + (tsU % m) * 31) % m;
+                pendingSum = (pendingSum + ph) % m;
+                pendingCount += 1;
+                i += 1;
+            }
+        }
+
+        var redelCount: u64 = 0;
+        var redelSum: u64 = 0;
+        var numRedel: u64 = 0;
+        if (!failed) {
+            let rr = consumer_state.readUvarint(buf, pos);
+            if (rr.n == 0) { failed = true; } else { pos += rr.n; numRedel = rr.val; }
+        }
+        if (numRedel > 0) {
+            var i: u64 = 0;
+            while (i < numRedel) {
+                var seq: u64 = 0;
+                if (!failed) {
+                    let rseq = consumer_state.readUvarint(buf, pos);
+                    if (rseq.n == 0) { failed = true; } else { pos += rseq.n; seq = rseq.val; }
+                }
+                var cnt: u64 = 0;
+                if (!failed) {
+                    let rcnt = consumer_state.readUvarint(buf, pos);
+                    if (rcnt.n == 0) { failed = true; } else { pos += rcnt.n; cnt = rcnt.val; }
+                }
+                if (seq > 0 && cnt > 0) {
+                    seq = seq + ackStream;
+                    let rh = ((seq % m) * 37 + (cnt % m) * 41) % m;
+                    redelSum = (redelSum + rh) % m;
+                    redelCount += 1;
+                }
+                i += 1;
+            }
+        }
+
+        let base = ((ackConsumer % m) * 3 +
+            (ackStream % m) * 5 +
+            (delConsumer % m) * 7 +
+            (delStream % m) * 11 +
+            (pendingCount % m) * 13 +
+            (redelCount % m) * 19) % m;
+        return truncate<i64>((base + pendingSum + redelSum) % m);
+    }
+
+    public fn decode_consumer_state_hex(hexIn: Slice<u8>) -> i64 {
+        let raw = consumer_state.decodeHex(hexIn);
+        return consumer_state.decode_consumer_state(raw.view());
+    }
+}
+
+@test
+fn nats_consumer_state_smoke() -> Result<void, TestFailure> {
+    let emptyV2 = [22u8, 2u8, 10u8, 20u8, 15u8, 25u8, 0u8, 0u8];
+    let d0 = consumer_state.decode_consumer_state(emptyV2[..]);
+    if (d0 != (10 * 3 + 20 * 5 + 15 * 7 + 25 * 11)) {
+        return Err(TestFailure.create("v2 empty digest mismatch"));
+    }
+    let badMagic = [99u8, 2u8, 0u8, 0u8, 0u8, 0u8];
+    if (consumer_state.decode_consumer_state(badMagic[..]) != -1) {
+        return Err(TestFailure.create("bad magic should fail"));
+    }
+    let badVer = [22u8, 3u8, 0u8, 0u8, 0u8, 0u8];
+    if (consumer_state.decode_consumer_state(badVer[..]) != -1) {
+        return Err(TestFailure.create("bad version should fail"));
+    }
+    return Ok();
+}

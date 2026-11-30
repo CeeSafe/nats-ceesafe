@@ -1,0 +1,378 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's JetStream stream header &
+// source-header parsers (`nats-server/server/stream.go`: `streamAndSeq`,
+// `getExpectedLastSeq`, `getExpectedLastSeqPerSubject`, `getBatchSequence`, `getRollup`).
+
+struct ShuSpan {
+    found: bool;
+    start: usize;
+    end: usize;
+}
+
+public struct stream_hdr_util {
+    fn matchAt(hay: Slice<u8>, pos: usize, needle: Slice<u8>) -> bool {
+        for (j in 0..needle.length) {
+            if (hay[pos + j] != needle[j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn headerKeyIndex(key: Slice<u8>, hdr: Slice<u8>) -> i32 {
+        let hdrLen = hdr.length;
+        let keyLen = key.length;
+        if (keyLen == 0 || hdrLen < keyLen + 3) {
+            return -1;
+        }
+        let k0 = key[0];
+        if (hdr[0] == k0 && stream_hdr_util.matchAt(hdr, 0, key)) {
+            return -1;
+        }
+        if (hdr[1] == k0 && stream_hdr_util.matchAt(hdr, 1, key)) {
+            return -1;
+        }
+        let kLast = key[keyLen - 1];
+        let limit = hdrLen - keyLen - 1;
+        var pos: usize = 1;
+        while (pos < limit) {
+            match (hdr[pos..limit].indexOfByte(10)) {
+                Some(rel) => {
+                    let lfPos = pos + rel;
+                    if (hdr[lfPos - 1] == 13) {
+                        let cand = lfPos + 1;
+                        if (hdr[cand + keyLen] == 58 && hdr[cand] == k0 &&
+                            hdr[cand + keyLen - 1] == kLast && stream_hdr_util.matchAt(
+                            hdr,
+                            cand,
+                            key,
+                        )) {
+                            return truncate<i32>(cand);
+                        }
+                    }
+                    pos = lfPos + 1;
+                }
+                null => {
+                    return -1;
+                }
+            }
+        }
+        return -1;
+    }
+
+    fn sliceHeaderBounds(key: Slice<u8>, hdr: Slice<u8>) -> ShuSpan {
+        let idxI32 = stream_hdr_util.headerKeyIndex(key, hdr);
+        if (idxI32 < 0) {
+            return ShuSpan { found: false, start: 0, end: 0 };
+        }
+        var idx = truncate<usize>(idxI32) + key.length + 1;
+        let hdrLen = hdr.length;
+        while (idx < hdrLen && hdr[idx] == 32) {
+            idx = idx + 1;
+        }
+        let start = idx;
+        while (idx < hdrLen) {
+            match (hdr[idx..].indexOfByte(13)) {
+                Some(rel) => {
+                    let crPos = idx + rel;
+                    if (crPos + 1 < hdrLen && hdr[crPos + 1] == 10) {
+                        idx = crPos;
+                        break;
+                    }
+                    idx = crPos + 1;
+                }
+                null => {
+                    idx = hdrLen;
+                    break;
+                }
+            }
+        }
+        return ShuSpan { found: true, start: start, end: idx };
+    }
+
+    fn parseDecI64(buf: Slice<u8>, start: usize, end: usize) -> i64 {
+        if (start >= end) {
+            return -1;
+        }
+        var n: i64 = 0;
+        for (i in start..end) {
+            let b = buf[i];
+            if (b < 48u8 || b > 57u8) {
+                return -1;
+            }
+            n = n * 10 + ((b - 48u8) as i64);
+        }
+        return n;
+    }
+
+    fn parseDecU64(buf: Slice<u8>, start: usize, end: usize, out1: SliceMut<u64>) -> bool {
+        if (start >= end) {
+            return false;
+        }
+        var n: u64 = 0u64;
+        for (i in start..end) {
+            let b = buf[i];
+            if (b < 48u8 || b > 57u8) {
+                return false;
+            }
+            let d = (b - 48u8) as u64;
+            if (n > 1844674407370955161u64 || (n == 1844674407370955161u64 && d > 5u64)) {
+                return false;
+            }
+            n = n * 10u64 + d;
+        }
+        out1[0] = n;
+        return true;
+    }
+
+    fn parseAckNumU64(buf: Slice<u8>, start: usize, end: usize) -> u64 {
+        let v = stream_hdr_util.parseDecI64(buf, start, end);
+        if (v < 0) {
+            return 18446744073709551615u64;
+        }
+        return truncate<u64>(v);
+    }
+
+    // Parses JetStream source header (`streamAndSeq`).
+    // out10 = [stream_start, stream_len, f2_start, f2_len, f3_start, f3_len, id_start, id_len, seq_u64, has_iname]
+    // Returns 0 on valid parse, -1 on invalid.
+    public fn parse_stream_and_seq(shdr: Slice<u8>, out10: SliceMut<u64>) -> i32 {
+        if (out10.length < 10) {
+            return -1;
+        }
+        for (i in 0..10) {
+            out10[i] = 0u64;
+        }
+        // Check "$JS.ACK." prefix (len 8)
+        if (shdr.length >= 8 && stream_hdr_util.matchAt(shdr, 0, "$JS.ACK.".bytes())) {
+            var starts = [0usize; 8];
+            var ends = [0usize; 8];
+            var ntok: usize = 0;
+            var start: usize = 0;
+            for (i in 0..shdr.length) {
+                if (shdr[i] == 46u8) {
+                    if (ntok < 8) {
+                        starts[ntok] = start;
+                        ends[ntok] = i;
+                    }
+                    ntok = ntok + 1;
+                    start = i + 1;
+                }
+            }
+            if (ntok < 8) {
+                starts[ntok] = start;
+                ends[ntok] = shdr.length;
+            }
+            ntok = ntok + 1;
+            if (ntok != 9 && ntok < 11) {
+                return -1;
+            }
+            let off: usize = if (ntok >= 11) 4 else 2;
+            out10[0] = starts[off] as u64;
+            out10[1] = (ends[off] - starts[off]) as u64;
+            out10[8] = stream_hdr_util.parseAckNumU64(shdr, starts[off + 3], ends[off + 3]);
+            return 0;
+        }
+        // Space-delimited v2 format: <stream> <seq> [<filter> <transform> <orig> [<ident>]]
+        var fstarts = [0usize; 6];
+        var fends = [0usize; 6];
+        var nf: usize = 0;
+        var st: usize = 0;
+        for (i in 0..shdr.length) {
+            if (shdr[i] == 32u8) {
+                if (nf < 6) {
+                    fstarts[nf] = st;
+                    fends[nf] = i;
+                }
+                nf = nf + 1;
+                st = i + 1;
+            }
+        }
+        if (nf < 6) {
+            fstarts[nf] = st;
+            fends[nf] = shdr.length;
+        }
+        nf = nf + 1;
+        if (nf != 2 && nf <= 3) {
+            return -1;
+        }
+        out10[0] = fstarts[0] as u64;
+        out10[1] = (fends[0] - fstarts[0]) as u64;
+        out10[8] = stream_hdr_util.parseAckNumU64(shdr, fstarts[1], fends[1]);
+        if (nf >= 4) {
+            out10[2] = fstarts[2] as u64;
+            out10[3] = (fends[2] - fstarts[2]) as u64;
+            out10[4] = fstarts[3] as u64;
+            out10[5] = (fends[3] - fstarts[3]) as u64;
+            out10[9] = 1u64;
+            if (nf >= 6) {
+                out10[6] = fstarts[5] as u64;
+                out10[7] = (fends[5] - fstarts[5]) as u64;
+            }
+        }
+        return 0;
+    }
+
+    public fn parse_stream_and_seq_hash(shdr: Slice<u8>) -> i64 {
+        var out10 = [0u64; 10];
+        if (stream_hdr_util.parse_stream_and_seq(shdr, mut out10[..]) != 0) {
+            return -1;
+        }
+        let m: u64 = 1000000007u64;
+        var h: u64 = 17u64;
+        let s0 = truncate<usize>(out10[0]);
+        let l0 = truncate<usize>(out10[1]);
+        h = (h * 131u64 + (l0 as u64)) % m;
+        for (i in 0..l0) {
+            h = (h * 131u64 + (shdr[s0 + i] as u64)) % m;
+        }
+        h = (h * 131u64 + out10[9]) % m;
+        if (out10[9] == 1u64) {
+            let s2 = truncate<usize>(out10[2]);
+            let l2 = truncate<usize>(out10[3]);
+            h = (h * 131u64 + (l2 as u64)) % m;
+            for (i in 0..l2) {
+                h = (h * 131u64 + (shdr[s2 + i] as u64)) % m;
+            }
+            let s3 = truncate<usize>(out10[4]);
+            let l3 = truncate<usize>(out10[5]);
+            h = (h * 131u64 + (l3 as u64)) % m;
+            for (i in 0..l3) {
+                h = (h * 131u64 + (shdr[s3 + i] as u64)) % m;
+            }
+        }
+        let sid = truncate<usize>(out10[6]);
+        let lid = truncate<usize>(out10[7]);
+        h = (h * 131u64 + (lid as u64)) % m;
+        for (i in 0..lid) {
+            h = (h * 131u64 + (shdr[sid + i] as u64)) % m;
+        }
+        h = (h * 131u64 + (out10[8] % m)) % m;
+        return truncate<i64>(h);
+    }
+
+    public fn expected_last_seq(hdr: Slice<u8>, out1: SliceMut<u64>) -> i32 {
+        if (out1.length < 1) {
+            return 0;
+        }
+        let sp = stream_hdr_util.sliceHeaderBounds("Nats-Expected-Last-Sequence".bytes(), hdr);
+        if (!sp.found || sp.start >= sp.end) {
+            out1[0] = 0u64;
+            return 0;
+        }
+        out1[0] = stream_hdr_util.parseAckNumU64(hdr, sp.start, sp.end);
+        return 1;
+    }
+
+    public fn expected_last_seq_hash(hdr: Slice<u8>) -> i64 {
+        var out1 = [0u64; 1];
+        if (stream_hdr_util.expected_last_seq(hdr, mut out1[..]) == 0) {
+            return -1;
+        }
+        return truncate<i64>(out1[0] % 1000000007u64);
+    }
+
+    public fn expected_last_seq_per_subj(hdr: Slice<u8>, out1: SliceMut<u64>) -> i32 {
+        if (out1.length < 1) {
+            return 0;
+        }
+        let sp = stream_hdr_util.sliceHeaderBounds("Nats-Expected-Last-Subject-Sequence".bytes(), hdr);
+        if (!sp.found || sp.start >= sp.end) {
+            out1[0] = 0u64;
+            return 0;
+        }
+        out1[0] = stream_hdr_util.parseAckNumU64(hdr, sp.start, sp.end);
+        return 1;
+    }
+
+    public fn expected_last_seq_per_subj_hash(hdr: Slice<u8>) -> i64 {
+        var out1 = [0u64; 1];
+        if (stream_hdr_util.expected_last_seq_per_subj(hdr, mut out1[..]) == 0) {
+            return -1;
+        }
+        return truncate<i64>(out1[0] % 1000000007u64);
+    }
+
+    public fn batch_sequence(hdr: Slice<u8>, out1: SliceMut<u64>) -> i32 {
+        if (out1.length < 1) {
+            return 0;
+        }
+        let sp = stream_hdr_util.sliceHeaderBounds("Nats-Batch-Sequence".bytes(), hdr);
+        if (!sp.found || sp.start >= sp.end) {
+            out1[0] = 0u64;
+            return 0;
+        }
+        if (!stream_hdr_util.parseDecU64(hdr, sp.start, sp.end, out1)) {
+            out1[0] = 0u64;
+            return 0;
+        }
+        return 1;
+    }
+
+    public fn batch_sequence_hash(hdr: Slice<u8>) -> i64 {
+        var out1 = [0u64; 1];
+        if (stream_hdr_util.batch_sequence(hdr, mut out1[..]) == 0) {
+            return -1;
+        }
+        return truncate<i64>(out1[0] % 1000000007u64);
+    }
+
+    public fn rollup_lower(hdr: Slice<u8>, out: SliceMut<u8>) -> i32 {
+        let sp = stream_hdr_util.sliceHeaderBounds("Nats-Rollup".bytes(), hdr);
+        if (!sp.found || sp.start >= sp.end) {
+            return 0;
+        }
+        let n = sp.end - sp.start;
+        if (out.length < n) {
+            return -1;
+        }
+        for (i in 0..n) {
+            let b = hdr[sp.start + i];
+            out[i] = if (b >= 65u8 && b <= 90u8) b + 32u8 else b;
+        }
+        return truncate<i32>(n);
+    }
+
+    public fn rollup_hash(hdr: Slice<u8>) -> i64 {
+        var buf = [0u8; 64];
+        let n = stream_hdr_util.rollup_lower(hdr, mut buf[..]);
+        if (n <= 0) {
+            return 0;
+        }
+        let m: i64 = 2147483647;
+        var h: i64 = 17;
+        let lim = truncate<usize>(n);
+        h = (h * 131 + (n as i64)) % m;
+        for (i in 0..lim) {
+            h = (h * 131 + (buf[i] as i64)) % m;
+        }
+        return h;
+    }
+}
+
+@test
+fn nats_stream_hdr_util_smoke() -> Result<void, TestFailure> {
+    var out10 = [0u64; 10];
+    if (stream_hdr_util.parse_stream_and_seq(
+        "ORDERS 42 foo.> bar.> orig ident1".bytes(),
+        mut out10[..],
+    ) != 0 || out10[1] != 6u64 || out10[8] != 42u64 || out10[9] != 1u64 || out10[7] != 6u64) {
+        return Err(TestFailure.create("parse_stream_and_seq v2"));
+    }
+    let hdr =
+        "NATS/1.0\r\nNats-Expected-Last-Sequence: 99\r\nNats-Expected-Last-Subject-Sequence: 7\r\nNats-Batch-Sequence: 12\r\nNats-Rollup: SUB\r\n\r\n".bytes();
+    var out1 = [0u64; 1];
+    if (stream_hdr_util.expected_last_seq(hdr, mut out1[..]) != 1 || out1[0] != 99u64) {
+        return Err(TestFailure.create("expected_last_seq"));
+    }
+    if (stream_hdr_util.expected_last_seq_per_subj(hdr, mut out1[..]) != 1 || out1[0] != 7u64) {
+        return Err(TestFailure.create("expected_last_seq_per_subj"));
+    }
+    if (stream_hdr_util.batch_sequence(hdr, mut out1[..]) != 1 || out1[0] != 12u64) {
+        return Err(TestFailure.create("batch_sequence"));
+    }
+    var rbuf = [0u8; 16];
+    if (stream_hdr_util.rollup_lower(hdr, mut rbuf[..]) != 3 || rbuf[0] != 115u8) {
+        return Err(TestFailure.create("rollup_lower"));
+    }
+    return Ok();
+}

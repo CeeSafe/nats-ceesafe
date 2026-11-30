@@ -1,0 +1,388 @@
+// Pure CeeSafe port of NATS JetStream's 4096-slot Hashed Timing Wheel and binary snapshot
+// decoder (`nats-server/server/thw/thw.go`).
+
+struct ThwEntry {
+    seq: u64;
+    expires: i64;
+    next: i32;
+}
+
+struct ThwUvar {
+    ok: bool;
+    val: u64;
+    nextPos: usize;
+}
+
+public struct HashWheel {
+    heads: Vector<i32>;
+    slotLowest: Vector<i64>;
+    entries: Vector<ThwEntry>;
+    lowest: i64;
+    count: u64;
+
+    public fn create() -> HashWheel {
+        let maxI64: i64 = 9223372036854775807;
+        var heads = Vector<i32>.create();
+        var slotLowest = Vector<i64>.create();
+        for (i in 0..4096) {
+            let _ = i;
+            match (heads.push(-1)) { Ok() => {} Err(_) => {} }
+            match (slotLowest.push(maxI64)) { Ok() => {} Err(_) => {} }
+        }
+        return HashWheel {
+            heads: heads,
+            slotLowest: slotLowest,
+            entries: Vector<ThwEntry>.create(),
+            lowest: maxI64,
+            count: 0,
+        };
+    }
+
+    fn getPosition(expires: i64) -> usize {
+        let secs = expires / 1000000000;
+        let masked = truncate<u64>(secs) & 4095u64;
+        return truncate<usize>(masked);
+    }
+
+    public fn add(borrow mut this, seq: u64, expires: i64) {
+        let pos = HashWheel.getPosition(expires);
+        var cur = this.heads[pos];
+        while (cur >= 0) {
+            let idx = truncate<usize>(cur);
+            if (this.entries[idx].seq == seq) {
+                this.entries[idx].expires = expires;
+                if (expires < this.slotLowest[pos]) {
+                    this.slotLowest[pos] = expires;
+                    if (expires < this.lowest) {
+                        this.lowest = expires;
+                    }
+                }
+                return;
+            }
+            cur = this.entries[idx].next;
+        }
+        let newIdx = truncate<i32>(this.entries.length);
+        let oldHead = this.heads[pos];
+        match (this.entries.push(ThwEntry { seq: seq, expires: expires, next: oldHead })) {
+            Ok() => {}
+            Err(_) => { return; }
+        }
+        this.heads[pos] = newIdx;
+        this.count += 1;
+        if (expires < this.slotLowest[pos]) {
+            this.slotLowest[pos] = expires;
+            if (expires < this.lowest) {
+                this.lowest = expires;
+            }
+        }
+    }
+
+    public fn remove(borrow mut this, seq: u64, expires: i64) -> bool {
+        let maxI64: i64 = 9223372036854775807;
+        let pos = HashWheel.getPosition(expires);
+        var prev: i32 = -1;
+        var cur = this.heads[pos];
+        while (cur >= 0) {
+            let idx = truncate<usize>(cur);
+            if (this.entries[idx].seq == seq) {
+                let nxt = this.entries[idx].next;
+                if (prev < 0) {
+                    this.heads[pos] = nxt;
+                } else {
+                    this.entries[truncate<usize>(prev)].next = nxt;
+                }
+                this.count -= 1;
+                if (this.heads[pos] < 0) {
+                    this.slotLowest[pos] = maxI64;
+                }
+                return true;
+            }
+            prev = cur;
+            cur = this.entries[idx].next;
+        }
+        return false;
+    }
+
+    public fn update(borrow mut this, seq: u64, oldExpires: i64, newExpires: i64) -> bool {
+        if (!this.remove(seq, oldExpires)) {
+            return false;
+        }
+        this.add(seq, newExpires);
+        return true;
+    }
+
+    public fn expireAll(borrow mut this, ts: i64) -> u64 {
+        let maxI64: i64 = 9223372036854775807;
+        if (this.lowest > ts) {
+            return 0;
+        }
+        var expired: u64 = 0;
+        var globalLowest = maxI64;
+        for (pos in 0..4096) {
+            let head = this.heads[pos];
+            if (head < 0 || this.slotLowest[pos] > ts) {
+                if (head >= 0 && this.slotLowest[pos] < globalLowest) {
+                    globalLowest = this.slotLowest[pos];
+                }
+                continue;
+            }
+            var slotLow = maxI64;
+            var prev: i32 = -1;
+            var cur = head;
+            while (cur >= 0) {
+                let idx = truncate<usize>(cur);
+                let nxt = this.entries[idx].next;
+                let exp = this.entries[idx].expires;
+                if (exp <= ts) {
+                    if (prev < 0) {
+                        this.heads[pos] = nxt;
+                    } else {
+                        this.entries[truncate<usize>(prev)].next = nxt;
+                    }
+                    this.count -= 1;
+                    expired += 1;
+                } else {
+                    if (exp < slotLow) {
+                        slotLow = exp;
+                    }
+                    prev = cur;
+                }
+                cur = nxt;
+            }
+            if (this.heads[pos] < 0) {
+                this.slotLowest[pos] = maxI64;
+            } else {
+                this.slotLowest[pos] = slotLow;
+                if (slotLow < globalLowest) {
+                    globalLowest = slotLow;
+                }
+            }
+        }
+        this.lowest = globalLowest;
+        return expired;
+    }
+
+    public fn getNextExpiration(borrow this, before: i64) -> i64 {
+        let maxI64: i64 = 9223372036854775807;
+        if (this.lowest < before) {
+            return this.lowest;
+        }
+        return maxI64;
+    }
+}
+
+public struct thw {
+    fn hexVal(b: u8) -> i32 {
+        if (b >= 48 && b <= 57) { return (b - 48) as i32; }
+        if (b >= 97 && b <= 102) { return (b - 87) as i32; }
+        if (b >= 65 && b <= 70) { return (b - 55) as i32; }
+        return -1;
+    }
+
+    fn readLe64(b: Slice<u8>, off: usize) -> u64 {
+        var v: u64 = 0;
+        for (i in 0..8) {
+            v = v | ((b[off + i] as u64) << (truncate<u64>(i) * 8));
+        }
+        return v;
+    }
+
+    fn readUvarint(b: Slice<u8>, pos: usize) -> ThwUvar {
+        var x: u64 = 0;
+        var s: u64 = 0;
+        var i = pos;
+        var cnt: usize = 0;
+        while (i < b.length) {
+            let c = b[i];
+            i += 1;
+            if (cnt == 9 && c > 1) {
+                return ThwUvar { ok: false, val: 0, nextPos: i };
+            }
+            if (c < 128) {
+                return ThwUvar { ok: true, val: x | ((c as u64) << s), nextPos: i };
+            }
+            x = x | (((c & 127u8) as u64) << s);
+            s += 7;
+            cnt += 1;
+            if (cnt >= 10) {
+                return ThwUvar { ok: false, val: 0, nextPos: i };
+            }
+        }
+        return ThwUvar { ok: false, val: 0, nextPos: i };
+    }
+
+    fn decodeZigZag(ux: u64) -> i64 {
+        let half = truncate<i64>(ux >> 1);
+        if ((ux & 1u64) != 0) {
+            return (0 - half) - 1;
+        }
+        return half;
+    }
+
+    fn parseI64(s: Slice<u8>, lo: usize, hi: usize) -> i64 {
+        var neg = false;
+        var p = lo;
+        if (p < hi && s[p] == 45) {
+            neg = true;
+            p += 1;
+        }
+        var v: i64 = 0;
+        for (i in p..hi) {
+            let c = s[i];
+            if (c >= 48 && c <= 57) {
+                v = v * 10 + (c - 48) as i64;
+            }
+        }
+        return if (neg) 0 - v else v;
+    }
+
+    fn parseU64(s: Slice<u8>, lo: usize, hi: usize) -> u64 {
+        var v: u64 = 0;
+        for (i in lo..hi) {
+            let c = s[i];
+            if (c >= 48 && c <= 57) {
+                v = v * 10 + (c - 48) as u64;
+            }
+        }
+        return v;
+    }
+
+    public fn eval_script(script: Slice<u8>) -> i64 {
+        let maxI64: i64 = 9223372036854775807;
+        var hw = HashWheel.create();
+        var acc: i64 = 0;
+        var pos: usize = 0;
+        while (pos < script.length) {
+            while (pos < script.length && (script[pos] == 32 || script[pos] == 59)) {
+                pos += 1;
+            }
+            if (pos >= script.length) {
+                break;
+            }
+            var end = pos;
+            while (end < script.length && script[end] != 59) {
+                end += 1;
+            }
+            let op = script[pos];
+            var p = pos + 1;
+            var toksS = [0usize; 4];
+            var toksE = [0usize; 4];
+            var tc: usize = 0;
+            while (p < end) {
+                while (p < end && script[p] == 32) {
+                    p += 1;
+                }
+                if (p >= end) {
+                    break;
+                }
+                let st = p;
+                while (p < end && script[p] != 32) {
+                    p += 1;
+                }
+                if (tc < 4) {
+                    toksS[tc] = st;
+                    toksE[tc] = p;
+                }
+                tc += 1;
+            }
+            if (op == 65 && tc >= 2) {
+                // A seq exp
+                let seq = thw.parseU64(script, toksS[0], toksE[0]);
+                let exp = thw.parseI64(script, toksS[1], toksE[1]);
+                hw.add(seq, exp);
+            } else if (op == 82 && tc >= 2) {
+                // R seq exp
+                let seq = thw.parseU64(script, toksS[0], toksE[0]);
+                let exp = thw.parseI64(script, toksS[1], toksE[1]);
+                if (hw.remove(seq, exp)) {
+                    acc += 1;
+                }
+            } else if (op == 85 && tc >= 3) {
+                // U seq old new
+                let seq = thw.parseU64(script, toksS[0], toksE[0]);
+                let oldE = thw.parseI64(script, toksS[1], toksE[1]);
+                let newE = thw.parseI64(script, toksS[2], toksE[2]);
+                if (hw.update(seq, oldE, newE)) {
+                    acc += 1;
+                }
+            } else if (op == 69 && tc >= 1) {
+                // E ts
+                let ts = thw.parseI64(script, toksS[0], toksE[0]);
+                acc += truncate<i64>(hw.expireAll(ts));
+            } else if (op == 78 && tc >= 1) {
+                // N before
+                let before = thw.parseI64(script, toksS[0], toksE[0]);
+                let nxt = hw.getNextExpiration(before);
+                if (nxt < maxI64) {
+                    acc += (nxt / 1000000000) % 100000;
+                }
+            } else if (op == 67) {
+                // C
+                acc += truncate<i64>(hw.count);
+            }
+            pos = end + 1;
+        }
+        return acc;
+    }
+
+    public fn decode_hex_summary(hex: Slice<u8>) -> i64 {
+        if (hex.length % 2 != 0) {
+            return -1;
+        }
+        var raw = Vector<u8>.create();
+        var i: usize = 0;
+        while (i < hex.length) {
+            let hi = thw.hexVal(hex[i]);
+            let lo = thw.hexVal(hex[i + 1]);
+            if (hi < 0 || lo < 0) {
+                return -1;
+            }
+            match (raw.push(truncate<u8>(hi * 16 + lo))) {
+                Ok() => {}
+                Err(_) => { return -1; }
+            }
+            i += 2;
+        }
+        let b = raw.view();
+        if (b.length < 17) {
+            return -1;
+        }
+        if (b[0] != 1) {
+            return -1;
+        }
+        let count = thw.readLe64(b, 1);
+        let stamp = thw.readLe64(b, 9);
+        var hw = HashWheel.create();
+        var pos: usize = 17;
+        var k: u64 = 0;
+        while (k < count) {
+            let tsR = thw.readUvarint(b, pos);
+            if (!tsR.ok) {
+                return -1;
+            }
+            pos = tsR.nextPos;
+            let seqR = thw.readUvarint(b, pos);
+            if (!seqR.ok) {
+                return -1;
+            }
+            pos = seqR.nextPos;
+            hw.add(seqR.val, thw.decodeZigZag(tsR.val));
+            k += 1;
+        }
+        let lowSec: i64 = if (hw.count > 0) (hw.lowest / 1000000000) % 1000 else 0;
+        return truncate<i64>(stamp) * 1000000 + truncate<i64>(hw.count) * 1000 + lowSec;
+    }
+}
+
+@test
+fn nats_thw_smoke() -> Result<void, TestFailure> {
+    let s = "A 1 10000000000;A 2 20000000000;A 3 5000000000;N 30000000000;E 15000000000;C".bytes();
+    // N -> 5, E -> 2 (seq 1 and 3 expired), C -> 1 => 8
+    if (thw.eval_script(s) != 8) {
+        return Err(TestFailure.create("thw eval_script"));
+    }
+    if (thw.decode_hex_summary("01".bytes()) != -1) {
+        return Err(TestFailure.create("short snap"));
+    }
+    return Ok();
+}

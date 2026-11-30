@@ -1,0 +1,179 @@
+// Pure CeeSafe port of JetStream file store block sizing, record sizing,
+// header scanning, and compression JSON parsing from nats-server/server/filestore.go
+// (Unit #33: filestore_meta). Zero unsafe.
+
+public struct filestore_meta {
+    fn has_prefix_at(s: Slice<u8>, off: usize, pre: Slice<u8>) -> bool {
+        if (off > s.length || s.length - off < pre.length) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < pre.length) {
+            if (s[off + i] != pre[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fn bytes_eq_slice(s: Slice<u8>, start: usize, end: usize, target: Slice<u8>) -> bool {
+        if (end < start || end - start != target.length) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < target.length) {
+            if (s[start + i] != target[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fn is_json_ws(b: u8) -> bool {
+        return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+    }
+
+    // dynBlkSize: dynamic file store block sizing matching server/filestore.go.
+    // retention: 0 = LimitsPolicy, 1 = InterestPolicy, 2 = WorkQueuePolicy.
+    public fn dyn_blk_size(retention: i32, max_bytes: i64, encrypted: bool) -> u64 {
+        let default_large: i64 = 8388608;
+        let default_medium: i64 = 4194304;
+        let max_encrypted: i64 = 2097152;
+        let min_blk: i64 = 32000;
+        let max_blk: i64 = 8388608;
+
+        if (max_bytes > 0) {
+            var blk_size: i64 = (max_bytes / 4) + 1;
+            let m = blk_size % 100;
+            if (m != 0) {
+                blk_size += 100 - m;
+            }
+            if (blk_size <= min_blk) {
+                blk_size = min_blk;
+            } else if (blk_size >= max_blk) {
+                blk_size = max_blk;
+            } else {
+                blk_size = default_medium;
+            }
+            if (encrypted && blk_size > max_encrypted) {
+                blk_size = max_encrypted;
+            }
+            return truncate<u64>(blk_size);
+        }
+
+        if (encrypted) {
+            return truncate<u64>(max_encrypted);
+        }
+        if (retention == 0) {
+            return truncate<u64>(default_large);
+        }
+        return truncate<u64>(default_medium);
+    }
+
+    // fileStoreMsgSizeRaw: exact on-disk record byte length.
+    public fn file_store_msg_size_raw(slen: i32, hlen: i32, mlen: i32) -> u64 {
+        let s = slen as i64;
+        let m = mlen as i64;
+        if (hlen == 0) {
+            return truncate<u64>(22 + s + m + 8);
+        }
+        let h = hlen as i64;
+        return truncate<u64>(22 + s + 4 + h + m + 8);
+    }
+
+    // isFileStoreMsgTooLarge: rl&hbit != 0 || rl > rlBadThresh
+    // where hbit = 1 << 31 (2147483648) and rlBadThresh = 32 * 1024 * 1024 (33554432).
+    public fn is_file_store_msg_too_large(rl: u64) -> bool {
+        return (rl & 2147483648u64) != 0u64 || rl > 33554432u64;
+    }
+
+    // fileStoreMsgSizeEstimate: emptyRecordLen (30) + slen + 4 + maxPayload.
+    public fn file_store_msg_size_estimate(slen: i32, max_payload: i32) -> u64 {
+        return truncate<u64>(30 + (slen as i64) + 4 + (max_payload as i64));
+    }
+
+    // hasTTLAndScheduleHeaders: bit 0 = hasTTL, bit 1 = hasSchedule.
+    public fn has_ttl_and_schedule_headers(hdr: Slice<u8>) -> i32 {
+        let ttl_key = "Nats-TTL:".bytes();
+        let sched_key = "Nats-Schedule:".bytes();
+        var has_ttl = false;
+        var has_sched = false;
+        var i: usize = 0;
+
+        while ((!has_ttl || !has_sched) && i + 5 <= hdr.length) {
+            // Find next "Nats-" (78, 97, 116, 115, 45).
+            var found = false;
+            var k: usize = i;
+            while (k + 5 <= hdr.length) {
+                if (hdr[k] == 78u8 && hdr[k + 1] == 97u8 && hdr[k + 2] == 116u8 &&
+                    hdr[k + 3] == 115u8 && hdr[k + 4] == 45u8) {
+                    found = true;
+                    break;
+                }
+                k += 1;
+            }
+            if (!found) {
+                break;
+            }
+            i = k + 5;
+            if (k < 2 || hdr[k - 2] != 13u8 || hdr[k - 1] != 10u8) {
+                continue;
+            }
+            if (!has_ttl && filestore_meta.has_prefix_at(hdr, k, ttl_key)) {
+                has_ttl = true;
+            }
+            if (!has_sched && filestore_meta.has_prefix_at(hdr, k, sched_key)) {
+                has_sched = true;
+            }
+        }
+
+        var mask: i32 = 0;
+        if (has_ttl) {
+            mask += 1;
+        }
+        if (has_sched) {
+            mask += 2;
+        }
+        return mask;
+    }
+
+    // StoreCompression.UnmarshalJSON: "none" -> 0, "s2" -> 1, invalid -> -1.
+    public fn parse_store_compression_json(b: Slice<u8>) -> i32 {
+        var start: usize = 0;
+        var end: usize = b.length;
+        while (start < end && filestore_meta.is_json_ws(b[start])) {
+            start += 1;
+        }
+        while (end > start && filestore_meta.is_json_ws(b[end - 1])) {
+            end -= 1;
+        }
+        if (filestore_meta.bytes_eq_slice(b, start, end, "\"s2\"".bytes())) {
+            return 1;
+        }
+        if (filestore_meta.bytes_eq_slice(b, start, end, "\"none\"".bytes())) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+@test
+fn test_filestore_meta_smoke() {
+    assert(filestore_meta.dyn_blk_size(0, 0, false) == 8388608u64);
+    assert(filestore_meta.dyn_blk_size(1, 0, false) == 4194304u64);
+    assert(filestore_meta.dyn_blk_size(0, 0, true) == 2097152u64);
+    assert(filestore_meta.dyn_blk_size(0, 1000, false) == 32000u64);
+    assert(filestore_meta.file_store_msg_size_raw(10, 0, 100) == 140u64);
+    assert(filestore_meta.file_store_msg_size_raw(10, 20, 100) == 164u64);
+    assert(!filestore_meta.is_file_store_msg_too_large(33554432u64));
+    assert(filestore_meta.is_file_store_msg_too_large(33554433u64));
+    assert(filestore_meta.is_file_store_msg_too_large(2147483648u64));
+    assert(filestore_meta.file_store_msg_size_estimate(12, 1024) == 1070u64);
+    let hdr = "NATS/1.0\r\nNats-TTL: 10s\r\nNats-Schedule: @at 2026-01-01T00:00:00Z\r\n\r\n".bytes();
+    assert(filestore_meta.has_ttl_and_schedule_headers(hdr) == 3);
+    assert(filestore_meta.parse_store_compression_json("\"s2\"".bytes()) == 1);
+    assert(filestore_meta.parse_store_compression_json("\"none\"".bytes()) == 0);
+    assert(filestore_meta.parse_store_compression_json("\"gzip\"".bytes()) == -1);
+}

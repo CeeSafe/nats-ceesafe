@@ -1,0 +1,772 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's client wire protocol parser
+// (`nats-server/server/parser.go` + `processPub` / `processHeaderPub` / `parseSub` / `processUnsub`).
+
+enum ProtoState {
+    OpStart,
+    OpPlus,
+    OpPlusO,
+    OpPlusOk,
+    OpMinus,
+    OpMinusE,
+    OpMinusEr,
+    OpMinusErr,
+    OpMinusErrSpc,
+    MinusErrArg,
+    OpC,
+    OpCo,
+    OpCon,
+    OpConn,
+    OpConne,
+    OpConnec,
+    OpConnect,
+    ConnectArg,
+    OpH,
+    OpHp,
+    OpHpu,
+    OpHpub,
+    OpHpubSpc,
+    HpubArg,
+    OpP,
+    OpPu,
+    OpPub,
+    OpPubSpc,
+    PubArg,
+    OpPi,
+    OpPin,
+    OpPing,
+    OpPo,
+    OpPon,
+    OpPong,
+    MsgPayload,
+    MsgEndR,
+    MsgEndN,
+    OpS,
+    OpSu,
+    OpSub,
+    OpSubSpc,
+    SubArg,
+    OpU,
+    OpUn,
+    OpUns,
+    OpUnsu,
+    OpUnsub,
+    OpUnsubSpc,
+    UnsubArg,
+    OpI,
+    OpIn,
+    OpInf,
+    OpInfo,
+    InfoArg,
+}
+
+struct ProtoResult {
+    ok: bool;
+    complete: bool;
+    msgs: i64;
+    bytes: i64;
+}
+
+public struct proto_parser {
+    fn parseSize(d: Slice<u8>) -> i64 {
+        if (d.length == 0) {
+            return -1;
+        }
+        var n: i64 = 0;
+        let maxDiv10: i64 = 922337203685477580;
+        for (i in 0..d.length) {
+            let b = d[i];
+            if (b < 48 || b > 57) {
+                return -1;
+            }
+            let digit = (b - 48) as i64;
+            if (n > maxDiv10 || (n == maxDiv10 && digit > 7)) {
+                return -1;
+            }
+            n = n * 10 + digit;
+        }
+        return n;
+    }
+
+    fn isPubSpace(b: u8) -> bool => b == 32 || b == 9;
+
+    fn isArgSpace(b: u8) -> bool => b == 32 || b == 9 || b == 13 || b == 10;
+
+    fn parsePubArg(arg: Slice<u8>) -> i64 {
+        var starts = [0usize; 4];
+        var ends = [0usize; 4];
+        var count: usize = 0;
+        var inTok = false;
+        var curStart: usize = 0;
+        for (i in 0..arg.length) {
+            let b = arg[i];
+            if (proto_parser.isPubSpace(b)) {
+                if (inTok) {
+                    if (count < 4) {
+                        starts[count] = curStart;
+                        ends[count] = i;
+                    }
+                    count += 1;
+                    inTok = false;
+                }
+            } else if (!inTok) {
+                curStart = i;
+                inTok = true;
+            }
+        }
+        if (inTok) {
+            if (count < 4) {
+                starts[count] = curStart;
+                ends[count] = arg.length;
+            }
+            count += 1;
+        }
+        if (count != 2 && count != 3) {
+            return -1;
+        }
+        let szIdx = count - 1;
+        return proto_parser.parseSize(arg[starts[szIdx]..ends[szIdx]]);
+    }
+
+    fn parseHpubArg(arg: Slice<u8>) -> i64 {
+        var starts = [0usize; 5];
+        var ends = [0usize; 5];
+        var count: usize = 0;
+        var inTok = false;
+        var curStart: usize = 0;
+        for (i in 0..arg.length) {
+            let b = arg[i];
+            if (proto_parser.isPubSpace(b)) {
+                if (inTok) {
+                    if (count < 5) {
+                        starts[count] = curStart;
+                        ends[count] = i;
+                    }
+                    count += 1;
+                    inTok = false;
+                }
+            } else if (!inTok) {
+                curStart = i;
+                inTok = true;
+            }
+        }
+        if (inTok) {
+            if (count < 5) {
+                starts[count] = curStart;
+                ends[count] = arg.length;
+            }
+            count += 1;
+        }
+        if (count != 3 && count != 4) {
+            return -1;
+        }
+        let hdrIdx = count - 2;
+        let szIdx = count - 1;
+        let hdr = proto_parser.parseSize(arg[starts[hdrIdx]..ends[hdrIdx]]);
+        if (hdr < 0) {
+            return -1;
+        }
+        let sz = proto_parser.parseSize(arg[starts[szIdx]..ends[szIdx]]);
+        if (sz < 0 || hdr > sz) {
+            return -1;
+        }
+        return sz;
+    }
+
+    fn countSplitArgs(arg: Slice<u8>) -> usize {
+        var count: usize = 0;
+        var inTok = false;
+        for (i in 0..arg.length) {
+            if (proto_parser.isArgSpace(arg[i])) {
+                inTok = false;
+            } else if (!inTok) {
+                count += 1;
+                inTok = true;
+            }
+        }
+        return count;
+    }
+
+    fn isJsonObject(arg: Slice<u8>) -> bool {
+        var lo: usize = 0;
+        var hi = arg.length;
+        while (lo < hi && proto_parser.isArgSpace(arg[lo])) {
+            lo += 1;
+        }
+        while (hi > lo && proto_parser.isArgSpace(arg[hi - 1])) {
+            hi -= 1;
+        }
+        if (hi - lo < 2) {
+            return false;
+        }
+        return arg[lo] == 123 && arg[hi - 1] == 125;
+    }
+
+    fn runParser(wire: Slice<u8>) -> ProtoResult {
+        let mcl: usize = 4096;
+        let n = wire.length;
+        var state = ProtoState.OpStart;
+        var asPos: usize = 0;
+        var crDrop: usize = 0;
+        var curSize: i64 = 0;
+        var msgs: i64 = 0;
+        var totalBytes: i64 = 0;
+
+        var i: usize = 0;
+        while (i < n) {
+            let b = wire[i];
+            match (state) {
+                ProtoState.OpStart => {
+                    if (b == 80 || b == 112) {
+                        state = ProtoState.OpP;
+                    } else if (b == 72 || b == 104) {
+                        state = ProtoState.OpH;
+                    } else if (b == 83 || b == 115) {
+                        state = ProtoState.OpS;
+                    } else if (b == 85 || b == 117) {
+                        state = ProtoState.OpU;
+                    } else if (b == 67 || b == 99) {
+                        state = ProtoState.OpC;
+                    } else if (b == 73 || b == 105) {
+                        state = ProtoState.OpI;
+                    } else if (b == 43) {
+                        state = ProtoState.OpPlus;
+                    } else if (b == 45) {
+                        state = ProtoState.OpMinus;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpP => {
+                    if (b == 85 || b == 117) {
+                        state = ProtoState.OpPu;
+                    } else if (b == 73 || b == 105) {
+                        state = ProtoState.OpPi;
+                    } else if (b == 79 || b == 111) {
+                        state = ProtoState.OpPo;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPu => {
+                    if (b == 66 || b == 98) {
+                        state = ProtoState.OpPub;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPub => {
+                    if (b == 32 || b == 9) {
+                        state = ProtoState.OpPubSpc;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPubSpc => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.PubArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.PubArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        let sz = proto_parser.parsePubArg(arg);
+                        if (sz < 0) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        curSize = sz;
+                        crDrop = 0;
+                        let payloadStart = i + 1;
+                        let szU = truncate<usize>(sz);
+                        if (szU == 0) {
+                            state = ProtoState.MsgEndR;
+                        } else if (szU <= n - payloadStart) {
+                            i = payloadStart + szU - 1;
+                            state = ProtoState.MsgEndR;
+                        } else {
+                            state = ProtoState.MsgPayload;
+                            i = n;
+                            continue;
+                        }
+                    }
+                }
+                ProtoState.OpH => {
+                    if (b == 80 || b == 112) {
+                        state = ProtoState.OpHp;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpHp => {
+                    if (b == 85 || b == 117) {
+                        state = ProtoState.OpHpu;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpHpu => {
+                    if (b == 66 || b == 98) {
+                        state = ProtoState.OpHpub;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpHpub => {
+                    if (b == 32 || b == 9) {
+                        state = ProtoState.OpHpubSpc;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpHpubSpc => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.HpubArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.HpubArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        let sz = proto_parser.parseHpubArg(arg);
+                        if (sz < 0) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        curSize = sz;
+                        crDrop = 0;
+                        let payloadStart = i + 1;
+                        let szU = truncate<usize>(sz);
+                        if (szU == 0) {
+                            state = ProtoState.MsgEndR;
+                        } else if (szU <= n - payloadStart) {
+                            i = payloadStart + szU - 1;
+                            state = ProtoState.MsgEndR;
+                        } else {
+                            state = ProtoState.MsgPayload;
+                            i = n;
+                            continue;
+                        }
+                    }
+                }
+                ProtoState.MsgPayload => {}
+                ProtoState.MsgEndR => {
+                    if (b != 13) {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                    state = ProtoState.MsgEndN;
+                }
+                ProtoState.MsgEndN => {
+                    if (b != 10) {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                    msgs += 1;
+                    totalBytes += curSize;
+                    curSize = 0;
+                    crDrop = 0;
+                    asPos = i + 1;
+                    state = ProtoState.OpStart;
+                }
+                ProtoState.OpS => {
+                    if (b == 85 || b == 117) {
+                        state = ProtoState.OpSu;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpSu => {
+                    if (b == 66 || b == 98) {
+                        state = ProtoState.OpSub;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpSub => {
+                    if (b == 32 || b == 9) {
+                        state = ProtoState.OpSubSpc;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpSubSpc => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.SubArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.SubArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        let cnt = proto_parser.countSplitArgs(arg);
+                        if (cnt != 2 && cnt != 3) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        crDrop = 0;
+                        asPos = i + 1;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpU => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpUn;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpUn => {
+                    if (b == 83 || b == 115) {
+                        state = ProtoState.OpUns;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpUns => {
+                    if (b == 85 || b == 117) {
+                        state = ProtoState.OpUnsu;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpUnsu => {
+                    if (b == 66 || b == 98) {
+                        state = ProtoState.OpUnsub;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpUnsub => {
+                    if (b == 32 || b == 9) {
+                        state = ProtoState.OpUnsubSpc;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpUnsubSpc => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.UnsubArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.UnsubArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        let cnt = proto_parser.countSplitArgs(arg);
+                        if (cnt != 1 && cnt != 2) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        crDrop = 0;
+                        asPos = i + 1;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpPi => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpPin;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPin => {
+                    if (b == 71 || b == 103) {
+                        state = ProtoState.OpPing;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPing => {
+                    if (b == 10) {
+                        crDrop = 0;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpPo => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpPon;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPon => {
+                    if (b == 71 || b == 103) {
+                        state = ProtoState.OpPong;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPong => {
+                    if (b == 10) {
+                        crDrop = 0;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpC => {
+                    if (b == 79 || b == 111) {
+                        state = ProtoState.OpCo;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpCo => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpCon;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpCon => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpConn;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpConn => {
+                    if (b == 69 || b == 101) {
+                        state = ProtoState.OpConne;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpConne => {
+                    if (b == 67 || b == 99) {
+                        state = ProtoState.OpConnec;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpConnec => {
+                    if (b == 84 || b == 116) {
+                        state = ProtoState.OpConnect;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpConnect => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.ConnectArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.ConnectArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl || !proto_parser.isJsonObject(arg)) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        crDrop = 0;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpI => {
+                    if (b == 78 || b == 110) {
+                        state = ProtoState.OpIn;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpIn => {
+                    if (b == 70 || b == 102) {
+                        state = ProtoState.OpInf;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpInf => {
+                    if (b == 79 || b == 111) {
+                        state = ProtoState.OpInfo;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpInfo => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.InfoArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.InfoArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl || !proto_parser.isJsonObject(arg)) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        crDrop = 0;
+                        asPos = i + 1;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpPlus => {
+                    if (b == 79 || b == 111) {
+                        state = ProtoState.OpPlusO;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPlusO => {
+                    if (b == 75 || b == 107) {
+                        state = ProtoState.OpPlusOk;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpPlusOk => {
+                    if (b == 10) {
+                        crDrop = 0;
+                        state = ProtoState.OpStart;
+                    }
+                }
+                ProtoState.OpMinus => {
+                    if (b == 69 || b == 101) {
+                        state = ProtoState.OpMinusE;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpMinusE => {
+                    if (b == 82 || b == 114) {
+                        state = ProtoState.OpMinusEr;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpMinusEr => {
+                    if (b == 82 || b == 114) {
+                        state = ProtoState.OpMinusErr;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpMinusErr => {
+                    if (b == 32 || b == 9) {
+                        state = ProtoState.OpMinusErrSpc;
+                    } else {
+                        return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                    }
+                }
+                ProtoState.OpMinusErrSpc => {
+                    if (b != 32 && b != 9) {
+                        state = ProtoState.MinusErrArg;
+                        asPos = i;
+                        crDrop = 0;
+                    }
+                }
+                ProtoState.MinusErrArg => {
+                    if (b == 13) {
+                        crDrop = 1;
+                    } else if (b == 10) {
+                        let endPos = if (i >= crDrop) i - crDrop else 0;
+                        let arg = if (endPos >= asPos) wire[asPos..endPos] else wire[0..0];
+                        if (arg.length > mcl) {
+                            return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+                        }
+                        crDrop = 0;
+                        asPos = i + 1;
+                        state = ProtoState.OpStart;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        let inArg = match (state) {
+            ProtoState.PubArg => true,
+            ProtoState.HpubArg => true,
+            ProtoState.SubArg => true,
+            ProtoState.UnsubArg => true,
+            ProtoState.ConnectArg => true,
+            ProtoState.InfoArg => true,
+            ProtoState.MinusErrArg => true,
+            _ => false,
+        };
+        if (inArg) {
+            let endPos = if (n >= crDrop) n - crDrop else 0;
+            let argLen = if (endPos >= asPos) endPos - asPos else 0;
+            if (argLen > mcl) {
+                return ProtoResult { ok: false, complete: false, msgs: 0, bytes: 0 };
+            }
+        }
+        let complete = match (state) {
+            ProtoState.OpStart => true,
+            _ => false,
+        };
+        return ProtoResult { ok: true, complete: complete, msgs: msgs, bytes: totalBytes };
+    }
+
+    public fn parse_status(wire: Slice<u8>) -> i32 {
+        let r = proto_parser.runParser(wire);
+        if (!r.ok) {
+            return -1;
+        }
+        return if (r.complete) 1 else 0;
+    }
+
+    public fn parse_pub_summary(wire: Slice<u8>) -> i64 {
+        let r = proto_parser.runParser(wire);
+        if (!r.ok) {
+            return -1;
+        }
+        return r.msgs * 1000000 + r.bytes;
+    }
+}
+
+@test
+fn nats_proto_parser_smoke() -> Result<void, TestFailure> {
+    if (proto_parser.parse_status("PING\r\nPONG\r\n+OK\r\n".bytes()) != 1) {
+        return Err(TestFailure.create("ping pong ok"));
+    }
+    if (proto_parser.parse_pub_summary(
+        "PUB foo 5\r\nhello\r\nPUB bar INBOX.1 11\r\nhello world\r\n".bytes(),
+    ) != 2000016) {
+        return Err(TestFailure.create("pub summary"));
+    }
+    if (proto_parser.parse_pub_summary("HPUB foo 12 17\r\nname:derek\r\nHELLO\r\n".bytes()) != 1000017) {
+        return Err(TestFailure.create("hpub summary"));
+    }
+    if (proto_parser.parse_status("PUB foo 5\r\nhel".bytes()) != 0) {
+        return Err(TestFailure.create("partial pub"));
+    }
+    if (proto_parser.parse_status("PUB foo 2\r\nok \r\n".bytes()) != -1) {
+        return Err(TestFailure.create("bad pub crlf"));
+    }
+    if (proto_parser.parse_status("HPUB foo 10 5\r\nhello\r\n".bytes()) != -1) {
+        return Err(TestFailure.create("hdr > size"));
+    }
+    if (proto_parser.parse_status("PUB foo 33333333333333333333333333333333\r\n".bytes()) != -1) {
+        return Err(TestFailure.create("size overflow"));
+    }
+    return Ok();
+}

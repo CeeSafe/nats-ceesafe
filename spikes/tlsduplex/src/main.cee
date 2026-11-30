@@ -1,0 +1,259 @@
+// Spike 5c (PLAN.md, phase 0): a TLS connection driven by one task, reading and sending at once.
+//
+// A TlsStream's read and write take `borrow mut`, so a TLS connection cannot have a reader task and a writer task
+// as a plain one does (spike 4). Here one task serves it: it races `session.read` against its outbound channel. When
+// a message to send wins, the cancelled read consumes nothing (tls's README) and the session reads on. A producer
+// fills the outbound channel while the client sends its own bytes, and both directions must arrive complete.
+//
+// Certificates: CeeSafeLibs/tls/tests/fixtures (localhost.pem, signed by ca.pem).
+// Usage: tlsduplex [fixtures-directory] [kib-each-way]
+
+import tls.TlsConfig;
+import tls.TlsStream;
+import tls.TlsError;
+
+const CHUNK: usize = 1024;
+
+enum SpikeError {
+    NoMemory,
+    Tls(TlsError),
+    Short(u64),
+    @from Async(AsyncError),
+    @from Io(IoError),
+}
+
+enum Event {
+    Read(usize),
+    Out(Vector<u8>),
+    OutClosed,
+}
+
+struct Totals {
+    serverRead: u64;
+    serverSent: u64;
+    clientRead: u64;
+    clientSent: u64;
+}
+
+fn readFile(dir: StringView, name: StringView) -> Vector<u8> {
+    var path = String.create();
+    path.append(dir)!;
+    path.append("/")!;
+    path.append(name)!;
+    var file = File.open(path.view())!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            return out;
+        }
+        out.extend(buffer[0..n])!;
+    }
+}
+
+async fn readEvent(session: borrow mut TlsStream, buffer: borrow mut Vector<u8>) -> Result<Event, SpikeError> {
+    return match (await session.read(buffer.viewMut())) {
+        Ok(n) => Ok(Event.Read(n)),
+        Err(e) => Err(SpikeError.Tls(e)),
+    };
+}
+
+async fn outEvent(out: borrow Channel<Vector<u8>>) -> Result<Event, SpikeError> {
+    return match (await out.recvAsync()) {
+        Ok(Some(v)) => Ok(Event.Out(v)),
+        Ok(null) => Ok(Event.OutClosed),
+        Err(e) => Err(SpikeError.Async(e)),
+    };
+}
+
+/// One TLS connection, one task: whichever comes first, bytes from the peer or a message to send.
+async fn serveTls(
+    session: borrow mut TlsStream,
+    out: borrow Channel<Vector<u8>>,
+    totals: borrow mut Totals,
+) -> Result<void, SpikeError> {
+    var buffer = Vector<u8>.create();
+    match (buffer.resize(16384, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    var outOpen = true;
+    loop {
+        var event = Event.OutClosed;
+        if (outOpen) {
+            let raced: Result<Raced<Event>, SpikeError> = await Async.race(
+                async () => await readEvent(mut session, mut buffer),
+                async () => await outEvent(out),
+            );
+            let r = raced?;
+            event = r.value;
+        } else {
+            match (await session.read(buffer.viewMut())) {
+                Ok(n) => { event = Event.Read(n); }
+                Err(e) => { return Err(SpikeError.Tls(e)); }
+            }
+        }
+        match (event) {
+            Event.Read(n) => {
+                if (n == 0) {
+                    break; // the client sent close_notify
+                }
+                totals.serverRead += n as u64;
+            }
+            Event.Out(bytes) => {
+                match (await session.write(bytes.view())) {
+                    Ok() => {}
+                    Err(e) => { return Err(SpikeError.Tls(e)); }
+                }
+                totals.serverSent += bytes.length as u64;
+            }
+            Event.OutClosed => { outOpen = false; }
+        }
+    }
+    return Ok();
+}
+
+async fn produce(out: borrow Channel<Vector<u8>>, chunks: u64) -> Result<void, SpikeError> {
+    for (i in 0..chunks) {
+        var chunk = Vector<u8>.create();
+        match (chunk.resize(CHUNK, truncate<u8>(i))) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+        match (await out.sendAsync(chunk)) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+    }
+    out.close();
+    return Ok();
+}
+
+async fn client(port: u16, ca: borrow Vector<u8>, chunks: u64, totals: borrow mut Totals) -> Result<void, SpikeError> {
+    let tcp = await AsyncTcpStream.connect("127.0.0.1", port)?;
+    var config = match (TlsConfig.clientWithoutRoots()) {
+        Ok(c) => c,
+        Err(e) => { return Err(SpikeError.Tls(e)); }
+    };
+    match (config.trustPem(ca.view())) {
+        Ok() => {}
+        Err(e) => { return Err(SpikeError.Tls(e)); }
+    }
+    var session = match (await TlsStream.connect(tcp, borrow config, "localhost")) {
+        Ok(s) => s,
+        Err(e) => { return Err(SpikeError.Tls(e)); }
+    };
+    var chunk = Vector<u8>.create();
+    match (chunk.resize(CHUNK, 7u8)) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    // Send everything first, while the server is already pushing its own bytes: the server must interleave.
+    for (i in 0..chunks) {
+        match (await session.write(chunk.view())) {
+            Ok() => {}
+            Err(e) => { return Err(SpikeError.Tls(e)); }
+        }
+        totals.clientSent += CHUNK as u64;
+    }
+    var buffer = Vector<u8>.create();
+    match (buffer.resize(16384, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    let want = chunks * (CHUNK as u64);
+    while (totals.clientRead < want) {
+        match (await session.read(buffer.viewMut())) {
+            Ok(n) => {
+                if (n == 0) {
+                    return Err(SpikeError.Short(totals.clientRead));
+                }
+                totals.clientRead += n as u64;
+            }
+            Err(e) => { return Err(SpikeError.Tls(e)); }
+        }
+    }
+    match (await session.shutdown()) {
+        Ok() => {}
+        Err(e) => { return Err(SpikeError.Tls(e)); }
+    }
+    return Ok();
+}
+
+async fn run(chain: Vector<u8>, key: Vector<u8>, ca: Vector<u8>, chunks: u64) -> Result<Totals, SpikeError> {
+    let config = match (TlsConfig.server(chain.view(), key.view())) {
+        Ok(c) => c,
+        Err(e) => { return Err(SpikeError.Tls(e)); }
+    };
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)?;
+    let port = listener.port()?;
+    let out = match (Channel<Vector<u8>>.create(64)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    var serverTotals = Totals { serverRead: 0, serverSent: 0, clientRead: 0, clientSent: 0 };
+    var clientTotals = Totals { serverRead: 0, serverSent: 0, clientRead: 0, clientSent: 0 };
+    await Async.scope(SpikeError.NoMemory, (s) => {
+        s.spawn(async () => {
+            let tcp = await listener.accept()?;
+            var session = match (await TlsStream.accept(tcp, borrow config)) {
+                Ok(t) => t,
+                Err(e) => { return Err(SpikeError.Tls(e)); }
+            };
+            await Async.scope(SpikeError.NoMemory, (inner) => {
+                inner.spawn(async () => await produce(borrow out, chunks));
+                inner.spawn(async () => await serveTls(mut session, borrow out, mut serverTotals));
+            })?;
+            return Ok();
+        });
+        s.spawn(async () => await client(port, borrow ca, chunks, mut clientTotals));
+    })?;
+    return Ok(Totals {
+        serverRead: serverTotals.serverRead,
+        serverSent: serverTotals.serverSent,
+        clientRead: clientTotals.clientRead,
+        clientSent: clientTotals.clientSent,
+    });
+}
+
+fn main() {
+    let dir = Process.argument(1) ?? "../../../CeeSafeLibs/tls/tests/fixtures";
+    let kib = (Process.argument(2) ?? "").parseInt<u64>() ?? 1024;
+    let chain = readFile(dir, "localhost.pem");
+    let key = readFile(dir, "localhost.key");
+    let ca = readFile(dir, "ca.pem");
+    let started = Clock.monotonicNanos();
+    match (Async.run(run(chain, key, ca, kib))) {
+        Ok(t) => {
+            let ms = (Clock.monotonicNanos() - started) / 1000000;
+            Console.write("client sent ");
+            Console.write(t.clientSent);
+            Console.write(", server read ");
+            Console.writeLine(t.serverRead);
+            Console.write("server sent ");
+            Console.write(t.serverSent);
+            Console.write(", client read ");
+            Console.writeLine(t.clientRead);
+            Console.write("complete both ways: ");
+            Console.writeLine(
+                t.clientSent == t.serverRead && t.serverSent == t.clientRead && t.clientRead == kib * 1024,
+            );
+            Console.write("ms ");
+            Console.writeLine(ms);
+        }
+        Err(SpikeError.Short(n)) => {
+            Console.write("client got only ");
+            Console.writeLine(n);
+            Process.exit(1);
+        }
+        Err(SpikeError.Tls(_)) => {
+            Console.writeLine("TLS error");
+            Process.exit(1);
+        }
+        Err(_) => {
+            Console.writeLine("spike failed");
+            Process.exit(1);
+        }
+    }
+}

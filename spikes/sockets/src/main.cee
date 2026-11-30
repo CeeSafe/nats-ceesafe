@@ -1,0 +1,637 @@
+// Spike 4 (PLAN.md, phase 0): the router design over real sockets, measured with a stock NATS client.
+//
+// A minimal NATS server: INFO, CONNECT, PING/PONG, SUB, UNSUB and PUB, delivered as MSG. Subjects match exactly
+// (no wildcards or queue groups: the sublist is phase 1). Each connection has a reader task and a writer task on
+// the same socket. The reader parses every command in what one read brought and sends them to the router as one
+// batch. The router owns the subscriptions and an outbound byte buffer per connection (spike 2's lesson). After a
+// batch it hands each buffer that grew to that connection's writer. A connection whose pending bytes pass
+// MAX_PENDING is a slow consumer and is cut off, as in spike 2.
+//
+// Backpressure, as in nats-server. After a batch with PUBs, the reader waits for the router's answer before
+// reading on, so at most one batch per publisher is in flight; nats-server's read loop handles a PUB before it
+// reads more. If a subscriber the batch fed is past STALL_PENDING, the answer names it, and the reader waits (up
+// to STALL_MAX_MS) for it to drain to half of that: nats-server's stall of a fast producer. Without the wait, a
+// reader queued up to 1,024 batches (64 MiB) ahead of the router, and a fast publisher pushed its subscriber past
+// MAX_PENDING before any stall could take effect.
+//
+// Usage: sockets [port] [workers]   (spike 3: with workers > 1, connections spread over that many threads)
+
+const MAX_PENDING: u64 = 67108864; // nats-server's default max_pending, 64 MiB
+const READ_SIZE: usize = 65536;
+// Past this many pending bytes at a subscriber, the publisher that fed it waits (nats-server's stall).
+const STALL_PENDING: u64 = 8388608;
+const STALL_MAX_MS: u64 = 2000;
+
+enum ServeError {
+    NoMemory,
+    @from Async(AsyncError),
+    @from Io(IoError),
+}
+
+enum Cmd {
+    Register(u64, Channel<Vector<u8>>, Arc<AtomicU64>, Channel<Arc<AtomicU64>?>),
+    Sub(u64, Vector<u8>, Vector<u8>),
+    Unsub(u64, Vector<u8>),
+    Pub(u64, Vector<u8>, Vector<u8>),
+    Gone(u64),
+}
+
+struct Conn {
+    out: Channel<Vector<u8>>;
+    pending: Arc<AtomicU64>;
+    stall: Channel<Arc<AtomicU64>?>;
+    buf: Vector<u8>;
+    live: bool;
+    dirty: bool;
+}
+
+struct Subscription {
+    conn: u64;
+    subject: Vector<u8>;
+    sid: Vector<u8>;
+}
+
+fn sameBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn appendDecimal(v: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    var digits = [0u8; 20];
+    var count: usize = 0;
+    var rest = n;
+    loop {
+        digits[count] = truncate<u8>(rest % 10) + 48u8;
+        count += 1;
+        rest = rest / 10;
+        if (rest == 0) {
+            break;
+        }
+    }
+    while (count > 0) {
+        count -= 1;
+        v.push(digits[count])?;
+    }
+    return Ok();
+}
+
+fn copyOf(s: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.withCapacity(s.length)?;
+    v.extend(s)?;
+    return Ok(v);
+}
+
+/// Hands a connection's grown buffer to its writer, or cuts it off as a slow consumer: 0 handed over (or nothing
+/// to do), 1 cut off for its pending bytes, 2 cut off because its writer's queue was full.
+fn flush(conn: borrow mut Conn) -> Result<u32, AllocError> {
+    conn.dirty = false;
+    if (!conn.live || conn.buf.length == 0) {
+        return Ok(0);
+    }
+    let size = conn.buf.length as u64;
+    if (conn.pending.get().load() + size > MAX_PENDING) {
+        conn.live = false;
+        conn.out.close();
+        conn.buf.clear();
+        return Ok(1);
+    }
+    let batch = copyOf(conn.buf.view())?;
+    conn.buf.clear();
+    match (conn.out.trySend(batch)) {
+        Ok() => {
+            let _ = conn.pending.get().fetchAdd(size);
+        }
+        Err(_) => {
+            conn.live = false;
+            conn.out.close();
+            return Ok(2);
+        }
+    }
+    return Ok(0);
+}
+
+async fn router(commands: Channel<Vector<Cmd>>) -> Result<void, ServeError> {
+    var conns = HashMap<u64, Conn>.create();
+    var subs = Vector<Subscription>.create();
+    var dirty = Vector<u64>.create();
+    loop {
+        var publisher: u64 = 0;
+        var batch = match (await commands.recvAsync()?) {
+            Some(b) => b,
+            null => { break; }
+        };
+        // pop() hands each command over by value; reversing first keeps the order the client sent.
+        var lo: usize = 0;
+        var hi = batch.length;
+        while (lo + 1 < hi) {
+            hi -= 1;
+            batch.swap(lo, hi);
+            lo += 1;
+        }
+        loop {
+            let cmd = match (batch.pop()) {
+                Some(c) => c,
+                null => { break; }
+            };
+            match (cmd) {
+                Cmd.Register(id, out, pending, stall) => {
+                    match (conns.put(
+                        id,
+                        Conn {
+                            out: out,
+                            pending: pending,
+                            stall: stall,
+                            buf: Vector<u8>.create(),
+                            live: true,
+                            dirty: false,
+                        },
+                    )) {
+                        Ok(_) => {}
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                }
+                Cmd.Sub(id, subject, sid) => {
+                    match (subs.push(Subscription { conn: id, subject: subject, sid: sid })) {
+                        Ok() => {}
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                }
+                Cmd.Unsub(id, sid) => {
+                    var i: usize = 0;
+                    while (i < subs.length) {
+                        if (subs[i].conn == id && sameBytes(subs[i].sid.view(), sid.view())) {
+                            let _ = subs.swapRemove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                Cmd.Pub(from, subject, payload) => {
+                    publisher = from;
+                    for (i in 0..subs.length) {
+                        if (!sameBytes(subs[i].subject.view(), subject.view())) {
+                            continue;
+                        }
+                        match (conns.getMut(borrow subs[i].conn)) {
+                            Some(conn) => {
+                                if (!conn.live) {
+                                    continue;
+                                }
+                                match (writeMsg(mut conn.buf, subject.view(), subs[i].sid.view(), payload.view())) {
+                                    Ok() => {}
+                                    Err(_) => { return Err(ServeError.NoMemory); }
+                                }
+                                if (!conn.dirty) {
+                                    conn.dirty = true;
+                                    match (dirty.push(subs[i].conn)) {
+                                        Ok() => {}
+                                        Err(_) => { return Err(ServeError.NoMemory); }
+                                    }
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                }
+                Cmd.Gone(id) => {
+                    match (conns.remove(id)) {
+                        Some(conn) => { conn.out.close(); }
+                        null => {}
+                    }
+                    var i: usize = 0;
+                    while (i < subs.length) {
+                        if (subs[i].conn == id) {
+                            let _ = subs.swapRemove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        var worst: Arc<AtomicU64>? = null;
+        var worstLoad: u64 = 0;
+        for (d in 0..dirty.length) {
+            match (conns.getMut(borrow dirty[d])) {
+                Some(conn) => {
+                    let before = conn.pending.get().load();
+                    match (flush(mut conn)) {
+                        Ok(0) => {}
+                        Ok(why) => {
+                            var line = Vector<u8>.create();
+                            match (line.extend(
+                                if (why == 1) "slow consumer: pending bytes ".bytes()
+                                    else "slow consumer: writer queue full, pending bytes ".bytes(),
+                            )) {
+                                Ok() => {}
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            }
+                            match (appendDecimal(mut line, before)) {
+                                Ok() => {}
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            }
+                            await AsyncConsole.writeError(StringView.fromUtf8(line.view()) ?? "slow consumer")?;
+                            await AsyncConsole.writeError("\n")?;
+                        }
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                    let load = conn.pending.get().load();
+                    if (conn.live && load > worstLoad) {
+                        worstLoad = load;
+                        worst = conn.pending.clone();
+                    }
+                }
+                null => {}
+            }
+        }
+        dirty.clear();
+        // Answer the publisher of this batch, which waits for it: the subscriber it must let drain first when one
+        // it fed is far behind, else nothing.
+        if (publisher != 0) {
+            let answer: Arc<AtomicU64>? = if (worstLoad > STALL_PENDING) worst else null;
+            match (conns.get(borrow publisher)) {
+                Some(p) => { let _ = p.stall.trySend(answer); }
+                null => {}
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Appends `MSG <subject> <sid> <size>\r\n<payload>\r\n`.
+fn writeMsg(
+    buf: borrow mut Vector<u8>,
+    subject: Slice<u8>,
+    sid: Slice<u8>,
+    payload: Slice<u8>,
+) -> Result<void, AllocError> {
+    buf.extend("MSG ".bytes())?;
+    buf.extend(subject)?;
+    buf.push(32u8)?;
+    buf.extend(sid)?;
+    buf.push(32u8)?;
+    appendDecimal(mut buf, payload.length as u64)?;
+    buf.extend("\r\n".bytes())?;
+    buf.extend(payload)?;
+    buf.extend("\r\n".bytes())?;
+    return Ok();
+}
+
+fn indexOfCrLf(b: Slice<u8>, from: usize) -> usize? {
+    var i = from;
+    while (i + 1 < b.length) {
+        if (b[i] == 13u8 && b[i + 1] == 10u8) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// The space-separated arguments of a protocol line: their start and end offsets, at most four.
+struct Args {
+    starts: [usize; 4];
+    ends: [usize; 4];
+    count: usize;
+}
+
+fn splitArgs(line: Slice<u8>, from: usize) -> Args {
+    var a = Args { starts: [0usize; 4], ends: [0usize; 4], count: 0 };
+    var i = from;
+    while (i < line.length && a.count < 4) {
+        while (i < line.length && (line[i] == 32u8 || line[i] == 9u8)) {
+            i += 1;
+        }
+        if (i >= line.length) {
+            break;
+        }
+        let start = i;
+        while (i < line.length && line[i] != 32u8 && line[i] != 9u8) {
+            i += 1;
+        }
+        a.starts[a.count] = start;
+        a.ends[a.count] = i;
+        a.count += 1;
+    }
+    return a;
+}
+
+fn parseSize(b: Slice<u8>) -> usize? {
+    if (b.length == 0) {
+        return null;
+    }
+    var n: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] < 48u8 || b[i] > 57u8) {
+            return null;
+        }
+        n = n * 10 + (b[i] - 48u8) as usize;
+    }
+    return n;
+}
+
+fn startsWithOp(line: Slice<u8>, op: StringView) -> bool {
+    let o = op.bytes();
+    if (line.length < o.length) {
+        return false;
+    }
+    for (i in 0..o.length) {
+        var c = line[i];
+        if (c >= 97u8 && c <= 122u8) {
+            c = c - 32u8;
+        }
+        if (c != o[i]) {
+            return false;
+        }
+    }
+    return line.length == o.length || line[o.length] == 32u8 || line[o.length] == 9u8;
+}
+
+enum ParseError {
+    NoMemory,
+    Bad,
+}
+
+/// Parses every complete command at the start of `acc` into `cmds`; returns how many bytes it used. A PING is
+/// answered by setting `pongs`.
+fn parse(
+    id: u64,
+    acc: Slice<u8>,
+    cmds: borrow mut Vector<Cmd>,
+    pongs: borrow mut u32,
+    pubs: borrow mut u32,
+) -> Result<usize, ParseError> {
+    var pos: usize = 0;
+    loop {
+        let end = match (indexOfCrLf(acc, pos)) {
+            Some(e) => e,
+            null => { break; }
+        };
+        let line = acc[pos..end];
+        if (startsWithOp(line, "PUB")) {
+            let a = splitArgs(line, 3);
+            if (a.count < 2) {
+                return Err(ParseError.Bad);
+            }
+            let size = match (parseSize(line[a.starts[a.count - 1]..a.ends[a.count - 1]])) {
+                Some(n) => n,
+                null => { return Err(ParseError.Bad); }
+            };
+            let bodyStart = end + 2;
+            if (bodyStart + size + 2 > acc.length) {
+                break; // the payload is not all here yet
+            }
+            let subject = match (copyOf(line[a.starts[0]..a.ends[0]])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ParseError.NoMemory); }
+            };
+            let payload = match (copyOf(acc[bodyStart..bodyStart + size])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ParseError.NoMemory); }
+            };
+            match (cmds.push(Cmd.Pub(id, subject, payload))) {
+                Ok() => {}
+                Err(_) => { return Err(ParseError.NoMemory); }
+            }
+            pubs += 1;
+            pos = bodyStart + size + 2;
+            continue;
+        }
+        if (startsWithOp(line, "SUB")) {
+            let a = splitArgs(line, 3);
+            if (a.count < 2) {
+                return Err(ParseError.Bad);
+            }
+            let subject = match (copyOf(line[a.starts[0]..a.ends[0]])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ParseError.NoMemory); }
+            };
+            let sid = match (copyOf(line[a.starts[a.count - 1]..a.ends[a.count - 1]])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ParseError.NoMemory); }
+            };
+            match (cmds.push(Cmd.Sub(id, subject, sid))) {
+                Ok() => {}
+                Err(_) => { return Err(ParseError.NoMemory); }
+            }
+        } else if (startsWithOp(line, "UNSUB")) {
+            let a = splitArgs(line, 5);
+            if (a.count < 1) {
+                return Err(ParseError.Bad);
+            }
+            let sid = match (copyOf(line[a.starts[0]..a.ends[0]])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ParseError.NoMemory); }
+            };
+            match (cmds.push(Cmd.Unsub(id, sid))) {
+                Ok() => {}
+                Err(_) => { return Err(ParseError.NoMemory); }
+            }
+        } else if (startsWithOp(line, "PING")) {
+            pongs += 1;
+        } else if (startsWithOp(line, "PONG") || startsWithOp(line, "CONNECT")) {
+            // CONNECT's options (verbose, pedantic, headers, auth) are phase 1.
+        } else {
+            return Err(ParseError.Bad);
+        }
+        pos = end + 2;
+    }
+    return Ok(pos);
+}
+
+async fn reader(
+    stream: borrow AsyncTcpStream,
+    id: u64,
+    commands: borrow Channel<Vector<Cmd>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    stall: borrow Channel<Arc<AtomicU64>?>,
+) -> Result<void, ServeError> {
+    var acc = Vector<u8>.create();
+    var buf = Vector<u8>.create();
+    match (buf.resize(READ_SIZE, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    loop {
+        let n = await stream.read(buf.viewMut())?;
+        if (n == 0) {
+            break;
+        }
+        match (acc.extend(buf.view()[0..n])) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        var cmds = Vector<Cmd>.create();
+        var pongs: u32 = 0;
+        var pubs: u32 = 0;
+        let used = match (parse(id, acc.view(), mut cmds, mut pongs, mut pubs)) {
+            Ok(u) => u,
+            Err(ParseError.NoMemory) => { return Err(ServeError.NoMemory); }
+            Err(ParseError.Bad) => {
+                var e = Vector<u8>.create();
+                match (e.extend("-ERR 'Unknown Protocol Operation'\r\n".bytes())) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+                let _ = out.trySend(e);
+                break;
+            }
+        };
+        if (cmds.length > 0) {
+            match (await commands.sendAsync(cmds)) {
+                Ok() => {}
+                Err(_) => { break; }
+            }
+        }
+        // After publishing, wait for the router's answer, as nats-server's read loop handles a PUB before reading
+        // on: at most one batch per publisher is in flight. When a subscriber it fed is far behind, wait for it to
+        // drain (nats-server's stall) before reading more.
+        if (pubs > 0) {
+            match (await stall.recvAsync()?) {
+                Some(answer) => {
+                    match (answer) {
+                        Some(target) => {
+                            var waited: u64 = 0;
+                            while (target.get().load() > STALL_PENDING / 2 && waited < STALL_MAX_MS) {
+                                await Timer.sleep(1)?;
+                                waited += 1;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => { break; }
+            }
+        }
+        for (p in 0..pongs) {
+            var pong = Vector<u8>.create();
+            match (pong.extend("PONG\r\n".bytes())) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+            let _ = pending.get().fetchAdd(6);
+            let _ = out.trySend(pong);
+        }
+        if (used == acc.length) {
+            acc.clear();
+        } else if (used > 0) {
+            let rest = match (copyOf(acc.view()[used..acc.length])) {
+                Ok(v) => v,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            acc = rest;
+        }
+    }
+    var gone = Vector<Cmd>.create();
+    match (gone.push(Cmd.Gone(id))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    let _ = await commands.sendAsync(gone);
+    out.close();
+    return Ok();
+}
+
+async fn writer(
+    stream: borrow AsyncTcpStream,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    loop {
+        match (await out.recvAsync()?) {
+            Some(bytes) => {
+                await stream.write(bytes.view())?;
+                let _ = pending.get().fetchSub(bytes.length as u64);
+            }
+            null => { break; }
+        }
+    }
+    return Ok();
+}
+
+async fn connection(stream: AsyncTcpStream, id: u64, commands: Channel<Vector<Cmd>>) -> Result<void, ServeError> {
+    let _ = stream.setNoDelay(true);
+    let info =
+        "INFO {\"server_id\":\"NCEESAFESPIKE\",\"server_name\":\"spike\",\"version\":\"2.16.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":false,\"max_payload\":1048576}\r\n";
+    match (await stream.write(info.bytes())) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    let out = match (Channel<Vector<u8>>.create(65536)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let stall = match (Channel<Arc<AtomicU64>?>.create(4)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var register = Vector<Cmd>.create();
+    match (register.push(Cmd.Register(id, out.clone(), pending.clone(), stall.clone()))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    match (await commands.sendAsync(register)) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    // A closed socket or a cut-off writer ends this connection; the server goes on.
+    let _ = await Async.scope(ServeError.NoMemory, (s) => {
+        s.spawn(async () => await reader(borrow stream, id, borrow commands, borrow out, borrow pending, borrow stall));
+        s.spawn(async () => await writer(borrow stream, borrow out, borrow pending));
+    });
+    return Ok();
+}
+
+async fn acceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    commands: borrow Channel<Vector<Cmd>>,
+) -> Result<void, ServeError> {
+    var next: u64 = 1;
+    loop {
+        let stream = await listener.accept()?;
+        let id = next;
+        next += 1;
+        let mine = commands.clone();
+        await set.spawnSend(async move () => await connection(stream, id, mine))?;
+    }
+}
+
+async fn serve(port: u16) -> Result<void, ServeError> {
+    let listener = AsyncTcpListener.bind("127.0.0.1", port)?;
+    let commands = match (Channel<Vector<Cmd>>.create(1024)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    await Async.tasks(100000, ServeError.NoMemory, async (set) => {
+        let routerCommands = commands.clone();
+        await set.spawn(async move () => await router(routerCommands))?;
+        await acceptLoop(borrow listener, set, borrow commands)?;
+        return Ok();
+    })?;
+    return Ok();
+}
+
+fn main() {
+    let port = (Process.argument(1) ?? "4222").parseInt<u16>() ?? 4222;
+    let workers = (Process.argument(2) ?? "1").parseInt<u32>() ?? 1;
+    match (Async.runWorkers(workers, serve(port))) {
+        Ok() => {}
+        Err(_) => {
+            Console.writeLine("server failed");
+            Process.exit(1);
+        }
+    }
+}

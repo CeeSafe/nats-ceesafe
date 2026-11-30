@@ -1,0 +1,580 @@
+// The subscription index: subjects with `*` and `>` wildcards, plain subscriptions and queue groups.
+//
+// The semantics are nats-server's `server/sublist.go` (Insert, Remove, Match, matchLevel, addNodeToResults,
+// pruneNode), and the tests in tests/sublist_tests.cee take their expectations from its sublist_test.go. Two things
+// differ from it:
+// - **Storage.** Levels and nodes live in two arenas, with free lists for what removals prune. A literal token is
+//   found through one hash map keyed by SipHash(level, token), with the process's random key, so a match neither
+//   allocates nor builds a key.
+// - **No match cache yet.** nats-server caches up to 1,024 match results per subject. That comes after
+//   measurements show it is needed (PLAN.md, phase 1).
+//
+// A subscription is a `u32` the caller gives (the router's index into its own subscription table).
+
+public enum SublistError {
+    InvalidSubject,
+    NotFound,
+    NoMemory,
+}
+
+const NONE: u32 = 4294967295; // no node or level
+
+struct Level {
+    pwc: u32;
+    fwc: u32;
+    literals: u32;
+}
+
+struct QueueGroup {
+    name: Vector<u8>;
+    members: Vector<u32>;
+}
+
+struct Node {
+    level: u32;
+    token: Vector<u8>;
+    hash: u64;
+    chain: u32;
+    next: u32;
+    psubs: Vector<u32>;
+    qsubs: Vector<QueueGroup>;
+    live: bool;
+}
+
+/// What a match found: the plain subscriptions, and the queue groups with their members, each group once even when
+/// several subjects matched it. Clear it and reuse it across matches; its storage is kept.
+public struct MatchResult {
+    plain: Vector<u32>;
+    groups: Vector<QueueGroup>;
+    groupCount: usize;
+    tokens: Vector<usize>;
+
+    public fn create() -> MatchResult => MatchResult {
+        plain: Vector<u32>.create(),
+        groups: Vector<QueueGroup>.create(),
+        groupCount: 0,
+        tokens: Vector<usize>.create(),
+    };
+
+    public fn clear(borrow mut this) {
+        this.plain.clear();
+        this.groupCount = 0;
+    }
+
+    public fn psubs(borrow this) -> Slice<u32> => this.plain.view();
+
+    public fn queueCount(borrow this) -> usize => this.groupCount;
+
+    public fn queueName(borrow this, i: usize) -> Slice<u8> => this.groups[i].name.view();
+
+    public fn queueMembers(borrow this, i: usize) -> Slice<u32> => this.groups[i].members.view();
+
+    /// The index of the queue group named `name`, if the match found one.
+    public fn findQueue(borrow this, name: Slice<u8>) -> usize? {
+        for (i in 0..this.groupCount) {
+            if (this.groups[i].name.view() == name) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    public fn isEmpty(borrow this) -> bool => this.plain.length == 0 && this.groupCount == 0;
+
+    fn addNode(borrow mut this, node: borrow Node) -> Result<void, AllocError> {
+        this.plain.extend(node.psubs.view())?;
+        for (q in 0..node.qsubs.length) {
+            let group = borrow node.qsubs[q];
+            if (group.members.length == 0) {
+                continue;
+            }
+            var slot = this.groupCount;
+            for (i in 0..this.groupCount) {
+                if (this.groups[i].name.view() == group.name.view()) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == this.groupCount) {
+                if (slot == this.groups.length) {
+                    this.groups.push(QueueGroup { name: Vector<u8>.create(), members: Vector<u32>.create() })?;
+                }
+                this.groups[slot].name.clear();
+                this.groups[slot].name.extend(group.name.view())?;
+                this.groups[slot].members.clear();
+                this.groupCount += 1;
+            }
+            this.groups[slot].members.extend(group.members.view())?;
+        }
+        return Ok();
+    }
+}
+
+public struct Sublist {
+    levels: Vector<Level>;
+    freeLevels: Vector<u32>;
+    nodes: Vector<Node>;
+    freeNodes: Vector<u32>;
+    index: HashMap<u64, u32>;
+    k0: u64;
+    k1: u64;
+    subscriptions: u32;
+
+    public fn create() -> Result<Sublist, SublistError> {
+        var key = [0u8; 16];
+        match (Random.fill(mut key[..])) {
+            Ok() => {}
+            Err(_) => { return Err(SublistError.NoMemory); }
+        }
+        var levels = Vector<Level>.create();
+        match (levels.push(Level { pwc: NONE, fwc: NONE, literals: 0 })) {
+            Ok() => {}
+            Err(_) => { return Err(SublistError.NoMemory); }
+        }
+        return Ok(Sublist {
+            levels: levels,
+            freeLevels: Vector<u32>.create(),
+            nodes: Vector<Node>.create(),
+            freeNodes: Vector<u32>.create(),
+            index: HashMap<u64, u32>.create(),
+            k0: key[..].readLE<u64>(0),
+            k1: key[..].readLE<u64>(8),
+            subscriptions: 0,
+        });
+    }
+
+    /// How many subscriptions it holds (nats-server's `Count`).
+    public fn count(borrow this) -> u32 => this.subscriptions;
+
+    /// Adds subscription `id` on `subject`, in queue group `queue` when it has one. A subject must have no empty
+    /// token and no token after `>` (nats-server's ErrInvalidSubject).
+    public fn insert(borrow mut this, subject: Slice<u8>, queue: Slice<u8>?, id: u32) -> Result<void, SublistError> {
+        if (subject.length == 0) {
+            return Err(SublistError.InvalidSubject);
+        }
+        var level: u32 = 0;
+        var node: u32 = 0;
+        var start: usize = 0;
+        var sawFwc = false;
+        loop {
+            var end = start;
+            while (end < subject.length && subject[end] != 46u8) {
+                end += 1;
+            }
+            if (end == start || sawFwc) {
+                return Err(SublistError.InvalidSubject);
+            }
+            let token = subject[start..end];
+            node = this.childFor(level, token, mut sawFwc)?;
+            if (this.nodes[node as usize].next == NONE) {
+                let fresh = this.newLevel()?;
+                this.nodes[node as usize].next = fresh;
+            }
+            level = this.nodes[node as usize].next;
+            if (end == subject.length) {
+                break;
+            }
+            start = end + 1;
+        }
+        let n = borrow mut this.nodes[node as usize];
+        match (queue) {
+            null => {
+                match (n.psubs.push(id)) {
+                    Ok() => {}
+                    Err(_) => { return Err(SublistError.NoMemory); }
+                }
+            }
+            Some(name) => {
+                var slot = n.qsubs.length;
+                for (i in 0..n.qsubs.length) {
+                    if (n.qsubs[i].name.view() == name) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot == n.qsubs.length) {
+                    var groupName = Vector<u8>.create();
+                    match (groupName.extend(name)) {
+                        Ok() => {}
+                        Err(_) => { return Err(SublistError.NoMemory); }
+                    }
+                    match (n.qsubs.push(QueueGroup { name: groupName, members: Vector<u32>.create() })) {
+                        Ok() => {}
+                        Err(_) => { return Err(SublistError.NoMemory); }
+                    }
+                }
+                match (n.qsubs[slot].members.push(id)) {
+                    Ok() => {}
+                    Err(_) => { return Err(SublistError.NoMemory); }
+                }
+            }
+        }
+        this.subscriptions += 1;
+        return Ok();
+    }
+
+    /// Removes subscription `id` from `subject` (and `queue`), pruning the nodes and levels it leaves empty.
+    public fn remove(borrow mut this, subject: Slice<u8>, queue: Slice<u8>?, id: u32) -> Result<void, SublistError> {
+        if (subject.length == 0) {
+            return Err(SublistError.InvalidSubject);
+        }
+        var path = Vector<u32>.create();
+        var level: u32 = 0;
+        var node: u32 = NONE;
+        var start: usize = 0;
+        var sawFwc = false;
+        loop {
+            var end = start;
+            while (end < subject.length && subject[end] != 46u8) {
+                end += 1;
+            }
+            if (end == start || sawFwc) {
+                return Err(SublistError.InvalidSubject);
+            }
+            let token = subject[start..end];
+            if (token.length == 1 && token[0] == 62u8) {
+                sawFwc = true;
+            }
+            if (level == NONE) {
+                return Err(SublistError.NotFound);
+            }
+            node = this.existingChild(level, token);
+            if (node != NONE) {
+                match (path.push(node)) {
+                    Ok() => {}
+                    Err(_) => { return Err(SublistError.NoMemory); }
+                }
+                level = this.nodes[node as usize].next;
+            } else {
+                level = NONE;
+            }
+            if (end == subject.length) {
+                break;
+            }
+            start = end + 1;
+        }
+        if (node == NONE || !this.removeFromNode(node, queue, id)) {
+            return Err(SublistError.NotFound);
+        }
+        this.subscriptions -= 1;
+        var i = path.length;
+        while (i > 0) {
+            i -= 1;
+            let n = path[i];
+            if (this.nodeIsEmpty(n)) {
+                this.pruneNode(n);
+            }
+        }
+        return Ok();
+    }
+
+    /// Every subscription whose subject matches the literal `subject`, into `result` (cleared first). A subject with
+    /// an empty token matches nothing, as in nats-server.
+    public fn matchSubject(
+        borrow this,
+        subject: Slice<u8>,
+        result: borrow mut MatchResult,
+    ) -> Result<void, AllocError> {
+        result.clear();
+        result.tokens.clear();
+        var start: usize = 0;
+        for (i in 0..subject.length) {
+            if (subject[i] == 46u8) {
+                if (i == start) {
+                    return Ok();
+                }
+                result.tokens.push(start)?;
+                result.tokens.push(i)?;
+                start = i + 1;
+            }
+        }
+        if (start >= subject.length) {
+            return Ok();
+        }
+        result.tokens.push(start)?;
+        result.tokens.push(subject.length)?;
+        let count = result.tokens.length / 2;
+        return this.matchLevel(0, subject, 0, count, result);
+    }
+
+    /// How deep the trie is (nats-server's numLevels, which its tests use to check pruning).
+    public fn depth(borrow this) -> usize => this.levelDepth(0, 0);
+
+    // --- internals ---
+
+    fn hashOf(borrow this, level: u32, token: Slice<u8>) -> u64 {
+        var h = Hasher.create(this.k0, this.k1);
+        h.u64(level as u64);
+        h.bytes(token);
+        return h.finish();
+    }
+
+    fn findLiteral(borrow this, level: u32, token: Slice<u8>) -> u32 {
+        let hash = this.hashOf(level, token);
+        var cur: u32 = match (this.index.get(borrow hash)) {
+            Some(first) => first,
+            null => NONE,
+        };
+        while (cur != NONE) {
+            let n = borrow this.nodes[cur as usize];
+            if (n.level == level && n.token.view() == token) {
+                return cur;
+            }
+            cur = n.chain;
+        }
+        return NONE;
+    }
+
+    /// The node for `token` at `level`, as insert walks: `*` and `>` are the level's wildcard nodes.
+    fn existingChild(borrow this, level: u32, token: Slice<u8>) -> u32 {
+        if (token.length == 1 && token[0] == 42u8) {
+            return this.levels[level as usize].pwc;
+        }
+        if (token.length == 1 && token[0] == 62u8) {
+            return this.levels[level as usize].fwc;
+        }
+        return this.findLiteral(level, token);
+    }
+
+    fn childFor(borrow mut this, level: u32, token: Slice<u8>, sawFwc: borrow mut bool) -> Result<u32, SublistError> {
+        let isPwc = token.length == 1 && token[0] == 42u8;
+        let isFwc = token.length == 1 && token[0] == 62u8;
+        if (isFwc) {
+            sawFwc = true;
+        }
+        let found = this.existingChild(level, token);
+        if (found != NONE) {
+            return Ok(found);
+        }
+        let empty: Slice<u8> = [];
+        let fresh = this.newNode(level, if (isPwc || isFwc) empty else token)?;
+        if (isPwc) {
+            this.levels[level as usize].pwc = fresh;
+        } else if (isFwc) {
+            this.levels[level as usize].fwc = fresh;
+        } else {
+            let hash = this.nodes[fresh as usize].hash;
+            let head: u32 = match (this.index.get(borrow hash)) {
+                Some(first) => first,
+                null => NONE,
+            };
+            this.nodes[fresh as usize].chain = head;
+            match (this.index.put(hash, fresh)) {
+                Ok(_) => {}
+                Err(_) => { return Err(SublistError.NoMemory); }
+            }
+            this.levels[level as usize].literals += 1;
+        }
+        return Ok(fresh);
+    }
+
+    fn newLevel(borrow mut this) -> Result<u32, SublistError> {
+        match (this.freeLevels.pop()) {
+            Some(id) => {
+                this.levels[id as usize] = Level { pwc: NONE, fwc: NONE, literals: 0 };
+                return Ok(id);
+            }
+            null => {}
+        }
+        let id = truncate<u32>(this.levels.length);
+        match (this.levels.push(Level { pwc: NONE, fwc: NONE, literals: 0 })) {
+            Ok() => { return Ok(id); }
+            Err(_) => { return Err(SublistError.NoMemory); }
+        }
+    }
+
+    fn newNode(borrow mut this, level: u32, token: Slice<u8>) -> Result<u32, SublistError> {
+        let hash = this.hashOf(level, token);
+        match (this.freeNodes.pop()) {
+            Some(id) => {
+                let n = borrow mut this.nodes[id as usize];
+                n.level = level;
+                n.token.clear();
+                match (n.token.extend(token)) {
+                    Ok() => {}
+                    Err(_) => {
+                        let _ = this.freeNodes.push(id);
+                        return Err(SublistError.NoMemory);
+                    }
+                }
+                n.hash = hash;
+                n.chain = NONE;
+                n.next = NONE;
+                n.psubs.clear();
+                n.qsubs.clear();
+                n.live = true;
+                return Ok(id);
+            }
+            null => {}
+        }
+        var bytes = Vector<u8>.create();
+        match (bytes.extend(token)) {
+            Ok() => {}
+            Err(_) => { return Err(SublistError.NoMemory); }
+        }
+        let id = truncate<u32>(this.nodes.length);
+        match (this.nodes.push(Node {
+            level: level,
+            token: bytes,
+            hash: hash,
+            chain: NONE,
+            next: NONE,
+            psubs: Vector<u32>.create(),
+            qsubs: Vector<QueueGroup>.create(),
+            live: true,
+        })) {
+            Ok() => { return Ok(id); }
+            Err(_) => { return Err(SublistError.NoMemory); }
+        }
+    }
+
+    fn removeFromNode(borrow mut this, node: u32, queue: Slice<u8>?, id: u32) -> bool {
+        let n = borrow mut this.nodes[node as usize];
+        match (queue) {
+            null => {
+                for (i in 0..n.psubs.length) {
+                    if (n.psubs[i] == id) {
+                        let _ = n.psubs.swapRemove(i);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            Some(name) => {
+                for (g in 0..n.qsubs.length) {
+                    if (n.qsubs[g].name.view() != name) {
+                        continue;
+                    }
+                    for (i in 0..n.qsubs[g].members.length) {
+                        if (n.qsubs[g].members[i] == id) {
+                            let _ = n.qsubs[g].members.swapRemove(i);
+                            if (n.qsubs[g].members.length == 0) {
+                                let _ = n.qsubs.swapRemove(g);
+                            }
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            }
+        }
+    }
+
+    fn levelIsEmpty(borrow this, level: u32) -> bool {
+        if (level == NONE) {
+            return true;
+        }
+        let l = this.levels[level as usize];
+        return l.pwc == NONE && l.fwc == NONE && l.literals == 0;
+    }
+
+    fn nodeIsEmpty(borrow this, node: u32) -> bool {
+        let n = borrow this.nodes[node as usize];
+        return n.psubs.length == 0 && n.qsubs.length == 0 && this.levelIsEmpty(n.next);
+    }
+
+    /// Takes an empty node out of its level (nats-server's pruneNode), with the empty level below it.
+    fn pruneNode(borrow mut this, node: u32) {
+        let level = this.nodes[node as usize].level;
+        let below = this.nodes[node as usize].next;
+        if (this.levels[level as usize].pwc == node) {
+            this.levels[level as usize].pwc = NONE;
+        } else if (this.levels[level as usize].fwc == node) {
+            this.levels[level as usize].fwc = NONE;
+        } else {
+            this.unlinkLiteral(node);
+            this.levels[level as usize].literals -= 1;
+        }
+        if (below != NONE) {
+            let _ = this.freeLevels.push(below);
+        }
+        this.nodes[node as usize].live = false;
+        this.nodes[node as usize].next = NONE;
+        let _ = this.freeNodes.push(node);
+    }
+
+    fn unlinkLiteral(borrow mut this, node: u32) {
+        let hash = this.nodes[node as usize].hash;
+        let after = this.nodes[node as usize].chain;
+        let head: u32 = match (this.index.get(borrow hash)) {
+            Some(first) => first,
+            null => NONE,
+        };
+        if (head == node) {
+            if (after == NONE) {
+                let _ = this.index.remove(borrow hash);
+            } else {
+                let _ = this.index.put(hash, after);
+            }
+            return;
+        }
+        var cur = head;
+        while (cur != NONE) {
+            let next = this.nodes[cur as usize].chain;
+            if (next == node) {
+                this.nodes[cur as usize].chain = after;
+                return;
+            }
+            cur = next;
+        }
+    }
+
+    /// nats-server's matchLevel: at each level, `>` matches the rest, `*` matches this token (recursing for the rest),
+    /// and the literal token goes one level down.
+    fn matchLevel(
+        borrow this,
+        startLevel: u32,
+        subject: Slice<u8>,
+        first: usize,
+        count: usize,
+        result: borrow mut MatchResult,
+    ) -> Result<void, AllocError> {
+        var level = startLevel;
+        var literal: u32 = NONE;
+        var pwc: u32 = NONE;
+        var t = first;
+        while (t < count) {
+            if (level == NONE) {
+                return Ok();
+            }
+            let l = this.levels[level as usize];
+            if (l.fwc != NONE) {
+                result.addNode(borrow this.nodes[l.fwc as usize])?;
+            }
+            pwc = l.pwc;
+            if (pwc != NONE) {
+                this.matchLevel(this.nodes[pwc as usize].next, subject, t + 1, count, result)?;
+            }
+            let token = subject[result.tokens[2 * t]..result.tokens[2 * t + 1]];
+            literal = this.findLiteral(level, token);
+            level = if (literal != NONE) this.nodes[literal as usize].next else NONE;
+            t += 1;
+        }
+        if (literal != NONE) {
+            result.addNode(borrow this.nodes[literal as usize])?;
+        }
+        if (pwc != NONE) {
+            result.addNode(borrow this.nodes[pwc as usize])?;
+        }
+        return Ok();
+    }
+
+    fn levelDepth(borrow this, level: u32, depth: usize) -> usize {
+        if (this.levelIsEmpty(level)) {
+            return depth;
+        }
+        let here = depth + 1;
+        var deepest = here;
+        for (i in 0..this.nodes.length) {
+            let n = borrow this.nodes[i];
+            if (n.live && n.level == level) {
+                let d = this.levelDepth(n.next, here);
+                if (d > deepest) {
+                    deepest = d;
+                }
+            }
+        }
+        return deepest;
+    }
+}

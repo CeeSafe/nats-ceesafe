@@ -1,0 +1,346 @@
+// Pure CeeSafe port of nats-server/server/client.go (`removeSecretsFromTrace` / `redact`).
+// Zero unsafe.
+
+public struct trace_redact {
+    fn isSpace(c: u8) -> bool {
+        return c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8;
+    }
+
+    fn isWordChar(c: u8) -> bool {
+        if (c >= 65u8 && c <= 90u8) { return true; }
+        if (c >= 97u8 && c <= 122u8) { return true; }
+        if (c >= 48u8 && c <= 57u8) { return true; }
+        return c == 95u8;
+    }
+
+    fn isValStop(c: u8) -> bool {
+        return c == 34u8 || c == 44u8 || c == 13u8 || c == 10u8 || c == 125u8;
+    }
+
+    fn matchLiteralAt(buf: Slice<u8>, pos: usize, lit: Slice<u8>) -> bool {
+        if (pos + lit.length > buf.length) {
+            return false;
+        }
+        for (i in 0..lit.length) {
+            if (buf[pos + i] != lit[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Matches `"?\s*[:=]\s*"?` starting at `k`, returning the index immediately after `"?` (or -1).
+    fn matchSepAt(buf: Slice<u8>, k: usize) -> i32 {
+        let len = buf.length;
+        // Try consuming optional `"` first (greedy `"?`).
+        if (k < len && buf[k] == 34u8) {
+            var p = k + 1;
+            while (p < len && trace_redact.isSpace(buf[p])) {
+                p = p + 1;
+            }
+            if (p < len && (buf[p] == 58u8 || buf[p] == 61u8)) {
+                p = p + 1;
+                while (p < len && trace_redact.isSpace(buf[p])) {
+                    p = p + 1;
+                }
+                if (p < len && buf[p] == 34u8) {
+                    p = p + 1;
+                }
+                return truncate<i32>(p);
+            }
+        }
+        // Try without consuming `"`.
+        var p = k;
+        while (p < len && trace_redact.isSpace(buf[p])) {
+            p = p + 1;
+        }
+        if (p < len && (buf[p] == 58u8 || buf[p] == 61u8)) {
+            p = p + 1;
+            while (p < len && trace_redact.isSpace(buf[p])) {
+                p = p + 1;
+            }
+            if (p < len && buf[p] == 34u8) {
+                p = p + 1;
+            }
+            return truncate<i32>(p);
+        }
+        return -1;
+    }
+
+    // Finds next match of `"?\s*(?:auth_token\S*?|pass\S*?)"?\s*[:=]\s*"?([^",\r\n}]*)` at >= `from`.
+    // Writes (valStart, valEnd) into `span[0..2]` and returns true, or false if none.
+    fn findPrefixMatch(buf: Slice<u8>, from: usize, span: SliceMut<usize>) -> bool {
+        let len = buf.length;
+        let authTok = "auth_token".bytes();
+        let passLit = "pass".bytes();
+        var i = from;
+        while (i < len) {
+            var j = i;
+            if (buf[j] == 34u8) {
+                j = j + 1;
+            }
+            while (j < len && trace_redact.isSpace(buf[j])) {
+                j = j + 1;
+            }
+            var k: usize = 0;
+            var matchedKey = false;
+            if (trace_redact.matchLiteralAt(buf, j, authTok)) {
+                k = j + 10;
+                matchedKey = true;
+            } else if (trace_redact.matchLiteralAt(buf, j, passLit)) {
+                k = j + 4;
+                matchedKey = true;
+            }
+            if (matchedKey) {
+                while (k <= len) {
+                    let vs = trace_redact.matchSepAt(buf, k);
+                    if (vs >= 0) {
+                        let valStart = truncate<usize>(vs);
+                        var valEnd = valStart;
+                        while (valEnd < len && !trace_redact.isValStop(buf[valEnd])) {
+                            valEnd = valEnd + 1;
+                        }
+                        span[0] = valStart;
+                        span[1] = valEnd;
+                        return true;
+                    }
+                    if (k == len || trace_redact.isSpace(buf[k])) {
+                        break;
+                    }
+                    k = k + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn matchExactBodyAt(buf: Slice<u8>, start: usize, span: SliceMut<usize>) -> bool {
+        let len = buf.length;
+        let proxySig = "proxy_sig".bytes();
+        let nkeyLit = "nkey".bytes();
+        let sigLit = "sig".bytes();
+        var j = start;
+        if (j < len && buf[j] == 34u8) {
+            j = j + 1;
+        }
+        while (j < len && trace_redact.isSpace(buf[j])) {
+            j = j + 1;
+        }
+        var k: usize = 0;
+        if (trace_redact.matchLiteralAt(buf, j, proxySig)) {
+            k = j + 9;
+        } else if (trace_redact.matchLiteralAt(buf, j, nkeyLit)) {
+            k = j + 4;
+        } else if (trace_redact.matchLiteralAt(buf, j, sigLit)) {
+            k = j + 3;
+        } else {
+            return false;
+        }
+        let vs = trace_redact.matchSepAt(buf, k);
+        if (vs < 0) {
+            return false;
+        }
+        let valStart = truncate<usize>(vs);
+        var valEnd = valStart;
+        while (valEnd < len && !trace_redact.isValStop(buf[valEnd])) {
+            valEnd = valEnd + 1;
+        }
+        span[0] = valStart;
+        span[1] = valEnd;
+        return true;
+    }
+
+    // Finds next match of `(?:^|[^A-Za-z0-9_])"?\s*(?:proxy_sig|nkey|sig)"?\s*[:=]\s*"?([^",\r\n}]*)` at >= `from`.
+    fn findExactMatch(buf: Slice<u8>, from: usize, span: SliceMut<usize>) -> bool {
+        let len = buf.length;
+        var i = from;
+        while (i < len) {
+            if (i == 0) {
+                if (trace_redact.matchExactBodyAt(buf, 0, span)) {
+                    return true;
+                }
+            }
+            if (!trace_redact.isWordChar(buf[i])) {
+                if (trace_redact.matchExactBodyAt(buf, i + 1, span)) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn applyRedactPass(src: Slice<u8>, isExact: bool, dst: SliceMut<u8>) -> i32 {
+        var span = [0usize; 2];
+        let found0 = if (isExact) trace_redact.findExactMatch(
+            src,
+            0,
+            mut span[..],
+        ) else trace_redact.findPrefixMatch(src, 0, mut span[..]);
+        if (!found0) {
+            return -2;
+        }
+        let redacted = "[REDACTED]".bytes();
+        var pos: usize = 0;
+        var outPos: usize = 0;
+        var hasMatch = true;
+        while (hasMatch) {
+            let vs = span[0];
+            let ve = span[1];
+            let chunkLen = vs - pos;
+            if (outPos + chunkLen + redacted.length > dst.length) {
+                return -1;
+            }
+            for (k in 0..chunkLen) {
+                dst[outPos + k] = src[pos + k];
+            }
+            outPos = outPos + chunkLen;
+            for (k in 0..redacted.length) {
+                dst[outPos + k] = redacted[k];
+            }
+            outPos = outPos + redacted.length;
+            pos = ve;
+            hasMatch = if (isExact) trace_redact.findExactMatch(
+                src,
+                pos,
+                mut span[..],
+            ) else trace_redact.findPrefixMatch(src, pos, mut span[..]);
+        }
+        let tailLen = src.length - pos;
+        if (outPos + tailLen > dst.length) {
+            return -1;
+        }
+        for (k in 0..tailLen) {
+            dst[outPos + k] = src[pos + k];
+        }
+        return truncate<i32>(outPos + tailLen);
+    }
+
+    fn applyRedactPassVec(src: Slice<u8>, isExact: bool, outVec: borrow mut Vector<u8>) -> bool {
+        var span = [0usize; 2];
+        let found0 = if (isExact) trace_redact.findExactMatch(
+            src,
+            0,
+            mut span[..],
+        ) else trace_redact.findPrefixMatch(src, 0, mut span[..]);
+        if (!found0) {
+            return false;
+        }
+        let redacted = "[REDACTED]".bytes();
+        var pos: usize = 0;
+        var hasMatch = true;
+        while (hasMatch) {
+            let vs = span[0];
+            let ve = span[1];
+            for (k in pos..vs) {
+                match (outVec.push(src[k])) {
+                    Ok() => {}
+                    Err(_) => { return false; }
+                }
+            }
+            for (k in 0..redacted.length) {
+                match (outVec.push(redacted[k])) {
+                    Ok() => {}
+                    Err(_) => { return false; }
+                }
+            }
+            pos = ve;
+            hasMatch = if (isExact) trace_redact.findExactMatch(
+                src,
+                pos,
+                mut span[..],
+            ) else trace_redact.findPrefixMatch(src, pos, mut span[..]);
+        }
+        for (k in pos..src.length) {
+            match (outVec.push(src[k])) {
+                Ok() => {}
+                Err(_) => { return false; }
+            }
+        }
+        return true;
+    }
+
+    // Mirrors `removeSecretsFromTrace(arg []byte) []byte`.
+    // Returns `-2` if unchanged, `-1` if `out` is too small, or `>= 0` written byte length.
+    public fn remove_secrets(arg: Slice<u8>, out: SliceMut<u8>) -> i32 {
+        // Fast path: check pass 1 directly into `out` first.
+        if (arg.length <= 4096) {
+            var tmp = [0u8; 8192];
+            let n1 = trace_redact.applyRedactPass(arg, false, mut tmp[..]);
+            if (n1 == -1) {
+                return -1;
+            }
+            if (n1 == -2) {
+                return trace_redact.applyRedactPass(arg, true, out);
+            }
+            let midLen = truncate<usize>(n1);
+            let n2 = trace_redact.applyRedactPass(tmp[0..midLen], true, out);
+            if (n2 == -1) {
+                return -1;
+            }
+            if (n2 == -2) {
+                if (out.length < midLen) {
+                    return -1;
+                }
+                for (i in 0..midLen) {
+                    out[i] = tmp[i];
+                }
+                return n1;
+            }
+            return n2;
+        }
+        var mid = Vector<u8>.create();
+        if (!trace_redact.applyRedactPassVec(arg, false, mut mid)) {
+            return trace_redact.applyRedactPass(arg, true, out);
+        }
+        let n2 = trace_redact.applyRedactPass(mid.view(), true, out);
+        if (n2 == -1) {
+            return -1;
+        }
+        if (n2 == -2) {
+            let mv = mid.view();
+            if (out.length < mv.length) {
+                return -1;
+            }
+            for (i in 0..mv.length) {
+                out[i] = mv[i];
+            }
+            return truncate<i32>(mv.length);
+        }
+        return n2;
+    }
+
+    public fn remove_secrets_hash(arg: Slice<u8>) -> i64 {
+        var buf = [0u8; 4096];
+        let n = trace_redact.remove_secrets(arg, mut buf[..]);
+        let res = if (n == -2) arg else buf[0..truncate<usize>(n)];
+        let m: u64 = 2147483647u64;
+        var h: u64 = 17u64;
+        for (i in 0..res.length) {
+            h = (h * 131u64 + (res[i] as u64)) % m;
+        }
+        return truncate<i64>(res.length) * 2147483647 + truncate<i64>(h);
+    }
+}
+
+@test
+fn trace_redact_smoke() -> Result<void, TestFailure> {
+    var out = [0u8; 512];
+    let c1 = "CONNECT {\"user\":\"s3cr3t\",\"pass\":\"s3cr3t\"}\r\n".bytes();
+    let n1 = trace_redact.remove_secrets(c1, mut out[..]);
+    if (n1 <= 0) {
+        return Err(TestFailure.create("pass redact failed"));
+    }
+    let c2 = "CONNECT {\"name\":\"foo sig:bar\",\"sig\":\"REAL\",\"user\":\"foo\"}\r\n".bytes();
+    let n2 = trace_redact.remove_secrets(c2, mut out[..]);
+    if (n2 <= 0) {
+        return Err(TestFailure.create("sig redact failed"));
+    }
+    let c3 = "CONNECT {\"user\":\"alice\",\"echo\":true}\r\n".bytes();
+    let n3 = trace_redact.remove_secrets(c3, mut out[..]);
+    if (n3 != -2) {
+        return Err(TestFailure.create("no-secret fast path failed"));
+    }
+    return Ok();
+}

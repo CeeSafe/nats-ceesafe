@@ -1,0 +1,590 @@
+// The router: the one task that owns the subscriptions (PLAN.md, "What phase 0 decided").
+//
+// Connections send it batches of commands, one batch per socket read, and wait for its answer to each batch. For
+// a PUB it matches the subject in the sublist and appends MSG or HMSG to each receiving connection's byte buffer.
+// After the batch, it hands every buffer that grew to its connection's writer. The delivery rules are nats-server's
+// (`server/client.go`):
+// - **Echo.** A connection whose CONNECT turned echo off does not get its own messages.
+// - **Queue groups.** One member of each matching group gets the message, chosen at random among those that can
+//   take it.
+// - **Headers.** A message with headers goes to a connection without them as MSG, with the headers left out.
+// - **Auto-unsubscribe.** UNSUB with a maximum leaves the subscription until it has delivered that many (it ends at
+//   once when it already has), and a subscription ends when it reaches it.
+// - **Duplicate sids.** A SUB whose sid the connection already uses is ignored.
+// - **No responders.** When a PUB with a reply subject reached nobody and the publisher asked for no_responders, it
+//   gets a 503 status on its own subscription to the reply subject.
+// - **Slow consumers.** A connection whose pending bytes pass max_pending is cut off.
+// - **Stalls.** A publisher that fed a connection past STALL_PENDING is told to wait.
+
+/// What a connection gives the router when it registers.
+public struct ConnHandle {
+    out: Channel<Vector<u8>>;
+    pending: Arc<AtomicU64>;
+    answer: Channel<Arc<AtomicU64>?>;
+}
+
+public enum Cmd {
+    Register(u64, ConnHandle),
+    /// echo, headers, no_responders: from CONNECT
+    Options(u64, bool, bool, bool),
+    /// conn, subject, queue, sid
+    Sub(u64, Vector<u8>, Vector<u8>?, Vector<u8>),
+    /// conn, sid, max (-1: none)
+    Unsub(u64, Vector<u8>, i64),
+    /// conn, subject, reply, header size (-1: none), message
+    Pub(u64, Vector<u8>, Vector<u8>?, i64, Vector<u8>),
+    Gone(u64),
+}
+
+public struct Batch {
+    from: u64;
+    cmds: Vector<Cmd>;
+}
+
+/// Past this many pending bytes at a subscriber, the publisher that fed it waits (spike 2 and 4).
+public const STALL_PENDING: u64 = 8388608;
+
+struct Conn {
+    out: Channel<Vector<u8>>;
+    pending: Arc<AtomicU64>;
+    answer: Channel<Arc<AtomicU64>?>;
+    buf: Vector<u8>;
+    live: bool;
+    dirty: bool;
+    echo: bool;
+    headers: bool;
+    noResponders: bool;
+    sids: HashMap<Vector<u8>, u32>;
+}
+
+struct Subscription {
+    used: bool;
+    conn: u64;
+    subject: Vector<u8>;
+    queue: Vector<u8>;
+    hasQueue: bool;
+    sid: Vector<u8>;
+    /// 0: no maximum
+    max: u64;
+    delivered: u64;
+}
+
+public enum RouterError {
+    NoMemory,
+    @from Async(AsyncError),
+}
+
+fn appendDecimal(v: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    var digits = [0u8; 20];
+    var count: usize = 0;
+    var rest = n;
+    loop {
+        digits[count] = truncate<u8>(rest % 10) + 48u8;
+        count += 1;
+        rest = rest / 10;
+        if (rest == 0) {
+            break;
+        }
+    }
+    while (count > 0) {
+        count -= 1;
+        v.push(digits[count])?;
+    }
+    return Ok();
+}
+
+/// MSG or HMSG for one subscription, as nats-server's deliverMsg writes it.
+fn writeMessage(
+    buf: borrow mut Vector<u8>,
+    subject: Slice<u8>,
+    sid: Slice<u8>,
+    reply: Slice<u8>?,
+    hdr: i64,
+    message: Slice<u8>,
+    toHeaders: bool,
+) -> Result<void, AllocError> {
+    let withHeaders = hdr >= 0 && toHeaders;
+    // A message with headers to a connection without them: the payload only (nats-server strips the headers).
+    let body = if (hdr > 0 && !toHeaders) message[truncate<usize>(hdr)..message.length] else message;
+    buf.extend(if (withHeaders) "HMSG ".bytes() else "MSG ".bytes())?;
+    buf.extend(subject)?;
+    buf.push(32u8)?;
+    buf.extend(sid)?;
+    buf.push(32u8)?;
+    match (reply) {
+        Some(r) => {
+            buf.extend(r)?;
+            buf.push(32u8)?;
+        }
+        null => {}
+    }
+    if (withHeaders) {
+        appendDecimal(mut buf, truncate<u64>(hdr))?;
+        buf.push(32u8)?;
+    }
+    appendDecimal(mut buf, body.length as u64)?;
+    buf.extend("\r\n".bytes())?;
+    buf.extend(body)?;
+    buf.extend("\r\n".bytes())?;
+    return Ok();
+}
+
+public struct Router {
+    conns: HashMap<u64, Conn>;
+    subs: Vector<Subscription>;
+    freeSubs: Vector<u32>;
+    sublist: Sublist;
+    result: MatchResult;
+    dirty: Vector<u64>;
+    ended: Vector<u32>;
+    maxPending: u64;
+
+    public fn create(maxPending: u64) -> Result<Router, RouterError> {
+        let sublist = match (Sublist.create()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return Ok(Router {
+            conns: HashMap<u64, Conn>.create(),
+            subs: Vector<Subscription>.create(),
+            freeSubs: Vector<u32>.create(),
+            sublist: sublist,
+            result: MatchResult.create(),
+            dirty: Vector<u64>.create(),
+            ended: Vector<u32>.create(),
+            maxPending: maxPending,
+        });
+    }
+
+    /// Runs until the commands channel closes.
+    public async fn run(borrow mut this, commands: borrow Channel<Batch>) -> Result<void, RouterError> {
+        loop {
+            var batch = match (await commands.recvAsync()?) {
+                Some(b) => b,
+                null => { break; }
+            };
+            let from = batch.from;
+            var fedSomeone = false;
+            // pop() hands each command over by value; reversing first keeps the order the client sent.
+            var lo: usize = 0;
+            var hi = batch.cmds.length;
+            while (lo + 1 < hi) {
+                hi -= 1;
+                batch.cmds.swap(lo, hi);
+                lo += 1;
+            }
+            loop {
+                let cmd = match (batch.cmds.pop()) {
+                    Some(c) => c,
+                    null => { break; }
+                };
+                match (cmd) {
+                    Cmd.Pub(conn, subject, reply, hdr, message) => {
+                        this.publish(conn, subject.view(), reply, hdr, message.view())?;
+                        fedSomeone = true;
+                    }
+                    other => { this.apply(other)?; }
+                }
+            }
+            let worst = this.flushAll()?;
+            // Answer the connection that sent the batch; it waits for this before reading on.
+            match (this.conns.get(borrow from)) {
+                Some(c) => {
+                    let answer: Arc<AtomicU64>? = if (fedSomeone) worst else null;
+                    let _ = c.answer.trySend(answer);
+                }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    fn apply(borrow mut this, cmd: Cmd) -> Result<void, RouterError> {
+        match (cmd) {
+            Cmd.Register(id, handle) => {
+                var sids = HashMap<Vector<u8>, u32>.create();
+                let conn = Conn {
+                    out: handle.out,
+                    pending: handle.pending,
+                    answer: handle.answer,
+                    buf: Vector<u8>.create(),
+                    live: true,
+                    dirty: false,
+                    echo: true,
+                    headers: false,
+                    noResponders: false,
+                    sids: sids,
+                };
+                match (this.conns.put(id, conn)) {
+                    Ok(_) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            Cmd.Options(id, echo, headers, noResponders) => {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        c.echo = echo;
+                        c.headers = headers;
+                        c.noResponders = noResponders;
+                    }
+                    null => {}
+                }
+            }
+            Cmd.Sub(id, subject, queue, sid) => { this.subscribe(id, subject, queue, sid)?; }
+            Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
+            Cmd.Gone(id) => { this.forget(id); }
+            Cmd.Pub(_, _, _, _, _) => {}
+        }
+        return Ok();
+    }
+
+    fn subscribe(
+        borrow mut this,
+        id: u64,
+        subject: Vector<u8>,
+        queue: Vector<u8>?,
+        sid: Vector<u8>,
+    ) -> Result<void, RouterError> {
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.sids.contains(borrow sid)) {
+                    return Ok(); // nats-server ignores a SUB whose sid is in use
+                }
+            }
+            null => { return Ok(); }
+        }
+        let hasQueue = queue.isSome();
+        let queueBytes = queue ?? Vector<u8>.create();
+        let slot = match (this.freeSubs.pop()) {
+            Some(s) => s,
+            null => {
+                let s = truncate<u32>(this.subs.length);
+                match (this.subs.push(Subscription {
+                    used: false,
+                    conn: 0,
+                    subject: Vector<u8>.create(),
+                    queue: Vector<u8>.create(),
+                    hasQueue: false,
+                    sid: Vector<u8>.create(),
+                    max: 0,
+                    delivered: 0,
+                })) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+                s
+            }
+        };
+        let q: Slice<u8>? = if (hasQueue) queueBytes.view() else null;
+        match (this.sublist.insert(subject.view(), q, slot)) {
+            Ok() => {}
+            Err(_) => {
+                let _ = this.freeSubs.push(slot);
+                return Ok(); // the reader checked the subject; anything else is out of memory
+            }
+        }
+        var key = Vector<u8>.create();
+        match (key.extend(sid.view())) {
+            Ok() => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                match (c.sids.put(key, slot)) {
+                    Ok(_) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        this.subs[slot as usize] = Subscription {
+            used: true,
+            conn: id,
+            subject: subject,
+            queue: queueBytes,
+            hasQueue: hasQueue,
+            sid: sid,
+            max: 0,
+            delivered: 0,
+        };
+        return Ok();
+    }
+
+    /// processUnsub: with a maximum above what was delivered, the subscription stays until it is reached.
+    fn unsubscribe(borrow mut this, id: u64, sid: Slice<u8>, max: i64) {
+        var key = Vector<u8>.create();
+        if (!key.extend(sid).isOk()) {
+            return;
+        }
+        let slot = match (this.conns.get(borrow id)) {
+            Some(c) => match (c.sids.get(borrow key)) {
+                Some(s) => s,
+                null => { return; }
+            },
+            null => { return; }
+        };
+        let s = borrow mut this.subs[slot as usize];
+        if (max > 0 && truncate<u64>(max) > s.delivered) {
+            s.max = truncate<u64>(max);
+            return;
+        }
+        this.endSubscription(slot);
+    }
+
+    fn endSubscription(borrow mut this, slot: u32) {
+        let s = borrow mut this.subs[slot as usize];
+        if (!s.used) {
+            return;
+        }
+        s.used = false;
+        let q: Slice<u8>? = if (s.hasQueue) s.queue.view() else null;
+        let _ = this.sublist.remove(s.subject.view(), q, slot);
+        let conn = s.conn;
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => { let _ = c.sids.remove(borrow s.sid); }
+            null => {}
+        }
+        let _ = this.freeSubs.push(slot);
+    }
+
+    fn forget(borrow mut this, id: u64) {
+        var slots = Vector<u32>.create();
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                for (i in 0..c.sids.length()) {
+                    let _ = slots.push(c.sids.valueAt(i));
+                }
+            }
+            null => { return; }
+        }
+        for (i in 0..slots.length) {
+            this.endSubscription(slots[i]);
+        }
+        match (this.conns.remove(borrow id)) {
+            Some(c) => { c.out.close(); }
+            null => {}
+        }
+    }
+
+    /// Whether a subscription can take a message from `from` now.
+    fn canDeliver(borrow this, slot: u32, from: u64, fromEcho: bool) -> bool {
+        let s = borrow this.subs[slot as usize];
+        if (!s.used || (s.conn == from && !fromEcho)) {
+            return false;
+        }
+        return match (this.conns.get(borrow s.conn)) {
+            Some(c) => c.live,
+            null => false,
+        };
+    }
+
+    fn deliver(
+        borrow mut this,
+        slot: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let s = borrow mut this.subs[slot as usize];
+        s.delivered += 1;
+        if (s.max > 0 && s.delivered >= s.max) {
+            match (this.ended.push(slot)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        let conn = s.conn;
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => {
+                match (writeMessage(mut c.buf, subject, s.sid.view(), reply, hdr, message, c.headers)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+                if (!c.dirty) {
+                    c.dirty = true;
+                    match (this.dirty.push(conn)) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    fn publish(
+        borrow mut this,
+        from: u64,
+        subject: Slice<u8>,
+        reply: Vector<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var fromEcho = true;
+        var fromNoResponders = false;
+        match (this.conns.get(borrow from)) {
+            Some(c) => {
+                fromEcho = c.echo;
+                fromNoResponders = c.noResponders;
+            }
+            null => {}
+        }
+        let r: Slice<u8>? = match (borrow reply) {
+            Some(v) => v.view(),
+            null => null,
+        };
+        var result = replace(mut this.result, MatchResult.create());
+        match (this.sublist.matchSubject(subject, mut result)) {
+            Ok() => {}
+            Err(_) => {
+                this.result = result;
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var delivered = false;
+        let plain = result.psubs();
+        for (i in 0..plain.length) {
+            if (this.canDeliver(plain[i], from, fromEcho)) {
+                this.deliver(plain[i], subject, r, hdr, message)?;
+                delivered = true;
+            }
+        }
+        for (g in 0..result.queueCount()) {
+            let members = result.queueMembers(g);
+            if (members.length == 0) {
+                continue;
+            }
+            let start: usize = match (Random.below(members.length as u64)) {
+                Ok(n) => truncate<usize>(n),
+                Err(_) => 0,
+            };
+            for (k in 0..members.length) {
+                let m = members[(start + k) % members.length];
+                if (this.canDeliver(m, from, fromEcho)) {
+                    this.deliver(m, subject, r, hdr, message)?;
+                    delivered = true;
+                    break;
+                }
+            }
+        }
+        this.result = result;
+        while (this.ended.length > 0) {
+            let slot = this.ended.pop() ?? 0;
+            this.endSubscription(slot);
+        }
+        if (!delivered && fromNoResponders) {
+            match (r) {
+                Some(replySubject) => { this.noResponders(from, subject, replySubject)?; }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// nats-server's no responders message: HMSG to the publisher's own subscription on the reply subject.
+    fn noResponders(borrow mut this, from: u64, subject: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+        var result = replace(mut this.result, MatchResult.create());
+        match (this.sublist.matchSubject(reply, mut result)) {
+            Ok() => {}
+            Err(_) => {
+                this.result = result;
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var target: u32? = null;
+        let plain = result.psubs();
+        for (i in 0..plain.length) {
+            let s = borrow this.subs[plain[i] as usize];
+            if (s.used && s.conn == from) {
+                target = plain[i];
+                break;
+            }
+        }
+        this.result = result;
+        match (target) {
+            Some(slot) => {
+                var status = Vector<u8>.create();
+                let built = status.extend("NATS/1.0 503\r\nNats-Subject: ".bytes()).isOk() &&
+                    status.extend(subject).isOk() &&
+                    status.extend("\r\n\r\n".bytes()).isOk();
+                if (!built) {
+                    return Err(RouterError.NoMemory);
+                }
+                let sid = borrow this.subs[slot as usize].sid;
+                match (this.conns.getMut(borrow from)) {
+                    Some(c) => {
+                        match (writeMessage(
+                            mut c.buf,
+                            reply,
+                            sid.view(),
+                            null,
+                            truncate<i64>(status.length),
+                            status.view(),
+                            true,
+                        )) {
+                            Ok() => {}
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        }
+                        if (!c.dirty) {
+                            c.dirty = true;
+                            match (this.dirty.push(from)) {
+                                Ok() => {}
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Hands each buffer that grew to its writer, cutting off slow consumers; returns the most loaded connection's
+    /// pending counter when it is past STALL_PENDING.
+    fn flushAll(borrow mut this) -> Result<Arc<AtomicU64>?, RouterError> {
+        var worst: Arc<AtomicU64>? = null;
+        var worstLoad: u64 = 0;
+        for (d in 0..this.dirty.length) {
+            let id = this.dirty[d];
+            match (this.conns.getMut(borrow id)) {
+                Some(c) => {
+                    c.dirty = false;
+                    if (!c.live || c.buf.length == 0) {
+                        c.buf.clear();
+                        continue;
+                    }
+                    let size = c.buf.length as u64;
+                    if (c.pending.get().load() + size > this.maxPending) {
+                        c.live = false; // a slow consumer
+                        c.out.close();
+                        c.buf.clear();
+                        continue;
+                    }
+                    let bytes = replace(mut c.buf, Vector<u8>.create());
+                    match (c.out.trySend(bytes)) {
+                        Ok() => {
+                            let _ = c.pending.get().fetchAdd(size);
+                        }
+                        Err(_) => {
+                            c.live = false;
+                            c.out.close();
+                            continue;
+                        }
+                    }
+                    let load = c.pending.get().load();
+                    if (load > STALL_PENDING && load > worstLoad) {
+                        worstLoad = load;
+                        worst = c.pending.clone();
+                    }
+                }
+                null => {}
+            }
+        }
+        this.dirty.clear();
+        return Ok(worst);
+    }
+}

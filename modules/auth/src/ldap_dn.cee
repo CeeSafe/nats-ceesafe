@@ -1,0 +1,288 @@
+// Safe, zero-unsafe, flat-arena CeeSafe port of NATS Server's RFC 4514 / 4517 LDAP DN parser & matcher
+// (`nats-server/internal/ldap/dn.go`).
+
+public enum DnError {
+    InvalidEscape,
+    UnsupportedBer,
+    IncompletePair,
+    OutOfMemory,
+}
+
+public struct AttrSpan {
+    public tyStart: usize;
+    public tyEnd: usize;
+    public valStart: usize;
+    public valEnd: usize;
+}
+
+public struct RdnSpan {
+    public attrStart: usize;
+    public attrEnd: usize;
+}
+
+public struct DN {
+    public buf: Vector<u8>;
+    public attrs: Vector<AttrSpan>;
+    public rdns: Vector<RdnSpan>;
+
+    fn lowerAscii(c: u8) -> u8 => if (c >= 65 && c <= 90) c + 32 else c;
+
+    fn attrEqual(borrow this, a: AttrSpan, other: borrow DN, b: AttrSpan) -> bool {
+        let tyLen = a.tyEnd - a.tyStart;
+        let valLen = a.valEnd - a.valStart;
+        if (tyLen != (b.tyEnd - b.tyStart) || valLen != (b.valEnd - b.valStart)) {
+            return false;
+        }
+        for (i in 0..tyLen) {
+            if (DN.lowerAscii(this.buf[a.tyStart + i]) != DN.lowerAscii(other.buf[b.tyStart + i])) {
+                return false;
+            }
+        }
+        for (i in 0..valLen) {
+            if (this.buf[a.valStart + i] != other.buf[b.valStart + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn rdnHasAll(borrow this, r1: RdnSpan, other: borrow DN, r2: RdnSpan) -> bool {
+        for (i in r2.attrStart..r2.attrEnd) {
+            var found = false;
+            for (j in r1.attrStart..r1.attrEnd) {
+                if (this.attrEqual(this.attrs[j], other, other.attrs[i])) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn rdnEqual(borrow this, r1: RdnSpan, other: borrow DN, r2: RdnSpan) -> bool {
+        if ((r1.attrEnd - r1.attrStart) != (r2.attrEnd - r2.attrStart)) {
+            return false;
+        }
+        return this.rdnHasAll(r1, other, r2) && other.rdnHasAll(r2, this, r1);
+    }
+
+    public fn equal(borrow this, other: borrow DN) -> bool {
+        if (this.rdns.length != other.rdns.length) {
+            return false;
+        }
+        for (i in 0..this.rdns.length) {
+            if (!this.rdnEqual(this.rdns[i], other, other.rdns[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public fn rdnsMatch(borrow this, other: borrow DN) -> bool {
+        if (this.rdns.length != other.rdns.length) {
+            return false;
+        }
+        var matched = Vector<bool>.create();
+        for (i in 0..other.rdns.length) {
+            let _ = i;
+            match (matched.push(false)) { Ok() => {} Err(_) => { return false; } }
+        }
+        for (i in 0..this.rdns.length) {
+            var found = false;
+            for (j in 0..other.rdns.length) {
+                if (!matched[j] && this.rdnEqual(this.rdns[i], other, other.rdns[j])) {
+                    matched[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public fn ancestorOf(borrow this, other: borrow DN) -> bool {
+        if (this.rdns.length >= other.rdns.length) {
+            return false;
+        }
+        let offset = other.rdns.length - this.rdns.length;
+        for (i in 0..this.rdns.length) {
+            if (!this.rdnEqual(this.rdns[i], other, other.rdns[offset + i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+public struct ldap_dn {
+    fn hexNibble(c: u8) -> i32 {
+        if (c >= 48 && c <= 57) { return (c - 48) as i32; }
+        if (c >= 97 && c <= 102) { return (c - 87) as i32; }
+        if (c >= 65 && c <= 70) { return (c - 55) as i32; }
+        return -1;
+    }
+
+    fn isSpecialEsc(c: u8) -> bool =>
+        c == 32 || c == 34 || c == 35 || c == 43 || c == 44 || c == 59 || c == 60 || c == 61 || c == 62 || c == 92;
+
+    public fn parseDN(input: Slice<u8>) -> Result<DN, DnError> {
+        var buf = Vector<u8>.create();
+        var attrs = Vector<AttrSpan>.create();
+        var rdns = Vector<RdnSpan>.create();
+
+        var rdnAttrStart: usize = 0;
+        var segStart: usize = 0;
+        var hasType = false;
+        var curTyStart: usize = 0;
+        var curTyEnd: usize = 0;
+        var escaping = false;
+        var trailingSpaces: usize = 0;
+
+        var i: usize = 0;
+        while (i < input.length) {
+            let ch = input[i];
+            if (escaping) {
+                trailingSpaces = 0;
+                escaping = false;
+                if (ldap_dn.isSpecialEsc(ch)) {
+                    match (buf.push(ch)) { Ok() => {} Err(_) => { return Err(DnError.OutOfMemory); } }
+                    i += 1;
+                    continue;
+                }
+                if (i + 1 >= input.length) {
+                    return Err(DnError.InvalidEscape);
+                }
+                let hi = ldap_dn.hexNibble(ch);
+                let lo = ldap_dn.hexNibble(input[i + 1]);
+                if (hi < 0 || lo < 0) {
+                    return Err(DnError.InvalidEscape);
+                }
+                match (buf.push(truncate<u8>((hi * 16) + lo))) {
+                    Ok() => {}
+                    Err(_) => { return Err(DnError.OutOfMemory); }
+                }
+                i += 2;
+                continue;
+            }
+            if (ch == 92) {
+                trailingSpaces = 0;
+                escaping = true;
+            } else if (ch == 61) {
+                curTyStart = segStart;
+                curTyEnd = if (buf.length >= trailingSpaces) buf.length - trailingSpaces else segStart;
+                hasType = curTyEnd > curTyStart;
+                trailingSpaces = 0;
+                segStart = buf.length;
+                if (i + 1 < input.length && input[i + 1] == 35) {
+                    return Err(DnError.UnsupportedBer);
+                }
+            } else if (ch == 44 || ch == 43) {
+                if (!hasType) {
+                    return Err(DnError.IncompletePair);
+                }
+                let valEnd = if (buf.length >= trailingSpaces) buf.length - trailingSpaces else segStart;
+                match (attrs.push(AttrSpan {
+                    tyStart: curTyStart,
+                    tyEnd: curTyEnd,
+                    valStart: segStart,
+                    valEnd: valEnd,
+                })) {
+                    Ok() => {}
+                    Err(_) => { return Err(DnError.OutOfMemory); }
+                }
+                hasType = false;
+                trailingSpaces = 0;
+                segStart = buf.length;
+                if (ch == 44) {
+                    match (rdns.push(RdnSpan { attrStart: rdnAttrStart, attrEnd: attrs.length })) {
+                        Ok() => {}
+                        Err(_) => { return Err(DnError.OutOfMemory); }
+                    }
+                    rdnAttrStart = attrs.length;
+                }
+            } else if (ch == 32 && buf.length == segStart) {
+                // Ignore unescaped leading spaces.
+            } else {
+                if (ch == 32) {
+                    trailingSpaces += 1;
+                } else {
+                    trailingSpaces = 0;
+                }
+                match (buf.push(ch)) { Ok() => {} Err(_) => { return Err(DnError.OutOfMemory); } }
+            }
+            i += 1;
+        }
+
+        if (buf.length > segStart) {
+            if (!hasType) {
+                return Err(DnError.IncompletePair);
+            }
+            let valEnd = if (buf.length >= trailingSpaces) buf.length - trailingSpaces else segStart;
+            match (attrs.push(AttrSpan {
+                tyStart: curTyStart,
+                tyEnd: curTyEnd,
+                valStart: segStart,
+                valEnd: valEnd,
+            })) {
+                Ok() => {}
+                Err(_) => { return Err(DnError.OutOfMemory); }
+            }
+            match (rdns.push(RdnSpan { attrStart: rdnAttrStart, attrEnd: attrs.length })) {
+                Ok() => {}
+                Err(_) => { return Err(DnError.OutOfMemory); }
+            }
+        }
+        return Ok(DN { buf: buf, attrs: attrs, rdns: rdns });
+    }
+
+    public fn parse_rdn_count(dn: Slice<u8>) -> i32 {
+        match (ldap_dn.parseDN(dn)) {
+            Ok(parsed) => { return truncate<i32>(parsed.rdns.length); }
+            Err(_) => { return -1; }
+        }
+    }
+
+    public fn dn_equal(a: Slice<u8>, b: Slice<u8>) -> bool {
+        let da = match (ldap_dn.parseDN(a)) { Ok(v) => v, Err(_) => { return false; } };
+        let db = match (ldap_dn.parseDN(b)) { Ok(v) => v, Err(_) => { return false; } };
+        return da.equal(db);
+    }
+
+    public fn dn_rdns_match(a: Slice<u8>, b: Slice<u8>) -> bool {
+        let da = match (ldap_dn.parseDN(a)) { Ok(v) => v, Err(_) => { return false; } };
+        let db = match (ldap_dn.parseDN(b)) { Ok(v) => v, Err(_) => { return false; } };
+        return da.rdnsMatch(db);
+    }
+
+    public fn dn_ancestor_of(a: Slice<u8>, b: Slice<u8>) -> bool {
+        let da = match (ldap_dn.parseDN(a)) { Ok(v) => v, Err(_) => { return false; } };
+        let db = match (ldap_dn.parseDN(b)) { Ok(v) => v, Err(_) => { return false; } };
+        return da.ancestorOf(db);
+    }
+}
+
+@test
+fn nats_ldap_dn_smoke() -> Result<void, TestFailure> {
+    if (ldap_dn.parse_rdn_count("UID=jsmith,DC=example,DC=net".bytes()) != 3) {
+        return Err(TestFailure.create("rdn count"));
+    }
+    if (ldap_dn.parse_rdn_count("cn=Jim\\0Test".bytes()) != -1) {
+        return Err(TestFailure.create("bad escape"));
+    }
+    if (!ldap_dn.dn_equal("o=A+o=B".bytes(), "O=B+o=A".bytes())) {
+        return Err(TestFailure.create("multi-rdn equal"));
+    }
+    if (!ldap_dn.dn_ancestor_of("ou=C,ou=B,o=A".bytes(), "ou=E,ou=C,ou=B,o=A".bytes())) {
+        return Err(TestFailure.create("ancestor"));
+    }
+    if (ldap_dn.dn_rdns_match("CN=Alice,CN=Alice,O=NATS".bytes(), "CN=Alice,O=NATS,OU=Users".bytes())) {
+        return Err(TestFailure.create("duplicate rdnsMatch"));
+    }
+    return Ok();
+}

@@ -1,0 +1,255 @@
+// Pure, zero-allocation CeeSafe port of nats-server/server/raft.go binary wire decoders:
+//   - decodeAppendEntry
+//   - decodeAppendEntryResponse
+//   - decodePeerState
+//   - decodeVoteRequest
+//   - decodeVoteResponse
+// Zero `unsafe`.
+
+struct RaftUvarint {
+    val: u64;
+    n: i32;
+}
+
+public struct raft_codec {
+    fn hexVal(b: u8) -> i32 {
+        if (b >= 48 && b <= 57) {
+            return (b - 48) as i32;
+        }
+        if (b >= 65 && b <= 70) {
+            return (b - 65) as i32 + 10;
+        }
+        if (b >= 97 && b <= 102) {
+            return (b - 97) as i32 + 10;
+        }
+        return -1;
+    }
+
+    fn decodeHex(hex: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        let n = hex.length / 2;
+        var i: usize = 0;
+        while (i < n) {
+            let hi = raft_codec.hexVal(hex[i * 2]);
+            let lo = raft_codec.hexVal(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) {
+                return Vector<u8>.create();
+            }
+            let b = truncate<u8>(hi * 16 + lo);
+            match (out.push(b)) {
+                Ok() => {}
+                Err(_) => {}
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    fn leU16(buf: Slice<u8>, off: usize) -> u64 {
+        return (buf[off] as u64) | ((buf[off + 1] as u64) << 8);
+    }
+
+    fn leU32(buf: Slice<u8>, off: usize) -> u64 {
+        return (buf[off] as u64) | ((buf[off + 1] as u64) << 8) | ((buf[off + 2] as u64) << 16) |
+            ((buf[off + 3] as u64) << 24);
+    }
+
+    fn leU64(buf: Slice<u8>, off: usize) -> u64 {
+        let lo = raft_codec.leU32(buf, off);
+        let hi = raft_codec.leU32(buf, off + 4);
+        return lo | (hi << 32);
+    }
+
+    fn readUvarint(buf: Slice<u8>, off: usize) -> RaftUvarint {
+        var x: u64 = 0;
+        var s: u64 = 0;
+        var i: usize = 0;
+        while (off + i < buf.length) {
+            let b = buf[off + i];
+            if (i == 9 && b > 1) {
+                return RaftUvarint { val: 0, n: -10 };
+            }
+            if (b < 128) {
+                x = x | ((b as u64) << s);
+                return RaftUvarint { val: x, n: truncate<i32>(i + 1) };
+            }
+            x = x | (((b & 127) as u64) << s);
+            s += 7;
+            i += 1;
+        }
+        return RaftUvarint { val: 0, n: 0 };
+    }
+
+    fn sumBytes(buf: Slice<u8>, off: usize, count: usize) -> u64 {
+        var acc: u64 = 0;
+        var i: usize = 0;
+        while (i < count) {
+            acc += buf[off + i] as u64;
+            i += 1;
+        }
+        return acc;
+    }
+
+    // Decodes a Raft AppendEntry frame and returns a deterministic digest mod 1_000_000_007,
+    // or -1 on malformed input (exact match to Go's `decodeAppendEntry`).
+    public fn decode_append_entry(msg: Slice<u8>) -> i64 {
+        let baseLen: usize = 42;
+        if (msg.length < baseLen) {
+            return -1;
+        }
+        let leaderSum = raft_codec.sumBytes(msg, 0, 8);
+        let term = raft_codec.leU64(msg, 8);
+        let commit = raft_codec.leU64(msg, 16);
+        let pterm = raft_codec.leU64(msg, 24);
+        let pindex = raft_codec.leU64(msg, 32);
+        let ne = raft_codec.leU16(msg, 40) as usize;
+
+        var ri: usize = baseLen;
+        let maxLen = msg.length;
+        var typeSum: u64 = 0;
+        var dataLenSum: u64 = 0;
+        var i: usize = 0;
+        while (i < ne) {
+            if (maxLen - ri < 4) {
+                return -1;
+            }
+            let ml = raft_codec.leU32(msg, ri) as usize;
+            ri += 4;
+            if (ml == 0 || ml > maxLen - ri) {
+                return -1;
+            }
+            typeSum += msg[ri] as u64;
+            dataLenSum += (ml - 1) as u64;
+            ri += ml;
+            i += 1;
+        }
+        var lterm: u64 = 0;
+        if (ri < maxLen) {
+            let uv = raft_codec.readUvarint(msg, ri);
+            if (uv.n > 0) {
+                lterm = uv.val;
+            }
+        }
+        let modv: u64 = 1000000007;
+        var h: u64 = (leaderSum * 2) % modv;
+        h = (h + (term % 1000003) * 3) % modv;
+        h = (h + (commit % 1000003) * 7) % modv;
+        h = (h + (pterm % 1000003) * 11) % modv;
+        h = (h + (pindex % 1000003) * 13) % modv;
+        h = (h + (ne as u64) * 17) % modv;
+        h = (h + (typeSum % 1000003) * 19) % modv;
+        h = (h + (dataLenSum % 1000003) * 23) % modv;
+        h = (h + (lterm % 1000003) * 29) % modv;
+        return truncate<i64>(h);
+    }
+
+    public fn decode_append_resp(msg: Slice<u8>) -> i64 {
+        if (msg.length != 25 && msg.length != 24) {
+            return -1;
+        }
+        let snapshot = msg.length == 24;
+        let term = raft_codec.leU64(msg, 0);
+        let index = raft_codec.leU64(msg, 8);
+        let peerSum = raft_codec.sumBytes(msg, 16, 8);
+        let success = !snapshot && msg[24] == 1;
+        let flags: u64 = (if (snapshot) 2 else 0) + (if (success) 1 else 0);
+        let modv: u64 = 1000000007;
+        var h: u64 = ((term % 1000003) * 3) % modv;
+        h = (h + (index % 1000003) * 7) % modv;
+        h = (h + peerSum * 13 + flags * 31) % modv;
+        return truncate<i64>(h);
+    }
+
+    public fn decode_peer_state(buf: Slice<u8>) -> i64 {
+        if (buf.length < 8) {
+            return -1;
+        }
+        let clusterSize = raft_codec.leU32(buf, 0);
+        let expectedPeers = raft_codec.leU32(buf, 4);
+        let rem = (buf.length - 8) as u64;
+        if (expectedPeers > rem / 8) {
+            return -1;
+        }
+        let peerBytes = (expectedPeers * 8) as usize;
+        let peerSum = raft_codec.sumBytes(buf, 8, peerBytes);
+        let ri: usize = 8 + peerBytes;
+        let domainExt: u64 = if (buf.length - ri >= 2) raft_codec.leU16(buf, ri) else 0;
+        let modv: u64 = 1000000007;
+        var h: u64 = (clusterSize * 3) % modv;
+        h = (h + expectedPeers * 7) % modv;
+        h = (h + domainExt * 11) % modv;
+        h = (h + peerSum * 13) % modv;
+        return truncate<i64>(h);
+    }
+
+    public fn decode_vote_req(msg: Slice<u8>) -> i64 {
+        if (msg.length != 32) {
+            return -1;
+        }
+        let term = raft_codec.leU64(msg, 0);
+        let lastTerm = raft_codec.leU64(msg, 8);
+        let lastIndex = raft_codec.leU64(msg, 16);
+        let candSum = raft_codec.sumBytes(msg, 24, 8);
+        let modv: u64 = 1000000007;
+        var h: u64 = ((term % 1000003) * 3) % modv;
+        h = (h + (lastTerm % 1000003) * 7) % modv;
+        h = (h + (lastIndex % 1000003) * 11) % modv;
+        h = (h + candSum * 13) % modv;
+        return truncate<i64>(h);
+    }
+
+    public fn decode_vote_resp(msg: Slice<u8>) -> i64 {
+        if (msg.length != 17) {
+            return -1;
+        }
+        let term = raft_codec.leU64(msg, 0);
+        let peerSum = raft_codec.sumBytes(msg, 8, 8);
+        let granted: u64 = if ((msg[16] & 1) != 0) 1 else 0;
+        let empty: u64 = if ((msg[16] & 2) != 0) 2 else 0;
+        let modv: u64 = 1000000007;
+        var h: u64 = ((term % 1000003) * 3) % modv;
+        h = (h + peerSum * 7 + (granted + empty) * 19) % modv;
+        return truncate<i64>(h);
+    }
+
+    public fn decode_append_entry_hex(hex: Slice<u8>) -> i64 {
+        let raw = raft_codec.decodeHex(hex);
+        return raft_codec.decode_append_entry(raw.view());
+    }
+
+    public fn decode_append_resp_hex(hex: Slice<u8>) -> i64 {
+        let raw = raft_codec.decodeHex(hex);
+        return raft_codec.decode_append_resp(raw.view());
+    }
+
+    public fn decode_peer_state_hex(hex: Slice<u8>) -> i64 {
+        let raw = raft_codec.decodeHex(hex);
+        return raft_codec.decode_peer_state(raw.view());
+    }
+
+    public fn decode_vote_req_hex(hex: Slice<u8>) -> i64 {
+        let raw = raft_codec.decodeHex(hex);
+        return raft_codec.decode_vote_req(raw.view());
+    }
+
+    public fn decode_vote_resp_hex(hex: Slice<u8>) -> i64 {
+        let raw = raft_codec.decodeHex(hex);
+        return raft_codec.decode_vote_resp(raw.view());
+    }
+}
+
+@test
+fn nats_raft_codec_smoke() -> Result<void, TestFailure> {
+    var vr = [0u8; 17];
+    vr[0] = 5;
+    vr[8] = 65;
+    vr[16] = 1;
+    if (raft_codec.decode_vote_resp(vr[..]) != 5 * 3 + 65 * 7 + 19) {
+        return Err(TestFailure.create("vote_resp"));
+    }
+    var bad = [0u8; 5];
+    if (raft_codec.decode_append_entry(bad[..]) != -1) {
+        return Err(TestFailure.create("short append_entry"));
+    }
+    return Ok();
+}

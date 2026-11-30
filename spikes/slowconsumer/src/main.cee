@@ -1,0 +1,253 @@
+// Spike 2 (PLAN.md, phase 0): a slow consumer is cut off and nobody else waits for it.
+//
+// This is spike 1's fan-out. Subscriber 0 is slow: it sleeps 1 ms after each message. As in nats-server, a
+// subscriber is a slow consumer when the bytes waiting for it pass a budget (nats-server's max_pending, 64 MB by
+// default), not when a queue of some length fills. Each subscriber shares a pending-bytes counter with the
+// router: the router adds a payload's length when it queues it, and the subscriber takes it away once it has
+// handled it. Past the budget, the router closes the subscriber's inbox and stops sending to it. It never waits,
+// so the publisher and the fast subscribers carry on.
+//
+// The first version used a short inbox as the test (`trySend` failing). On one executor thread, a router busy for
+// a millisecond queues thousands of messages before any subscriber runs, and `Timer.sleep(0)` does not yield, so
+// every subscriber looked slow. The byte budget is the rule the server will use.
+//
+// Usage: slowconsumer [subscribers] [messages] [max-pending-bytes] [inbox-capacity]
+
+enum SpikeError {
+    NoMemory,
+    @from Async(AsyncError),
+}
+
+struct Received {
+    id: u64;
+    count: u64;
+}
+
+struct Report {
+    cutOff: u64;
+    slowReceived: u64;
+    fastMin: u64;
+    fastMax: u64;
+    elapsed: u64;
+    routerDone: u64;
+}
+
+/// What the router keeps for one subscriber.
+struct Subscription {
+    inbox: Channel<Arc<Vector<u8>>>;
+    pending: Arc<AtomicU64>;
+}
+
+async fn subscriber(
+    id: u64,
+    inbox: Channel<Arc<Vector<u8>>>,
+    pending: Arc<AtomicU64>,
+    received: Channel<Received>,
+) -> Result<void, SpikeError> {
+    var count: u64 = 0;
+    loop {
+        match (await inbox.recvAsync()?) {
+            Some(payload) => {
+                count += 1;
+                if (id == 0) {
+                    await Timer.sleep(1)?;
+                }
+                let _ = pending.get().fetchSub(payload.get().length as u64);
+            }
+            null => { break; }
+        }
+    }
+    match (await received.sendAsync(Received { id: id, count: count })) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    return Ok();
+}
+
+async fn router(
+    commands: Channel<Arc<Vector<u8>>>,
+    subscriptions: Vector<Subscription>,
+    maxPending: u64,
+    cutOff: Channel<u64>,
+    finished: Channel<u64>,
+) -> Result<void, SpikeError> {
+    var live = subscriptions;
+    var dropped: u64 = 0;
+    loop {
+        match (await commands.recvAsync()?) {
+            Some(payload) => {
+                let size = payload.get().length as u64;
+                var i: usize = 0;
+                while (i < live.length) {
+                    var slow = live[i].pending.get().load() + size > maxPending;
+                    if (!slow) {
+                        match (live[i].inbox.trySend(payload.clone())) {
+                            Ok() => {
+                                let _ = live[i].pending.get().fetchAdd(size);
+                            }
+                            Err(_) => { slow = true; }
+                        }
+                    }
+                    if (slow) {
+                        // A slow consumer: close its inbox, which ends its task once it has read what it holds,
+                        // and stop sending to it. The last subscription takes its place in the list.
+                        live[i].inbox.close();
+                        let _ = live.swapRemove(i);
+                        dropped += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            null => { break; }
+        }
+    }
+    for (i in 0..live.length) {
+        live[i].inbox.close();
+    }
+    match (await finished.sendAsync(Clock.monotonicNanos())) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    match (await cutOff.sendAsync(dropped)) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    return Ok();
+}
+
+async fn publisher(commands: Channel<Arc<Vector<u8>>>, messages: u64) -> Result<void, SpikeError> {
+    for (i in 0..messages) {
+        var payload = Vector<u8>.create();
+        match (payload.resize(128, 120u8)) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+        let shared = match (Arc<Vector<u8>>.create(payload)) {
+            Ok(a) => a,
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        };
+        match (await commands.sendAsync(shared)) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+    }
+    commands.close();
+    return Ok();
+}
+
+fn argument(i: usize, fallback: u64) -> u64 {
+    let text = Process.argument(i) ?? "";
+    return text.parseInt<u64>() ?? fallback;
+}
+
+async fn run(subscriberCount: u64, messages: u64, maxPending: u64, capacity: usize) -> Result<Report, SpikeError> {
+    let commands = match (Channel<Arc<Vector<u8>>>.create(1024)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let received = match (Channel<Received>.create(subscriberCount as usize + 1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let cutOff = match (Channel<u64>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let finished = match (Channel<u64>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let started = Clock.monotonicNanos();
+    await Async.tasks(truncate<u32>(subscriberCount) + 2, SpikeError.NoMemory, async (set) => {
+        var subscriptions = Vector<Subscription>.create();
+        for (n in 0..subscriberCount) {
+            let inbox = match (Channel<Arc<Vector<u8>>>.create(capacity)) {
+                Ok(c) => c,
+                Err(_) => { return Err(SpikeError.NoMemory); }
+            };
+            let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+                Ok(a) => a,
+                Err(_) => { return Err(SpikeError.NoMemory); }
+            };
+            let mine = inbox.clone();
+            let myPending = pending.clone();
+            let report = received.clone();
+            match (subscriptions.push(Subscription { inbox: inbox, pending: pending })) {
+                Ok() => {}
+                Err(_) => { return Err(SpikeError.NoMemory); }
+            }
+            await set.spawn(async move () => await subscriber(n, mine, myPending, report))?;
+        }
+        let routerCommands = commands.clone();
+        let routerCutOff = cutOff.clone();
+        let routerFinished = finished.clone();
+        let list = subscriptions;
+        await set.spawn(async move () => await router(routerCommands, list, maxPending, routerCutOff, routerFinished))?;
+        let pubCommands = commands.clone();
+        await set.spawn(async move () => await publisher(pubCommands, messages))?;
+        return Ok();
+    })?;
+    let elapsed = Clock.monotonicNanos() - started;
+    var report = Report {
+        cutOff: cutOff.tryRecv() ?? 0,
+        slowReceived: 0,
+        fastMin: messages,
+        fastMax: 0,
+        elapsed: elapsed,
+        routerDone: (finished.tryRecv() ?? started) - started,
+    };
+    loop {
+        match (received.tryRecv()) {
+            Some(r) => {
+                if (r.id == 0) {
+                    report.slowReceived = r.count;
+                } else {
+                    if (r.count < report.fastMin) {
+                        report.fastMin = r.count;
+                    }
+                    if (r.count > report.fastMax) {
+                        report.fastMax = r.count;
+                    }
+                }
+            }
+            null => { break; }
+        }
+    }
+    return Ok(report);
+}
+
+fn main() {
+    let subscriberCount = argument(1, 10);
+    let messages = argument(2, 100000);
+    let maxPending = argument(3, 1048576);
+    let capacity = argument(4, 65536) as usize;
+    match (Async.run(run(subscriberCount, messages, maxPending, capacity))) {
+        Ok(r) => {
+            Console.write("subscribers ");
+            Console.write(subscriberCount);
+            Console.write(" (1 slow), messages ");
+            Console.write(messages);
+            Console.write(", max pending bytes ");
+            Console.write(maxPending);
+            Console.write(", inbox capacity ");
+            Console.writeLine(capacity);
+            Console.write("cut off ");
+            Console.write(r.cutOff);
+            Console.write(", slow received ");
+            Console.write(r.slowReceived);
+            Console.write(", fast received min ");
+            Console.write(r.fastMin);
+            Console.write(" max ");
+            Console.writeLine(r.fastMax);
+            Console.write("router done ns ");
+            Console.write(r.routerDone);
+            Console.write(", all tasks done ns ");
+            Console.writeLine(r.elapsed);
+        }
+        Err(_) => {
+            Console.writeLine("spike failed");
+            Process.exit(1);
+        }
+    }
+}

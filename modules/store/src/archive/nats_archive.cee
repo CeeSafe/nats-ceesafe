@@ -1,0 +1,195 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's `NATSARC1` binary archive stream reader
+// (`nats-server/server/archive/archive.go`).
+
+struct UvarRes {
+    status: i32; // 0 = ok, 1 = clean EOF, -1 = error
+    val: u64;
+    nextPos: usize;
+}
+
+struct ArchiveSummary {
+    ok: bool;
+    count: i32;
+    digest: i64;
+}
+
+public struct nats_archive {
+    fn readUvarint(data: Slice<u8>, pos: usize) -> UvarRes {
+        if (pos >= data.length) {
+            return UvarRes { status: 1, val: 0, nextPos: pos };
+        }
+        var x: u64 = 0;
+        var s: u64 = 0;
+        var i = pos;
+        var count: usize = 0;
+        while (i < data.length) {
+            let b = data[i];
+            i += 1;
+            if (count == 9 && b > 1) {
+                return UvarRes { status: -1, val: 0, nextPos: i };
+            }
+            if (b < 128) {
+                return UvarRes { status: 0, val: x | ((b as u64) << s), nextPos: i };
+            }
+            x = x | (((b & 127u8) as u64) << s);
+            s += 7;
+            count += 1;
+            if (count >= 10) {
+                return UvarRes { status: -1, val: 0, nextPos: i };
+            }
+        }
+        return UvarRes { status: -1, val: 0, nextPos: i };
+    }
+
+    fn decodeZigZag(ux: u64) -> i64 {
+        let half = truncate<i64>(ux >> 1);
+        if ((ux & 1u64) != 0) {
+            return (0 - half) - 1;
+        }
+        return half;
+    }
+
+    fn mixI64(h: i64, v: i64) -> i64 {
+        let modVal: i64 = 2147483647;
+        var r = v % modVal;
+        if (r < 0) {
+            r += modVal;
+        }
+        return (h * 131 + r) % modVal;
+    }
+
+    fn mixU64(h: i64, v: u64) -> i64 {
+        let modVal: u64 = 2147483647;
+        let r = truncate<i64>(v % modVal);
+        return (h * 131 + r) % 2147483647;
+    }
+
+    fn scanArchive(data: Slice<u8>) -> ArchiveSummary {
+        let n = data.length;
+        // Mirror Reader.Next(): EOF or UnexpectedEOF while reading magic returns io.EOF (0 entries).
+        if (n < 8) {
+            return ArchiveSummary { ok: true, count: 0, digest: 17 };
+        }
+        // MagicBytes = "NATSARC1"
+        if (data[0] != 78 || data[1] != 65 || data[2] != 84 || data[3] != 83 ||
+            data[4] != 65 || data[5] != 82 || data[6] != 67 || data[7] != 49) {
+            return ArchiveSummary { ok: false, count: -1, digest: -1 };
+        }
+        let maxNameLen: u64 = 1048576;
+        let maxI64U: u64 = 9223372036854775807;
+        let modVal: i64 = 2147483647;
+        var pos: usize = 8;
+        var count: i32 = 0;
+        var h: i64 = 17;
+
+        loop {
+            let nl = nats_archive.readUvarint(data, pos);
+            if (nl.status == 1) {
+                return ArchiveSummary { ok: true, count: count, digest: h };
+            }
+            if (nl.status < 0) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            pos = nl.nextPos;
+
+            let tsR = nats_archive.readUvarint(data, pos);
+            if (tsR.status != 0) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            pos = tsR.nextPos;
+            let ts = nats_archive.decodeZigZag(tsR.val);
+
+            let seqR = nats_archive.readUvarint(data, pos);
+            if (seqR.status != 0) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            pos = seqR.nextPos;
+
+            let hsR = nats_archive.readUvarint(data, pos);
+            if (hsR.status != 0) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            pos = hsR.nextPos;
+
+            let psR = nats_archive.readUvarint(data, pos);
+            if (psR.status != 0) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            pos = psR.nextPos;
+
+            if (nl.val > maxNameLen || hsR.val > maxI64U || psR.val > maxI64U) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            let hdrSize = truncate<i64>(hsR.val);
+            let plSize = truncate<i64>(psR.val);
+            if (hsR.val > maxI64U - psR.val) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            let total = truncate<usize>(hsR.val + psR.val);
+            let nameLen = truncate<usize>(nl.val);
+
+            if (nameLen > n - pos) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            for (i in pos..pos + nameLen) {
+                h = (h * 131 + data[i] as i64) % modVal;
+            }
+            pos += nameLen;
+
+            h = nats_archive.mixI64(h, ts);
+            h = nats_archive.mixU64(h, seqR.val);
+            h = nats_archive.mixI64(h, hdrSize);
+            h = nats_archive.mixI64(h, plSize);
+
+            if (total > n - pos) {
+                return ArchiveSummary { ok: false, count: -1, digest: -1 };
+            }
+            for (i in pos..pos + total) {
+                h = (h * 131 + data[i] as i64) % modVal;
+            }
+            pos += total;
+            count += 1;
+        }
+    }
+
+    public fn archive_entry_count(data: Slice<u8>) -> i32 =>
+        nats_archive.scanArchive(data).count;
+
+    public fn archive_digest(data: Slice<u8>) -> i64 =>
+        nats_archive.scanArchive(data).digest;
+}
+
+@test
+fn nats_archive_smoke() -> Result<void, TestFailure> {
+    if (nats_archive.archive_entry_count("".bytes()) != 0) {
+        return Err(TestFailure.create("empty"));
+    }
+    if (nats_archive.archive_entry_count("BADMAGIC".bytes()) != -1) {
+        return Err(TestFailure.create("bad magic"));
+    }
+    // "NATSARC1" + nameLen=3, ts=0, seq=1, hdr=0, payload=2, "foo", "hi"
+    let sample = [
+        78u8,
+        65u8,
+        84u8,
+        83u8,
+        65u8,
+        82u8,
+        67u8,
+        49u8,
+        3u8,
+        0u8,
+        1u8,
+        0u8,
+        2u8,
+        102u8,
+        111u8,
+        111u8,
+        104u8,
+        105u8,
+    ];
+    if (nats_archive.archive_entry_count(sample[..]) != 1) {
+        return Err(TestFailure.create("single entry"));
+    }
+    return Ok();
+}

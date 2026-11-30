@@ -1,0 +1,220 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's JetStream cluster Raft
+// replication binary codecs (`nats-server/server/jetstream_cluster.go`:
+// `decodeAckUpdate`, `decodeDeliveredUpdate`, `decodeStreamMsg`).
+
+struct UvarintRes {
+    val: u64;
+    n: i32;
+}
+
+public struct js_rep_codec {
+    fn readUvarint(buf: Slice<u8>, start: usize) -> UvarintRes {
+        var x: u64 = 0u64;
+        var s: u64 = 0u64;
+        var i: usize = 0;
+        let rem = buf.length - start;
+        while (i < rem) {
+            let b = buf[start + i];
+            if (i == 9 && b > 1) {
+                return UvarintRes { val: 0u64, n: -1 };
+            }
+            if (b < 128) {
+                return UvarintRes { val: x | ((b as u64) << s), n: truncate<i32>(i + 1) };
+            }
+            x = x | (((b & 127) as u64) << s);
+            s += 7u64;
+            i += 1;
+        }
+        return UvarintRes { val: 0u64, n: 0 };
+    }
+
+    fn readU16LE(buf: Slice<u8>, pos: usize) -> usize {
+        return (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8);
+    }
+
+    fn readU32LE(buf: Slice<u8>, pos: usize) -> u32 {
+        return (buf[pos] as u32) |
+            ((buf[pos + 1] as u32) << 8u32) | ((buf[pos + 2] as u32) << 16u32) | ((buf[pos + 3] as u32) << 24u32);
+    }
+
+    fn readU64LE(buf: Slice<u8>, pos: usize) -> u64 {
+        let lo = js_rep_codec.readU32LE(buf, pos) as u64;
+        let hi = js_rep_codec.readU32LE(buf, pos + 4) as u64;
+        return lo | (hi << 32u64);
+    }
+
+    /// Port of `decodeAckUpdate(buf []byte) (dseq, sseq uint64, explicit bool, err error)`.
+    /// Writes `[dseq, sseq, explicit_u64]` into `out3` and returns `0` or `-1`.
+    public fn decode_ack_update(buf: Slice<u8>, out3: SliceMut<u64>) -> i32 {
+        if (out3.length < 3) {
+            return -1;
+        }
+        let r1 = js_rep_codec.readUvarint(buf, 0);
+        if (r1.n <= 0) {
+            return -1;
+        }
+        let bi1 = truncate<usize>(r1.n);
+        let r2 = js_rep_codec.readUvarint(buf, bi1);
+        if (r2.n <= 0) {
+            return -1;
+        }
+        let bi2 = bi1 + truncate<usize>(r2.n);
+        let explicit: u64 = if (bi2 < buf.length && buf[bi2] == 1) 1u64 else 0u64;
+        out3[0] = r1.val;
+        out3[1] = r2.val;
+        out3[2] = explicit;
+        return 0;
+    }
+
+    public fn decode_ack_update_hash(buf: Slice<u8>) -> i64 {
+        var out3 = [0u64; 3];
+        if (js_rep_codec.decode_ack_update(buf, mut out3[..]) != 0) {
+            return -1;
+        }
+        let m: u64 = 1000000007u64;
+        let h = ((out3[0] % m) * 131u64 + (out3[1] % m)) % m;
+        return truncate<i64>(h * 10u64 + out3[2]);
+    }
+
+    /// Port of `decodeDeliveredUpdate(buf []byte) (dseq, sseq, dc uint64, ts int64, err error)`.
+    /// Writes `[dseq, sseq, dc, ts_bits_u64]` into `out4` and returns `0` or `-1`.
+    public fn decode_delivered_update(buf: Slice<u8>, out4: SliceMut<u64>) -> i32 {
+        if (out4.length < 4) {
+            return -1;
+        }
+        let r1 = js_rep_codec.readUvarint(buf, 0);
+        if (r1.n <= 0) { return -1; }
+        let bi1 = truncate<usize>(r1.n);
+        let r2 = js_rep_codec.readUvarint(buf, bi1);
+        if (r2.n <= 0) { return -1; }
+        let bi2 = bi1 + truncate<usize>(r2.n);
+        let r3 = js_rep_codec.readUvarint(buf, bi2);
+        if (r3.n <= 0) { return -1; }
+        let bi3 = bi2 + truncate<usize>(r3.n);
+        let r4 = js_rep_codec.readUvarint(buf, bi3);
+        if (r4.n <= 0) { return -1; }
+        let half = r4.val >> 1u64;
+        let tsBits: u64 = if ((r4.val & 1u64) != 0u64) (18446744073709551615u64 ^ half) else half;
+        out4[0] = r1.val;
+        out4[1] = r2.val;
+        out4[2] = r3.val;
+        out4[3] = tsBits;
+        return 0;
+    }
+
+    public fn decode_delivered_update_hash(buf: Slice<u8>) -> i64 {
+        var out4 = [0u64; 4];
+        if (js_rep_codec.decode_delivered_update(buf, mut out4[..]) != 0) {
+            return -1;
+        }
+        let m: u64 = 1000000007u64;
+        var h = out4[0] % m;
+        h = (h * 131u64 + (out4[1] % m)) % m;
+        h = (h * 131u64 + (out4[2] % m)) % m;
+        h = (h * 131u64 + (out4[3] % m)) % m;
+        return truncate<i64>(h);
+    }
+
+    /// Port of `decodeStreamMsg(buf []byte)` (`server/jetstream_cluster.go`).
+    /// Writes `[lseq, ts_bits_u64, sourced_u64]` into `out_meta` (3 u64s) and
+    /// `[subj_s, subj_e, rply_s, rply_e, hdr_s, hdr_e, msg_s, msg_e]` into `out_spans` (8 i32s).
+    public fn decode_stream_msg(buf: Slice<u8>, out_meta: SliceMut<u64>, out_spans: SliceMut<i32>) -> i32 {
+        let n = buf.length;
+        if (n < 26 || out_meta.length < 3 || out_spans.length < 8) {
+            return -1;
+        }
+        let lseq = js_rep_codec.readU64LE(buf, 0);
+        let tsBits = js_rep_codec.readU64LE(buf, 8);
+        let sl = js_rep_codec.readU16LE(buf, 16);
+        var pos: usize = 18;
+        if (pos + sl > n) { return -1; }
+        let s0 = pos;
+        let s1 = pos + sl;
+        pos = s1;
+        if (pos + 2 > n) { return -1; }
+        let rl = js_rep_codec.readU16LE(buf, pos);
+        pos += 2;
+        if (pos + rl > n) { return -1; }
+        let r0 = pos;
+        let r1 = pos + rl;
+        pos = r1;
+        if (pos + 2 > n) { return -1; }
+        let hl = js_rep_codec.readU16LE(buf, pos);
+        pos += 2;
+        if (pos + hl > n) { return -1; }
+        let h0 = pos;
+        let h1 = pos + hl;
+        pos = h1;
+        if (pos + 4 > n) { return -1; }
+        let ml32 = js_rep_codec.readU32LE(buf, pos);
+        pos += 4;
+        if (ml32 > 2147483647u32) { return -1; }
+        let ml = ml32 as usize;
+        if (pos + ml > n) { return -1; }
+        let m0 = pos;
+        let m1 = pos + ml;
+        pos = m1;
+        var sourced: u64 = 0u64;
+        if (pos < n) {
+            let rf = js_rep_codec.readUvarint(buf, pos);
+            if ((rf.val & 1u64) != 0u64) {
+                sourced = 1u64;
+            }
+        }
+        out_meta[0] = lseq;
+        out_meta[1] = tsBits;
+        out_meta[2] = sourced;
+        out_spans[0] = truncate<i32>(s0);
+        out_spans[1] = truncate<i32>(s1);
+        out_spans[2] = truncate<i32>(r0);
+        out_spans[3] = truncate<i32>(r1);
+        out_spans[4] = truncate<i32>(h0);
+        out_spans[5] = truncate<i32>(h1);
+        out_spans[6] = truncate<i32>(m0);
+        out_spans[7] = truncate<i32>(m1);
+        return 0;
+    }
+
+    public fn decode_stream_msg_hash(buf: Slice<u8>) -> i64 {
+        var meta = [0u64; 3];
+        var spans = [0i32; 8];
+        if (js_rep_codec.decode_stream_msg(buf, mut meta[..], mut spans[..]) != 0) {
+            return -1;
+        }
+        let m: u64 = 1000000007u64;
+        var h = meta[0] % m;
+        h = (h * 131u64 + (meta[1] % m)) % m;
+        h = (h * 131u64 + meta[2]) % m;
+        for (k in 0..4) {
+            let a = truncate<usize>(spans[k * 2]);
+            let b = truncate<usize>(spans[k * 2 + 1]);
+            for (i in a..b) {
+                h = (h * 131u64 + (buf[i] as u64)) % m;
+            }
+            h = (h * 131u64 + 124u64) % m;
+        }
+        return truncate<i64>(h);
+    }
+}
+
+@test
+fn nats_js_rep_codec_smoke() -> Result<void, TestFailure> {
+    var out3 = [0u64; 3];
+    let ack = [10u8, 42u8, 1u8];
+    if (js_rep_codec.decode_ack_update(
+        ack[..],
+        mut out3[..],
+    ) != 0 || out3[0] != 10u64 || out3[1] != 42u64 || out3[2] != 1u64) {
+        return Err(TestFailure.create("decode_ack_update"));
+    }
+    var out4 = [0u64; 4];
+    let del = [5u8, 9u8, 2u8, 3u8]; // zigzag 3 -> -2
+    if (js_rep_codec.decode_delivered_update(del[..], mut out4[..]) != 0 || out4[2] != 2u64) {
+        return Err(TestFailure.create("decode_delivered_update"));
+    }
+    var sp = [0i32; 8];
+    if (js_rep_codec.decode_stream_msg(ack[..], mut out3[..], mut sp[..]) != -1) {
+        return Err(TestFailure.create("short stream msg"));
+    }
+    return Ok();
+}

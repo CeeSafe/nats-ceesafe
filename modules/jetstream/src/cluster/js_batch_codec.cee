@@ -1,0 +1,251 @@
+// Pure CeeSafe port of JetStream cluster control header check and binary
+// skip/reset/batch-message decoders from nats-server/server/jetstream_cluster.go
+// (Unit #35: js_batch_codec). Zero unsafe.
+
+public struct BatchMsgMeta {
+    public ok: bool;
+    public batch_id_len: i32;
+    public batch_seq: u64;
+    public op: u8;
+    public mbuf_off: i32;
+}
+
+public struct js_batch_codec {
+    fn read_le_u16(b: Slice<u8>, off: usize) -> u16 {
+        return (b[off] as u16) | ((b[off + 1] as u16) << 8u16);
+    }
+
+    fn read_le_u64(b: Slice<u8>, off: usize) -> u64 {
+        return (b[off] as u64) |
+            ((b[off + 1] as u64) << 8u64) |
+            ((b[off + 2] as u64) << 16u64) |
+            ((b[off + 3] as u64) << 24u64) |
+            ((b[off + 4] as u64) << 32u64) |
+            ((b[off + 5] as u64) << 40u64) |
+            ((b[off + 6] as u64) << 48u64) |
+            ((b[off + 7] as u64) << 56u64);
+    }
+
+    // isControlHdr: bytes.HasPrefix(hdr, []byte("NATS/1.0 100 "))
+    public fn is_control_hdr(hdr: Slice<u8>) -> bool {
+        let pre = "NATS/1.0 100 ".bytes();
+        if (hdr.length < pre.length) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < pre.length) {
+            if (hdr[i] != pre[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    // decodeSkipUpdate: len(buf) >= 8 -> LE u64
+    public fn decode_skip_update_ok(buf: Slice<u8>) -> bool {
+        return buf.length >= 8;
+    }
+
+    public fn decode_skip_update_seq(buf: Slice<u8>) -> u64 {
+        if (buf.length < 8) {
+            return 0u64;
+        }
+        return js_batch_codec.read_le_u64(buf, 0);
+    }
+
+    // decodeResetUpdate: len(buf) >= 8 -> LE u64 + reply = buf[8:]
+    public fn decode_reset_update_reply_len(buf: Slice<u8>) -> i32 {
+        if (buf.length < 8) {
+            return -1;
+        }
+        return truncate<i32>(buf.length - 8);
+    }
+
+    // decodeBatchMsg: [2B LE batchIdLen][batchId][uvarint batchSeq][1B op][mbuf...]
+    public fn decode_batch_msg(buf: Slice<u8>) -> BatchMsgMeta {
+        if (buf.length < 2) {
+            return BatchMsgMeta {
+                ok: false,
+                batch_id_len: 0,
+                batch_seq: 0u64,
+                op: 0u8,
+                mbuf_off: 0,
+            };
+        }
+        let bl = js_batch_codec.read_le_u16(buf, 0) as usize;
+        if (buf.length - 2 < bl) {
+            return BatchMsgMeta {
+                ok: false,
+                batch_id_len: 0,
+                batch_seq: 0u64,
+                op: 0u8,
+                mbuf_off: 0,
+            };
+        }
+        let off = 2 + bl;
+        var val: u64 = 0u64;
+        var shift: u64 = 0u64;
+        var consumed: usize = 0;
+        var i: usize = 0;
+        while (i < 10) {
+            if (off + i >= buf.length) {
+                consumed = 0;
+                break;
+            }
+            let b = buf[off + i];
+            if (b < 128u8) {
+                if (i == 9 && b > 1u8) {
+                    consumed = 0;
+                    break;
+                }
+                val = val | ((b as u64) << shift);
+                consumed = i + 1;
+                break;
+            }
+            val = val | (((b & 127u8) as u64) << shift);
+            shift += 7u64;
+            i += 1;
+        }
+        if (consumed == 0) {
+            return BatchMsgMeta {
+                ok: false,
+                batch_id_len: 0,
+                batch_seq: 0u64,
+                op: 0u8,
+                mbuf_off: 0,
+            };
+        }
+        let op_off = off + consumed;
+        if (op_off >= buf.length) {
+            return BatchMsgMeta {
+                ok: false,
+                batch_id_len: 0,
+                batch_seq: 0u64,
+                op: 0u8,
+                mbuf_off: 0,
+            };
+        }
+        return BatchMsgMeta {
+            ok: true,
+            batch_id_len: truncate<i32>(bl),
+            batch_seq: val,
+            op: buf[op_off],
+            mbuf_off: truncate<i32>(op_off + 1),
+        };
+    }
+
+    // Compact deterministic digest for differential testing of decodeBatchMsg.
+    // Returns -1 on invalid input.
+    public fn decode_batch_msg_digest(buf: Slice<u8>) -> i64 {
+        let m = js_batch_codec.decode_batch_msg(buf);
+        if (!m.ok) {
+            return -1;
+        }
+        let mbuf_len = truncate<u64>(buf.length - truncate<usize>(m.mbuf_off));
+        let mod_v: u64 = 1000000007u64;
+        var h: u64 = truncate<u64>(m.batch_id_len) % mod_v;
+        h = (h * 131u64 + (m.batch_seq % mod_v)) % mod_v;
+        h = (h * 131u64 + (m.op as u64)) % mod_v;
+        h = (h * 131u64 + (mbuf_len % mod_v)) % mod_v;
+        return truncate<i64>(h);
+    }
+
+    // Returns mbuf offset (>= 4) on valid batch message, or -1 on error.
+    public fn decode_batch_msg_mbuf_off(buf: Slice<u8>) -> i32 {
+        let m = js_batch_codec.decode_batch_msg(buf);
+        if (!m.ok) {
+            return -1;
+        }
+        return m.mbuf_off;
+    }
+
+    public fn decode_batch_msg_seq(buf: Slice<u8>) -> u64 {
+        let m = js_batch_codec.decode_batch_msg(buf);
+        if (!m.ok) {
+            return 0u64;
+        }
+        return m.batch_seq;
+    }
+
+    fn hex_nibble(b: u8) -> i32 {
+        if (b >= 48u8 && b <= 57u8) {
+            return (b - 48u8) as i32;
+        }
+        if (b >= 97u8 && b <= 102u8) {
+            return (b - 87u8) as i32;
+        }
+        if (b >= 65u8 && b <= 70u8) {
+            return (b - 55u8) as i32;
+        }
+        return -1;
+    }
+
+    fn decode_hex_into(hex: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        var i: usize = 0;
+        while (i + 1 < hex.length) {
+            let hi = js_batch_codec.hex_nibble(hex[i]);
+            let lo = js_batch_codec.hex_nibble(hex[i + 1]);
+            if (hi < 0 || lo < 0) {
+                return Vector<u8>.create();
+            }
+            let byte_val = truncate<u8>((hi * 16) + lo);
+            match (out.push(byte_val)) {
+                Ok() => {}
+                Err(_) => {}
+            }
+            i += 2;
+        }
+        return out;
+    }
+
+    public fn decode_skip_update_ok_hex(hex: Slice<u8>) -> bool {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_skip_update_ok(raw.view());
+    }
+
+    public fn decode_skip_update_seq_hex(hex: Slice<u8>) -> u64 {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_skip_update_seq(raw.view());
+    }
+
+    public fn decode_reset_update_reply_len_hex(hex: Slice<u8>) -> i32 {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_reset_update_reply_len(raw.view());
+    }
+
+    public fn decode_batch_msg_digest_hex(hex: Slice<u8>) -> i64 {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_batch_msg_digest(raw.view());
+    }
+
+    public fn decode_batch_msg_mbuf_off_hex(hex: Slice<u8>) -> i32 {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_batch_msg_mbuf_off(raw.view());
+    }
+
+    public fn decode_batch_msg_seq_hex(hex: Slice<u8>) -> u64 {
+        let raw = js_batch_codec.decode_hex_into(hex);
+        return js_batch_codec.decode_batch_msg_seq(raw.view());
+    }
+}
+
+@test
+fn test_js_batch_codec_smoke() {
+    assert(js_batch_codec.is_control_hdr("NATS/1.0 100 Idle Heartbeat\r\n\r\n".bytes()));
+    assert(!js_batch_codec.is_control_hdr("NATS/1.0 404 No Messages\r\n\r\n".bytes()));
+    let skip = [42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    assert(js_batch_codec.decode_skip_update_ok(skip[..]));
+    assert(js_batch_codec.decode_skip_update_seq(skip[..]) == 42u64);
+    let reset = [7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 114u8, 101u8, 112u8];
+    assert(js_batch_codec.decode_reset_update_reply_len(reset[..]) == 3);
+    let bm = [3u8, 0u8, 98u8, 105u8, 100u8, 150u8, 1u8, 2u8, 104u8, 105u8];
+    let meta = js_batch_codec.decode_batch_msg(bm[..]);
+    assert(meta.ok);
+    assert(meta.batch_id_len == 3);
+    assert(meta.batch_seq == 150u64);
+    assert(meta.op == 2u8);
+    assert(meta.mbuf_off == 8);
+    assert(js_batch_codec.decode_batch_msg_digest(bm[..]) >= 0);
+}

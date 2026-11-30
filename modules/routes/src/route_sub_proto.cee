@@ -1,0 +1,250 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's route subscription wire
+// builder & unsub parser (`nats-server/server/route.go`:
+// `addRouteSubOrUnsubProtoToBuf`, `parseUnsubProto`).
+
+public struct route_sub_proto {
+    fn copyBytes(dst: SliceMut<u8>, pos: usize, src: Slice<u8>) -> usize {
+        for (i in 0..src.length) {
+            dst[pos + i] = src[i];
+        }
+        return pos + src.length;
+    }
+
+    // Mirrors (c *client) addRouteSubOrUnsubProtoToBuf.
+    // flags: bit0=isSubProto, bit1=route_lnoc, bit2=route_lnocu, bit3=route_ln, bit4=sub_leaf, bit5=route_has_acc
+    public fn build_route_sub_proto(
+        acc_name: Slice<u8>,
+        subject: Slice<u8>,
+        queue: Slice<u8>,
+        origin: Slice<u8>,
+        qw: i32,
+        flags: u64,
+        out: SliceMut<u8>,
+    ) -> i32 {
+        let is_sub = (flags & 1u64) != 0u64;
+        let lnoc = (flags & 2u64) != 0u64;
+        let lnocu = (flags & 4u64) != 0u64;
+        let ln = (flags & 8u64) != 0u64;
+        let sub_leaf = (flags & 16u64) != 0u64;
+        let route_has_acc = (flags & 32u64) != 0u64;
+
+        var need: usize = 4 + subject.length + 2;
+        if (origin.length > 0 && lnoc) {
+            if (is_sub || lnocu) {
+                need = need + origin.length + 1;
+            }
+        } else if (sub_leaf && origin.length == 0 && ln) {
+            need = need + 2;
+        }
+        if (!route_has_acc) {
+            need = need + acc_name.length + 1;
+        }
+        if (queue.length > 0) {
+            need = need + 1 + queue.length;
+            if (is_sub) {
+                need = need + 1 + 12;
+            }
+        }
+        if (out.length < need) {
+            return -1;
+        }
+
+        var p: usize = 0;
+        if (origin.length > 0 && lnoc) {
+            if (is_sub) {
+                p = route_sub_proto.copyBytes(out, p, "LS+ ".bytes());
+                p = route_sub_proto.copyBytes(out, p, origin);
+                out[p] = 32u8;
+                p = p + 1;
+            } else {
+                p = route_sub_proto.copyBytes(out, p, "LS- ".bytes());
+                if (lnocu) {
+                    p = route_sub_proto.copyBytes(out, p, origin);
+                    out[p] = 32u8;
+                    p = p + 1;
+                }
+            }
+        } else if (sub_leaf && origin.length == 0 && ln) {
+            if (is_sub) {
+                p = route_sub_proto.copyBytes(out, p, "LS+ _ ".bytes());
+            } else {
+                p = route_sub_proto.copyBytes(out, p, "LS- _ ".bytes());
+            }
+        } else {
+            if (is_sub) {
+                p = route_sub_proto.copyBytes(out, p, "RS+ ".bytes());
+            } else {
+                p = route_sub_proto.copyBytes(out, p, "RS- ".bytes());
+            }
+        }
+
+        if (!route_has_acc) {
+            p = route_sub_proto.copyBytes(out, p, acc_name);
+            out[p] = 32u8;
+            p = p + 1;
+        }
+        p = route_sub_proto.copyBytes(out, p, subject);
+        if (queue.length > 0) {
+            out[p] = 32u8;
+            p = p + 1;
+            p = route_sub_proto.copyBytes(out, p, queue);
+            if (is_sub) {
+                out[p] = 32u8;
+                p = p + 1;
+                var tmp = [0u8; 12];
+                var n: usize = 0;
+                var l: i32 = qw;
+                while (l > 0) {
+                    tmp[n] = truncate<u8>(48 + (l % 10));
+                    l = l / 10;
+                    n = n + 1;
+                }
+                for (i in 0..n) {
+                    out[p + i] = tmp[n - 1 - i];
+                }
+                p = p + n;
+            }
+        }
+        out[p] = 13u8;
+        out[p + 1] = 10u8;
+        return truncate<i32>(p + 2);
+    }
+
+    public fn build_route_sub_proto_hash(
+        acc_name: Slice<u8>,
+        subject: Slice<u8>,
+        queue: Slice<u8>,
+        origin: Slice<u8>,
+        qw: i64,
+        flags: u64,
+    ) -> i64 {
+        var buf = [0u8; 256];
+        let n = route_sub_proto.build_route_sub_proto(
+            acc_name,
+            subject,
+            queue,
+            origin,
+            truncate<i32>(qw),
+            flags,
+            mut buf[..],
+        );
+        if (n < 0) {
+            return -1;
+        }
+        let m: i64 = 2147483647;
+        var h: i64 = 17;
+        h = (h * 131 + (n as i64)) % m;
+        let lim = truncate<usize>(n);
+        for (i in 0..lim) {
+            h = (h * 131 + (buf[i] as i64)) % m;
+        }
+        return h;
+    }
+
+    // Mirrors parseUnsubProto(arg, accInProto, hasOrigin).
+    // out8 = [orig_s, orig_l, acc_s, acc_l, subj_s, subj_l, q_s, q_l]
+    // Returns 0 on success, -1 on parse error.
+    public fn parse_unsub_proto(arg: Slice<u8>, acc_in_proto: bool, has_origin: bool, out8: SliceMut<u64>) -> i32 {
+        if (out8.length < 8) {
+            return -1;
+        }
+        for (i in 0..8) {
+            out8[i] = 0u64;
+        }
+        var starts = [0usize; 5];
+        var ends = [0usize; 5];
+        var nf: usize = 0;
+        var i: usize = 0;
+        while (i < arg.length) {
+            let b = arg[i];
+            if (b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8) {
+                i = i + 1;
+                continue;
+            }
+            let st = i;
+            while (i < arg.length) {
+                let c = arg[i];
+                if (c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8) {
+                    break;
+                }
+                i = i + 1;
+            }
+            if (nf < 5) {
+                starts[nf] = st;
+                ends[nf] = i;
+            }
+            nf = nf + 1;
+        }
+        var subj_idx: usize = 0;
+        if (has_origin) {
+            if (nf == 0) {
+                return -1;
+            }
+            out8[0] = starts[0] as u64;
+            out8[1] = (ends[0] - starts[0]) as u64;
+            subj_idx = 1;
+        }
+        if (acc_in_proto) {
+            subj_idx = subj_idx + 1;
+        }
+        if (nf != subj_idx + 1 && nf != subj_idx + 2) {
+            return -1;
+        }
+        if (acc_in_proto) {
+            out8[2] = starts[subj_idx - 1] as u64;
+            out8[3] = (ends[subj_idx - 1] - starts[subj_idx - 1]) as u64;
+        }
+        out8[4] = starts[subj_idx] as u64;
+        out8[5] = (ends[subj_idx] - starts[subj_idx]) as u64;
+        if (nf == subj_idx + 2) {
+            out8[6] = starts[subj_idx + 1] as u64;
+            out8[7] = (ends[subj_idx + 1] - starts[subj_idx + 1]) as u64;
+        }
+        return 0;
+    }
+
+    public fn parse_unsub_proto_hash(arg: Slice<u8>, acc_in_proto: bool, has_origin: bool) -> i64 {
+        var out8 = [0u64; 8];
+        if (route_sub_proto.parse_unsub_proto(arg, acc_in_proto, has_origin, mut out8[..]) != 0) {
+            return -1;
+        }
+        let m: u64 = 1000000007u64;
+        var h: u64 = 17u64;
+        for (f in 0..4) {
+            let s = truncate<usize>(out8[f * 2]);
+            let l = truncate<usize>(out8[f * 2 + 1]);
+            h = (h * 131u64 + (l as u64)) % m;
+            for (j in 0..l) {
+                h = (h * 131u64 + (arg[s + j] as u64)) % m;
+            }
+        }
+        return truncate<i64>(h);
+    }
+}
+
+@test
+fn nats_route_sub_proto_smoke() -> Result<void, TestFailure> {
+    var buf = [0u8; 128];
+    let n = route_sub_proto.build_route_sub_proto(
+        "$G".bytes(),
+        "foo.bar".bytes(),
+        "q1".bytes(),
+        "".bytes(),
+        3,
+        1u64,
+        mut buf[..],
+    );
+    if (n != 21) {
+        return Err(TestFailure.create("build_route_sub_proto RS+"));
+    }
+    var out8 = [0u64; 8];
+    if (route_sub_proto.parse_unsub_proto(
+        "ORIG1 $G foo.bar q1".bytes(),
+        true,
+        true,
+        mut out8[..],
+    ) != 0 || out8[1] != 5u64 || out8[3] != 2u64 || out8[5] != 7u64 || out8[7] != 2u64) {
+        return Err(TestFailure.create("parse_unsub_proto"));
+    }
+    return Ok();
+}

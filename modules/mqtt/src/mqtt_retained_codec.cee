@@ -1,0 +1,245 @@
+// Pure, zero-allocation CeeSafe port of NATS Server's MQTT retained & deliverable
+// NATS message encoders (`nats-server/server/mqtt.go`: `mqttEncodeRetainedMessage`,
+// `mqttComputeNatsMsgSize`, `mqttNewDeliverableMessage`).
+
+public struct mqtt_retained_codec {
+    fn copyBytes(dst: SliceMut<u8>, pos: usize, src: Slice<u8>) -> usize {
+        for (i in 0..src.length) {
+            dst[pos + i] = src[i];
+        }
+        return pos + src.length;
+    }
+
+    fn writeHexU8(dst: SliceMut<u8>, pos: usize, v: u8) -> usize {
+        let hex = "0123456789abcdef".bytes();
+        if (v >= 16u8) {
+            dst[pos] = hex[truncate<usize>((v >> 4u8) & 15u8)];
+            dst[pos + 1] = hex[truncate<usize>(v & 15u8)];
+            return pos + 2;
+        }
+        dst[pos] = hex[truncate<usize>(v & 15u8)];
+        return pos + 1;
+    }
+
+    // Mirrors mqttEncodeRetainedMessage(rm *mqttRetainedMsg) (natsMsg []byte, headerLen int).
+    // Writes headerLen into out_hlen[0] and returns total bytes written (or -1 if out too small).
+    public fn encode_retained_msg(
+        topic: Slice<u8>,
+        origin: Slice<u8>,
+        source: Slice<u8>,
+        flags: u8,
+        msg: Slice<u8>,
+        out: SliceMut<u8>,
+        out_hlen: SliceMut<i32>,
+    ) -> i32 {
+        if (out_hlen.length < 1) {
+            return -1;
+        }
+        let del_rm = msg.length == 0;
+        let hex_len: usize = if (flags >= 16u8) 2 else 1;
+        var need: usize =
+            10 + 12 + 1 + topic.length + 2 + 12 + 1 + (if (del_rm) 1 else 0) + hex_len + 2 + 2 + msg.length;
+        if (origin.length > 0) {
+            need = need + 13 + 1 + origin.length + 2;
+        }
+        if (source.length > 0) {
+            need = need + 13 + 1 + source.length + 2;
+        }
+        if (out.length < need) {
+            return -1;
+        }
+        var p: usize = 0;
+        p = mqtt_retained_codec.copyBytes(out, p, "NATS/1.0\r\nNmqtt-RTopic:".bytes());
+        p = mqtt_retained_codec.copyBytes(out, p, topic);
+        p = mqtt_retained_codec.copyBytes(out, p, "\r\nNmqtt-RFlags:".bytes());
+        if (del_rm) {
+            out[p] = 45u8;
+            p = p + 1;
+        }
+        p = mqtt_retained_codec.writeHexU8(out, p, flags);
+        p = mqtt_retained_codec.copyBytes(out, p, "\r\n".bytes());
+        if (origin.length > 0) {
+            p = mqtt_retained_codec.copyBytes(out, p, "Nmqtt-ROrigin:".bytes());
+            p = mqtt_retained_codec.copyBytes(out, p, origin);
+            p = mqtt_retained_codec.copyBytes(out, p, "\r\n".bytes());
+        }
+        if (source.length > 0) {
+            p = mqtt_retained_codec.copyBytes(out, p, "Nmqtt-RSource:".bytes());
+            p = mqtt_retained_codec.copyBytes(out, p, source);
+            p = mqtt_retained_codec.copyBytes(out, p, "\r\n".bytes());
+        }
+        out[p] = 13u8;
+        out[p + 1] = 10u8;
+        p = p + 2;
+        out_hlen[0] = truncate<i32>(p);
+        p = mqtt_retained_codec.copyBytes(out, p, msg);
+        return truncate<i32>(p);
+    }
+
+    public fn encode_retained_msg_hash(
+        topic: Slice<u8>,
+        origin: Slice<u8>,
+        source: Slice<u8>,
+        flags: u64,
+        msg: Slice<u8>,
+    ) -> i64 {
+        var buf = [0u8; 512];
+        var hlen = [0i32; 1];
+        let n = mqtt_retained_codec.encode_retained_msg(
+            topic,
+            origin,
+            source,
+            truncate<u8>(flags & 255u64),
+            msg,
+            mut buf[..],
+            mut hlen[..],
+        );
+        if (n < 0) {
+            return -1;
+        }
+        let m: i64 = 2147483647;
+        var h: i64 = 17;
+        h = (h * 131 + (n as i64)) % m;
+        h = (h * 131 + (hlen[0] as i64)) % m;
+        let lim = truncate<usize>(n);
+        for (i in 0..lim) {
+            h = (h * 131 + (buf[i] as i64)) % m;
+        }
+        return h;
+    }
+
+    // Mirrors mqttComputeNatsMsgSize(pp *mqttPublish, encodePP bool) int.
+    public fn compute_nats_msg_size(msg_sz: i64, subj_len: i64, mapped_len: i64, encode_pp: bool) -> i64 {
+        // len("NATS/1.0\r\n")=10, len("Nmqtt-Pub")=9, +2 (:<qos>) +2 (\r\n) +2 (\r\n) = 25
+        var size: i64 = 25 + msg_sz;
+        if (encode_pp) {
+            // +1 flags byte + len("Nmqtt-Subject")=13 +1 (':') + subj_len + 2 (\r\n)
+            size = size + 1 + 16 + subj_len;
+            if (mapped_len > 0) {
+                // len("Nmqtt-Mapped")=12 +1 (':') + mapped_len + 2 (\r\n)
+                size = size + 15 + mapped_len;
+            }
+        }
+        return size;
+    }
+
+    // Mirrors mqttNewDeliverableMessage(pp *mqttPublish, encodePP bool) (natsMsg []byte, headerLen int).
+    public fn new_deliverable_msg(
+        flags: u8,
+        subject: Slice<u8>,
+        mapped: Slice<u8>,
+        msg: Slice<u8>,
+        encode_pp: bool,
+        out: SliceMut<u8>,
+        out_hlen: SliceMut<i32>,
+    ) -> i32 {
+        if (out_hlen.length < 1) {
+            return -1;
+        }
+        let need_i64 = mqtt_retained_codec.compute_nats_msg_size(
+            truncate<i64>(msg.length),
+            truncate<i64>(subject.length),
+            truncate<i64>(mapped.length),
+            encode_pp,
+        );
+        if (need_i64 < 0 || out.length < truncate<usize>(need_i64)) {
+            return -1;
+        }
+        let qos: u8 = (flags & 6u8) >> 1u8;
+        let hex = "0123456789abcdef".bytes();
+        var p: usize = 0;
+        p = mqtt_retained_codec.copyBytes(out, p, "NATS/1.0\r\nNmqtt-Pub:".bytes());
+        out[p] = qos + 48u8;
+        p = p + 1;
+        if (encode_pp) {
+            out[p] = hex[truncate<usize>(flags & 15u8)];
+            p = p + 1;
+        }
+        out[p] = 13u8;
+        out[p + 1] = 10u8;
+        p = p + 2;
+        if (encode_pp) {
+            p = mqtt_retained_codec.copyBytes(out, p, "Nmqtt-Subject:".bytes());
+            p = mqtt_retained_codec.copyBytes(out, p, subject);
+            out[p] = 13u8;
+            out[p + 1] = 10u8;
+            p = p + 2;
+            if (mapped.length > 0) {
+                p = mqtt_retained_codec.copyBytes(out, p, "Nmqtt-Mapped:".bytes());
+                p = mqtt_retained_codec.copyBytes(out, p, mapped);
+                out[p] = 13u8;
+                out[p + 1] = 10u8;
+                p = p + 2;
+            }
+        }
+        out[p] = 13u8;
+        out[p + 1] = 10u8;
+        p = p + 2;
+        out_hlen[0] = truncate<i32>(p);
+        p = mqtt_retained_codec.copyBytes(out, p, msg);
+        return truncate<i32>(p);
+    }
+
+    public fn new_deliverable_msg_hash(
+        flags: u64,
+        subject: Slice<u8>,
+        mapped: Slice<u8>,
+        msg: Slice<u8>,
+        encode_pp: bool,
+    ) -> i64 {
+        var buf = [0u8; 512];
+        var hlen = [0i32; 1];
+        let n = mqtt_retained_codec.new_deliverable_msg(
+            truncate<u8>(flags & 255u64),
+            subject,
+            mapped,
+            msg,
+            encode_pp,
+            mut buf[..],
+            mut hlen[..],
+        );
+        if (n < 0) {
+            return -1;
+        }
+        let m: i64 = 2147483647;
+        var h: i64 = 17;
+        h = (h * 131 + (n as i64)) % m;
+        h = (h * 131 + (hlen[0] as i64)) % m;
+        let lim = truncate<usize>(n);
+        for (i in 0..lim) {
+            h = (h * 131 + (buf[i] as i64)) % m;
+        }
+        return h;
+    }
+}
+
+@test
+fn nats_mqtt_retained_codec_smoke() -> Result<void, TestFailure> {
+    var buf = [0u8; 256];
+    var hlen = [0i32; 1];
+    let n = mqtt_retained_codec.encode_retained_msg(
+        "sensors/temp".bytes(),
+        "cli1".bytes(),
+        "src1".bytes(),
+        3u8,
+        "22.5".bytes(),
+        mut buf[..],
+        mut hlen[..],
+    );
+    if (n <= 0 || hlen[0] <= 0 || n - hlen[0] != 4) {
+        return Err(TestFailure.create("encode_retained_msg"));
+    }
+    let n2 = mqtt_retained_codec.new_deliverable_msg(
+        5u8,
+        "sensors.temp".bytes(),
+        "alt.temp".bytes(),
+        "hello".bytes(),
+        true,
+        mut buf[..],
+        mut hlen[..],
+    );
+    if (n2 <= 0 || n2 - hlen[0] != 5) {
+        return Err(TestFailure.create("new_deliverable_msg"));
+    }
+    return Ok();
+}

@@ -1,0 +1,413 @@
+# Plan: a native NATS server in CeeSafe
+
+Written 2026-11-30. nats-ceesafe is a NATS server in pure CeeSafe. Go programs keep using nats-server and CeeSafe
+programs use nats-ceesafe. Both speak the same NATS wire protocol, so any NATS client can talk to either. Like
+nats-server, it is a **library** a CeeSafe program can embed (`Server.create(options)`, `run`, `shutdown`) plus a
+thin `nats-ceesafe` executable.
+
+## What the 404 units give us, and what they don't
+
+The units are faithful ports of nats-server logic, checked against Go, but their interfaces were shaped for the C
+bridge they were called through:
+- **Results packed into numbers.** Results are integers, offsets written into `SliceMut<i64>`, or checksums
+  (`*_hash`, `*_summary`, `eval_script`). For example, `GenericSublist` stores `i64` values and `matchSum` returns
+  their sum.
+- **The parser runs once over a whole buffer.** `proto_parser.runParser(wire)` returns a summary. nats-server's
+  parser is incremental: its state carries over from one socket read to the next.
+- **Each unit is a separate struct of static functions,** named after the unit.
+
+So the plan **reuses the algorithms, not the interfaces.** Each unit a phase needs is reshaped into a real API in a
+new `nats_core` package, with ordinary types and results. Its existing `@test` stays as a regression check. The
+units in `modules/` stay as they are, as the record of the Go behaviour.
+
+## Phase 0: proving the design (spikes)
+
+These are small programs under `spikes/`, each answering one question before the design depends on it:
+1. **Fan-out.** Many connections run as tasks in a `TaskSet`. A publisher's reader task delivers a message to many
+   subscribers' writer tasks through each one's bounded `Channel`, with the payload shared through `Arc`, not
+   copied. Does it borrow-check, and what does it cost per message?
+2. **Slow consumers.** When a subscriber's channel or pending bytes are full, the publisher must not block. nats
+   drops the slow consumer with `-ERR 'Slow Consumer'` (`trySend` plus a byte budget).
+3. **Shared state.** The sublist and the client registry live in `Arc<Mutex<…>>` on one thread (`Async.run`).
+   Later, with `Async.runWorkers`, they need `spawnSend`. This spike measures lock cost against nats-server's
+   sublist cache.
+4. **Throughput baseline.** A CeeSafe client and server pass 1M small PUBs to one SUB over loopback, compared with
+   nats-server on the same machine.
+5. **Library gaps.** Check whether timers can drive PING/PONG and auth timeouts with many connections, and whether
+   `pkey` (ed25519, for nkeys) and `tls` (CeeSafeLibs) work from async code.
+
+### Results
+
+**Spike 1, fan-out (`spikes/fanout`), 2026-11-30.** Run with ceesafec 0.95.30 (`ceesafec build`, the default
+`-O2`), on this Mac with one executor thread (`Async.run`), in-process and with no sockets:
+
+| Subscribers | Messages | Payload | Deliveries | Time | Per delivery |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1,000,000 | 128 B | 1,000,000 | 85.6 ms | 86 ns (includes allocating the payload and its `Arc`) |
+| 10 | 200,000 | 128 B | 2,000,000 | 69.5 ms | 35 ns |
+| 100 | 100,000 | 128 B | 10,000,000 | 337.9 ms | 34 ns |
+| 1,000 | 10,000 | 128 B | 10,000,000 | 541.1 ms | 54 ns |
+| 100 | 20,000 | 4,096 B | 2,000,000 | 74.2 ms | 37 ns |
+
+What it shows:
+- **The design compiles.** The router owns the subscriber list, the tasks share payloads through `Arc` (the time
+  doesn't grow with payload size), and the channels are bounded.
+- **Every message arrived.** No message was dropped and every subscriber received all of them.
+- **Delivery is cheap.** A delivery through a channel costs about 35–55 ns, well below what one socket write costs.
+
+What it doesn't show yet:
+- **The slow-consumer path was never exercised.** No inbox ever filled.
+- **Nothing went over a socket.** Sockets are spikes 2 and 4.
+- **Two things to remember for the server:**
+  - A blocking `Mutex` cannot be locked in async code (N0295), so shared state must be owned by one task, as here,
+    or held in an `AsyncMutex`.
+  - Async functions cannot write to `Console` (N0295 again); they use `AsyncConsole` or return their results.
+
+**Spike 2, slow consumers (`spikes/slowconsumer`), 2026-11-30.** This is spike 1's design with one slow
+subscriber, which sleeps 1 ms per message, and 128-byte payloads.
+
+The first rule tried was "a full inbox means a slow consumer" (`trySend` failing on a bounded channel). It cut off
+**every** subscriber, fast ones too, whenever the inbox was smaller than a burst:
+- **The cause.** On one executor thread, the router handles up to 1,024 queued commands without waiting, so no
+  subscriber runs in between.
+- **Yielding didn't help.** `Timer.sleep(0)` returns at once without letting other tasks run, and CeeSafe has no
+  per-task yield. `Async.runSlice(ms)` (ADR 0189) pauses a task only after a whole time slice, which is already
+  thousands of deliveries.
+- **The check.** A real `Timer.sleep(1)` every 32 messages did let the fast subscribers drain, which confirmed the
+  cause, but no server can pay that.
+
+The rule that works is **nats-server's**: a subscriber is slow when its pending **bytes** pass a budget
+(`max_pending`, 64 MB by default). Each subscriber shares an `Arc<AtomicU64>` of pending bytes with the router. The
+router adds to it when it queues a message and the subscriber subtracts when it has handled one. Past the budget,
+the router closes that subscriber's inbox and drops it from the list, without ever waiting.
+
+| Subscribers | Messages | Budget | Inbox capacity | Cut off | Slow got | Each fast one got | Router done | Peak RSS |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 100,000 | 1 MiB | 65,536 | 1 (the slow one) | 8,193 | 100,000 | 77.6 ms | — |
+| 100 | 100,000 | 1 MiB | 65,536 | 1 | 8,199 | 100,000 | 433.9 ms | — |
+| 1,000 | 20,000 | 1 MiB | 65,536 | 1 | 8,199 | 20,000 | 1,420 ms | 170 MB |
+| 1,000 | 20,000 | 1 MiB | 4,096 | 1 (inbox full first) | 4,100 | 20,000 | 1,293 ms | 53 MB |
+| 10 | 100,000 | 64 KiB | 65,536 | **10 (all)** | 512 | 512 | 6.8 ms | — |
+
+What it shows:
+- **Only the slow consumer is cut off,** and the router never waits for it.
+- **The total run time includes the slow subscriber draining** what it already held (about 1 ms a message on
+  macOS). The router's own time is in the "Router done" column.
+- **The budget must be larger than one burst.** A burst is everything the router handles before others run, and in
+  the server it is bounded by one socket read (64 KiB input → at most 64 KiB per subscriber), far below 64 MB.
+- **For the server:**
+  - The router should append to a **per-connection outbound byte buffer**, as nats-server does (`client.out`),
+    instead of a channel entry per message. Per-entry channel slots cost memory (170 MB at 65,536 × 1,000), and
+    their count becomes a second limit.
+  - A per-task yield (`Async.yieldNow()`) would be a small CeeSafe addition (an ADR) if fairness turns out to
+    matter for latency. Spike 4 will show whether it does.
+
+**Spike 4, sockets (`spikes/sockets`), 2026-11-30.**
+
+The spike server is a minimal NATS server in CeeSafe:
+- **Protocol subset:** INFO, CONNECT, PING/PONG, SUB, UNSUB, and PUB delivered as MSG, with exact subjects (no
+  wildcards, queue groups, headers or auth).
+- **Tasks:** a reader and a writer task per connection share the socket. Each read's commands go to the router as
+  one batch.
+- **Delivery:** the router owns the subscriptions and appends MSGs to a byte buffer per connection.
+- **Limits:** the slow-consumer budget is 64 MiB, and producers stall as in nats-server.
+
+The comparison:
+- **Same client for both:** each server was measured with the same Go client using `nats.go` v1.55.0, kept outside
+  this tree. It has one publisher and N subscribers, each on its own connection.
+- **Baseline:** upstream nats-server `4d4596372` (v2.16.0-dev), built from clean source.
+- **Setup:** both run on this Mac, on loopback. ceesafec 0.95.30, default `-O2`, one executor thread.
+
+The figures are delivered messages per second, from 3 runs each:
+
+| Scenario | nats-server | CeeSafe spike | Ratio |
+|---|---:|---:|---:|
+| 1 subscriber, 1M × 128 B | 2.20–2.24 M/s | 2.80–2.86 M/s | ~1.3× |
+| 1 subscriber, 200k × 4 KiB | 480–503 k/s | 414–440 k/s | ~0.87× |
+| 10 subscribers, 200k × 128 B | 1.98–2.19 M/s | 6.43–7.34 M/s | ~3.3× |
+| 10 subscribers, 50k × 4 KiB (2 runs) | 644–660 k/s | 771–818 k/s | ~1.2× |
+| 100 subscribers, 20k × 128 B | 1.40–1.41 M/s | 6.50–6.53 M/s | ~4.6× |
+
+**Correctness:** with `-verify`, the client checks every payload's sequence number and bytes, in order. Every
+message arrived intact and in order at 1 × 300k × 128 B, 10 × 50k × 4 KiB and 50 × 20k × 64 B, on both servers.
+
+**How to read these numbers:**
+- **The spike does much less than nats-server.** It has no wildcard or queue-group sublist, no cache,
+  permissions, headers, per-message statistics, TLS or JetStream hooks, and it runs on one thread where nats-server
+  uses every core. Phase 1 adds that work, so the ratios will shrink. Treat them as evidence that the design isn't
+  the bottleneck, not as a forecast.
+- **The fan-out lead most likely comes from batching:** one socket write per subscriber per batch the router
+  handles.
+- **Large payloads are copied more than needed:** once at parse, once at flush. With one subscriber and 4 KiB, that
+  is the one case where the spike is slower. Handing the buffer over without copying, or holding payloads in the read
+  buffer, is phase-1 work.
+
+**Bugs found on the way, and fixed:**
+- **Slow consumers.** The first version cut off the subscriber of a fast publisher, and none of the 4 KiB runs
+  finished. The reader queued up to 1,024 batches ahead of the router, so the router's "stall" arrived too late. The
+  fix is nats-server's: after a batch with PUBs, the reader waits for the router's answer before reading on, so one
+  batch per publisher is in flight. It then stalls (up to 2 s) while that subscriber is past 8 MiB pending.
+  Afterwards, no run hit the slow-consumer limit.
+- **Harness only.** A client started 0.3 s after the server can find it not yet listening. That is a race in my
+  test script, not a server bug.
+
+**Spike 3, several threads (`spikes/sockets` with a second argument), 2026-11-30.**
+
+Connections start with `set.spawnSend` under `Async.runWorkers(n, …)`. The router stays one task, so the
+subscriptions have one owner, as before. This compiled unchanged: the stream, the channels and the `Arc<AtomicU64>`
+counters are all `Send`. With `-verify`, every message still arrived intact and in order with 1, 2, 4 and 8
+workers.
+
+One client process (as in spike 4) gave the same throughput with 1, 2, 4 or 8 workers. The server wasn't the limit:
+- **With 1 worker,** it used about 0.8 s of CPU in 1.07 s of wall time, less than one core.
+- **The bottleneck was the client:** one Go process with 100 NATS connections.
+
+Load from several client processes, each with 10 subscribers × 100k × 128 B on its own subject. The table gives
+the time for the slowest process to finish; the delivery rate is 1M deliveries per process divided by that time:
+
+| Client processes | nats-server | CeeSafe, 1 worker | CeeSafe, 4 workers |
+|---:|---:|---:|---:|
+| 1 | 454 ms | 104 ms | 113 ms |
+| 2 | 773 ms | 265 ms | 230 ms |
+| 4 | 1,064 ms | 560 ms | 559 ms |
+| 6 | 1,057 ms (≈ 5.7 M/s) | 897 ms (≈ 6.7 M/s) | 877 ms (≈ 6.8 M/s) |
+| Server CPU for all four rows | 10.0 s | 1.5 s | 1.8 s |
+
+What it shows:
+- **Efficiency.** On this 8-core Mac, the CeeSafe server on **one thread** keeps up with nats-server on all its
+  cores, at about **a sixth of the CPU**.
+- **The clients saturate the machine first,** so whether more workers make the CeeSafe server faster cannot be
+  measured here. The next step is to measure it with the load from another machine, for example the Linux boxes
+  rq or hanan.
+- **The router is a single task,** so it will become the limit once one core is saturated. If that happens, the
+  options are to shard the sublist by subject across several routers, or to let readers match against a
+  read-mostly copy of it. Phase 1 can start with one router.
+
+**Spike 5, timers, nkeys and TLS (`spikes/timers`, `spikes/nkeys`, `spikes/tlsduplex`), 2026-11-30.**
+
+*Timers.* Each task loops on `Timer.sleep` and records how late each wake-up was:
+
+| Tasks | Interval | Wake-ups | Mean late | Worst late | Peak RSS | CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 100 ms | 20,000 | 1.1 ms | 1.3 ms | 2.5 MB | ~0 s |
+| 10,000 | 100 ms | 200,000 | 1.4 ms | 3.3 ms | 8.8 MB | 0.04 s |
+| 100,000 | 100 ms | 1,000,000 | 18.0 ms | 23.5 ms | 71 MB | 0.34 s |
+| 10,000 | 10 ms | 1,000,000 | 1.6 ms | 3.7 ms | 8.8 MB | 0.20 s |
+
+nats-server's PING interval is 2 minutes and its auth timeout is seconds, so one timer per connection is cheap
+even at 100k connections.
+
+*nkeys.* The test used Ed25519 through CeeSafeLibs' `pkey` (OpenSSL), as a path dependency, inside async code. The
+nonces were 16 bytes, like nats-server's.
+- **It works from async code.** A good signature verifies, and a signature over another nonce is rejected.
+- **It is slow:** **68 µs to sign and 92 µs to verify** (20,000 of each), several times what Ed25519 usually
+  costs. `pkey` most likely parses the key again on every call. That still allows about 11k verifications a second
+  per core, and only CONNECT pays it. A `pkey` improvement (keep the parsed key) is noted for later; it is not a
+  blocker.
+
+*TLS.* A `TlsStream` takes `borrow mut` for both `read` and `write`, so a TLS connection cannot have spike 4's
+reader task and writer task.
+- **The test:** one task races `session.read` against its outbound channel (`Async.race`) and writes when a message
+  wins. A cancelled TLS read consumes nothing, and the session reads on.
+- **The setup:** a producer fills the outbound channel while the client sends its own data, using the `tls` test
+  certificates.
+- **The result:** 1 MiB each way in 20 ms and 16 MiB each way in 128 ms. Every byte arrived in both directions.
+
+### What phase 0 decided
+
+1. **One router task owns the subscriptions.** Connections talk to it through channels, and payloads are shared
+   through `Arc`. A blocking `Mutex` is not allowed in async code, and one owner needs no lock.
+2. **Readers send the router batches,** one per socket read. After a batch with PUBs, the reader waits for the
+   router's answer before reading on. That answer carries nats-server's producer stall.
+3. **Delivery appends to a byte buffer per connection,** with nats-server's slow-consumer rule (pending bytes past
+   `max_pending`, 64 MiB by default) and no per-message channel entries.
+4. **Plain connections get a reader task and a writer task on the socket. TLS connections get one task** that races
+   a read against the outbound channel.
+5. **Connections start with `spawnSend` under `Async.runWorkers`.** On one machine the server never needed more
+   than one thread. Scaling past one core is measured with load from another machine, and sharding the router comes
+   only if that shows the need.
+6. **Libraries:** `tls` and `pkey` from CeeSafeLibs, and a timer per connection. Nothing in phase 0 needed a new
+   CeeSafe feature. Two improvements are worth having later: `Async.yieldNow()` (spike 2), if fairness hurts latency,
+   and keeping `pkey`'s parsed keys.
+
+If a spike shows a gap in CeeSafe or its libraries, it is designed in the CeeSafe repository: spec and ADR first,
+never `unsafe` or C as a workaround.
+
+## Phase 1: core NATS (no JetStream, no clustering)
+
+The Go code involved is about 15–20k lines: `server/client.go`, `parser.go`, `sublist.go`, the accept loop and
+lifecycle in `server.go`, `opts.go` and `conf/` for the subset below, and `auth.go` for user, password and token.
+
+| Piece | nats-server source | Units to reshape |
+|---|---|---|
+| Config: CLI flags and the config file for listen, auth, limits, logging | `conf/lex.go`, `conf/parse.go`, `server/opts.go` | `conf_lex`, `opts_*` fields, `wire_math` (sizes), `opts_listen`, `redact_cli_args`; `conf/parse.go` is new work |
+| Protocol parser, incremental | `server/parser.go` | `proto_parser` state machine, `client_pub_parse`, `sub_arg_parse`, `parser_err_fmt`, `client_parse_err` |
+| INFO and CONNECT | `server/client.go`, `server.go` | `wire_proto_fmt`, `srv_url_fmt`, `json` (CeeSafeLibs) |
+| Sublist: literal, `*` and `>`, queue groups, a cache | `server/sublist.go` | `gsl` (trie), `subject_match`, `sublist_match`, `subject_class`, `subj_tok_*`, `sublist_*_chk` |
+| Delivery: MSG and HMSG, headers, the outbound buffer and flush, slow consumers | `server/client.go` | `client_msg_hdr`, `client_hdr_*`, `hdr_lookup`, `hdr_edit`, `client_err_fmt` |
+| PING/PONG, max payload, max pending, write deadline | `server/client.go` | `client_kind_util`, `sendq_sz_fmt` |
+| Request/reply (`_INBOX`), no-responders (HPUB status 503) | `server/client.go` | `reply_guard`, `client_id_fmt` |
+| Auth: user, password and token; bcrypt | `server/auth.go` | `route_auth_util` (bcrypt check), `auth_tmpl_*` later |
+| Monitoring: `/varz`, `/connz`, `/healthz` (minimal) | `server/monitor.go` | `mon_query_parse`, `closed_state_util`, `conn_state_util` |
+| Signals and logging | `server/signal.go`, `logger/` | `sig_*`, `signal_err_fmt`; logging is new work |
+
+### Progress
+
+| Step | State | Where |
+|---|---|---|
+| 1. Sublist: literal, `*`, `>`, queue groups, pruning | **done** 2026-11-30 | `nats_core/src/sublist.cee`, `nats_core/tests/sublist_tests.cee` |
+| 2. Incremental protocol parser (PUB, HPUB, SUB, UNSUB, PING, PONG, CONNECT, INFO, +OK/-ERR) | **done** 2026-11-30 | `nats_core/src/parser.cee`, `nats_core/tests/parser_tests.cee` |
+| 3. Server core: the spike-4 design on the sublist and parser, CONNECT options, HPUB/HMSG, queue delivery, UNSUB max, PING timer, limits | **done** 2026-11-30 | `nats_core/src/{server,router,connect,subjects}.cee`, `server/` (the `nats-ceesafe` executable) |
+| 4. Conformance suite against nats-server | next | |
+| 5. Config file and flags, auth (user/password, token, bcrypt), minimal monitoring | | |
+
+**Step 1, the sublist.** It has nats-server's semantics, from `server/sublist.go`:
+- **Subjects:** insert rejects empty tokens and tokens after `>`, and a published subject with an empty token
+  matches nothing.
+- **Wildcards:** `>` needs at least one more token, and `*` is exactly one.
+- **Queue groups:** groups of the same name are merged across matching subjects.
+- **Removal:** empty nodes and levels are pruned.
+
+What is different from nats-server:
+- **Storage:** levels and nodes live in arenas with free lists. A literal token is found through one `HashMap`
+  keyed by SipHash(level, token), using a random per-process key, so a match allocates nothing (`MatchResult` is
+  reused).
+- **Errors:** allocation failures are returned as errors, never ignored.
+- **No match cache yet:** nats-server caches up to 1,024 results. One will be added if measurements in step 3 show
+  it is needed.
+
+The tests, run 2026-11-30 with ceesafec 0.95.30 (`ceesafec test`: 21 passed, 0 failed):
+- **14 from nats-server:** they check what nats-server's own sublist tests check, with the same subjects and counts
+  (`sublist_test.go`, upstream `4d4596372`).
+- **7 of its rules:** `>` needs a token, `*` is one token, an empty token matches nothing, queue groups merge across
+  subjects, and storage is reused under churn (43 nodes after the first of 50 rounds, and the same after the last).
+- **Allocation sweep:** `ceesafec test --sweep alloc` passed, with 0 sweep failures in 488 runs.
+
+**Step 2, the parser.** It is nats-server's `server/parser.go` state machine for client connections, with the
+argument rules of `client.go` (processPub, processHeaderPub, parseSub, processUnsub, splitArg) and `parseSize`.
+- **Split reads:** its state carries over between reads. A control line split by a read is kept, as nats-server
+  keeps its argBuf, and the 4096-byte control-line limit is checked on that kept part too.
+- **Payloads:** the payload is copied into the operation as it arrives, and operations come out as owned values.
+- **Errors:** an unknown operation, the maximum control line, the maximum payload, headers not supported, bad
+  arguments, and running out of memory.
+
+What is different from nats-server:
+- **No route, leaf or gateway operations.** MSG, HMSG, RS+, LS+ and A+ are protocol errors from a client.
+  nats-server would parse a client's HMSG arguments and then ignore them.
+- **CONNECT and INFO JSON is checked by the server, not the parser.** So `TestShouldFail`'s `"CONNECT \r\n"` and
+  `"INFO  \r\n"` cases belong to step 3.
+
+The tests, run 2026-11-30 with ceesafec 0.95.30 (`ceesafec test` for `nats_core`: 41 passed, 20 of them the
+parser's, 0 failed):
+- **From nats-server:** they check what its tests check (`parser_test.go`, `split_test.go`). That covers PING,
+  PONG and +OK byte by byte, PUB and HPUB, all 32 PUB argument cases, an oversized size, `TestShouldFail`'s malformed
+  inputs, the control-line limit (cut and whole), and split SUB, UNSUB, PUB and CONNECT.
+- **New tests:**
+  - **Any split:** one 11-operation stream gives the same operations in every chunk size from 1 byte to the
+    whole stream.
+  - **Large payloads:** a 1 MiB payload arrives whole across 4 KiB reads.
+  - **Limits:** the maximum payload is enforced.
+- **The tests catch bugs:** two planted bugs were caught. Making tabs non-blank failed 2 tests, and not keeping a
+  split argument failed 6.
+- **Allocation sweep:** `ceesafec test --sweep alloc` had 0 failures in 880 runs.
+
+**Step 3, the server core.** It uses phase 0's design: one router task, a reader, writer and pinger per
+connection, batches with an answer, byte buffers, slow consumers and stalls. Its behaviour is nats-server's,
+taken from `client.go` and checked against raw sessions recorded from upstream nats-server (`4d4596372`, built
+from clean source).
+
+What it does:
+- **INFO:** INFO is sent first, with the async INFO (`connect_info`) after the first PING.
+- **CONNECT:** options with nats-server's defaults (verbose, pedantic and echo on). Bad JSON or a field of the
+  wrong type closes the connection, protocol 2 or more is rejected, and no_responders requires headers.
+- **Verbose and pedantic:** verbose `+OK` comes before the delivery it reports. In pedantic mode, `Invalid Publish
+  Subject` is reported but the message is still delivered.
+- **Subscriptions:** a bad subject gets `Invalid Subject` and the connection goes on; a duplicate sid is ignored.
+- **Delivery:** MSG and HMSG; headers are left out for a client that didn't ask for them; echo can be turned off.
+- **Queue groups:** a random member that can take the message.
+- **UNSUB with a maximum:** auto-unsubscribe once that many messages are delivered.
+- **No responders:** a 503 on the publisher's own reply subscription.
+- **PING/PONG:** PONG, and a ping timer that skips connections that sent data recently. After ping_max unanswered
+  PINGs, it sends `Stale Connection` and closes.
+- **Errors:** `Unknown Protocol Operation`, `maximum control line exceeded` and `Maximum Payload Violation`, each
+  followed by a close. Bad PUB arguments and HPUB without headers close the connection with no reply, as in
+  nats-server.
+
+How it differs from nats-server:
+- **INFO** says version `2.16.0`, the protocol it speaks, and has no `go`, `api_lvl` or `xkey` (no JetStream, no
+  auth callout).
+- **The server ID** has nats-server's shape, "N" plus 55 base32 characters, but it is random, not an nkey.
+- **IPv6 client addresses** are written in full in INFO, without Go's shortening of zero groups.
+- **Not yet:** auth, config file, monitoring, max_connections, max_subscriptions.
+
+What was run, 2026-11-30, with ceesafec 0.95.30 on this Mac:
+- **Unit tests:** `ceesafec test` for `nats_core` gives 47 passed, 0 failed. The new 6 cover nats-server's
+  subject-validation cases, CONNECT defaults, fields and invalid JSON, and the MSG/HMSG formats.
+- **Raw-protocol comparison:** 21 scripted sessions sent the same bytes to nats-server and to nats-ceesafe. The
+  sessions covered verbose/default CONNECT, the nats.go-style CONNECT and async INFO, SUB/PUB/UNSUB, echo off, HPUB
+  with and without headers, no responders with and without headers, UNSUB max, a queue group, an unknown
+  operation, bad PUB arguments, max payload, bad CONNECT JSON, a pedantic wildcard PUB, an invalid SUB subject,
+  protocol 2, PUB before CONNECT, wildcards and their delivery order, max control line, and a duplicate sid.
+  **Apart from INFO, every reply was identical.** On one run the queue group's randomly chosen member differed,
+  as expected.
+- **Ping timer:** with `--ping_interval 1`, a silent client got PING, PING, `-ERR 'Stale Connection'`, and the
+  close at 3.0 s. A client that keeps publishing got no PING.
+  - *A bug found and fixed on the way:* the pinger returned after queuing the `-ERR`, won the race, and cancelled
+    the writer before the `-ERR` was sent. It now leaves the writer to end the connection.
+- **The nats.go client (v1.55.0):** with `-verify`, the sequence and content of every message arrived intact at
+  1 × 300k × 128 B, 10 × 50k × 4 KiB and 50 × 20k × 64 B.
+- **Throughput,** delivered messages per second (2 runs each; nats-server's figures are spike 4's, from the same
+  machine and client):
+
+| Scenario | nats-server | nats-ceesafe |
+|---|---:|---:|
+| 1 subscriber, 1M × 128 B | 2.20–2.24 M/s | 1.93–1.99 M/s |
+| 10 subscribers, 200k × 128 B | 1.98–2.19 M/s | 4.48–5.17 M/s |
+| 100 subscribers, 20k × 128 B | 1.40–1.41 M/s | 5.04–5.12 M/s |
+| 1 subscriber, 200k × 4 KiB | 480–503 k/s | 382–397 k/s |
+
+  The server is below spike 4 because it does what the spike did not: a subject and payload copied per PUB, the
+  router's answer for every batch, and the CONNECT state. The 1-subscriber cases trail nats-server by 10–20%.
+  Finding where the time goes comes after the conformance suite.
+
+**Done when:**
+- Unchanged NATS clients connect and work, including nats.go and the `nats` CLI.
+- The conformance suite gives the same transcript against nats-ceesafe as against nats-server.
+- The phase-0 throughput comparison is repeated end to end and recorded.
+
+## Testing against nats-server
+
+The test is the protocol itself. A **conformance suite in CeeSafe** (`conformance/`) opens raw TCP connections,
+sends protocol lines and checks the exact responses. Each case runs against nats-server (the Go binary from
+`~/dev/nats-server`, started on a free port) and against nats-ceesafe, and the two transcripts must match, apart
+from the fields that are expected to differ: server ID, version, timestamps and host names. nats-server's
+`test/*_test.go` cases that use raw connections (`createClientConn`, `expectResult`) are the source of the cases.
+
+The conformance suite is also the start of a CeeSafe NATS **client** library, which CeeSafe programs need in any
+case to talk to either server.
+
+## Later phases
+
+2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
+   config reload, system events. These reuse the `accounts`, `auth`, `tls`, `events`, `monitor` and
+   `config/reload` units.
+3. **Clustering:** routes, then leaf nodes, then gateways, reusing the `routes`, `leafnodes` and `gateways` units.
+   They are checked with mixed clusters, a nats-ceesafe node joined to nats-server nodes, since the route protocol
+   is shared.
+4. **Storage, Raft and JetStream:** memstore, filestore (block files, indexes, compaction, encryption), Raft, then
+   streams and consumers, then the JetStream API and clustering. This is about 60% of nats-server. Mixed clusters
+   are the only safe way to check Raft and JetStream clustering, because the JetStream wire behaviour is
+   observable but its internals are large.
+5. **MQTT and WebSocket**, reusing the 43 `mqtt` and `websocket` units.
+
+Dates are estimated after phase 0 and again after phase 1, from the measured pace.
+
+## Layout (as it grows)
+
+```text
+modules/            the 404 units as ported (reference, regression tests)
+nats_core/          library package: the server (config, parser, sublist, client, server, auth, monitor)
+nats-ceesafe/       executable package: CLI flags, signals, runs nats_core
+conformance/        executable package: raw-protocol differential suite and the start of a client library
+spikes/             phase-0 experiments, deleted or folded in once answered
+```

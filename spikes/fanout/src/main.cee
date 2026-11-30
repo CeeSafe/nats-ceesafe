@@ -1,0 +1,178 @@
+// Spike 1 (PLAN.md, phase 0): fan-out through a router task.
+//
+// One router task owns the subscriber list, as the server's sublist will be owned. A publisher sends it
+// MESSAGES payloads; the router hands each payload to every subscriber's bounded channel with trySend, sharing
+// it through an Arc instead of copying it. A full channel counts as a slow-consumer drop instead of blocking the
+// router, which is nats-server's rule. Subscribers count what they receive.
+//
+// Usage: fanout [subscribers] [messages] [payload-bytes]
+
+enum SpikeError {
+    NoMemory,
+    @from Async(AsyncError),
+}
+
+struct Report {
+    delivered: u64;
+    dropped: u64;
+    received: u64;
+    elapsed: u64;
+}
+
+struct Counts {
+    delivered: u64;
+    dropped: u64;
+}
+
+async fn subscriber(inbox: Channel<Arc<Vector<u8>>>, received: Channel<u64>) -> Result<void, SpikeError> {
+    var count: u64 = 0;
+    var bytes: u64 = 0;
+    loop {
+        match (await inbox.recvAsync()?) {
+            Some(payload) => {
+                count += 1;
+                bytes += payload.get().length as u64;
+            }
+            null => { break; }
+        }
+    }
+    match (await received.sendAsync(count)) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    return Ok();
+}
+
+async fn router(
+    commands: Channel<Arc<Vector<u8>>>,
+    subscribers: Vector<Channel<Arc<Vector<u8>>>>,
+    totals: Channel<Counts>,
+) -> Result<void, SpikeError> {
+    var delivered: u64 = 0;
+    var dropped: u64 = 0;
+    loop {
+        match (await commands.recvAsync()?) {
+            Some(payload) => {
+                for (i in 0..subscribers.length) {
+                    match (subscribers[i].trySend(payload.clone())) {
+                        Ok() => { delivered += 1; }
+                        Err(_) => { dropped += 1; }
+                    }
+                }
+            }
+            null => { break; }
+        }
+    }
+    for (i in 0..subscribers.length) {
+        subscribers[i].close();
+    }
+    match (await totals.sendAsync(Counts { delivered: delivered, dropped: dropped })) {
+        Ok() => {}
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    }
+    return Ok();
+}
+
+async fn publisher(commands: Channel<Arc<Vector<u8>>>, messages: u64, size: usize) -> Result<void, SpikeError> {
+    for (i in 0..messages) {
+        var payload = Vector<u8>.create();
+        match (payload.resize(size, 120u8)) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+        let shared = match (Arc<Vector<u8>>.create(payload)) {
+            Ok(a) => a,
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        };
+        match (await commands.sendAsync(shared)) {
+            Ok() => {}
+            Err(_) => { return Err(SpikeError.NoMemory); }
+        }
+    }
+    commands.close();
+    return Ok();
+}
+
+fn argument(i: usize, fallback: u64) -> u64 {
+    let text = Process.argument(i) ?? "";
+    return text.parseInt<u64>() ?? fallback;
+}
+
+async fn run(subscriberCount: u64, messages: u64, size: usize) -> Result<Report, SpikeError> {
+    let commands = match (Channel<Arc<Vector<u8>>>.create(1024)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let received = match (Channel<u64>.create(subscriberCount as usize + 1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let totals = match (Channel<Counts>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(SpikeError.NoMemory); }
+    };
+    let started = Clock.monotonicNanos();
+    await Async.tasks(truncate<u32>(subscriberCount) + 2, SpikeError.NoMemory, async (set) => {
+        var inboxes = Vector<Channel<Arc<Vector<u8>>>>.create();
+        for (n in 0..subscriberCount) {
+            let inbox = match (Channel<Arc<Vector<u8>>>.create(4096)) {
+                Ok(c) => c,
+                Err(_) => { return Err(SpikeError.NoMemory); }
+            };
+            let mine = inbox.clone();
+            let report = received.clone();
+            match (inboxes.push(inbox)) {
+                Ok() => {}
+                Err(_) => { return Err(SpikeError.NoMemory); }
+            }
+            await set.spawn(async move () => await subscriber(mine, report))?;
+        }
+        let routerCommands = commands.clone();
+        let routerTotals = totals.clone();
+        let list = inboxes;
+        await set.spawn(async move () => await router(routerCommands, list, routerTotals))?;
+        let pubCommands = commands.clone();
+        await set.spawn(async move () => await publisher(pubCommands, messages, size))?;
+        return Ok();
+    })?;
+    let elapsed = Clock.monotonicNanos() - started;
+    let counts = totals.tryRecv() ?? Counts { delivered: 0, dropped: 0 };
+    var receivedTotal: u64 = 0;
+    loop {
+        match (received.tryRecv()) {
+            Some(n) => { receivedTotal += n; }
+            null => { break; }
+        }
+    }
+    return Ok(
+        Report { delivered: counts.delivered, dropped: counts.dropped, received: receivedTotal, elapsed: elapsed },
+    );
+}
+
+fn main() {
+    let subscriberCount = argument(1, 100);
+    let messages = argument(2, 100000);
+    let size = argument(3, 128) as usize;
+    match (Async.run(run(subscriberCount, messages, size))) {
+        Ok(r) => {
+            Console.write("subscribers ");
+            Console.write(subscriberCount);
+            Console.write(", messages ");
+            Console.write(messages);
+            Console.write(", payload bytes ");
+            Console.writeLine(size);
+            Console.write("delivered ");
+            Console.write(r.delivered);
+            Console.write(", dropped (slow consumer) ");
+            Console.write(r.dropped);
+            Console.write(", received ");
+            Console.writeLine(r.received);
+            Console.write("elapsed ns ");
+            Console.writeLine(r.elapsed);
+        }
+        Err(_) => {
+            Console.writeLine("spike failed");
+            Process.exit(1);
+        }
+    }
+}

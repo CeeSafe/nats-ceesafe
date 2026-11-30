@@ -1,0 +1,631 @@
+// Pure CeeSafe port of JetStream pull consumer `nextReqFromMsg` and NAK delay
+// parsers in `server/consumer.go`. Zero `unsafe`.
+
+public struct js_next_req {
+    fn isWS(b: u8) -> bool {
+        return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+    }
+
+    fn lowerByte(b: u8) -> u8 {
+        if (b >= 65u8 && b <= 90u8) {
+            return b + 32u8;
+        }
+        return b;
+    }
+
+    fn eqLowerRange(buf: Slice<u8>, off: usize, len: usize, lit: Slice<u8>) -> bool {
+        if (len != lit.length) {
+            return false;
+        }
+        for (i in 0..len) {
+            if (js_next_req.lowerByte(buf[off + i]) != lit[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn parseI64Slice(raw: Slice<u8>, start: usize, length: usize, out_val: SliceMut<i64>) -> bool {
+        if (length == 0) {
+            return false;
+        }
+        var i: usize = 0;
+        var neg: bool = false;
+        let first = raw[start];
+        if (first == 45u8) {
+            neg = true;
+            i = 1;
+        } else if (first == 43u8) {
+            i = 1;
+        }
+        if (i >= length) {
+            return false;
+        }
+        var acc: u64 = 0u64;
+        let max_pos: u64 = 9223372036854775807u64;
+        let max_neg: u64 = 9223372036854775808u64;
+        let limit: u64 = if (neg) max_neg else max_pos;
+        while (i < length) {
+            let b = raw[start + i];
+            if (b < 48u8 || b > 57u8) {
+                return false;
+            }
+            let d: u64 = (b - 48u8) as u64;
+            if (acc > (limit - d) / 10u64) {
+                return false;
+            }
+            acc = acc * 10u64 + d;
+            i = i + 1;
+        }
+        if (neg) {
+            if (acc == max_neg) {
+                out_val[0] = -9223372036854775807i64 - 1i64;
+            } else {
+                out_val[0] = 0i64 - truncate<i64>(acc);
+            }
+        } else {
+            out_val[0] = truncate<i64>(acc);
+        }
+        return true;
+    }
+
+    fn parseJsonInt(buf: Slice<u8>, pos: usize, end: usize, out_val: SliceMut<i64>, out_next: SliceMut<usize>) -> i32 {
+        var i = pos;
+        if (i >= end) {
+            return -1;
+        }
+        // Handle JSON null -> 0
+        if (i + 4 <= end && buf[i] == 110u8 && buf[i + 1] == 117u8 && buf[i + 2] == 108u8 && buf[i + 3] == 108u8) {
+            out_val[0] = 0i64;
+            out_next[0] = i + 4;
+            return 0;
+        }
+        var neg: bool = false;
+        if (buf[i] == 45u8) {
+            neg = true;
+            i = i + 1;
+            if (i >= end) {
+                return -1;
+            }
+        }
+        if (buf[i] < 48u8 || buf[i] > 57u8) {
+            return -1;
+        }
+        // Reject leading zero on multi-digit number per JSON spec
+        if (buf[i] == 48u8 && i + 1 < end && buf[i + 1] >= 48u8 && buf[i + 1] <= 57u8) {
+            return -1;
+        }
+        var acc: u64 = 0u64;
+        let max_pos: u64 = 9223372036854775807u64;
+        let max_neg: u64 = 9223372036854775808u64;
+        let limit: u64 = if (neg) max_neg else max_pos;
+        while (i < end && buf[i] >= 48u8 && buf[i] <= 57u8) {
+            let d: u64 = (buf[i] - 48u8) as u64;
+            if (acc > (limit - d) / 10u64) {
+                return -1;
+            }
+            acc = acc * 10u64 + d;
+            i = i + 1;
+        }
+        // Fractional/exponent JSON numbers -> let Go handle/reject
+        if (i < end && (buf[i] == 46u8 || buf[i] == 101u8 || buf[i] == 69u8)) {
+            return 2;
+        }
+        if (neg) {
+            if (acc == max_neg) {
+                out_val[0] = -9223372036854775807i64 - 1i64;
+            } else {
+                out_val[0] = 0i64 - truncate<i64>(acc);
+            }
+        } else {
+            out_val[0] = truncate<i64>(acc);
+        }
+        out_next[0] = i;
+        return 0;
+    }
+
+    fn parseJsonBool(buf: Slice<u8>, pos: usize, end: usize, out_val: SliceMut<i64>, out_next: SliceMut<usize>) -> i32 {
+        if (pos + 4 <= end && buf[pos] == 116u8 &&
+            buf[pos + 1] == 114u8 && buf[pos + 2] == 117u8 && buf[pos + 3] == 101u8) {
+            out_val[0] = 1i64;
+            out_next[0] = pos + 4;
+            return 0;
+        }
+        if (pos + 5 <= end && buf[pos] == 102u8 &&
+            buf[pos + 1] == 97u8 && buf[pos + 2] == 108u8 && buf[pos + 3] == 115u8 && buf[pos + 4] == 101u8) {
+            out_val[0] = 0i64;
+            out_next[0] = pos + 5;
+            return 0;
+        }
+        if (pos + 4 <= end && buf[pos] == 110u8 &&
+            buf[pos + 1] == 117u8 && buf[pos + 2] == 108u8 && buf[pos + 3] == 108u8) {
+            out_val[0] = 0i64;
+            out_next[0] = pos + 4;
+            return 0;
+        }
+        return -1;
+    }
+
+    fn parseJsonPlainStr(
+        buf: Slice<u8>,
+        pos: usize,
+        end: usize,
+        out_span: SliceMut<i32>,
+        out_next: SliceMut<usize>,
+    ) -> i32 {
+        if (pos + 4 <= end && buf[pos] == 110u8 &&
+            buf[pos + 1] == 117u8 && buf[pos + 2] == 108u8 && buf[pos + 3] == 108u8) {
+            out_span[0] = 0;
+            out_span[1] = 0;
+            out_next[0] = pos + 4;
+            return 0;
+        }
+        if (pos >= end || buf[pos] != 34u8) {
+            return -1;
+        }
+        var i = pos + 1;
+        let sstart = i;
+        while (i < end && buf[i] != 34u8) {
+            if (buf[i] == 92u8) {
+                // Escaped string -> fallback to Go json.Unmarshal
+                return 2;
+            }
+            if (buf[i] < 32u8) {
+                return -1;
+            }
+            i = i + 1;
+        }
+        if (i >= end) {
+            return -1;
+        }
+        out_span[0] = truncate<i32>(sstart);
+        out_span[1] = truncate<i32>(i - sstart);
+        out_next[0] = i + 1;
+        return 0;
+    }
+
+    /// Parses `nextReqFromMsg` payload.
+    /// ints_out[0..7]: [expires, batch, max_bytes, no_wait, heartbeat, min_pending, min_ack_pending, priority].
+    /// spans_out[0..3]: [group_start, group_len, id_start, id_len].
+    /// Returns: 0=ok (plain or non-JSON), 3=ok (JSON object), 1=heartbeat too large, 2=fallback to Go json.Unmarshal, -1=bad JSON.
+    public fn parse_next_req(raw: Slice<u8>, ints_out: SliceMut<i64>, spans_out: SliceMut<i32>) -> i32 {
+        if (ints_out.length < 8 || spans_out.length < 4) {
+            return -1;
+        }
+        for (z in 0..8) {
+            ints_out[z] = 0i64;
+        }
+        for (z in 0..4) {
+            spans_out[z] = 0;
+        }
+        var start: usize = 0;
+        var end: usize = raw.length;
+        while (start < end && js_next_req.isWS(raw[start])) {
+            start = start + 1;
+        }
+        while (end > start && js_next_req.isWS(raw[end - 1])) {
+            end = end - 1;
+        }
+        if (start == end) {
+            ints_out[1] = 1i64;
+            return 0;
+        }
+        if (raw[start] != 123u8) {
+            var v = [0i64; 1];
+            if (js_next_req.parseI64Slice(raw, start, end - start, mut v[..])) {
+                ints_out[1] = v[0];
+            } else {
+                ints_out[1] = 1i64;
+            }
+            return 0;
+        }
+
+        // JSON object fast path
+        var i: usize = start + 1;
+        while (i < end && js_next_req.isWS(raw[i])) {
+            i = i + 1;
+        }
+        if (i < end && raw[i] == 125u8) {
+            i = i + 1;
+            if (i == end) {
+                return 3;
+            }
+            return -1;
+        }
+
+        var vbuf = [0i64; 1];
+        var next_i = [0usize; 1];
+        var sp = [0i32; 2];
+
+        while (true) {
+            while (i < end && js_next_req.isWS(raw[i])) {
+                i = i + 1;
+            }
+            if (i >= end || raw[i] != 34u8) {
+                return -1;
+            }
+            i = i + 1;
+            let kstart = i;
+            while (i < end && raw[i] != 34u8) {
+                if (raw[i] == 92u8) {
+                    return 2;
+                }
+                if (raw[i] < 32u8) {
+                    return -1;
+                }
+                i = i + 1;
+            }
+            if (i >= end) {
+                return -1;
+            }
+            let klen = i - kstart;
+            i = i + 1;
+
+            while (i < end && js_next_req.isWS(raw[i])) {
+                i = i + 1;
+            }
+            if (i >= end || raw[i] != 58u8) {
+                return -1;
+            }
+            i = i + 1;
+            while (i < end && js_next_req.isWS(raw[i])) {
+                i = i + 1;
+            }
+
+            if (js_next_req.eqLowerRange(raw, kstart, klen, "expires".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[0] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "batch".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[1] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "max_bytes".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[2] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "no_wait".bytes())) {
+                let rc = js_next_req.parseJsonBool(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[3] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "idle_heartbeat".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[4] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "min_pending".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[5] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "min_ack_pending".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[6] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "priority".bytes())) {
+                let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                ints_out[7] = vbuf[0];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "group".bytes())) {
+                let rc = js_next_req.parseJsonPlainStr(raw, i, end, mut sp[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                spans_out[0] = sp[0];
+                spans_out[1] = sp[1];
+                i = next_i[0];
+            } else if (js_next_req.eqLowerRange(raw, kstart, klen, "id".bytes())) {
+                let rc = js_next_req.parseJsonPlainStr(raw, i, end, mut sp[..], mut next_i[..]);
+                if (rc != 0) {
+                    return rc;
+                }
+                spans_out[2] = sp[0];
+                spans_out[3] = sp[1];
+                i = next_i[0];
+            } else {
+                // Unknown key -> fallback to Go json.Unmarshal (which ignores unknown fields cleanly)
+                return 2;
+            }
+
+            while (i < end && js_next_req.isWS(raw[i])) {
+                i = i + 1;
+            }
+            if (i >= end) {
+                return -1;
+            }
+            if (raw[i] == 44u8) {
+                i = i + 1;
+                continue;
+            }
+            if (raw[i] == 125u8) {
+                i = i + 1;
+                break;
+            }
+            return -1;
+        }
+
+        if (i != end) {
+            return -1;
+        }
+        // Heartbeat validation matching consumer.go: cr.Heartbeat > 0 && cr.Heartbeat*2 > cr.Expires
+        if (ints_out[4] > 0i64) {
+            if (ints_out[4] > 4611686018427387903i64 || ints_out[4] * 2i64 > ints_out[0]) {
+                return 1;
+            }
+        }
+        return 3;
+    }
+
+    /// Parses trimmed NAK delay argument: either JSON `{"delay":<int64>}` or simple integer Go duration `<int><unit>`.
+    /// Returns: 0=ok, 2=fallback to Go, -1=invalid.
+    public fn parse_nak_delay(raw: Slice<u8>, delay_out: SliceMut<i64>) -> i32 {
+        delay_out[0] = 0i64;
+        var start: usize = 0;
+        var end: usize = raw.length;
+        while (start < end && js_next_req.isWS(raw[start])) {
+            start = start + 1;
+        }
+        while (end > start && js_next_req.isWS(raw[end - 1])) {
+            end = end - 1;
+        }
+        if (start == end) {
+            return -1;
+        }
+        if (raw[start] == 123u8) {
+            var i = start + 1;
+            while (i < end && js_next_req.isWS(raw[i])) {
+                i = i + 1;
+            }
+            if (i < end && raw[i] == 125u8) {
+                i = i + 1;
+                if (i == end) {
+                    return 0;
+                }
+                return -1;
+            }
+            var vbuf = [0i64; 1];
+            var next_i = [0usize; 1];
+            while (true) {
+                while (i < end && js_next_req.isWS(raw[i])) {
+                    i = i + 1;
+                }
+                if (i >= end || raw[i] != 34u8) {
+                    return -1;
+                }
+                i = i + 1;
+                let kstart = i;
+                while (i < end && raw[i] != 34u8) {
+                    if (raw[i] == 92u8) {
+                        return 2;
+                    }
+                    if (raw[i] < 32u8) {
+                        return -1;
+                    }
+                    i = i + 1;
+                }
+                if (i >= end) {
+                    return -1;
+                }
+                let klen = i - kstart;
+                i = i + 1;
+                while (i < end && js_next_req.isWS(raw[i])) {
+                    i = i + 1;
+                }
+                if (i >= end || raw[i] != 58u8) {
+                    return -1;
+                }
+                i = i + 1;
+                while (i < end && js_next_req.isWS(raw[i])) {
+                    i = i + 1;
+                }
+                if (js_next_req.eqLowerRange(raw, kstart, klen, "delay".bytes())) {
+                    let rc = js_next_req.parseJsonInt(raw, i, end, mut vbuf[..], mut next_i[..]);
+                    if (rc != 0) {
+                        return rc;
+                    }
+                    delay_out[0] = vbuf[0];
+                    i = next_i[0];
+                } else {
+                    return 2;
+                }
+                while (i < end && js_next_req.isWS(raw[i])) {
+                    i = i + 1;
+                }
+                if (i >= end) {
+                    return -1;
+                }
+                if (raw[i] == 44u8) {
+                    i = i + 1;
+                    continue;
+                }
+                if (raw[i] == 125u8) {
+                    i = i + 1;
+                    break;
+                }
+                return -1;
+            }
+            if (i != end) {
+                return -1;
+            }
+            return 0;
+        }
+
+        // Plain Go duration fast path: optional sign + integer + single unit (ns, us, ms, s, m, h)
+        var i = start;
+        var neg: bool = false;
+        if (raw[i] == 45u8) {
+            neg = true;
+            i = i + 1;
+        } else if (raw[i] == 43u8) {
+            i = i + 1;
+        }
+        if (i >= end) {
+            return -1;
+        }
+        if (end - i == 1 && raw[i] == 48u8) {
+            delay_out[0] = 0i64;
+            return 0;
+        }
+        let dstart = i;
+        while (i < end && raw[i] >= 48u8 && raw[i] <= 57u8) {
+            i = i + 1;
+        }
+        if (i == dstart) {
+            return -1;
+        }
+        // Decimal point -> fallback to Go time.ParseDuration
+        if (i < end && raw[i] == 46u8) {
+            return 2;
+        }
+        let ustart = i;
+        let ulen = end - ustart;
+        var mult: u64 = 0u64;
+        if (ulen == 1 && raw[ustart] == 115u8) {
+            mult = 1000000000u64; // "s"
+        } else if (ulen == 1 && raw[ustart] == 109u8) {
+            mult = 60000000000u64; // "m"
+        } else if (ulen == 1 && raw[ustart] == 104u8) {
+            mult = 3600000000000u64; // "h"
+        } else if (ulen == 2 && raw[ustart] == 109u8 && raw[ustart + 1] == 115u8) {
+            mult = 1000000u64; // "ms"
+        } else if (ulen == 2 && raw[ustart] == 117u8 && raw[ustart + 1] == 115u8) {
+            mult = 1000u64; // "us"
+        } else if (ulen == 2 && raw[ustart] == 110u8 && raw[ustart + 1] == 115u8) {
+            mult = 1u64; // "ns"
+        } else {
+            // Compound or unicode unit -> fallback to Go time.ParseDuration
+            return 2;
+        }
+        var acc: u64 = 0u64;
+        let max_pos: u64 = 9223372036854775807u64;
+        let max_neg: u64 = 9223372036854775808u64;
+        let limit: u64 = if (neg) max_neg else max_pos;
+        for (k in dstart..ustart) {
+            let d: u64 = (raw[k] - 48u8) as u64;
+            if (acc > (limit - d) / 10u64) {
+                return -1;
+            }
+            acc = acc * 10u64 + d;
+        }
+        if (acc > limit / mult) {
+            return -1;
+        }
+        let total: u64 = acc * mult;
+        if (neg) {
+            if (total == max_neg) {
+                delay_out[0] = -9223372036854775807i64 - 1i64;
+            } else {
+                delay_out[0] = 0i64 - truncate<i64>(total);
+            }
+        } else {
+            delay_out[0] = truncate<i64>(total);
+        }
+        return 0;
+    }
+
+    public fn parse_next_req_hash(raw: Slice<u8>) -> i64 {
+        var ints = [0i64; 8];
+        var spans = [0i32; 4];
+        let rc = js_next_req.parse_next_req(raw, mut ints[..], mut spans[..]);
+        if (rc < 0) {
+            return -1i64;
+        }
+        if (rc == 1) {
+            return -2i64;
+        }
+        if (rc == 2) {
+            return -3i64;
+        }
+        let m: u64 = 2147483647u64;
+        var h: u64 = 17u64;
+        h = (h * 131u64 + truncate<u64>(rc)) % m;
+        for (k in 0..8) {
+            let v = ints[k];
+            if (v < 0i64) {
+                h = (h * 131u64 + 1u64) % m;
+                let mag_m1: i64 = 0i64 - (v + 1i64);
+                h = (h * 131u64 + ((truncate<u64>(mag_m1) + 1u64) % m)) % m;
+            } else {
+                h = (h * 131u64 + (truncate<u64>(v) % m)) % m;
+            }
+        }
+        // Hash group & id strings
+        let gs: usize = truncate<usize>(spans[0]);
+        let gl: usize = truncate<usize>(spans[1]);
+        h = (h * 131u64 + truncate<u64>(gl)) % m;
+        for (i in 0..gl) {
+            h = (h * 131u64 + (raw[gs + i] as u64)) % m;
+        }
+        let is_: usize = truncate<usize>(spans[2]);
+        let il: usize = truncate<usize>(spans[3]);
+        h = (h * 131u64 + truncate<u64>(il)) % m;
+        for (i in 0..il) {
+            h = (h * 131u64 + (raw[is_ + i] as u64)) % m;
+        }
+        return truncate<i64>(h);
+    }
+
+    public fn parse_nak_delay_hash(raw: Slice<u8>) -> i64 {
+        var d = [0i64; 1];
+        let rc = js_next_req.parse_nak_delay(raw, mut d[..]);
+        if (rc < 0) {
+            return -1i64;
+        }
+        if (rc == 2) {
+            return -3i64;
+        }
+        return d[0];
+    }
+}
+
+@test
+fn js_next_req_smoke() -> Result<void, TestFailure> {
+    var ints = [0i64; 8];
+    var spans = [0i32; 4];
+    let r0 = js_next_req.parse_next_req("".bytes(), mut ints[..], mut spans[..]);
+    if (r0 != 0 || ints[1] != 1i64) {
+        return Err(TestFailure.create("empty nextReq failed"));
+    }
+    let r1 = js_next_req.parse_next_req(" 42 ".bytes(), mut ints[..], mut spans[..]);
+    if (r1 != 0 || ints[1] != 42i64) {
+        return Err(TestFailure.create("int nextReq failed"));
+    }
+    let j =
+        "{\"batch\":10,\"expires\":5000000000,\"no_wait\":true,\"idle_heartbeat\":1000000000,\"group\":\"g1\",\"priority\":2}".bytes();
+    let r2 = js_next_req.parse_next_req(j, mut ints[..], mut spans[..]);
+    if (r2 != 3 || ints[1] != 10i64 || ints[3] != 1i64 || ints[7] != 2i64 || spans[1] != 2) {
+        return Err(TestFailure.create("json nextReq failed"));
+    }
+    var d = [0i64; 1];
+    let r3 = js_next_req.parse_nak_delay("{\"delay\":250000000}".bytes(), mut d[..]);
+    if (r3 != 0 || d[0] != 250000000i64) {
+        return Err(TestFailure.create("json nak delay failed"));
+    }
+    let r4 = js_next_req.parse_nak_delay("5s".bytes(), mut d[..]);
+    if (r4 != 0 || d[0] != 5000000000i64) {
+        return Err(TestFailure.create("dur nak delay failed"));
+    }
+    return Ok();
+}

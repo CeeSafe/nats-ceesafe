@@ -1,0 +1,770 @@
+// Pure, zero-regex CeeSafe port of NATS Server's subject transform / mapping engine
+// (`nats-server/server/subject_transform.go`), supporting `$N`, `wildcard`, `partition` (FNV-1a 32),
+// `splitFromLeft`, `splitFromRight`, `sliceFromLeft`, `sliceFromRight`, `split`, `left`, `right`,
+// and trailing `>` forwarding.
+
+enum MfKind {
+    NoTransform,
+    BadTransform,
+    Partition,
+    Wildcard,
+    SplitFromLeft,
+    SplitFromRight,
+    SliceFromLeft,
+    SliceFromRight,
+    Split,
+    Left,
+    Right,
+}
+
+struct TokSpan {
+    start: usize;
+    end: usize;
+}
+
+struct SubjInfo {
+    valid: bool;
+    count: usize;
+    npwcs: usize;
+    hasFwc: bool;
+    starts: [usize; 32];
+    ends: [usize; 32];
+}
+
+struct ParsedMf {
+    kind: MfKind;
+    argCount: usize;
+    wcIdx: [usize; 8];
+    intArg: i32;
+    sepStart: usize;
+    sepEnd: usize;
+}
+
+struct IntParse {
+    ok: bool;
+    val: i64;
+}
+
+public struct subject_transform {
+    fn isSpace(b: u8) -> bool =>
+        b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+
+    fn lowerAscii(b: u8) -> u8 =>
+        if (b >= 65 && b <= 90) b + 32 else b;
+
+    fn eqBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (i in 0..a.length) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn eqLower(s: Slice<u8>, lit: StringView) -> bool {
+        let lb = lit.bytes();
+        if (s.length != lb.length) {
+            return false;
+        }
+        for (i in 0..s.length) {
+            if (subject_transform.lowerAscii(s[i]) != lb[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn trimSpaces(s: Slice<u8>) -> TokSpan {
+        var lo: usize = 0;
+        var hi = s.length;
+        while (lo < hi && s[lo] == 32) {
+            lo += 1;
+        }
+        while (hi > lo && s[hi - 1] == 32) {
+            hi -= 1;
+        }
+        return TokSpan { start: lo, end: hi };
+    }
+
+    fn parseInt(s: Slice<u8>) -> IntParse {
+        let sp = subject_transform.trimSpaces(s);
+        let t = s[sp.start..sp.end];
+        if (t.length == 0) {
+            return IntParse { ok: false, val: 0 };
+        }
+        var neg = false;
+        var pos: usize = 0;
+        if (t[0] == 45) {
+            neg = true;
+            pos = 1;
+        } else if (t[0] == 43) {
+            pos = 1;
+        }
+        if (pos >= t.length) {
+            return IntParse { ok: false, val: 0 };
+        }
+        var n: i64 = 0;
+        for (i in pos..t.length) {
+            let b = t[i];
+            if (b < 48 || b > 57) {
+                return IntParse { ok: false, val: 0 };
+            }
+            if (n > 2147483647) {
+                return IntParse { ok: false, val: 0 };
+            }
+            n = n * 10 + (b - 48) as i64;
+        }
+        if (neg) {
+            n = 0 - n;
+        }
+        return IntParse { ok: true, val: n };
+    }
+
+    fn parseSubjInfo(subject: Slice<u8>) -> SubjInfo {
+        var starts = [0usize; 32];
+        var ends = [0usize; 32];
+        if (subject.length == 0) {
+            return SubjInfo { valid: false, count: 0, npwcs: 0, hasFwc: false, starts: starts, ends: ends };
+        }
+        var count: usize = 0;
+        var npwcs: usize = 0;
+        var sfwc = false;
+        var st: usize = 0;
+        loop {
+            var en = st;
+            while (en < subject.length && subject[en] != 46) {
+                en += 1;
+            }
+            let len = en - st;
+            if (len == 0 || sfwc || count >= 32) {
+                return SubjInfo { valid: false, count: 0, npwcs: 0, hasFwc: false, starts: starts, ends: ends };
+            }
+            if (len == 1) {
+                let c = subject[st];
+                if (c == 62) {
+                    sfwc = true;
+                } else if (c == 42) {
+                    npwcs += 1;
+                }
+            }
+            starts[count] = st;
+            ends[count] = en;
+            count += 1;
+            if (en >= subject.length) {
+                break;
+            }
+            st = en + 1;
+        }
+        return SubjInfo { valid: true, count: count, npwcs: npwcs, hasFwc: sfwc, starts: starts, ends: ends };
+    }
+
+    fn badMf() -> ParsedMf =>
+        ParsedMf {
+            kind: MfKind.BadTransform,
+            argCount: 0,
+            wcIdx: [0usize; 8],
+            intArg: -1,
+            sepStart: 0,
+            sepEnd: 0,
+        };
+
+    fn noMf() -> ParsedMf =>
+        ParsedMf {
+            kind: MfKind.NoTransform,
+            argCount: 0,
+            wcIdx: [0usize; 8],
+            intArg: -1,
+            sepStart: 0,
+            sepEnd: 0,
+        };
+
+    fn parseIndexIntArgs(argsRaw: Slice<u8>, kind: MfKind) -> ParsedMf {
+        var commaPos: usize = argsRaw.length;
+        var commaCount: usize = 0;
+        for (i in 0..argsRaw.length) {
+            if (argsRaw[i] == 44) {
+                if (commaCount == 0) {
+                    commaPos = i;
+                }
+                commaCount += 1;
+            }
+        }
+        if (commaCount != 1) {
+            return subject_transform.badMf();
+        }
+        var a2Start = commaPos + 1;
+        while (a2Start < argsRaw.length && subject_transform.isSpace(argsRaw[a2Start])) {
+            a2Start += 1;
+        }
+        let r1 = subject_transform.parseInt(argsRaw[0..commaPos]);
+        let r2 = subject_transform.parseInt(argsRaw[a2Start..argsRaw.length]);
+        if (!r1.ok || !r2.ok || r1.val < 1 || r2.val < -2147483648 || r2.val > 2147483647) {
+            return subject_transform.badMf();
+        }
+        var wc = [0usize; 8];
+        wc[0] = truncate<usize>(r1.val);
+        return ParsedMf {
+            kind: kind,
+            argCount: 1,
+            wcIdx: wc,
+            intArg: truncate<i32>(r2.val),
+            sepStart: 0,
+            sepEnd: 0,
+        };
+    }
+
+    fn parseTokenMf(tok: Slice<u8>, tokBase: usize) -> ParsedMf {
+        let len = tok.length;
+        if (len <= 1) {
+            return subject_transform.noMf();
+        }
+        // Legacy $1, $2, ...
+        if (tok[0] == 36) {
+            let r = subject_transform.parseInt(tok[1..len]);
+            if (!r.ok || r.val < 1) {
+                return subject_transform.noMf();
+            }
+            var wc = [0usize; 8];
+            wc[0] = truncate<usize>(r.val);
+            return ParsedMf {
+                kind: MfKind.Wildcard,
+                argCount: 1,
+                wcIdx: wc,
+                intArg: -1,
+                sepStart: 0,
+                sepEnd: 0,
+            };
+        }
+        // Mustache {{...}}
+        if (!(len > 4 && tok[0] == 123 && tok[1] == 123 && tok[len - 2] == 125 && tok[len - 1] == 125)) {
+            return subject_transform.noMf();
+        }
+        var lo: usize = 2;
+        var hi = len - 2;
+        while (lo < hi && subject_transform.isSpace(tok[lo])) {
+            lo += 1;
+        }
+        while (hi > lo && subject_transform.isSpace(tok[hi - 1])) {
+            hi -= 1;
+        }
+        if (lo >= hi || tok[hi - 1] != 41) {
+            return subject_transform.badMf();
+        }
+        var lparen: usize = lo;
+        while (lparen < hi && tok[lparen] != 40) {
+            lparen += 1;
+        }
+        if (lparen >= hi) {
+            return subject_transform.badMf();
+        }
+        var nameEnd = lparen;
+        while (nameEnd > lo && subject_transform.isSpace(tok[nameEnd - 1])) {
+            nameEnd -= 1;
+        }
+        let fnName = tok[lo..nameEnd];
+        let argsStart = lparen + 1;
+        let argsEnd = hi - 1;
+        let argsRaw = tok[argsStart..argsEnd];
+
+        if (subject_transform.eqLower(fnName, "wildcard")) {
+            if (argsRaw.length == 0) {
+                return subject_transform.badMf();
+            }
+            for (i in 0..argsRaw.length) {
+                if (argsRaw[i] == 44) {
+                    return subject_transform.badMf();
+                }
+            }
+            let r = subject_transform.parseInt(argsRaw);
+            if (!r.ok || r.val < 1) {
+                return subject_transform.badMf();
+            }
+            var wc = [0usize; 8];
+            wc[0] = truncate<usize>(r.val);
+            return ParsedMf {
+                kind: MfKind.Wildcard,
+                argCount: 1,
+                wcIdx: wc,
+                intArg: -1,
+                sepStart: 0,
+                sepEnd: 0,
+            };
+        }
+
+        if (subject_transform.eqLower(fnName, "partition")) {
+            var wc = [0usize; 8];
+            var pCount: usize = 0;
+            var numBuckets: i32 = 0;
+            var pos: usize = 0;
+            var argIdx: usize = 0;
+            loop {
+                var endPos = pos;
+                while (endPos < argsRaw.length && argsRaw[endPos] != 44) {
+                    endPos += 1;
+                }
+                let r = subject_transform.parseInt(argsRaw[pos..endPos]);
+                if (!r.ok || r.val > 2147483647) {
+                    return subject_transform.badMf();
+                }
+                if (argIdx == 0) {
+                    if (r.val < 0) {
+                        return subject_transform.badMf();
+                    }
+                    numBuckets = truncate<i32>(r.val);
+                } else {
+                    if (r.val < 1 || pCount >= 8) {
+                        return subject_transform.badMf();
+                    }
+                    wc[pCount] = truncate<usize>(r.val);
+                    pCount += 1;
+                }
+                argIdx += 1;
+                if (endPos >= argsRaw.length) {
+                    break;
+                }
+                pos = endPos + 1;
+                while (pos < argsRaw.length && subject_transform.isSpace(argsRaw[pos])) {
+                    pos += 1;
+                }
+            }
+            return ParsedMf {
+                kind: MfKind.Partition,
+                argCount: pCount,
+                wcIdx: wc,
+                intArg: numBuckets,
+                sepStart: 0,
+                sepEnd: 0,
+            };
+        }
+
+        if (subject_transform.eqLower(fnName, "splitfromleft")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.SplitFromLeft);
+        }
+        if (subject_transform.eqLower(fnName, "splitfromright")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.SplitFromRight);
+        }
+        if (subject_transform.eqLower(fnName, "slicefromleft")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.SliceFromLeft);
+        }
+        if (subject_transform.eqLower(fnName, "slicefromright")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.SliceFromRight);
+        }
+        if (subject_transform.eqLower(fnName, "left")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.Left);
+        }
+        if (subject_transform.eqLower(fnName, "right")) {
+            return subject_transform.parseIndexIntArgs(argsRaw, MfKind.Right);
+        }
+        if (subject_transform.eqLower(fnName, "split")) {
+            var commaPos: usize = argsRaw.length;
+            var commaCount: usize = 0;
+            for (i in 0..argsRaw.length) {
+                if (argsRaw[i] == 44) {
+                    if (commaCount == 0) {
+                        commaPos = i;
+                    }
+                    commaCount += 1;
+                }
+            }
+            if (commaCount != 1) {
+                return subject_transform.badMf();
+            }
+            var a2Start = commaPos + 1;
+            while (a2Start < argsRaw.length && subject_transform.isSpace(argsRaw[a2Start])) {
+                a2Start += 1;
+            }
+            let r1 = subject_transform.parseInt(argsRaw[0..commaPos]);
+            if (!r1.ok || r1.val < 1) {
+                return subject_transform.badMf();
+            }
+            let sep = argsRaw[a2Start..argsRaw.length];
+            for (i in 0..sep.length) {
+                if (sep[i] == 32 || sep[i] == 46) {
+                    return subject_transform.badMf();
+                }
+            }
+            var wc = [0usize; 8];
+            wc[0] = truncate<usize>(r1.val);
+            return ParsedMf {
+                kind: MfKind.Split,
+                argCount: 1,
+                wcIdx: wc,
+                intArg: -1,
+                sepStart: tokBase + argsStart + a2Start,
+                sepEnd: tokBase + argsEnd,
+            };
+        }
+        return subject_transform.badMf();
+    }
+
+    fn fnv1a32Step(h: u32, b: u8) -> u32 {
+        let x = (h ^ (b as u32)) as u64;
+        return truncate<u32>((x * 16777619u64) & 4294967295u64);
+    }
+
+    fn pushBytes(out: borrow mut Vector<u8>, s: Slice<u8>) {
+        for (i in 0..s.length) {
+            match (out.push(s[i])) {
+                Ok() => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn pushU32Dec(out: borrow mut Vector<u8>, v: u32) {
+        if (v == 0) {
+            match (out.push(48)) { Ok() => {} Err(_) => {} }
+            return;
+        }
+        var buf = [0u8; 16];
+        var len: usize = 0;
+        var cur = v;
+        while (cur > 0) {
+            buf[len] = truncate<u8>(48 + (cur % 10));
+            cur /= 10;
+            len += 1;
+        }
+        var k = len;
+        while (k > 0) {
+            k -= 1;
+            match (out.push(buf[k])) { Ok() => {} Err(_) => {} }
+        }
+    }
+
+    fn isSubsetMatch(subj: Slice<u8>, subjInfo: borrow SubjInfo, src: Slice<u8>, srcInfo: borrow SubjInfo) -> bool {
+        for (i in 0..srcInfo.count) {
+            if (i >= subjInfo.count) {
+                return false;
+            }
+            let t2 = src[srcInfo.starts[i]..srcInfo.ends[i]];
+            if (t2.length == 0) {
+                return false;
+            }
+            if (t2.length == 1 && t2[0] == 62) {
+                return true;
+            }
+            let t1 = subj[subjInfo.starts[i]..subjInfo.ends[i]];
+            if (t1.length == 0) {
+                return false;
+            }
+            if (!(t2.length == 1 && t2[0] == 42) && !subject_transform.eqBytes(t1, t2)) {
+                return false;
+            }
+        }
+        return subjInfo.count == srcInfo.count;
+    }
+
+    public fn transform_into(
+        srcIn: Slice<u8>,
+        dest: Slice<u8>,
+        subj: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> bool {
+        if (dest.length == 0) {
+            return false;
+        }
+        let src = if (srcIn.length == 0) ">".bytes() else srcIn;
+        let sInfo = subject_transform.parseSubjInfo(src);
+        let dInfo = subject_transform.parseSubjInfo(dest);
+        if (!sInfo.valid || !dInfo.valid || dInfo.npwcs > 0 || sInfo.hasFwc != dInfo.hasFwc) {
+            return false;
+        }
+
+        // Map 1-based wildcard index -> source token position.
+        var pwcPos = [0usize; 32];
+        var pwcIdx: usize = 0;
+        for (i in 0..sInfo.count) {
+            let sl = sInfo.ends[i] - sInfo.starts[i];
+            if (sl == 1 && src[sInfo.starts[i]] == 42) {
+                pwcIdx += 1;
+                if (pwcIdx < 32) {
+                    pwcPos[pwcIdx] = i;
+                }
+            }
+        }
+
+        // Parse & validate all destination tokens.
+        var mfs = Vector<ParsedMf>.create();
+        for (i in 0..dInfo.count) {
+            let tok = dest[dInfo.starts[i]..dInfo.ends[i]];
+            let mf = subject_transform.parseTokenMf(tok, dInfo.starts[i]);
+            match (mf.kind) {
+                MfKind.BadTransform => { return false; }
+                MfKind.NoTransform => {}
+                MfKind.Partition => {
+                    for (k in 0..mf.argCount) {
+                        if (mf.wcIdx[k] > sInfo.npwcs) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    if (sInfo.npwcs == 0 && !sInfo.hasFwc) {
+                        return false;
+                    }
+                    for (k in 0..mf.argCount) {
+                        if (mf.wcIdx[k] > sInfo.npwcs) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            match (mfs.push(mf)) {
+                Ok() => {}
+                Err(_) => { return false; }
+            }
+        }
+
+        // Fast no-op check for ">" -> ">".
+        if (sInfo.count == 1 && sInfo.hasFwc && dInfo.count == 1 && dInfo.hasFwc) {
+            subject_transform.pushBytes(mut out, subj);
+            return true;
+        }
+
+        // Validate literal subject.
+        let subInfo = subject_transform.parseSubjInfo(subj);
+        if (!subInfo.valid || subInfo.npwcs > 0 || subInfo.hasFwc) {
+            return false;
+        }
+
+        // Check match.
+        let srcIsFwc = sInfo.count == 1 && sInfo.hasFwc;
+        if (!srcIsFwc && !subject_transform.isSubsetMatch(subj, subInfo, src, sInfo)) {
+            return false;
+        }
+
+        // Execute transform.
+        let li = dInfo.count - 1;
+        for (i in 0..dInfo.count) {
+            let mf = mfs[i];
+            match (mf.kind) {
+                MfKind.NoTransform => {
+                    let dt = dest[dInfo.starts[i]..dInfo.ends[i]];
+                    if (dt.length == 1 && dt[0] == 62) {
+                        break;
+                    }
+                    subject_transform.pushBytes(mut out, dt);
+                }
+                MfKind.Wildcard => {
+                    let srcTokIdx = pwcPos[mf.wcIdx[0]];
+                    if (srcTokIdx < subInfo.count) {
+                        subject_transform.pushBytes(
+                            mut out,
+                            subj[subInfo.starts[srcTokIdx]..subInfo.ends[srcTokIdx]],
+                        );
+                    }
+                }
+                MfKind.Partition => {
+                    if (mf.intArg <= 0) {
+                        match (out.push(48)) { Ok() => {} Err(_) => {} }
+                    } else {
+                        var h: u32 = 2166136261u32;
+                        if (mf.argCount > 0) {
+                            for (k in 0..mf.argCount) {
+                                let stIdx = pwcPos[mf.wcIdx[k]];
+                                let tokBytes = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                                for (j in 0..tokBytes.length) {
+                                    h = subject_transform.fnv1a32Step(h, tokBytes[j]);
+                                }
+                            }
+                        } else {
+                            for (j in 0..subj.length) {
+                                h = subject_transform.fnv1a32Step(h, subj[j]);
+                            }
+                        }
+                        let bucket = h % truncate<u32>(mf.intArg);
+                        subject_transform.pushU32Dec(mut out, bucket);
+                    }
+                }
+                MfKind.SplitFromLeft => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        let p = truncate<usize>(mf.intArg);
+                        subject_transform.pushBytes(mut out, st[0..p]);
+                        match (out.push(46)) { Ok() => {} Err(_) => {} }
+                        subject_transform.pushBytes(mut out, st[p..st.length]);
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.SplitFromRight => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        let p = st.length - truncate<usize>(mf.intArg);
+                        subject_transform.pushBytes(mut out, st[0..p]);
+                        match (out.push(46)) { Ok() => {} Err(_) => {} }
+                        subject_transform.pushBytes(mut out, st[p..st.length]);
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.SliceFromLeft => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        let sz = truncate<usize>(mf.intArg);
+                        var p: usize = 0;
+                        while (p + sz <= st.length) {
+                            if (p != 0) {
+                                match (out.push(46)) { Ok() => {} Err(_) => {} }
+                            }
+                            subject_transform.pushBytes(mut out, st[p..p + sz]);
+                            if (p + sz != st.length && p + sz + sz > st.length) {
+                                match (out.push(46)) { Ok() => {} Err(_) => {} }
+                                subject_transform.pushBytes(mut out, st[p + sz..st.length]);
+                                break;
+                            }
+                            p += sz;
+                        }
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.SliceFromRight => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        let sz = truncate<usize>(mf.intArg);
+                        let rem = st.length % sz;
+                        if (rem > 0) {
+                            subject_transform.pushBytes(mut out, st[0..rem]);
+                            match (out.push(46)) { Ok() => {} Err(_) => {} }
+                        }
+                        var p = rem;
+                        while (p + sz <= st.length) {
+                            subject_transform.pushBytes(mut out, st[p..p + sz]);
+                            if (p + sz < st.length) {
+                                match (out.push(46)) { Ok() => {} Err(_) => {} }
+                            }
+                            p += sz;
+                        }
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.Split => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    let sep = dest[mf.sepStart..mf.sepEnd];
+                    if (sep.length == 0) {
+                        for (j in 0..st.length) {
+                            if (j > 0) {
+                                match (out.push(46)) { Ok() => {} Err(_) => {} }
+                            }
+                            match (out.push(st[j])) { Ok() => {} Err(_) => {} }
+                        }
+                    } else {
+                        var wroteAny = false;
+                        var pos: usize = 0;
+                        while (pos < st.length) {
+                            var found = st.length;
+                            var scan = pos;
+                            while (scan + sep.length <= st.length) {
+                                if (subject_transform.eqBytes(st[scan..scan + sep.length], sep)) {
+                                    found = scan;
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            let piece = st[pos..found];
+                            if (piece.length > 0) {
+                                if (wroteAny) {
+                                    match (out.push(46)) { Ok() => {} Err(_) => {} }
+                                }
+                                subject_transform.pushBytes(mut out, piece);
+                                wroteAny = true;
+                            }
+                            if (found >= st.length) {
+                                break;
+                            }
+                            pos = found + sep.length;
+                        }
+                    }
+                }
+                MfKind.Left => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        subject_transform.pushBytes(mut out, st[0..truncate<usize>(mf.intArg)]);
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.Right => {
+                    let stIdx = pwcPos[mf.wcIdx[0]];
+                    let st = subj[subInfo.starts[stIdx]..subInfo.ends[stIdx]];
+                    if (mf.intArg > 0 && truncate<usize>(mf.intArg) < st.length) {
+                        let p = st.length - truncate<usize>(mf.intArg);
+                        subject_transform.pushBytes(mut out, st[p..st.length]);
+                    } else {
+                        subject_transform.pushBytes(mut out, st);
+                    }
+                }
+                MfKind.BadTransform => { return false; }
+            }
+            if (i < li) {
+                match (out.push(46)) { Ok() => {} Err(_) => {} }
+            }
+        }
+
+        // Append remaining tokens for trailing ">".
+        if (dInfo.hasFwc) {
+            let sli = subInfo.count - 1;
+            for (k in sInfo.count - 1..subInfo.count) {
+                subject_transform.pushBytes(mut out, subj[subInfo.starts[k]..subInfo.ends[k]]);
+                if (k < sli) {
+                    match (out.push(46)) { Ok() => {} Err(_) => {} }
+                }
+            }
+        }
+        return true;
+    }
+
+    public fn transform_len(src: Slice<u8>, dest: Slice<u8>, subj: Slice<u8>) -> i32 {
+        var out = Vector<u8>.create();
+        if (!subject_transform.transform_into(src, dest, subj, mut out)) {
+            return -1;
+        }
+        return truncate<i32>(out.length);
+    }
+
+    public fn transform_digest(src: Slice<u8>, dest: Slice<u8>, subj: Slice<u8>) -> i64 {
+        var out = Vector<u8>.create();
+        if (!subject_transform.transform_into(src, dest, subj, mut out)) {
+            return -1;
+        }
+        let modVal: i64 = 2147483647;
+        var h: i64 = 17;
+        for (i in 0..out.length) {
+            h = (h * 131 + out[i] as i64) % modVal;
+        }
+        return h;
+    }
+}
+
+@test
+fn nats_subject_transform_smoke() -> Result<void, TestFailure> {
+    var out = Vector<u8>.create();
+    if (!subject_transform.transform_into("foo.*.*".bytes(), "bar.$2.$1".bytes(), "foo.a.b".bytes(), mut out)) {
+        return Err(TestFailure.create("basic swap"));
+    }
+    if (!subject_transform.eqBytes(out.view(), "bar.b.a".bytes())) {
+        return Err(TestFailure.create("basic swap value"));
+    }
+    if (subject_transform.transform_len(
+        "foo.*".bytes(),
+        "bar.{{partition(10,1)}}.{{wildcard(1)}}".bytes(),
+        "foo.orders".bytes(),
+    ) <= 0) {
+        return Err(TestFailure.create("partition"));
+    }
+    if (subject_transform.transform_len("foo.*".bytes(), "bar.$2".bytes(), "foo.a".bytes()) != -1) {
+        return Err(TestFailure.create("out of range"));
+    }
+    return Ok();
+}
