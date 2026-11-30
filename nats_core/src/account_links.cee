@@ -1,0 +1,835 @@
+// Account JWTs' exports and imports (PLAN.md, phase 2 step 8b), as nats-server trusts them: the checks that make an
+// account JWT invalid (jwt/v2's AccountClaims.Validate, its blocking issues, which nats-server's verifyAccountClaims
+// refuses), and the links (server/accounts.go: updateAccountClaimsWithRefresh, checkStreamExportApproved,
+// checkServiceExportApproved, checkAuth, checkActivation).
+//
+// - **An invalid account** is still named by the config, but nothing can use it: its users are refused and imports
+//   from it are left out, as nats-server's account lookup fails.
+// - **An export** is public, or names the importer's key at `account_token_position`, or needs an activation token:
+//   a JWT the exporting account (or one of its signing keys) issued to the importing account for the import's
+//   subject, within its times and not revoked by the export.
+// - **An import** that is not authorized, or whose subjects do not map, is left out (nats-server logs it and goes
+//   on). An activation's expiry is kept with the import, which ends with it.
+// - **Features this server does not have** make the config fail: subject mappings, external authorization, message
+//   tracing, latency tracking, and `$n` references in an import's local subject.
+
+import json.JsonValue;
+
+/// jwt's Subject.Validate: whether it reports a problem.
+fn jwtSubjectBad(s: StringView) -> bool => s.length() == 0 || s.contains(" ") || s.startsWith(".") ||
+    s.endsWith(".") || s.contains("..");
+
+/// jwt's Subject.HasWildCards.
+fn jwtHasWildcards(s: StringView) -> bool => s.endsWith(".>") || s.contains(".*.") || s.endsWith(".*") ||
+    s.startsWith("*.") || s == "*" || s == ">";
+
+fn jwtTokenCount(s: StringView) -> usize {
+    var n: usize = 1;
+    let b = s.bytes();
+    for (i in 0..b.length) {
+        if (b[i] == 46u8) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// The token at `index` (from 0), or "".
+fn jwtTokenAt(s: StringView, index: usize) -> StringView {
+    var i: usize = 0;
+    for (t in s.split(".")) {
+        if (i == index) {
+            return t;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+/// jwt's Subject.IsContainedIn: `s` is within `other` (whose `*` and `>` match its tokens).
+fn containedIn(s: StringView, other: StringView) -> bool {
+    let mineCount = jwtTokenCount(s);
+    let otherCount = jwtTokenCount(other);
+    if (mineCount > otherCount && jwtTokenAt(other, otherCount - 1) != ">") {
+        return false;
+    }
+    if (mineCount < otherCount) {
+        return false;
+    }
+    var mine = s.split(".");
+    var i: usize = 0;
+    for (tok in other.split(".")) {
+        let m = mine.next() ?? "";
+        if (i == otherCount - 1 && tok == ">") {
+            return true;
+        }
+        if (tok != m && tok != "*") {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// countTokenWildcards: the `*` tokens.
+fn starCount(s: StringView) -> usize {
+    var n: usize = 0;
+    for (t in s.split(".")) {
+        if (t == "*") {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// RenamingSubject.Validate, for a local subject without `$n` references (those are refused before).
+fn renamingValid(local: StringView, from: StringView) -> bool {
+    if (jwtSubjectBad(local) || from.length() == 0) {
+        return false;
+    }
+    let localRest = local == ">" || local.endsWith(".>");
+    let fromRest = from == ">" || from.endsWith(".>");
+    return localRest == fromRest && starCount(local) == starCount(from);
+}
+
+/// The claim names claimText reads (a view result may come from one reference parameter only).
+const CK_ACCOUNT: u8 = 0;
+const CK_ISSUER_ACCOUNT: u8 = 1;
+const CK_KIND: u8 = 2;
+const CK_LOCAL_SUBJECT: u8 = 3;
+const CK_RESPONSE_TYPE: u8 = 4;
+const CK_SUBJECT: u8 = 5;
+const CK_TO: u8 = 6;
+const CK_TOKEN: u8 = 7;
+const CK_TYPE: u8 = 8;
+
+fn claimKey(k: u8) -> StringView => if (k == CK_ACCOUNT) "account"
+    else if (k == CK_ISSUER_ACCOUNT) "issuer_account"
+    else if (k == CK_KIND) "kind"
+    else if (k == CK_LOCAL_SUBJECT) "local_subject"
+    else if (k == CK_RESPONSE_TYPE) "response_type"
+    else if (k == CK_SUBJECT) "subject"
+    else if (k == CK_TO) "to"
+    else if (k == CK_TOKEN) "token"
+    else if (k == CK_TYPE) "type"
+    else "";
+
+fn claimText(v: borrow JsonValue, key: u8) -> StringView => match (v.get(claimKey(key))) {
+    Some(x) => x.asStr() ?? "",
+    null => "",
+};
+
+fn claimInt(v: borrow JsonValue, key: StringView) -> i64 => match (v.get(key)) {
+    Some(x) => x.asI64() ?? 0,
+    null => 0,
+};
+
+fn claimFlag(v: borrow JsonValue, key: StringView) -> bool => match (v.get(key)) {
+    Some(x) => x.asBool() ?? false,
+    null => false,
+};
+
+/// Whether a JSON value is there and not empty (null, "", 0, false, [] and {} are empty, as omitempty leaves them).
+fn present(v: (borrow JsonValue)?) -> bool => match (v) {
+    Some(x) => {
+        if (x.isNull()) {
+            false
+        } else if (x.asStr().isSome()) {
+            (x.asStr() ?? "").length() > 0
+        } else if (x.asBool().isSome()) {
+            x.asBool() ?? false
+        } else if (x.asI64().isSome()) {
+            (x.asI64() ?? 0) != 0
+        } else {
+            x.length() > 0
+        }
+    }
+    null => false,
+};
+
+fn invalidAccountJwt() -> ConfError {
+    var s = String.create();
+    let _ = s.append("invalid account JWT");
+    return ConfError { message: s };
+}
+
+fn unsupported(what: StringView, key: StringView) -> ConfError {
+    var s = String.create();
+    let _ = s.append("account JWT ");
+    let _ = s.append(key);
+    let _ = s.append(": ");
+    let _ = s.append(what);
+    let _ = s.append(" are not supported yet");
+    return ConfError { message: s };
+}
+
+/// The import's local subject for overlap checks: its to, else its local subject, else its subject.
+fn serviceLocal(i: borrow JsonValue) -> StringView {
+    let to = claimText(i, CK_TO);
+    if (to.length() > 0) {
+        return to;
+    }
+    let local = claimText(i, CK_LOCAL_SUBJECT);
+    return if (local.length() > 0) local else claimText(i, CK_SUBJECT);
+}
+
+/// checkPermission: a subject, or for subscriptions "subject queue".
+fn permissionSubjectsValid(list: (borrow JsonValue)?, queues: bool) -> bool {
+    match (list) {
+        Some(items) => {
+            for (k in 0..items.length()) {
+                let subject = match (items.at(k)) {
+                    Some(x) => x.asStr() ?? "",
+                    null => "",
+                };
+                var parts: usize = 0;
+                var bad = false;
+                for (p in subject.split(" ")) {
+                    parts += 1;
+                    bad = bad || jwtSubjectBad(p);
+                }
+                if (bad || parts > 2 || (parts == 2 && !queues)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        null => { return true; }
+    }
+}
+
+fn permissionsValid(p: borrow JsonValue) -> bool {
+    let sides = ["pub", "sub"];
+    for (s in 0..2) {
+        match (p.get(sides[s])) {
+            Some(side) => {
+                if (!permissionSubjectsValid(side.get("allow"), s == 1) ||
+                    !permissionSubjectsValid(side.get("deny"), s == 1)) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    return true;
+}
+
+/// Import.Validate's activation token checks (without its times, which the import's authorization checks).
+fn activationMatches(i: borrow JsonValue, importer: StringView) -> bool {
+    let token = claimText(i, CK_TOKEN);
+    let act = match (decodeJwt(token.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return false; }
+    };
+    if (act.kind.view() != "activation") {
+        return false;
+    }
+    let nats = match (act.claims.get("nats")) {
+        Some(n) => n,
+        null => { return false; }
+    };
+    let account = claimText(i, CK_ACCOUNT);
+    let issuerAccount = claimText(nats, CK_ISSUER_ACCOUNT);
+    if (!(act.issuer.view() == account || issuerAccount == account)) {
+        return false;
+    }
+    if (act.subject.view() != importer) {
+        return false;
+    }
+    let kind = claimText(nats, CK_KIND);
+    let importType = claimText(i, CK_TYPE);
+    if (kind != importType || (kind != "stream" && kind != "service")) {
+        return false;
+    }
+    let granted = claimText(nats, CK_SUBJECT);
+    if (jwtSubjectBad(granted)) {
+        return false;
+    }
+    if (issuerAccount.length() > 0 && publicKeyBytes(issuerAccount.bytes(), PREFIX_ACCOUNT).isNull()) {
+        return false;
+    }
+    let to = claimText(i, CK_TO);
+    let subject = if (importType == "service" && to.length() > 0) to else claimText(i, CK_SUBJECT);
+    return containedIn(subject, granted);
+}
+
+/// Whether an import or export decodes as jwt/v2's types: a known type ("stream" or "service"; ExportType's
+/// UnmarshalJSON refuses others), and each field of its JSON kind.
+fn linkDecodes(item: borrow JsonValue) -> bool {
+    match (item.get("type")) {
+        Some(x) => {
+            let kind = x.asStr() ?? "?";
+            if (kind != "stream" && kind != "service") {
+                return false;
+            }
+        }
+        null => {}
+    }
+    let texts = ["subject", "account", "token", "local_subject", "to", "response_type", "name"];
+    for (k in 0..texts.length) {
+        match (item.get(texts[k])) {
+            Some(x) => {
+                if (x.asStr().isNull()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    let numbers = ["account_token_position", "response_threshold"];
+    for (k in 0..numbers.length) {
+        match (item.get(numbers[k])) {
+            Some(x) => {
+                if (x.asI64().isNull()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    let flags = ["token_req", "share", "allow_trace"];
+    for (k in 0..flags.length) {
+        match (item.get(flags[k])) {
+            Some(x) => {
+                if (x.asBool().isNull()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+    }
+    return true;
+}
+
+/// AccountClaims.Validate's blocking issues, but for its times, which are checked when the account is used.
+/// `Err` for what this server does not support (the config fails); `Ok(false)` for an invalid account.
+public fn accountJwtValid(key: StringView, nats: borrow JsonValue) -> Result<bool, ConfError> {
+    if (present(nats.get("mappings"))) {
+        return Err(unsupported("subject mappings", key));
+    }
+    match (nats.get("authorization")) {
+        Some(a) => {
+            if (present(a.get("auth_users"))) {
+                return Err(unsupported("external authorizations", key));
+            }
+        }
+        null => {}
+    }
+    if (present(nats.get("trace"))) {
+        return Err(unsupported("message traces", key));
+    }
+    var valid = true;
+    let none = JsonValue.Null;
+    let imports = nats.get("imports") ?? borrow none;
+    let exports = nats.get("exports") ?? borrow none;
+    // DecodeAccountClaims: what does not decode is the config's error (resolver_preload: "invalid account JWT").
+    for (k in 0..imports.length()) {
+        match (imports.at(k)) {
+            Some(i) => {
+                if (!linkDecodes(i)) {
+                    return Err(invalidAccountJwt());
+                }
+            }
+            null => {}
+        }
+    }
+    for (k in 0..exports.length()) {
+        match (exports.at(k)) {
+            Some(e) => {
+                if (!linkDecodes(e)) {
+                    return Err(invalidAccountJwt());
+                }
+            }
+            null => {}
+        }
+    }
+    // Imports.Validate.
+    for (k in 0..imports.length()) {
+        let i = match (imports.at(k)) {
+            Some(x) => x,
+            null => { continue; }
+        };
+        let kind = claimText(i, CK_TYPE);
+        let subject = claimText(i, CK_SUBJECT);
+        let local = claimText(i, CK_LOCAL_SUBJECT);
+        let to = claimText(i, CK_TO);
+        if (local.contains("$") || subject.contains("{{") || local.contains("{{")) {
+            return Err(unsupported("subject mapping functions in imports", key));
+        }
+        valid = valid && (kind == "stream" || kind == "service");
+        valid = valid && !(kind == "service" && claimFlag(i, "allow_trace"));
+        valid = valid && claimText(i, CK_ACCOUNT).length() > 0;
+        valid = valid && !jwtSubjectBad(subject);
+        if (local.length() > 0) {
+            valid = valid && renamingValid(local, subject) && to.length() == 0;
+        }
+        valid = valid && !(claimFlag(i, "share") && kind != "service");
+        if (claimText(i, CK_TOKEN).length() > 0) {
+            valid = valid && activationMatches(i, key);
+        }
+        if (kind == "service") {
+            // Overlapping local subjects of service imports from the same account.
+            let mine = serviceLocal(i);
+            for (o in 0..k) {
+                match (imports.at(o)) {
+                    Some(other) => {
+                        if (claimText(other, CK_TYPE) == "service" &&
+                            claimText(other, CK_ACCOUNT) == claimText(i, CK_ACCOUNT)) {
+                            let theirs = serviceLocal(other);
+                            valid = valid && !(containedIn(mine, theirs) || containedIn(theirs, mine));
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+    }
+    // Exports.Validate.
+    for (k in 0..exports.length()) {
+        let e = match (exports.at(k)) {
+            Some(x) => x,
+            null => { continue; }
+        };
+        let kind = claimText(e, CK_TYPE);
+        let subject = claimText(e, CK_SUBJECT);
+        let responseType = claimText(e, CK_RESPONSE_TYPE);
+        if (present(e.get("latency"))) {
+            return Err(unsupported("latency tracking of exports", key));
+        }
+        valid = valid && (kind == "stream" || kind == "service");
+        if (kind == "service") {
+            valid = valid && (responseType == "" || responseType == "Singleton" || responseType == "Stream" ||
+                responseType == "Chunked");
+        } else {
+            valid = valid && responseType == "" && !claimFlag(e, "allow_trace");
+        }
+        let threshold = claimInt(e, "response_threshold");
+        valid = valid && threshold >= 0 && !(threshold > 0 && kind != "service");
+        valid = valid && !jwtSubjectBad(subject);
+        let position = claimInt(e, "account_token_position");
+        if (position > 0) {
+            valid = valid && jwtHasWildcards(subject) && truncate<usize>(position) <= jwtTokenCount(subject) &&
+                jwtTokenAt(subject, truncate<usize>(position) - 1) == "*";
+        }
+        // isContainedIn: an export of a kind within another of that kind.
+        for (o in 0..exports.length()) {
+            if (o == k) {
+                continue;
+            }
+            match (exports.at(o)) {
+                Some(other) => {
+                    if (claimText(other, CK_TYPE) == kind) {
+                        valid = valid && !containedIn(subject, claimText(other, CK_SUBJECT));
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+    // Limits.Validate and the import and export counts (absent numbers are 0, as Go decodes them).
+    match (nats.get("limits")) {
+        Some(l) => {
+            let maxImports = claimInt(l, "imports");
+            let maxExports = claimInt(l, "exports");
+            if (maxImports != -1) {
+                valid = valid && truncate<i64>(imports.length()) <= maxImports;
+            }
+            if (maxExports != -1) {
+                valid = valid && truncate<i64>(exports.length()) <= maxExports;
+                if (!claimFlag(l, "wildcards")) {
+                    for (k in 0..exports.length()) {
+                        match (exports.at(k)) {
+                            Some(e) => { valid = valid && !jwtHasWildcards(claimText(e, CK_SUBJECT)); }
+                            null => {}
+                        }
+                    }
+                }
+            }
+        }
+        null => {
+            valid = valid && imports.length() == 0 && exports.length() == 0;
+        }
+    }
+    match (nats.get("default_permissions")) {
+        Some(p) => { valid = valid && permissionsValid(p); }
+        null => {}
+    }
+    // SigningKeys.Validate: plain keys are account keys (scoped ones are checked with their scopes).
+    match (nats.get("signing_keys")) {
+        Some(list) => {
+            for (k in 0..list.length()) {
+                match (list.at(k)) {
+                    Some(item) => {
+                        match (item.asStr()) {
+                            Some(s) => { valid = valid && publicKeyBytes(s.bytes(), PREFIX_ACCOUNT).isSome(); }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    return Ok(valid);
+}
+
+/// An export from an account JWT, with what authorizing an import needs.
+struct JwtExport {
+    account: u32;
+    subject: String;
+    service: bool;
+    tokenRequired: bool;
+    /// account_token_position (from 1); 0: none.
+    accountPosition: usize;
+    revokedKeys: Vector<String>;
+    revokedAt: Vector<i64>;
+    responseType: ResponseType;
+    thresholdMs: u64;
+}
+
+/// isRevoked: the key, or "*", revoked at or after the activation was issued.
+fn activationRevoked(e: borrow JwtExport, subject: StringView, issuedAt: i64) -> bool {
+    for (k in 0..e.revokedKeys.length) {
+        let key = e.revokedKeys[k].view();
+        if ((key == subject || key == "*") && e.revokedAt[k] >= issuedAt) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// checkActivation: the import's token, issued by the exporter (or one of its signing keys, naming it as
+/// issuer_account), within its times and not revoked. Its expiry, 0 for none, or null when it does not authorize.
+fn activationExpiry(
+    e: borrow JwtExport,
+    exporterKey: StringView,
+    exporterSigners: borrow Vector<String>,
+    token: StringView,
+    now: i64,
+) -> i64? {
+    if (token.length() == 0) {
+        return null;
+    }
+    let act = match (decodeJwt(token.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return null; }
+    };
+    let nats = match (act.claims.get("nats")) {
+        Some(n) => n,
+        null => { return null; }
+    };
+    let issuerAccount = claimText(nats, CK_ISSUER_ACCOUNT);
+    if (issuerAccount.length() > 0) {
+        // isIssuerClaimTrusted: the exporter, and a key that signs for it.
+        if (issuerAccount != exporterKey) {
+            return null;
+        }
+        var signer = act.issuer.view() == exporterKey;
+        for (k in 0..exporterSigners.length) {
+            signer = signer || exporterSigners[k].view() == act.issuer.view();
+        }
+        if (!signer) {
+            return null;
+        }
+    }
+    if (!jwtTimesValid(borrow act, now) || (act.expires != 0 && act.expires <= now)) {
+        return null;
+    }
+    let kind = claimText(nats, CK_KIND);
+    if ((kind != "stream" && kind != "service") || jwtSubjectBad(claimText(nats, CK_SUBJECT))) {
+        return null;
+    }
+    if (activationRevoked(e, act.subject.view(), act.issuedAt)) {
+        return null;
+    }
+    return act.expires;
+}
+
+/// An authorized import: the export it uses, and its activation's expiry (0: none).
+struct Approval {
+    export: usize;
+    expires: i64;
+}
+
+/// checkStreamExportApproved / checkServiceExportApproved and checkAuth: the export an import of `subject` may use.
+fn approvedJwtExport(
+    exports: borrow Vector<JwtExport>,
+    exporter: u32,
+    exporterKey: StringView,
+    exporterSigners: borrow Vector<String>,
+    service: bool,
+    subject: StringView,
+    importer: StringView,
+    token: StringView,
+    now: i64,
+) -> Approval? {
+    // The export with the import's subject, else one the subject is within (exports do not overlap).
+    var found: usize? = null;
+    var exact = false;
+    for (k in 0..exports.length) {
+        let e = borrow exports[k];
+        if (e.account == exporter && e.service == service && e.subject.view() == subject) {
+            found = k;
+            exact = true;
+        }
+    }
+    if (found.isNull()) {
+        for (k in 0..exports.length) {
+            let e = borrow exports[k];
+            if (found.isNull() && e.account == exporter && e.service == service &&
+                isSubset(subject.bytes(), e.subject.view().bytes())) {
+                found = k;
+            }
+        }
+    }
+    let index = found?;
+    let e = borrow exports[index];
+    if (e.accountPosition > 0) {
+        // The importer's key at that token of the import's subject (never for the export's own subject).
+        let fits = !exact && e.accountPosition <= jwtTokenCount(subject) &&
+            jwtTokenAt(subject, e.accountPosition - 1) == importer;
+        return if (fits) Approval { export: index, expires: 0 } else null;
+    }
+    if (e.tokenRequired) {
+        let expires = activationExpiry(e, exporterKey, exporterSigners, token, now)?;
+        return Approval { export: index, expires: expires };
+    }
+    return Approval { export: index, expires: 0 };
+}
+
+fn linkText(s: StringView) -> Result<String, ConfError> {
+    var t = String.create();
+    if (!t.append(s).isOk()) {
+        return Err(ConfError { message: linkOutOfMemory() });
+    }
+    return Ok(t);
+}
+
+fn linkOutOfMemory() -> String {
+    var s = String.create();
+    let _ = s.append("out of memory");
+    return s;
+}
+
+fn linkPushed(r: Result<void, AllocError>) -> Result<void, ConfError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(ConfError { message: linkOutOfMemory() }),
+};
+
+fn responseTypeOf(text: StringView) -> ResponseType => if (text == "Stream") ResponseType.Stream
+    else if (text == "Chunked") ResponseType.Chunked
+    else ResponseType.Singleton;
+
+/// The account (an index into the config's accounts) with this key and a valid JWT.
+fn validJwtAccount(auth: borrow AuthConfig, key: StringView) -> u32? {
+    for (a in 0..auth.accounts.length) {
+        if (a < auth.jwtAccounts.length && auth.accounts[a].view() == key) {
+            match (borrow auth.jwtAccounts[a]) {
+                Some(j) => {
+                    if (j.valid) {
+                        return truncate<u32>(a);
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+    return null;
+}
+
+/// updateAccountClaimsWithRefresh's exports and imports for every valid account: `claims[i]` is the JWT of account
+/// i + 1 (account 0 is $G).
+public fn resolveJwtLinks(
+    auth: borrow mut AuthConfig,
+    claims: borrow Vector<Jwt>,
+    now: i64,
+) -> Result<void, ConfError> {
+    var exports = Vector<JwtExport>.create();
+    for (c in 0..claims.length) {
+        let account = truncate<u32>(c + 1);
+        if (c + 1 >= auth.accounts.length || c + 1 >= auth.jwtAccounts.length) {
+            return Err(ConfError { message: linkOutOfMemory() });
+        }
+        let valid = match (borrow auth.jwtAccounts[c + 1]) {
+            Some(j) => j.valid,
+            null => false,
+        };
+        if (!valid) {
+            continue;
+        }
+        let nats = match (claims[c].claims.get("nats")) {
+            Some(n) => n,
+            null => { continue; }
+        };
+        let list = match (nats.get("exports")) {
+            Some(l) => l,
+            null => { continue; }
+        };
+        for (k in 0..list.length()) {
+            let e = match (list.at(k)) {
+                Some(x) => x,
+                null => { continue; }
+            };
+            var x = JwtExport {
+                account: account,
+                subject: linkText(claimText(e, CK_SUBJECT))?,
+                service: claimText(e, CK_TYPE) == "service",
+                tokenRequired: claimFlag(e, "token_req"),
+                accountPosition: truncate<usize>(claimInt(e, "account_token_position")),
+                revokedKeys: Vector<String>.create(),
+                revokedAt: Vector<i64>.create(),
+                responseType: responseTypeOf(claimText(e, CK_RESPONSE_TYPE)),
+                thresholdMs: RESPONSE_THRESHOLD_MS,
+            };
+            let threshold = claimInt(e, "response_threshold");
+            if (threshold > 0) {
+                x.thresholdMs = truncate<u64>(threshold / 1000000);
+            }
+            match (e.get("revocations")) {
+                Some(r) => {
+                    match (r.asObject()) {
+                        Some(obj) => {
+                            for (i in 0..obj.length()) {
+                                linkPushed(x.revokedKeys.push(linkText(obj.keyAt(i))?))?;
+                                linkPushed(x.revokedAt.push(obj.valueAt(i).asI64() ?? 0))?;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            linkPushed(auth.imports.exports.push(ExportInfo {
+                account: account,
+                subject: linkText(x.subject.view())?,
+                service: x.service,
+                responseType: x.responseType,
+                accounts: Vector<String>.create(),
+            }))?;
+            linkPushed(exports.push(x))?;
+        }
+    }
+    for (c in 0..claims.length) {
+        let account = truncate<u32>(c + 1);
+        if (c + 1 >= auth.accounts.length || c + 1 >= auth.jwtAccounts.length) {
+            return Err(ConfError { message: linkOutOfMemory() });
+        }
+        let valid = match (borrow auth.jwtAccounts[c + 1]) {
+            Some(j) => j.valid,
+            null => false,
+        };
+        if (!valid) {
+            continue;
+        }
+        let importer = auth.accounts[c + 1].view();
+        let nats = match (claims[c].claims.get("nats")) {
+            Some(n) => n,
+            null => { continue; }
+        };
+        let list = match (nats.get("imports")) {
+            Some(l) => l,
+            null => { continue; }
+        };
+        for (k in 0..list.length()) {
+            let i = match (list.at(k)) {
+                Some(x) => x,
+                null => { continue; }
+            };
+            let exporter = match (validJwtAccount(auth, claimText(i, CK_ACCOUNT))) {
+                Some(x) => x,
+                null => { continue; } // Can't locate account: left out
+            };
+            let exporterKey = auth.accounts[exporter as usize].view();
+            let signers = match (borrow auth.jwtAccounts[exporter as usize]) {
+                Some(j) => borrow j.signingKeys,
+                null => { continue; }
+            };
+            let subject = claimText(i, CK_SUBJECT);
+            let local = claimText(i, CK_LOCAL_SUBJECT);
+            let to = claimText(i, CK_TO);
+            let token = claimText(i, CK_TOKEN);
+            if (claimText(i, CK_TYPE) == "service") {
+                // AddServiceImportWithClaim(from: what the importer publishes, to: the export's subject).
+                let from = if (local.length() > 0) local else subject;
+                let target = if (local.length() > 0) subject else if (to.length() > 0) to else from;
+                if (!isValidSubject(from.bytes()) || !isValidSubject(target.bytes())) {
+                    continue;
+                }
+                let approval = match (approvedJwtExport(
+                    borrow exports, exporter, exporterKey, signers, true, target, importer, token, now,
+                )) {
+                    Some(x) => x,
+                    null => { continue; }
+                };
+                if (hasWildcard(target.bytes()) && from != target && !wildcardsAgree(from.bytes(), target.bytes())) {
+                    continue;
+                }
+                if (!hasWildcard(target.bytes()) && hasWildcard(from.bytes())) {
+                    continue;
+                }
+                let e = borrow exports[approval.export];
+                linkPushed(auth.imports.services.push(ServiceImport {
+                    into: account,
+                    dest: exporter,
+                    from: linkText(from)?,
+                    to: linkText(target)?,
+                    responseType: e.responseType,
+                    thresholdMs: e.thresholdMs,
+                    share: claimFlag(i, "share"),
+                    expires: approval.expires,
+                }))?;
+            } else {
+                // AddMappedStreamImportWithClaim with the local subject, else AddStreamImportWithClaim with "to"
+                // as a prefix.
+                var mapped = String.create();
+                if (local.length() > 0) {
+                    linkPushed(mapped.append(local))?;
+                } else if (to.length() > 0) {
+                    if (hasWildcard(to.bytes())) {
+                        continue;
+                    }
+                    linkPushed(mapped.append(to))?;
+                    if (!to.endsWith(".")) {
+                        linkPushed(mapped.append("."))?;
+                    }
+                    linkPushed(mapped.append(subject))?;
+                } else {
+                    linkPushed(mapped.append(subject))?;
+                }
+                if (!isValidSubject(subject.bytes()) || !isValidSubject(mapped.view().bytes())) {
+                    continue;
+                }
+                let approval = match (approvedJwtExport(
+                    borrow exports, exporter, exporterKey, signers, false, subject, importer, token, now,
+                )) {
+                    Some(x) => x,
+                    null => { continue; }
+                };
+                if (hasWildcard(subject.bytes()) && mapped.view() != subject &&
+                    !wildcardsAgree(subject.bytes(), mapped.view().bytes())) {
+                    continue;
+                }
+                if (!hasWildcard(subject.bytes()) && hasWildcard(mapped.view().bytes())) {
+                    continue;
+                }
+                var duplicate = false;
+                for (d in 0..auth.imports.streams.length) {
+                    let s = borrow auth.imports.streams[d];
+                    duplicate = duplicate || (s.into == account && s.from == exporter && s.subject.view() == subject);
+                }
+                if (duplicate) {
+                    continue;
+                }
+                linkPushed(auth.imports.streams.push(StreamImport {
+                    into: account,
+                    from: exporter,
+                    subject: linkText(subject)?,
+                    to: mapped,
+                    expires: approval.expires,
+                }))?;
+            }
+        }
+    }
+    return Ok();
+}

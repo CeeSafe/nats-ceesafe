@@ -206,7 +206,9 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
                 scopedKeys: copyTexts(borrow j.scopedKeys)?,
                 revokedKeys: copyTexts(borrow j.revokedKeys)?,
                 revokedAt: copyNumbers(borrow j.revokedAt)?,
+                valid: j.valid,
                 expires: j.expires,
+                notBefore: j.notBefore,
                 disallowBearer: j.disallowBearer,
                 maxSubs: j.maxSubs,
                 maxPayload: j.maxPayload,
@@ -430,6 +432,8 @@ struct Session {
     /// A JWT user's issuer, and its own subscription limit (-1: none).
     issuerKey: String;
     maxSubs: i64;
+    /// When the JWT the client logged in with expires (expirySignal), 0 for never.
+    expiry: u64;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -596,6 +600,7 @@ async fn handle(
                         session.name.clear();
                         let _ = session.name.extend(g.user.view().bytes());
                         session.issuerKey = copyText(g.issuer.view());
+                        session.expiry = expirySignal(g.expires, g.accountExpires);
                         session.maxSubs = g.maxSubs;
                         if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
                             parser.setMaxPayload(g.maxPayload);
@@ -637,7 +642,7 @@ async fn handle(
             }
             if (!session.connected) {
                 // processConnect clears the auth timer and sets the first ping timer.
-                let _ = connected.trySend(Clock.monotonicNanos());
+                let _ = connected.trySend(session.expiry);
             }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
@@ -890,6 +895,7 @@ async fn reader(
         userPermissions: null,
         issuerKey: String.create(),
         maxSubs: -1,
+        expiry: 0,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -1156,7 +1162,23 @@ async fn tlsPump(
 
 enum Wake {
     Timer,
-    Connected,
+    /// CONNECT passed; with when its JWT expires (expirySignal), 0 for never.
+    Connected(u64),
+}
+
+/// The bit of an expiry signal that says it is the account's JWT that expires, not the user's.
+const ACCOUNT_EXPIRY: u64 = 0x8000000000000000;
+
+/// setExpiration: the earlier of the user's and the account's JWT expiry, in Unix seconds, marked when it is the
+/// account's; 0 for none.
+fn expirySignal(user: i64, account: i64) -> u64 {
+    if (user > 0 && (account <= 0 || user <= account)) {
+        return truncate<u64>(user);
+    }
+    if (account > 0) {
+        return truncate<u64>(account) | ACCOUNT_EXPIRY;
+    }
+    return 0;
 }
 
 async fn sleepFor(ms: u64) -> Result<Wake, ServeError> {
@@ -1165,8 +1187,8 @@ async fn sleepFor(ms: u64) -> Result<Wake, ServeError> {
 }
 
 async fn waitConnected(signal: borrow Channel<u64>) -> Result<Wake, ServeError> {
-    let _ = await signal.recvAsync()?;
-    return Ok(Wake.Connected);
+    let expiry = await signal.recvAsync()?;
+    return Ok(Wake.Connected(expiry ?? 0));
 }
 
 /// Parks for good: used once the connection is ending, so that the writer, not this task, ends the race.
@@ -1202,6 +1224,9 @@ async fn pinger(
     var authAt: u64? = if (initial.get().authRequired) start + initial.get().authTimeoutMs * 1000000 else null;
     var isConnected = false;
     var lastPing: u64 = 0;
+    // The JWT's expiry: when (monotonic), and whether it is the account's.
+    var expireAt: u64? = null;
+    var accountExpires = false;
     loop {
         let now = Clock.monotonicNanos();
         var next = pingAt;
@@ -1209,6 +1234,14 @@ async fn pinger(
             Some(a) => {
                 if (a < next) {
                     next = a;
+                }
+            }
+            null => {}
+        }
+        match (expireAt) {
+            Some(e) => {
+                if (e < next) {
+                    next = e;
                 }
             }
             null => {}
@@ -1223,9 +1256,16 @@ async fn pinger(
         };
         let at = Clock.monotonicNanos();
         match (wake) {
-            Wake.Connected => {
+            Wake.Connected(expiry) => {
                 isConnected = true;
                 authAt = null;
+                if (expiry != 0) {
+                    // setExpirationTimer: now, if it is already past.
+                    accountExpires = (expiry & ACCOUNT_EXPIRY) != 0;
+                    let seconds = truncate<i64>(expiry & (ACCOUNT_EXPIRY - 1));
+                    let left = seconds - Clock.now().seconds;
+                    expireAt = at + (if (left > 0) truncate<u64>(left) * 1000000000 else 0);
+                }
                 // setFirstPingTimer: 2 s for clients (firstClientPingInterval), plus up to 20% at random.
                 let first = if (interval > 2000000000) 2000000000 else interval;
                 let jitter = match (Random.below(first / 5 + 1)) {
@@ -1235,6 +1275,23 @@ async fn pinger(
                 pingAt = at + first + jitter;
             }
             Wake.Timer => {
+                match (expireAt) {
+                    Some(e) => {
+                        if (at >= e) {
+                            // authExpired, accountAuthExpired.
+                            let _ = sendText(
+                                out,
+                                pending,
+                                if (accountExpires) "-ERR 'Account Authentication Expired'\r\n"
+                                    else "-ERR 'User Authentication Expired'\r\n",
+                            );
+                            endReason.get().store(CLOSED_AUTH_EXPIRED as u64);
+                            out.close();
+                            return await park();
+                        }
+                    }
+                    null => {}
+                }
                 match (authAt) {
                     Some(a) => {
                         if (at >= a) {

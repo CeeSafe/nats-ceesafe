@@ -570,7 +570,7 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
 | 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
 | 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | **done** 2026-11-30 (7a to 7d) | 7a: `monitor.cee`, `router.cee` (Cmd.Subs); 7b: `cli.cee`, `server.cee` (Settings, signals, reload), `router.cee` (Cmd.Reload) |
-| 8. JWT and operator mode, resolver | 8a **done** 2026-11-30; 8b next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator` |
+| 8. JWT and operator mode, resolver | 8a, 8b **done** 2026-11-30; 8c (scoped signing keys), 8d (other resolvers) next | 8a: `nats_core/src/jwt.cee`, `operator.cee`, `nkeys.cee`, `auth.cee`, `server.cee`, `router.cee` (events); conformance suite `operator`. 8b: `account_links.cee`, `operator.cee`, `router.cee` (expiry), `server.cee` (pinger); suite `links` |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
 pass/password (plain or bcrypt) and permissions; `default_permissions` applies to users without their own:
@@ -999,6 +999,44 @@ What was run, 2026-11-30:
   among them `jwt_tests` and `operator_tests`) pass; `ceesafec test --sweep alloc` gave 0 failures in 4,576 runs,
   after it found the parallel account lists going out of step when a push failed.
 - **Not compared yet:** `$SYS.REQ.USER.INFO` for a JWT user.
+
+**Step 8b, account JWT exports and imports.** As nats-server's accounts.go (updateAccountClaimsWithRefresh,
+checkStreamExportApproved, checkServiceExportApproved, checkAuth, checkActivation) and jwt/v2's validation have them
+(`account_links.cee`):
+- **Invalid accounts:** an account JWT with a blocking issue (jwt's AccountClaims.Validate: bad or overlapping
+  exports, bad imports or activation tokens, more imports or exports than its limits allow, wildcard exports it may
+  not have, bad default permissions or signing keys), or that is not the preloaded key's, is unusable: its users are
+  refused, and nothing imports from it, as nats-server's lookup fails. What does not decode (an unknown import or
+  export type, a field of the wrong JSON kind) is the config's error, "invalid account JWT", as for resolver_preload.
+- **Exports** are public, or name the importer's key at `account_token_position`, or need an activation token: a
+  JWT the exporter (or a signing key naming it as issuer_account) issued to the importing account for the subject,
+  within its times and not revoked by the export's `revocations`.
+- **Imports:** a stream import maps to its `local_subject`, or takes its deprecated `to` as a prefix; a service
+  import publishes on its `local_subject` (else its subject) and reaches the export's subject. One that is not
+  authorized, or whose subjects do not map, is left out, as nats-server logs it and goes on.
+- **Expiry:** an import from an activation token ends when the token expires. A client is disconnected when its
+  user JWT expires (`User Authentication Expired`) or its account's does (`Account Authentication Expired`), closed
+  as "Authentication Expired" (step 8a had left this out).
+- **Refused, as not supported yet (the config fails):** subject mappings, external authorization, message tracing,
+  latency tracking, and `$n` references in an import's local subject.
+- **Differences kept:** imports are resolved when the config is read, where nats-server resolves an account's when it
+  is first used (the same for a MEMORY resolver, but for time checks of an account that becomes valid later);
+  imports are not chained (one hop, as in step 3); /accountz lists JWT exports without their token settings.
+
+What was run, 2026-11-30:
+- **An oracle for validation** (Go, outside this tree): 35 account `nats` objects through jwt/v2 v2.8.3's decoding
+  and AccountClaims.Validate, and 12 subject pairs through IsContainedIn (`tests/fixtures/account_checks.txt`);
+  `links_tests` gives the same verdict for all 47.
+- **Suite `links`** (12 cases; JWTs from a Go program outside this tree: an exporter, two importers and an account
+  made unusable by another account's activation token) against nats-server 4d4596372: the same. Before it could
+  pass, the comparison taught two things about nats-server: an account with a blocking issue is refused whole, and
+  Go's encoder sets an activation's `iat` to now, so a revocation must be dated later to revoke it.
+- **Expiry, live** (JWTs made a few seconds before the run): a user JWT and an account JWT expiring; both servers
+  sent the same error at the same second and closed.
+- **All thirteen suites,** the operator probe (sessions and its 12 events), both system comparisons (15 of 15; all
+  but the same 4 of 33) and **unit tests** (93) pass; `ceesafec test --sweep alloc` gave 0 failures in 5,029 runs,
+  after it found the account lists one apart when the default `$G` could not be added. The `user` suite once
+  differed in one case and was the same in three reruns (it checks bcrypt passwords; not investigated further).
 
 ## Later phases
 
