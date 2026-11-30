@@ -258,8 +258,8 @@ lifecycle in `server.go`, `opts.go` and `conf/` for the subset below, and `auth.
 | 1. Sublist: literal, `*`, `>`, queue groups, pruning | **done** 2026-11-30 | `nats_core/src/sublist.cee`, `nats_core/tests/sublist_tests.cee` |
 | 2. Incremental protocol parser (PUB, HPUB, SUB, UNSUB, PING, PONG, CONNECT, INFO, +OK/-ERR) | **done** 2026-11-30 | `nats_core/src/parser.cee`, `nats_core/tests/parser_tests.cee` |
 | 3. Server core: the spike-4 design on the sublist and parser, CONNECT options, HPUB/HMSG, queue delivery, UNSUB max, PING timer, limits | **done** 2026-11-30 | `nats_core/src/{server,router,connect,subjects}.cee`, `server/` (the `nats-ceesafe` executable) |
-| 4. Conformance suite against nats-server | next | |
-| 5. Config file and flags, auth (user/password, token, bcrypt), minimal monitoring | | |
+| 4. Conformance suite against nats-server | **done** 2026-11-30 | `conformance/` (36 cases) |
+| 5. Config file and flags, auth (user/password, token, bcrypt), minimal monitoring | next | |
 
 **Step 1, the sublist.** It has nats-server's semantics, from `server/sublist.go`:
 - **Subjects:** insert rejects empty tokens and tokens after `>`, and a published subject with an empty token
@@ -369,6 +369,46 @@ What was run, 2026-11-30, with ceesafec 0.95.30 on this Mac:
   The server is below spike 4 because it does what the spike did not: a subject and payload copied per PUB, the
   router's answer for every batch, and the CONNECT state. The 1-subscriber cases trail nats-server by 10–20%.
   Finding where the time goes comes after the conformance suite.
+
+**Step 4, the conformance suite.** `conformance/` is a CeeSafe program that plays 36 scripted raw-protocol
+sessions against two servers and compares them.
+- **How a session runs:** a script sends bytes on up to four connections, in writes that can split a command
+  anywhere. After each write, every connection is read until it has been quiet for 150 ms.
+- **INFO lines** are reduced to whether their JSON has the required fields.
+- **Queue-group cases** compare the total number of messages, because the member is random.
+- **Coverage:** the 21 sessions of step 3, plus:
+  - ping before CONNECT;
+  - a command split across five writes;
+  - two connections;
+  - headers stripped for a client without them;
+  - echo off with another subscriber;
+  - request and reply across connections;
+  - a queue group across connections;
+  - unsubscribing and reusing a sid;
+  - lowercase operations;
+  - tabs between arguments;
+  - UNSUB with a maximum already reached;
+  - empty payloads;
+  - verbose PUB to nobody;
+  - `CONNECT null`;
+  - a CONNECT field of the wrong type;
+  - PONG.
+
+What was run, 2026-11-30:
+- **Two real differences on the first run:**
+  1. **A bug in nats-ceesafe:** CONNECT with `"headers":true` and an HPUB in the same write closed the connection.
+     The parser read the whole buffer before the server applied CONNECT. nats-server applies CONNECT before the
+     next byte, so the parser now pauses after each CONNECT (`Parser.parseSome`), with a test for it
+     (`parseSomePausesAfterConnect`).
+  2. **A weakness of the suite:** the queue case compared messages per connection. It now compares the total.
+- **After both fixes:**
+  - nats-server against nats-ceesafe gave **36 of 36 the same**, three times in a row, and again with the order
+    of the servers swapped.
+  - nats-server against a second nats-server gave 36 of 36 the same, which checks the suite itself.
+  - `ceesafec test` for `nats_core` gave 48 passed.
+
+To run it, start both servers, then `conformance/out/conformance <port-a> <port-b>`. Its exit status is the number
+of cases that differ.
 
 **Done when:**
 - Unchanged NATS clients connect and work, including nats.go and the `nats` CLI.

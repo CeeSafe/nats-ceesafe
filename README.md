@@ -13,6 +13,7 @@ much of nats-server the units cover is in [PORT_STATUS.md](PORT_STATUS.md).
 ```text
 nats_core/                  library package: the server (sublist, parser, router, CONNECT, server); tests/
 server/                     the nats-ceesafe executable (flags, then nats_core's Server.serve)
+conformance/                raw-protocol sessions against two servers, compared (PLAN.md, step 4)
 spikes/                     phase-0 experiments (PLAN.md)
 modules/<module>/
   ceesafe.toml              library package "nats_<module>"

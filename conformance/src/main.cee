@@ -1,0 +1,382 @@
+// The conformance suite (PLAN.md, phase 1 step 4): the same raw-protocol sessions against two servers, compared.
+//
+// Each case is a script of steps. "@N" starts a step on connection N (0 to 3), and the bytes after it, up to the
+// next "@N", are sent there in one write, so a step can split a command anywhere. After each step every connection
+// is read until it has been quiet for QUIET_MS, and what it sent, or its closing, goes into that connection's
+// transcript.
+//
+// Transcripts are compared line by line, apart from two things:
+// - **INFO lines** become `INFO`, or `INFO connect_info`, once their JSON has server_id, version, proto, headers,
+//   max_payload and client_id. Those values differ between any two servers.
+// - **"count" cases** compare how many MSG and HMSG lines arrived on all connections together, because a queue
+//   group's member is chosen at random.
+//
+// Usage:
+//   conformance <port-a> <port-b>    run every case against both servers on 127.0.0.1 and compare them
+//   conformance <port>               print each case's transcripts from one server
+// The exit status is the number of cases that differ (0: all the same).
+
+import json.Json;
+
+const QUIET_MS: u64 = 150;
+
+enum ConfError {
+    TimedOut,
+    NoMemory,
+    @from Async(AsyncError),
+    @from Io(IoError),
+}
+
+struct Step {
+    conn: usize;
+    start: usize;
+    end: usize;
+}
+
+/// The steps of a script: offsets into it.
+fn steps(script: Slice<u8>) -> Vector<Step> {
+    var out = Vector<Step>.create();
+    var i: usize = 0;
+    while (i + 1 < script.length) {
+        if (script[i] == 64u8 && script[i + 1] >= 48u8 && script[i + 1] <= 51u8) {
+            let conn = (script[i + 1] - 48u8) as usize;
+            var j = i + 2;
+            while (j + 1 < script.length && !(script[j] == 64u8 && script[j + 1] >= 48u8 && script[j + 1] <= 51u8)) {
+                j += 1;
+            }
+            if (j + 1 >= script.length) {
+                j = script.length;
+            }
+            out.push(Step { conn: conn, start: i + 2, end: j })!;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+async fn readOnce(stream: borrow AsyncTcpStream, buf: borrow mut Vector<u8>) -> Result<usize, ConfError> {
+    return Ok(await stream.read(buf.viewMut())?);
+}
+
+/// Reads what a connection sends until it is quiet for QUIET_MS; false once it has closed.
+async fn drain(
+    stream: borrow AsyncTcpStream,
+    buf: borrow mut Vector<u8>,
+    transcript: borrow mut Vector<u8>,
+) -> Result<bool, ConfError> {
+    loop {
+        match (await Async.timeout(QUIET_MS, ConfError.TimedOut, async () => await readOnce(stream, buf))) {
+            Ok(0) => {
+                transcript.extend("<closed>\r\n".bytes())!;
+                return Ok(false);
+            }
+            Ok(n) => { transcript.extend(buf.view()[0..n])!; }
+            Err(ConfError.TimedOut) => { return Ok(true); }
+            Err(_) => {
+                transcript.extend("<closed>\r\n".bytes())!;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// Runs a script against the server on `port`: one transcript per connection.
+async fn run(port: u16, script: Slice<u8>) -> Result<Vector<Vector<u8>>, ConfError> {
+    let list = steps(script);
+    var conns: usize = 0;
+    for (i in 0..list.length) {
+        if (list[i].conn + 1 > conns) {
+            conns = list[i].conn + 1;
+        }
+    }
+    var streams = Vector<AsyncTcpStream>.create();
+    var open = Vector<bool>.create();
+    var transcripts = Vector<Vector<u8>>.create();
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0u8)!;
+    for (c in 0..conns) {
+        let s = await AsyncTcpStream.connect("127.0.0.1", port)?;
+        streams.push(s)!;
+        open.push(true)!;
+        transcripts.push(Vector<u8>.create())!;
+        open[c] = await drain(borrow streams[c], mut buf, mut transcripts[c])?;
+    }
+    for (i in 0..list.length) {
+        let step = list[i];
+        if (open[step.conn]) {
+            match (await streams[step.conn].write(script[step.start..step.end])) {
+                Ok() => {}
+                Err(_) => {
+                    transcripts[step.conn].extend("<send failed>\r\n".bytes())!;
+                    open[step.conn] = false;
+                }
+            }
+        }
+        for (c in 0..conns) {
+            if (open[c]) {
+                open[c] = await drain(borrow streams[c], mut buf, mut transcripts[c])?;
+            }
+        }
+    }
+    return Ok(transcripts);
+}
+
+/// An INFO line's JSON must have these; their values are the server's own.
+fn infoSummary(json: Slice<u8>) -> StringView {
+    let doc = match (Json.parse(json)) {
+        Ok(d) => d,
+        Err(_) => { return "INFO <not json>"; }
+    };
+    let required = ["server_id", "version", "proto", "headers", "max_payload", "client_id"];
+    for (i in 0..required.length) {
+        if (doc.get(required[i]).isNull()) {
+            return "INFO <missing a required field>";
+        }
+    }
+    let connectInfo = match (doc.get("connect_info")) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+    return if (connectInfo) "INFO connect_info" else "INFO";
+}
+
+/// The transcript as compared: one line each, INFO lines summarised; in "count" mode, the number of messages.
+fn normalise(t: borrow Vector<u8>, count: bool) -> String {
+    var out = String.create();
+    let bytes = t.view();
+    var messages: u64 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= bytes.length) {
+        let atEnd = i == bytes.length;
+        if (atEnd || (bytes[i] == 10u8)) {
+            var end = i;
+            if (end > start && bytes[end - 1] == 13u8) {
+                end -= 1;
+            }
+            let line = bytes[start..end];
+            if (line.length > 0 || !atEnd) {
+                let text = StringView.fromUtf8(line) ?? "<not utf-8>";
+                if (count) {
+                    if (text.startsWith("MSG ") || text.startsWith("HMSG ")) {
+                        messages += 1;
+                    }
+                } else if (text.startsWith("INFO ")) {
+                    out.append(infoSummary(line[5..line.length]))!;
+                    out.append("\n")!;
+                } else {
+                    out.append(text)!;
+                    out.append("\n")!;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (count) {
+        out.append("messages: ")!;
+        out.appendNumber(messages)!;
+        out.append("\n")!;
+    }
+    return out;
+}
+
+fn describe(ts: borrow Vector<Vector<u8>>, count: bool) -> String {
+    var out = String.create();
+    if (count) {
+        // How many messages arrived in all, whichever member of a queue group took each.
+        var total: u64 = 0;
+        for (c in 0..ts.length) {
+            let n = normalise(borrow ts[c], true);
+            let text = n.view();
+            total += (text.sliceFrom(10).trim().parseInt<u64>()) ?? 0;
+        }
+        out.append("  messages in all: ")!;
+        out.appendNumber(total)!;
+        out.append("\n")!;
+        return out;
+    }
+    for (c in 0..ts.length) {
+        out.append("  [conn ")!;
+        out.appendNumber(c as u64)!;
+        out.append("]\n")!;
+        let n = normalise(borrow ts[c], false);
+        let lines = n.view();
+        for (part in lines.split("\n")) {
+            if (part.length() > 0) {
+                out.append("    ")!;
+                out.append(part)!;
+                out.append("\n")!;
+            }
+        }
+    }
+    return out;
+}
+
+// The cases. "exact" compares every line; "count" compares message counts.
+const V: StringView = "CONNECT {\"verbose\":false}\r\n";
+
+/// A script with "<LONG>" replaced by 5,000 bytes, longer than the 4,096-byte control line limit.
+fn expand(script: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let marker = "<LONG>".bytes();
+    var i: usize = 0;
+    while (i < script.length) {
+        if (i + marker.length <= script.length && script[i..i + marker.length] == marker) {
+            for (k in 0..5000) {
+                out.push(97u8)!;
+            }
+            i += marker.length;
+        } else {
+            out.push(script[i])!;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn main() {
+    let a = (Process.argument(1) ?? "").parseInt<u16>();
+    let b = (Process.argument(2) ?? "").parseInt<u16>();
+    let first = match (a) {
+        Some(p) => p,
+        null => {
+            Console.writeError("usage: conformance <port-a> [<port-b>]\n");
+            Process.exit(2);
+        }
+    };
+    let caseNames = [
+        "connect with defaults (verbose)",
+        "nats.go-style connect and async INFO",
+        "sub, pub, pub with reply, unsub (verbose)",
+        "echo off",
+        "hpub to a headers client",
+        "hpub without headers",
+        "no responders",
+        "no responders without headers",
+        "unsub with a maximum",
+        "unknown operation",
+        "bad pub arguments",
+        "max payload",
+        "bad connect json",
+        "pedantic: wildcard in a published subject",
+        "invalid subscription subject",
+        "client protocol 2",
+        "pub before connect",
+        "wildcards and their delivery order",
+        "max control line",
+        "duplicate sid",
+        "ping before connect",
+        "commands split across writes",
+        "two connections",
+        "headers stripped for a client without them",
+        "echo off still delivers to others",
+        "request and reply across connections",
+        "queue group across connections (count)",
+        "unsub and subscribe again with the sid",
+        "lowercase operations",
+        "tabs between arguments",
+        "unsub with a maximum already reached",
+        "empty payload",
+        "verbose pub to nobody",
+        "connect json null",
+        "connect field of the wrong type",
+        "pong is accepted",
+    ];
+    let caseModes = [
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false,
+        false, false, false, false,
+    ];
+    let caseScripts = [
+        "@0CONNECT {}\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"pedantic\":false,\"protocol\":1,\"headers\":true,\"no_responders\":true}\r\n@0PING\r\n",
+        "@0CONNECT {}\r\n@0SUB foo 1\r\n@0PUB foo 5\r\nhello\r\n@0PUB foo reply 2\r\nhi\r\n@0UNSUB 1\r\n@0PUB foo 1\r\nx\r\n",
+        "@0CONNECT {\"verbose\":false,\"echo\":false}\r\n@0SUB foo 1\r\n@0PUB foo 1\r\nx\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"headers\":true}\r\n@0SUB foo 1\r\n@0HPUB foo 12 14\r\nNATS/1.0\r\n\r\nhi\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0HPUB foo 12 14\r\nNATS/1.0\r\n\r\nhi\r\n",
+        "@0CONNECT {\"verbose\":false,\"headers\":true,\"no_responders\":true}\r\n@0SUB _INBOX.x 9\r\n@0PUB nobody _INBOX.x 2\r\nhi\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"no_responders\":true}\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SUB foo 1\r\n@0UNSUB 1 2\r\n@0PUB foo 1\r\na\r\nPUB foo 1\r\nb\r\nPUB foo 1\r\nc\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0FOO\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0PUB foo\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0PUB foo 2000000\r\n",
+        "@0CONNECT {bad\r\n",
+        "@0CONNECT {\"verbose\":false,\"pedantic\":true}\r\n@0PUB foo.* 1\r\nx\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SUB foo..bar 1\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false,\"protocol\":2}\r\n",
+        "@0SUB foo 1\r\nPUB foo 1\r\nx\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SUB foo.* 1\r\nSUB foo.> 2\r\nSUB > 3\r\n@0PUB foo.bar 1\r\nx\r\nPUB foo.bar.baz 1\r\ny\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SUB <LONG> 1\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SUB foo 1\r\nSUB bar 1\r\n@0PUB foo 1\r\nx\r\nPUB bar 1\r\ny\r\n@0PING\r\n",
+        "@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\n@0SU@0B foo 1\r@0\n@0PUB fo@0o 5\r\nhel@0lo\r\n@0PI@0NG\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nPING\r\n@1CONNECT {\"verbose\":false}\r\nPUB foo 2\r\nhi\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"headers\":true}\r\nHPUB foo 12 14\r\nNATS/1.0\r\n\r\nhi\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nPING\r\n@1CONNECT {\"verbose\":false,\"echo\":false}\r\nSUB foo 7\r\nPUB foo 1\r\nx\r\nPING\r\n@0PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB svc 1\r\nPING\r\n@1CONNECT {\"verbose\":false}\r\nSUB _INBOX.r 5\r\nPUB svc _INBOX.r 3\r\nask\r\nPING\r\n@0PUB _INBOX.r 6\r\nanswer\r\nPING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB work q 1\r\nPING\r\n@1CONNECT {\"verbose\":false}\r\nSUB work q 1\r\nPING\r\n@2CONNECT {\"verbose\":false}\r\nPUB work 1\r\na\r\nPUB work 1\r\nb\r\nPUB work 1\r\nc\r\nPUB work 1\r\nd\r\nPUB work 1\r\ne\r\nPUB work 1\r\nf\r\nPING\r\n@0PING\r\n@1PING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nUNSUB 1\r\nSUB bar 1\r\nPUB foo 1\r\nx\r\nPUB bar 1\r\ny\r\nPING\r\n",
+        "@0connect {\"verbose\":false}\r\nsub foo 1\r\npub foo 1\r\nx\r\nping\r\n",
+        "@0CONNECT\t{\"verbose\":false}\r\nSUB\tfoo\t1\r\nPUB\tfoo\treply\t1\r\nx\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nPUB foo 1\r\na\r\nPUB foo 1\r\nb\r\nUNSUB 1 2\r\nPUB foo 1\r\nc\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nSUB foo 1\r\nPUB foo 0\r\n\r\nPUB foo reply 0\r\n\r\nPING\r\n",
+        "@0CONNECT {}\r\nPUB nobody 1\r\nx\r\nPING\r\n",
+        "@0CONNECT null\r\nPING\r\n",
+        "@0CONNECT {\"verbose\":\"no\"}\r\n",
+        "@0CONNECT {\"verbose\":false}\r\nPONG\r\nPING\r\n",
+    ];
+    var differing: u32 = 0;
+    for (i in 0..caseNames.length) {
+        let expanded = expand(caseScripts[i].bytes());
+        let script = expanded.view();
+        let ta = match (Async.run(run(first, script))) {
+            Ok(t) => t,
+            Err(_) => {
+                Console.write("ERROR ");
+                Console.writeLine(caseNames[i]);
+                differing += 1;
+                continue;
+            }
+        };
+        match (b) {
+            null => {
+                Console.write("== ");
+                Console.writeLine(caseNames[i]);
+                Console.write(describe(borrow ta, caseModes[i]).view());
+            }
+            Some(second) => {
+                let tb = match (Async.run(run(second, script))) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        Console.write("ERROR ");
+                        Console.writeLine(caseNames[i]);
+                        differing += 1;
+                        continue;
+                    }
+                };
+                let da = describe(borrow ta, caseModes[i]);
+                let db = describe(borrow tb, caseModes[i]);
+                if (da.view() == db.view()) {
+                    Console.write("same    ");
+                    Console.writeLine(caseNames[i]);
+                } else {
+                    differing += 1;
+                    Console.write("DIFFERS ");
+                    Console.writeLine(caseNames[i]);
+                    Console.writeLine(" first server:");
+                    Console.write(da.view());
+                    Console.writeLine(" second server:");
+                    Console.write(db.view());
+                }
+            }
+        }
+    }
+    Console.write("cases ");
+    Console.write(caseNames.length);
+    Console.write(", differing ");
+    Console.writeLine(differing);
+    Process.exit(truncate<i32>(differing));
+}
