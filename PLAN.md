@@ -568,8 +568,8 @@ sessions, becomes conformance cases, and its tests become unit tests.
 | 3. Imports and exports: streams and services between accounts | **done** 2026-11-30 | `nats_core/src/imports.cee`, `router.cee` (shadow subscriptions, reply mappings), `options.cee`; conformance suite `imports` |
 | 4. nkeys: users by public key, the INFO nonce, signature checks (pkey's Ed25519) | **done** 2026-11-30 | `nats_core/src/nkeys.cee`, `auth.cee`, `options.cee`, `server.cee` (the nonce); conformance suite `nkeys` |
 | 5. TLS: client connections (the one-task design of spike 5), verify and certificates | **done** 2026-11-30 | `nats_core/src/secure.cee`, `server.cee` (the handshake, the TLS task), `options.cee`, `server/` flags; conformance suites `tls`, `tlsverify` |
-| 6. allow_responses, max_connections and max_subscriptions, no_auth_user | next | |
-| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | | |
+| 6. allow_responses, max_connections and max_subscriptions, no_auth_user | **done** 2026-11-30 | `auth.cee`, `router.cee` (SUB answers, reply grants), `server.cee`, `options.cee`; conformance suites `limits`, `responses` |
+| 7. Config reload (SIGHUP), system account events, more monitoring (/subsz, /accountz) | next | |
 | 8. JWT and operator mode, resolver | | |
 
 **Step 1, users lists and permissions.** `authorization { users: [...] }` has entries with a user/username,
@@ -766,6 +766,44 @@ What was run, 2026-11-30:
 - **Other suites,** with freshly started servers: core 36, user 12, token 5, perms 12, accounts 8, imports 17 and
   nkeys 12 are all still the same.
 - **Unit tests:** `nats_core` gives 73 passed; `ceesafec test --sweep alloc` gave 0 failures in 2,889 runs.
+
+**Step 6, allow_responses, connection and subscription limits, no_auth_user.** Read from upstream
+`server/client.go` (createClientEx's max connections check, subsAtLimit, processSubEx, deliverMsg's reply
+tracking, pubAllowedWithResp, responseAllowed, pruneReplyPerms), `server/auth.go` (validateResponsePermissions,
+validateNoAuthUser, the no_auth_user substitution) and `server/opts.go` (parseAllowResponses).
+- **max_connections** (`max_conn`; nats-server's default 65,536; negative refuses everyone): a client past it gets
+  INFO, then `-ERR 'maximum connections exceeded'`, and is closed and not counted.
+- **max_subscriptions** (`max_subs`) per connection: past it, a SUB gets `-ERR 'maximum subscriptions exceeded'` and
+  the connection goes on. nats-server checks it before a duplicate sid and before the subject's validity, and
+  sends verbose's +OK only after, so the router, which holds the subscriptions, now answers every SUB: the limit,
+  then `Invalid Subject`, then +OK (a duplicate sid still gets its +OK).
+- **no_auth_user:** a CONNECT without user, password and token becomes that user (by name, with its password as if
+  sent, or as an nkey user without a signature). The first INFO leaves out `auth_required`; the one after the first
+  PING has it again, as nats-server's does. A user with a bcrypt password cannot serve, since nats-server compares
+  the hash with itself; both servers refuse it.
+- **allow_responses** (`true`, or `{max, expires}`; default one response within 2 minutes; negative is no limit):
+  without a publish allow list the user may publish only responses. Each message delivered with a reply to such a
+  connection grants that reply subject; a publish the lists deny goes to the router, which allows it while the
+  grant has uses left and has not expired (each try counts, as in responseAllowed). Grants are pruned past 4,096
+  or every second.
+- **Not yet:** account-level limits (accounts' `limits`, JWT limits), `max_subscription_tokens`.
+
+What was run, 2026-11-30:
+- **Raw sessions against nats-server** for each feature: the third connection with `max_connections: 2`,
+  subscriptions at the limit (with a duplicate sid, after UNSUB, an invalid subject, queue groups), no_auth_user
+  with and without credentials, and responses once, twice with `max: 2`, after `expires`, with an allow list. With
+  the probes' own noise set aside (the first PING's random time), both servers gave the same.
+- **A probe mistake:** an early `max`/`expires` session seemed to show nats-server refusing every response; it was
+  the probe (a payload length was wrong, and three responders were sharing one request). Taken one at a time, the
+  limits behave as the code reads.
+- **The `limits` suite,** 7 cases on `conformance/configs/limits.conf`, gave **7 of 7 the same**. **The `responses`
+  suite,** 9 cases on `conformance/configs/responses.conf`, gave **9 of 9 the same** once the INFO after the first
+  PING kept `auth_required` (the suite found that difference; INFO summaries now show auth_required).
+- **Config errors:** 7 invalid configs; 6 gave nats-server's text, and one (`max_connections: "x"`) is a Go panic
+  message on nats-server and a plain error here. 6 are unit tests, with the no_auth_user identification.
+- **Other suites,** with freshly started servers: core 36, user 12, token 5, perms 12, accounts 8, imports 17,
+  nkeys 12, tls 8 and tlsverify 4 are all still the same.
+- **Unit tests:** `nats_core` gives 75 passed; `ceesafec test --sweep alloc` gave 0 failures in 3,195 runs.
 
 ## Later phases
 

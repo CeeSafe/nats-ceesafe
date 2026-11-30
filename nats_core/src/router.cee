@@ -39,6 +39,8 @@ public struct ConnOptions {
     version: String;
     /// The round trip estimated at CONNECT (the time since the connection was accepted), in nanoseconds.
     rttNs: u64;
+    /// The user's allow_responses, if any.
+    responses: ResponsePermission?;
 }
 
 /// One connection, as /connz reports it.
@@ -92,12 +94,16 @@ public enum Cmd {
     /// conn, its subscribe deny list: from now on, nothing matching it is delivered to that connection
     /// (loadMsgDenyFilter, for a wildcard subscription that takes in a denied subject)
     DenyFilter(u64, Vector<String>),
-    /// conn, subject, queue, sid
-    Sub(u64, Vector<u8>, Vector<u8>?, Vector<u8>),
+    /// conn, subject, queue, sid, verbose, whether the subject is valid. The router answers it: the subscription
+    /// limit first, then an invalid subject, then +OK for verbose (processSubEx's order).
+    Sub(u64, Vector<u8>, Vector<u8>?, Vector<u8>, bool, bool),
     /// conn, sid, max (-1: none)
     Unsub(u64, Vector<u8>, i64),
     /// conn, subject, reply, header size (-1: none), message
     Pub(u64, Vector<u8>, Vector<u8>?, i64, Vector<u8>),
+    /// A publish the permission lists deny, from a user with allow_responses: delivered if the subject is the reply
+    /// of a message the connection received (responseAllowed), else the -ERR line given. With verbose, +OK first.
+    ResponsePub(u64, Vector<u8>, Vector<u8>?, i64, Vector<u8>, bool, Vector<u8>),
     Gone(u64),
     /// conn, the round trip its last PONG measured (nanoseconds)
     Rtt(u64, u64),
@@ -137,7 +143,21 @@ struct Conn {
     denyFilter: Sublist?;
     account: u32;
     rttNs: u64;
+    /// allow_responses, and the reply subjects it was given, with when and how often used (client.replies).
+    responses: ResponsePermission?;
+    replies: HashMap<Vector<u8>, ReplyGrant>;
+    lastPrune: u64;
 }
+
+struct ReplyGrant {
+    at: u64;
+    n: i64;
+}
+
+/// replyPermLimit and replyPruneTime: the reply grants are pruned past 4,096 new ones, or a second after the last
+/// prune.
+const REPLY_PRUNE_COUNT: usize = 4096;
+const REPLY_PRUNE_NS: u64 = 1000000000;
 
 struct Subscription {
     used: bool;
@@ -167,6 +187,41 @@ struct Response {
     /// When it was made or last used (monotonic nanoseconds), and how long it lasts.
     at: u64;
     thresholdNs: u64;
+}
+
+/// deliverMsg's reply tracking: a new grant for the reply subject, and pruneReplyPerms now and then.
+fn grantReply(c: borrow mut Conn, reply: Slice<u8>) -> Result<void, AllocError> {
+    let now = Clock.monotonicNanos();
+    var key = Vector<u8>.create();
+    key.extend(reply)?;
+    let _ = c.replies.put(key, ReplyGrant { at: now, n: 0 })?;
+    if (c.replies.length() > REPLY_PRUNE_COUNT || now - c.lastPrune > REPLY_PRUNE_NS) {
+        c.lastPrune = now;
+        var maxMsgs: i64 = 0;
+        var expiresMs: i64 = 0;
+        match (borrow c.responses) {
+            Some(r) => {
+                maxMsgs = r.maxMsgs;
+                expiresMs = r.expiresMs;
+            }
+            null => {}
+        }
+        var old = Vector<Vector<u8>>.create();
+        for (i in 0..c.replies.length()) {
+            let g = c.replies.valueAt(i);
+            let used = maxMsgs > 0 && g.n >= maxMsgs;
+            let expired = expiresMs > 0 && now - g.at > truncate<u64>(expiresMs) * 1000000;
+            if (used || expired) {
+                var k = Vector<u8>.create();
+                k.extend(c.replies.keyAt(i).view())?;
+                old.push(k)?;
+            }
+        }
+        for (i in 0..old.length) {
+            let _ = c.replies.remove(borrow old[i]);
+        }
+    }
+    return Ok();
 }
 
 /// The characters of generated reply subjects (nats-server's digits, base 62).
@@ -321,6 +376,8 @@ public struct Router {
     replyPrefixes: Vector<Vector<u8>>;
     madeResponses: u64;
     scratch: Vector<u8>;
+    /// max_subscriptions per connection (0 and -1: none; below -1, nats-server refuses every SUB).
+    maxSubscriptions: i64;
 
     public fn create(
         maxPending: u64,
@@ -373,7 +430,70 @@ public struct Router {
             replyPrefixes: replyPrefixes,
             madeResponses: 0,
             scratch: Vector<u8>.create(),
+            maxSubscriptions: 0,
         });
+    }
+
+    /// max_subscriptions: how many subscriptions a connection may have (0: no limit).
+    public fn limitSubscriptions(borrow mut this, max: i64) {
+        this.maxSubscriptions = max;
+    }
+
+    /// A line of the server's own (an -ERR or +OK) into a connection's buffer, in order with its messages.
+    fn sendLine(borrow mut this, conn: u64, line: Slice<u8>) -> Result<void, RouterError> {
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => {
+                match (c.buf.extend(line)) {
+                    Ok() => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+                if (!c.dirty) {
+                    c.dirty = true;
+                    match (this.dirty.push(conn)) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// responseAllowed: the subject is a reply the connection was given, used fewer than max times and within
+    /// its expiry; each use counts, and a grant past either limit goes.
+    fn responseAllowed(borrow mut this, conn: u64, subject: Slice<u8>) -> bool {
+        var key = Vector<u8>.create();
+        if (!key.extend(subject).isOk()) {
+            return false;
+        }
+        let now = Clock.monotonicNanos();
+        let c = match (this.conns.getMut(borrow conn)) {
+            Some(c) => c,
+            null => { return false; }
+        };
+        let limits = match (borrow c.responses) {
+            Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
+            null => { return false; }
+        };
+        var remove = false;
+        match (c.replies.getMut(borrow key)) {
+            Some(g) => {
+                g.n += 1;
+                if (limits.maxMsgs > 0 && g.n > limits.maxMsgs) {
+                    remove = true;
+                } else if (limits.expiresMs > 0 && now - g.at > truncate<u64>(limits.expiresMs) * 1000000) {
+                    remove = true;
+                } else {
+                    return true;
+                }
+            }
+            null => { return false; }
+        }
+        if (remove) {
+            let _ = c.replies.remove(borrow key);
+        }
+        return false;
     }
 
     /// Runs until the commands channel closes.
@@ -409,6 +529,17 @@ public struct Router {
                     Cmd.Pub(conn, subject, reply, hdr, message) => {
                         this.publish(conn, subject.view(), reply, hdr, message.view())?;
                         fedSomeone = true;
+                    }
+                    Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
+                        if (this.responseAllowed(conn, subject.view())) {
+                            if (verbose) {
+                                this.sendLine(conn, "+OK\r\n".bytes())?;
+                            }
+                            this.publish(conn, subject.view(), reply, hdr, message.view())?;
+                            fedSomeone = true;
+                        } else {
+                            this.sendLine(conn, refusal.view())?;
+                        }
                     }
                     other => { this.apply(other)?; }
                 }
@@ -455,6 +586,9 @@ public struct Router {
                     denyFilter: null,
                     account: 0,
                     rttNs: 0,
+                    responses: null,
+                    replies: HashMap<Vector<u8>, ReplyGrant>.create(),
+                    lastPrune: Clock.monotonicNanos(),
                 };
                 this.totalConnections += 1;
                 match (this.conns.put(id, conn)) {
@@ -473,6 +607,7 @@ public struct Router {
                         c.lang = o.lang;
                         c.version = o.version;
                         c.rttNs = o.rttNs;
+                        c.responses = o.responses;
                     }
                     null => {}
                 }
@@ -495,7 +630,9 @@ public struct Router {
                 let snapshot = this.snapshot(withSubjects);
                 let _ = reply.trySend(snapshot);
             }
-            Cmd.Sub(id, subject, queue, sid) => { this.subscribe(id, subject, queue, sid)?; }
+            Cmd.Sub(id, subject, queue, sid, verbose, valid) => {
+                this.subscribe(id, subject, queue, sid, verbose, valid)?;
+            }
             Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
             Cmd.Gone(id) => { this.forget(id); }
             Cmd.Rtt(id, ns) => {
@@ -505,6 +642,7 @@ public struct Router {
                 }
             }
             Cmd.Pub(_, _, _, _, _) => {}
+            Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
         }
         return Ok();
     }
@@ -541,16 +679,35 @@ public struct Router {
         subject: Vector<u8>,
         queue: Vector<u8>?,
         sid: Vector<u8>,
+        verbose: bool,
+        valid: bool,
     ) -> Result<void, RouterError> {
         var account: u32 = 0;
+        var duplicate = false;
+        var atLimit = false;
         match (this.conns.get(borrow id)) {
             Some(c) => {
-                if (c.sids.contains(borrow sid)) {
-                    return Ok(); // nats-server ignores a SUB whose sid is in use
-                }
+                // subsAtLimit: len(c.subs) >= msubs, unless msubs is jwt.NoLimit (0 is taken as no limit too).
+                let m = this.maxSubscriptions;
+                atLimit = m != 0 && m != -1 && truncate<i64>(c.sids.length()) >= m;
+                duplicate = c.sids.contains(borrow sid);
                 account = c.account;
             }
             null => { return Ok(); }
+        }
+        // processSubEx: the limit, then the subject (the sublist refuses it), then +OK; a SUB whose sid is in use
+        // changes nothing but still gets its +OK.
+        if (atLimit) {
+            return this.sendLine(id, "-ERR 'maximum subscriptions exceeded'\r\n".bytes());
+        }
+        if (!valid) {
+            return this.sendLine(id, "-ERR 'Invalid Subject'\r\n".bytes());
+        }
+        if (verbose) {
+            this.sendLine(id, "+OK\r\n".bytes())?;
+        }
+        if (duplicate) {
+            return Ok();
         }
         let hasQueue = queue.isSome();
         let queueBytes = queue ?? Vector<u8>.create();
@@ -774,6 +931,17 @@ public struct Router {
         let conn = s.conn;
         match (this.conns.getMut(borrow conn)) {
             Some(c) => {
+                // allow_responses: the reply subject becomes one the connection may publish to.
+                if (c.responses.isSome()) {
+                    match (reply) {
+                        Some(r) => {
+                            if (!grantReply(mut c, r).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                        null => {}
+                    }
+                }
                 let size = (if (hdr > 0 && !c.headers) message.length - truncate<usize>(
                     hdr,
                 ) else message.length) as u64;

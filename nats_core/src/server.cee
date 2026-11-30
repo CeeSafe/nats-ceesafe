@@ -36,6 +36,10 @@ public struct ServerOptions {
     public tls: TlsOptions;
     /// Whether the auth timeout was set; if not, with TLS it is the TLS timeout plus 1 s (getDefaultAuthTimeout).
     public authTimeoutSet: bool;
+    /// max_connections: 0 means nats-server's default, 65,536; a negative value refuses every client.
+    public maxConnections: i64;
+    /// max_subscriptions per connection: 0 (or -1) for none.
+    public maxSubscriptions: i64;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -55,6 +59,8 @@ public struct ServerOptions {
         httpHost: String.create(),
         tls: TlsOptions.none(),
         authTimeoutSet: false,
+        maxConnections: 65536,
+        maxSubscriptions: 0,
     };
 }
 
@@ -85,6 +91,11 @@ struct Shared {
     tls: TlsConfig?;
     tlsVerify: bool;
     tlsTimeoutMs: u64;
+    /// INFO's auth_required: off when there is a no_auth_user, though CONNECT is still checked.
+    infoAuthRequired: bool;
+    maxConnections: i64;
+    /// The client connections now open (s.clients).
+    connections: Arc<AtomicU64>;
 }
 
 fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
@@ -120,6 +131,9 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
+    }
+    if (!c.noAuthUser.append(a.noAuthUser.view()).isOk()) {
+        return Err(ServeError.NoMemory);
     }
     c.defaultPermissions = match (borrow a.defaultPermissions) {
         Some(p) => copyPermissions(p),
@@ -217,7 +231,9 @@ fn infoLine(
     w.extend(",\"port\":".bytes())?;
     appendDecimal(mut w, shared.port as u64)?;
     w.extend(",\"headers\":true".bytes())?;
-    if (shared.authRequired) {
+    // With a no_auth_user, nats-server leaves auth_required out of the first INFO only (createClientEx clears it
+    // in that INFO's copy); the one after the first PING has it.
+    if (if (connectInfo) shared.authRequired else shared.infoAuthRequired) {
         w.extend(",\"auth_required\":true".bytes())?;
     }
     if (shared.tls.isSome()) {
@@ -430,6 +446,13 @@ async fn handle(
                 version: copyText(o.version.view()),
                 // processConnect's estimate: the time since the connection was accepted (computeRTT, at least 1).
                 rttNs: sinceAtLeastOne(rttStart.get().load()),
+                responses: match (borrow session.permissions) {
+                    Some(p) => match (borrow p.responses) {
+                        Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
+                        null => null,
+                    },
+                    null => null,
+                },
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (o.protocol < 0 || o.protocol > 1) {
@@ -526,16 +549,9 @@ async fn handle(
                 }
                 queueCmd(session, Cmd.DenyFilter(session.id, list))?;
             }
-            if (!isValidSubject(subject.view())) {
-                await flush(session, commands, answer)?;
-                let _ = sendText(out, pending, "-ERR 'Invalid Subject'\r\n");
-                return Ok(Next.Go);
-            }
-            queueCmd(session, Cmd.Sub(session.id, subject, queue, sid))?;
-            if (session.verbose) {
-                await flush(session, commands, answer)?;
-                let _ = sendText(out, pending, "+OK\r\n");
-            }
+            // The router answers the rest: max_subscriptions, then an invalid subject, then verbose's +OK.
+            let valid = isValidSubject(subject.view());
+            queueCmd(session, Cmd.Sub(session.id, subject, queue, sid, session.verbose, valid))?;
         }
         Op.Unsub(sid, max) => {
             queueCmd(session, Cmd.Unsub(session.id, sid, max))?;
@@ -564,6 +580,23 @@ async fn handle(
                 let _ = text.append("-ERR 'Permissions Violation for Publish to ");
                 quoted(mut text, subject.view());
                 let _ = text.append("'\r\n");
+                let mayRespond = match (borrow session.permissions) {
+                    Some(p) => p.responses.isSome(),
+                    null => false,
+                };
+                if (mayRespond) {
+                    // allow_responses: the router knows the replies this connection was given.
+                    var refusal = Vector<u8>.create();
+                    match (refusal.extend(text.view().bytes())) {
+                        Ok() => {}
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                    queueCmd(
+                        session,
+                        Cmd.ResponsePub(session.id, subject, reply, hdr, message, session.verbose, refusal),
+                    )?;
+                    return Ok(Next.Go);
+                }
                 let _ = sendText(out, pending, text.view());
                 return Ok(Next.Go);
             }
@@ -1029,11 +1062,34 @@ async fn readAndWrite(
     return Ok(true);
 }
 
+/// A client connection, counted while it is open; past max_connections it gets INFO and an -ERR, and is not
+/// counted (createClientEx).
 async fn connection(
     stream: AsyncTcpStream,
     id: u64,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let counter = shared.get().connections.clone();
+    let before = counter.get().fetchAdd(1);
+    let max = shared.get().maxConnections;
+    let admitted = max >= 0 && truncate<i64>(before) < max;
+    if (!admitted) {
+        let _ = counter.get().fetchSub(1);
+    }
+    let result = await connectionBody(stream, id, shared, commands, admitted);
+    if (admitted) {
+        let _ = counter.get().fetchSub(1);
+    }
+    return result;
+}
+
+async fn connectionBody(
+    stream: AsyncTcpStream,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+    admitted: bool,
 ) -> Result<void, ServeError> {
     let _ = stream.setNoDelay(true);
     var clientIp = Vector<u8>.create();
@@ -1066,6 +1122,10 @@ async fn connection(
     match (await stream.write(info.view())) {
         Ok() => {}
         Err(_) => { return Ok(); }
+    }
+    if (!admitted) {
+        let _ = await stream.write("-ERR 'maximum connections exceeded'\r\n".bytes());
+        return Ok();
     }
     // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout.
     var plain: AsyncTcpStream? = stream;
@@ -1231,6 +1291,12 @@ public struct Server {
             tls: tlsConfig,
             tlsVerify: options.tls.verify,
             tlsTimeoutMs: options.tls.timeoutMs,
+            infoAuthRequired: options.auth.required() && options.auth.noAuthUser.view().length() == 0,
+            maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+            connections: match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            },
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -1247,6 +1313,7 @@ public struct Server {
             Ok(r) => r,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
+        router.limitSubscriptions(options.maxSubscriptions);
         let routerCommands = commands.clone();
         // Monitoring, when an HTTP port is set.
         let httpHost = copyText(if (options.httpHost.view().length() > 0) options.httpHost.view()
