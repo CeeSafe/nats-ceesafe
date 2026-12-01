@@ -1654,6 +1654,52 @@ What was run, 2026-12-01:
 - **Unit tests** (127) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,666 runs; every earlier suite is
   unchanged.
 
+### Phase 3: where it stands (2026-12-01)
+
+All seven steps are done: routes (with pooling, per-account routes, s2 compression, TLS and permissions), the system
+account across the cluster, leaf nodes (hub and leaf, TLS, credentials, deny lists, clusters on both sides) and
+gateways (clusters behind them, implicit gateways and gossip, TLS).
+
+**Done when:**
+1. **An unchanged client works across each topology, and both servers answer it the same.** nats.go v1.55.0 (the
+   program is outside this tree), in three topologies, each run all nats-server and then with nats-ceesafe nodes:
+   - **A three-server cluster** (every server naming all three seeds, itself included): discovery of the others'
+     client URLs, a subject heard on two servers, a queue group over all three (30 messages, each once), a request
+     across, and failover: the client's server is killed, the client reconnects to a server it discovered and keeps
+     its subscription. Six mixes.
+   - **A hub and a leaf:** requests both ways, messages both ways, a queue group on both kept on the publisher's
+     side. Three mixes.
+   - **Two two-server clusters behind gateways:** nats.go's requests (one wildcard inbox, so `_GR_` replies) both
+     ways, a queue group in both clusters kept in the publisher's, a queue group only in the other cluster, and a
+     queue service in both answered in the requester's. Six mixes.
+
+   All fifteen gave the same lines as nats-server, twice over. The first runs found two faults:
+   - **Queue groups over a leaf:** a leaf's member (over the leaf connection, or a route's with a leaf origin) was
+     chosen like any other. nats-server keeps it as a fallback (processMsgResults' `rsub`), so a group with a member
+     on each side stays on the publisher's side. Two `leaf` cases now check it.
+   - **Route flapping:** two servers that dial each other at once can each close the other's route as the duplicate.
+     Ours redialed after exactly one second, so the two could collide again and again. nats-server adds up to 100ms
+     (reConnectToRoute), and ours now does too. Seen with two nats-ceesafe servers and a nats-server one, as a client
+     on one of them whose INFOs dropped and re-added a server's URL.
+2. **The conformance suites give the same transcripts against both servers:** the 15 phase 2 suites, and routes,
+   routes_imports and gossip (in several solicit modes), compression and route TLS, routes_perms, leaf, leaf_accounts,
+   leaf_cluster, leaf_deny, leaf_clusters, gateway (and over TLS) and gateway_clusters, in every mix tried.
+3. **Checked while closing the phase:** `reject_unknown_cluster` was accepted and ignored, which let in a gateway it
+   should refuse. It is now nats-server's: an inbound gateway not known here is refused (`-ERR 'Connection to gateway
+   "B" rejected'`), and so is a gateway's gossip of one; route gossip is not checked, as in nats-server. With B set
+   and naming no gateway, A dialing B: refused, with no message across, with either server on either side; with B
+   naming A, accepted. Configured gateways are now dialed after a second, as nats-server does
+   (gatewaySolicitDelay); before that, a refused A dialed once more than nats-server's in the same time.
+
+Still open from phase 3 (none blocks phase 4):
+- **Not followed:** a hub's `leafnode_urls`; gateway URLs advertised from a 0.0.0.0 listener are `0.0.0.0:port`
+  (nats-server picks the machine's address).
+- **Not done:** an inbound gateway's later INFO updates (sendAsyncGatewayInfo); a remote gateway's own `tls` block
+  (refused as not supported yet); gateway `connect_retries`, `connect_backoff`, `advertise` and `write_deadline`
+  (accepted, nats-server's defaults kept).
+- **Kept differences:** routes' and gateways' log lines; race outcomes for account limits and loops, which differ
+  between nats-server runs too.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
