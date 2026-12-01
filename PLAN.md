@@ -1700,6 +1700,58 @@ Still open from phase 3 (none blocks phase 4):
 - **Kept differences:** routes' and gateways' log lines; race outcomes for account limits and loops, which differ
   between nats-server runs too.
 
+## Phase 4: storage, Raft and JetStream
+
+nats-server 4d4596372's JetStream is about 66,000 lines of Go (filestore 15,000, jetstream_cluster 15,000, stream
+9,500, consumer 7,300, raft 6,400, jetstream_api 6,000, memstore 3,200, jetstream 3,100, store 700). The plan, in
+dependency order. Each step has an oracle outside the code under test:
+- **Stores** (no wire protocol): a copy of nats-server 4d4596372's `server` package in the scratchpad, with one file
+  added that exposes its stores to a driver program. The driver runs scripted and random operation sequences, and
+  its outputs become fixtures (`nats_core/tests/fixtures`) that the CeeSafe stores must reproduce exactly. The
+  driver and the copy stay outside this tree.
+- **The JetStream API** (`$JS.API.>` requests, PubAcks, consumer deliveries): the conformance suite against both
+  servers, with created times, server ids and nonces normalised, as phase 2 did for the system account.
+- **Files on disk:** the filestore's directory written by one server and read by the other, both ways.
+- **Raft and clustered JetStream:** mixed clusters only, since the wire is observable but the internals are large.
+
+| Step | State | Where |
+|---|---|---|
+| 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
+| 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | | |
+| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | | |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
+| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
+| 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
+| 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
+
+**Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
+results against both servers, on one server and in a mixed cluster; and a stream directory moves between them.
+
+**Step 1, the memory store** (2026-12-01; store.go, memstore.go):
+- **The store** keeps nats-server's structures where they show in results: the messages by sequence, each subject's
+  count and first and last sequences, updated lazily after removals as nats-server does (firstNeedsUpdate,
+  lastNeedsUpdate, recalculateForSubj), and the deleted sequences (dmap), which `State` lists only between the first
+  and last sequences and prunes outside them. A message's size is its subject, header and body and 16
+  (memStoreMsgSize). Filtered states count exactly; nats-server's shortcuts (excluding instead of counting, linear
+  scan or subject tree) give the same numbers and are not copied. Subjects are matched by scanning; a subject tree
+  can come when performance needs it.
+- **Not yet:** age limits and message TTLs (timers; step 2 checks them through the server), scheduling, sources'
+  state, the encoded stream state, deleted-block sync, the sublist forms of next and pending, and the consumer
+  store (step 3).
+
+What was run, 2026-12-01:
+- **The oracle:** nats-server 4d4596372's `server` package copied to the scratchpad, with one file added
+  (`OracleStoreRun`) that runs an operation script against `newMemStore` and prints each result; a Go program feeds
+  it scripts from a seeded generator (both outside this tree). Ten limit and discard configurations, seven subjects
+  over two levels, ten filters with `*` and `>`, headers with and without `Nats-Rollup`, and every operation above
+  at random, with the times from the script's clock.
+- **`store_tests`** replays `tests/fixtures/store_mem.txt` (seed 1: about 2,900 operations) and compares every
+  result: all the same. Nineteen seeds in all (about 75,000 operations) were replayed the same way while writing
+  the store: all the same, after one fix in the test's own formatting (the driver prints `skip=` on every load
+  error).
+- **Unit tests** (128) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,866 runs.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

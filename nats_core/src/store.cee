@@ -1,0 +1,1382 @@
+// JetStream's stores (PLAN.md, phase 4 step 1): the store interface's types and the memory store, as nats-server
+// 4d4596372's store.go and memstore.go define them. The results are checked against nats-server's own store
+// through the fixtures in tests/fixtures/store_*.txt.
+
+/// store.go's errors.
+public enum StoreError {
+    Closed,
+    NotFound,
+    Eof,
+    MaxMsgs,
+    MaxBytes,
+    MaxMsgsPerSubject,
+    SequenceMismatch,
+    TooManyResults,
+    NoMemory,
+}
+
+/// The errors' texts, as nats-server's.
+public fn storeErrorText(e: StoreError) -> StringView => match (e) {
+    StoreError.Closed => "store is closed",
+    StoreError.NotFound => "no message found",
+    StoreError.Eof => "stream store EOF",
+    StoreError.MaxMsgs => "maximum messages exceeded",
+    StoreError.MaxBytes => "maximum bytes exceeded",
+    StoreError.MaxMsgsPerSubject => "maximum messages per subject exceeded",
+    StoreError.SequenceMismatch => "expected sequence does not match store",
+    StoreError.TooManyResults => "too many matching results for request",
+    StoreError.NoMemory => "out of memory",
+};
+
+/// What a store keeps of a stream's configuration: its limits (-1 or 0: none) and its discard policy.
+public struct StoreConfig {
+    public maxMsgs: i64;
+    public maxBytes: i64;
+    public maxMsgsPer: i64;
+    /// DiscardNew (else DiscardOld), and DiscardNewPer.
+    public discardNew: bool;
+    public discardNewPer: bool;
+
+    public fn unlimited() -> StoreConfig => StoreConfig {
+        maxMsgs: -1,
+        maxBytes: -1,
+        maxMsgsPer: -1,
+        discardNew: false,
+        discardNewPer: false,
+    };
+}
+
+/// A stored message (StoreMsg).
+public struct StoredMsg {
+    public subject: Vector<u8>;
+    public hdr: Vector<u8>;
+    public msg: Vector<u8>;
+    public seq: u64;
+    public ts: i64;
+}
+
+/// SimpleState: a subject's (or a filter's) count and first and last sequences; a store's subjects keep them up to
+/// date lazily, as nats-server does (firstNeedsUpdate, lastNeedsUpdate).
+public struct SimpleState {
+    public msgs: u64;
+    public first: u64;
+    public last: u64;
+    firstNeedsUpdate: bool;
+    lastNeedsUpdate: bool;
+
+    public fn of(msgs: u64, first: u64, last: u64) -> SimpleState => SimpleState {
+        msgs: msgs,
+        first: first,
+        last: last,
+        firstNeedsUpdate: false,
+        lastNeedsUpdate: false,
+    };
+}
+
+/// StreamState, without its times and consumers (which the stream adds).
+public struct StreamState {
+    public msgs: u64;
+    public bytes: u64;
+    public firstSeq: u64;
+    public firstTime: i64;
+    public lastSeq: u64;
+    public lastTime: i64;
+    public numSubjects: u64;
+    public numDeleted: u64;
+    public deleted: Vector<u64>;
+}
+
+/// A subject and its state (SubjectsState), or its count (SubjectsTotals, in `state.msgs`).
+public struct SubjectState {
+    public subject: Vector<u8>;
+    public state: SimpleState;
+}
+
+/// memStoreMsgSize: the subject, header and body, and 16 for the sequence and time.
+public fn memStoreMsgSize(subject: Slice<u8>, hdr: Slice<u8>, msg: Slice<u8>) -> u64 =>
+    (subject.length + hdr.length + msg.length + 16) as u64;
+
+/// getHeaderKeyIndex and sliceHeader: a header's value, as nats-server finds it (the key after a CRLF, then ':').
+public fn sliceHeader<region r>(key: Slice<u8>, hdr: Slice<r, u8>) -> Slice<r, u8>? {
+    if (hdr.length == 0) {
+        return null;
+    }
+    var offset: usize = 0;
+    loop {
+        // bytes.Index(hdr[offset:], key)
+        var found: usize? = null;
+        if (key.length <= hdr.length - offset) {
+            var i: usize = 0;
+            while (i + key.length <= hdr.length - offset) {
+                if (hdr[offset + i..offset + i + key.length] == key) {
+                    found = i;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        let relative = match (found) {
+            Some(r) => r,
+            null => { return null; }
+        };
+        if (relative < 2) {
+            return null;
+        }
+        let index = relative + offset;
+        if (index >= hdr.length - 1 || hdr[index - 1] != 10u8 || hdr[index - 2] != 13u8) {
+            offset = index + key.length;
+            continue;
+        }
+        if (index + key.length >= hdr.length) {
+            return null;
+        }
+        if (hdr[index + key.length] != 58u8) {
+            offset = index + key.length;
+            continue;
+        }
+        var start = index + key.length + 1;
+        while (start < hdr.length && hdr[start] == 32u8) {
+            start += 1;
+        }
+        var end = start;
+        while (end < hdr.length) {
+            if (hdr[end] == 13u8 && end < hdr.length - 1 && hdr[end + 1] == 10u8) {
+                break;
+            }
+            end += 1;
+        }
+        return hdr[start..end];
+    }
+}
+
+/// Whether a stored (literal) subject matches a filter: everything for "" and ">", else the filter's tokens.
+fn storeMatches(subject: Slice<u8>, filter: Slice<u8>) -> bool {
+    if (filter.length == 0 || filter == ">".bytes()) {
+        return true;
+    }
+    if (!hasWildcard(filter)) {
+        return subject == filter;
+    }
+    return subjectMatches(subject, filter);
+}
+
+fn copyBytes(b: Slice<u8>) -> Result<Vector<u8>, StoreError> {
+    var v = Vector<u8>.create();
+    if (!v.extend(b).isOk()) {
+        return Err(StoreError.NoMemory);
+    }
+    return Ok(v);
+}
+
+/// The memory store (memStore).
+public struct MemStore {
+    cfg: StoreConfig;
+    msgs: HashMap<u64, StoredMsg>;
+    fss: HashMap<Vector<u8>, SimpleState>;
+    /// The deleted sequences (dmap), in order; State lists those between the first and the last.
+    dmap: Vector<u64>;
+    msgCount: u64;
+    bytes: u64;
+    firstSeq: u64;
+    firstTime: i64;
+    lastSeq: u64;
+    lastTime: i64;
+
+    public fn create(cfg: StoreConfig) -> MemStore => MemStore {
+        cfg: cfg,
+        msgs: HashMap<u64, StoredMsg>.create(),
+        fss: HashMap<Vector<u8>, SimpleState>.create(),
+        dmap: Vector<u64>.create(),
+        msgCount: 0,
+        bytes: 0,
+        firstSeq: 0,
+        firstTime: 0,
+        lastSeq: 0,
+        lastTime: 0,
+    };
+
+    fn maxp(borrow this) -> i64 => this.cfg.maxMsgsPer;
+
+    // The deleted sequences.
+    fn dmapFind(borrow this, seq: u64) -> usize {
+        var lo: usize = 0;
+        var hi = this.dmap.length;
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2;
+            if (this.dmap[mid] < seq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn dmapInsert(borrow mut this, seq: u64) -> Result<void, StoreError> {
+        let at = this.dmapFind(seq);
+        if (at < this.dmap.length && this.dmap[at] == seq) {
+            return Ok();
+        }
+        if (!this.dmap.insert(at, seq).isOk()) {
+            return Err(StoreError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn dmapDelete(borrow mut this, seq: u64) {
+        let at = this.dmapFind(seq);
+        if (at < this.dmap.length && this.dmap[at] == seq) {
+            let _ = this.dmap.remove(at);
+        }
+    }
+
+    fn subjectOf(borrow this, seq: u64) -> Slice<u8>? => match (this.msgs.get(borrow seq)) {
+        Some(m) => Some(m.subject.view()),
+        null => null,
+    };
+
+    fn sizeOf(borrow this, seq: u64) -> u64 => match (this.msgs.get(borrow seq)) {
+        Some(m) => memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view()),
+        null => 0,
+    };
+
+    /// recalculateForSubj: a subject's first and last, after removals made them stale.
+    fn recalculate(borrow mut this, subject: Slice<u8>) -> Result<void, StoreError> {
+        let key = copyBytes(subject)?;
+        var ss = match (this.fss.get(borrow key)) {
+            Some(s) => SimpleState {
+                msgs: s.msgs,
+                first: s.first,
+                last: s.last,
+                firstNeedsUpdate: s.firstNeedsUpdate,
+                lastNeedsUpdate: s.lastNeedsUpdate,
+            },
+            null => { return Ok(); }
+        };
+        var done = false;
+        if (ss.firstNeedsUpdate) {
+            var tseq = ss.first + 1;
+            if (tseq < this.firstSeq) {
+                tseq = this.firstSeq;
+            }
+            while (tseq <= ss.last) {
+                let same = match (this.subjectOf(tseq)) {
+                    Some(s) => s == subject,
+                    null => false,
+                };
+                if (same) {
+                    ss.first = tseq;
+                    ss.firstNeedsUpdate = false;
+                    if (ss.msgs == 1) {
+                        ss.last = tseq;
+                        ss.lastNeedsUpdate = false;
+                        done = true;
+                    }
+                    break;
+                }
+                tseq += 1;
+            }
+        }
+        if (!done && ss.lastNeedsUpdate) {
+            var tseq = ss.last - 1;
+            if (tseq > this.lastSeq) {
+                tseq = this.lastSeq;
+            }
+            while (tseq >= ss.first) {
+                let same = match (this.subjectOf(tseq)) {
+                    Some(s) => s == subject,
+                    null => false,
+                };
+                if (same) {
+                    ss.last = tseq;
+                    ss.lastNeedsUpdate = false;
+                    if (ss.msgs == 1) {
+                        ss.first = tseq;
+                        ss.firstNeedsUpdate = false;
+                    }
+                    break;
+                }
+                if (tseq == 0) {
+                    break;
+                }
+                tseq -= 1;
+            }
+        }
+        match (this.fss.getMut(borrow key)) {
+            Some(s) => { *s = ss; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    fn needsUpdate(borrow this, subject: borrow Vector<u8>) -> bool => match (this.fss.get(subject)) {
+        Some(s) => s.firstNeedsUpdate || s.lastNeedsUpdate,
+        null => false,
+    };
+
+    fn subjectState(borrow this, subject: borrow Vector<u8>) -> SimpleState? => match (this.fss.get(subject)) {
+        Some(s) => Some(SimpleState {
+            msgs: s.msgs,
+            first: s.first,
+            last: s.last,
+            firstNeedsUpdate: s.firstNeedsUpdate,
+            lastNeedsUpdate: s.lastNeedsUpdate,
+        }),
+        null => null,
+    };
+
+    /// storeRawMsg.
+    public fn storeRawMsg(
+        borrow mut this,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        given: u64,
+        ts: i64,
+        discardNewCheck: bool,
+    ) -> Result<void, StoreError> {
+        let key = copyBytes(subject)?;
+        var asl = false;
+        var known = false;
+        if (subject.length > 0) {
+            match (this.fss.get(borrow key)) {
+                Some(ss) => {
+                    known = true;
+                    asl = this.maxp() > 0 && ss.msgs >= truncate<u64>(this.maxp());
+                }
+                null => {}
+            }
+        }
+        if (discardNewCheck && this.cfg.discardNew) {
+            if (asl && this.cfg.discardNewPer && sliceHeader("Nats-Rollup".bytes(), hdr).isNull()) {
+                return Err(StoreError.MaxMsgsPerSubject);
+            }
+            if (this.cfg.maxMsgs > 0 && this.msgCount >= truncate<u64>(this.cfg.maxMsgs) && !asl) {
+                return Err(StoreError.MaxMsgs);
+            }
+            if (this.cfg.maxBytes > 0 && this.bytes + memStoreMsgSize(
+                subject,
+                hdr,
+                msg,
+            ) > truncate<u64>(this.cfg.maxBytes)) {
+                if (!asl) {
+                    return Err(StoreError.MaxBytes);
+                }
+                if (this.needsUpdate(borrow key)) {
+                    this.recalculate(subject)?;
+                }
+                let first = match (this.fss.get(borrow key)) {
+                    Some(ss) => ss.first,
+                    null => 0,
+                };
+                let smaller = match (this.msgs.get(borrow first)) {
+                    Some(m) => memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view()) <
+                        memStoreMsgSize(subject, hdr, msg),
+                    null => true,
+                };
+                if (smaller) {
+                    return Err(StoreError.MaxBytes);
+                }
+            }
+        }
+        var seq = given;
+        if (seq != this.lastSeq + 1) {
+            if (seq > 0) {
+                return Err(StoreError.SequenceMismatch);
+            }
+            seq = this.lastSeq + 1;
+        }
+        let stored = StoredMsg {
+            subject: copyBytes(subject)?,
+            hdr: copyBytes(hdr)?,
+            msg: copyBytes(msg)?,
+            seq: seq,
+            ts: ts,
+        };
+        if (!this.msgs.put(seq, stored).isOk()) {
+            return Err(StoreError.NoMemory);
+        }
+        if (this.msgCount == 0) {
+            this.firstSeq = seq;
+            this.firstTime = ts;
+        }
+        this.msgCount += 1;
+        this.bytes += memStoreMsgSize(subject, hdr, msg);
+        this.lastSeq = seq;
+        this.lastTime = ts;
+        if (subject.length > 0) {
+            if (known) {
+                var over = false;
+                match (this.fss.getMut(borrow key)) {
+                    Some(ss) => {
+                        ss.msgs += 1;
+                        ss.last = seq;
+                        ss.lastNeedsUpdate = false;
+                        over = this.cfg.maxMsgsPer > 0 && ss.msgs > truncate<u64>(this.cfg.maxMsgsPer);
+                    }
+                    null => {}
+                }
+                if (over) {
+                    this.enforcePerSubjectLimit(subject)?;
+                }
+            } else {
+                if (!this.fss.put(key, SimpleState.of(1, seq, seq)).isOk()) {
+                    return Err(StoreError.NoMemory);
+                }
+            }
+        }
+        this.enforceMsgLimit()?;
+        this.enforceBytesLimit()?;
+        return Ok();
+    }
+
+    /// StoreMsg: the next sequence, with the discard checks.
+    public fn storeMsg(
+        borrow mut this,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        ts: i64,
+    ) -> Result<u64, StoreError> {
+        let seq = this.lastSeq + 1;
+        this.storeRawMsg(subject, hdr, msg, seq, ts, true)?;
+        return Ok(seq);
+    }
+
+    fn enforcePerSubjectLimit(borrow mut this, subject: Slice<u8>) -> Result<void, StoreError> {
+        if (this.maxp() <= 0) {
+            return Ok();
+        }
+        let key = copyBytes(subject)?;
+        loop {
+            let over = match (this.fss.get(borrow key)) {
+                Some(ss) => ss.msgs > truncate<u64>(this.maxp()),
+                null => false,
+            };
+            if (!over) {
+                return Ok();
+            }
+            if (this.needsUpdate(borrow key)) {
+                this.recalculate(subject)?;
+            }
+            let first = match (this.fss.get(borrow key)) {
+                Some(ss) => ss.first,
+                null => 0,
+            };
+            if (!this.removeMsg(first, false)?) {
+                return Ok();
+            }
+        }
+    }
+
+    fn enforceMsgLimit(borrow mut this) -> Result<void, StoreError> {
+        if (this.cfg.discardNew || this.cfg.maxMsgs <= 0) {
+            return Ok();
+        }
+        while (this.msgCount > truncate<u64>(this.cfg.maxMsgs)) {
+            if (!this.removeMsg(this.firstSeq, false)?) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    fn enforceBytesLimit(borrow mut this) -> Result<void, StoreError> {
+        if (this.cfg.discardNew || this.cfg.maxBytes <= 0) {
+            return Ok();
+        }
+        while (this.bytes > truncate<u64>(this.cfg.maxBytes)) {
+            if (!this.removeMsg(this.firstSeq, false)?) {
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// SkipMsg.
+    public fn skipMsg(borrow mut this, given: u64) -> Result<u64, StoreError> {
+        var seq = given;
+        if (seq != this.lastSeq + 1) {
+            if (seq > 0) {
+                return Err(StoreError.SequenceMismatch);
+            }
+            seq = this.lastSeq + 1;
+        }
+        this.lastSeq = seq;
+        if (this.msgCount == 0) {
+            this.firstSeq = seq + 1;
+            this.firstTime = 0;
+        } else {
+            this.dmapInsert(seq)?;
+        }
+        return Ok(seq);
+    }
+
+    /// SkipMsgs.
+    public fn skipMsgs(borrow mut this, given: u64, num: u64) -> Result<void, StoreError> {
+        var seq = given;
+        if (seq != this.lastSeq + 1) {
+            if (seq > 0) {
+                return Err(StoreError.SequenceMismatch);
+            }
+            seq = this.lastSeq + 1;
+        }
+        if (num == 0 || seq == 0 || num > 18446744073709551615 - seq) {
+            return Err(StoreError.SequenceMismatch);
+        }
+        let lseq = seq + num - 1;
+        this.lastSeq = lseq;
+        if (this.msgCount == 0) {
+            this.firstSeq = lseq + 1;
+            this.firstTime = 0;
+        } else {
+            while (seq <= lseq) {
+                this.dmapInsert(seq)?;
+                seq += 1;
+            }
+        }
+        return Ok();
+    }
+
+    /// updateFirstSeq: after the first message goes.
+    fn updateFirstSeq(borrow mut this, seq: u64) {
+        if (seq != this.firstSeq) {
+            return;
+        }
+        var next: u64? = null;
+        var nseq = this.firstSeq + 1;
+        while (nseq <= this.lastSeq) {
+            if (this.msgs.contains(borrow nseq)) {
+                next = nseq;
+                break;
+            }
+            nseq += 1;
+        }
+        let oldFirst = this.firstSeq;
+        match (next) {
+            Some(n) => {
+                this.firstSeq = n;
+                this.firstTime = match (this.msgs.get(borrow n)) {
+                    Some(m) => m.ts,
+                    null => 0,
+                };
+            }
+            null => {
+                this.firstSeq = this.lastSeq + 1;
+                this.firstTime = 0;
+            }
+        }
+        var s = oldFirst;
+        while (s < this.firstSeq) {
+            this.dmapDelete(s);
+            s += 1;
+        }
+    }
+
+    /// removeSeqPerSubject.
+    fn removeSeqPerSubject(borrow mut this, subject: Slice<u8>, seq: u64) -> Result<void, StoreError> {
+        let key = copyBytes(subject)?;
+        let one = match (this.fss.get(borrow key)) {
+            Some(ss) => ss.msgs == 1,
+            null => { return Ok(); }
+        };
+        if (one) {
+            let _ = this.fss.remove(borrow key);
+            return Ok();
+        }
+        match (this.fss.getMut(borrow key)) {
+            Some(ss) => {
+                ss.msgs -= 1;
+                if (ss.msgs == 1) {
+                    if (!ss.lastNeedsUpdate && seq != ss.last) {
+                        ss.first = ss.last;
+                        ss.firstNeedsUpdate = false;
+                        return Ok();
+                    }
+                    if (!ss.firstNeedsUpdate && seq != ss.first) {
+                        ss.last = ss.first;
+                        ss.lastNeedsUpdate = false;
+                        return Ok();
+                    }
+                }
+                ss.firstNeedsUpdate = seq == ss.first || ss.firstNeedsUpdate;
+                ss.lastNeedsUpdate = seq == ss.last || ss.lastNeedsUpdate;
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// removeMsg (and EraseMsg, whose overwriting a map deletion makes moot here).
+    public fn removeMsg(borrow mut this, seq: u64, secure: bool) -> Result<bool, StoreError> {
+        let _ = secure;
+        let removed = match (this.msgs.remove(borrow seq)) {
+            Some(m) => m,
+            null => { return Ok(false); }
+        };
+        var size = memStoreMsgSize(removed.subject.view(), removed.hdr.view(), removed.msg.view());
+        if (this.msgCount > 0) {
+            this.msgCount -= 1;
+            if (size > this.bytes) {
+                size = this.bytes;
+            }
+            this.bytes -= size;
+        }
+        this.dmapInsert(seq)?;
+        this.updateFirstSeq(seq);
+        this.removeSeqPerSubject(removed.subject.view(), seq)?;
+        return Ok(true);
+    }
+
+    /// Purge.
+    public fn purge(borrow mut this) -> u64 {
+        let purged = this.msgs.length() as u64;
+        let fseq = this.lastSeq + 1;
+        this.firstSeq = fseq;
+        this.lastSeq = fseq - 1;
+        this.firstTime = 0;
+        this.bytes = 0;
+        this.msgCount = 0;
+        this.msgs = HashMap<u64, StoredMsg>.create();
+        this.fss = HashMap<Vector<u8>, SimpleState>.create();
+        this.dmap = Vector<u64>.create();
+        return purged;
+    }
+
+    /// PurgeEx: by subject (empty for all), below a sequence, or keeping the last `keep`.
+    public fn purgeEx(borrow mut this, subject: Slice<u8>, sequence: u64, keep: u64) -> Result<u64, StoreError> {
+        if (sequence == 1) {
+            return Ok(0);
+        }
+        var filter = subject;
+        if (subject.length == 0 || subject == ">".bytes()) {
+            if (keep == 0 && sequence == 0) {
+                return Ok(this.purge());
+            }
+            if (sequence > 1) {
+                return this.compact(sequence);
+            }
+            filter = ">".bytes();
+        }
+        let ss = this.filteredState(1, filter)?;
+        if (ss.msgs == 0) {
+            return Ok(0);
+        }
+        var maxp: u64 = 0;
+        if (keep > 0) {
+            if (keep >= ss.msgs) {
+                return Ok(0);
+            }
+            maxp = ss.msgs - keep;
+        }
+        var last = ss.last;
+        if (sequence >= 1 && sequence <= last) {
+            last = sequence - 1;
+        }
+        var purged: u64 = 0;
+        var seq = ss.first;
+        while (seq <= last) {
+            let hit = match (this.subjectOf(seq)) {
+                Some(s) => storeMatches(s, filter),
+                null => false,
+            };
+            if (hit && this.removeMsg(seq, false)?) {
+                purged += 1;
+                if (maxp > 0 && purged >= maxp) {
+                    break;
+                }
+            }
+            seq += 1;
+        }
+        return Ok(purged);
+    }
+
+    /// Compact: everything below `seq` goes.
+    public fn compact(borrow mut this, given: u64) -> Result<u64, StoreError> {
+        if (given == 0) {
+            return Ok(this.purge());
+        }
+        var purged: u64 = 0;
+        var bytes: u64 = 0;
+        if (this.firstSeq > given) {
+            return Ok(0);
+        }
+        var seq = given;
+        if (seq <= this.lastSeq) {
+            let fseq = this.firstSeq;
+            while (seq <= this.lastSeq) {
+                match (this.msgs.get(borrow seq)) {
+                    Some(m) => {
+                        this.firstSeq = seq;
+                        this.firstTime = m.ts;
+                        break;
+                    }
+                    null => {}
+                }
+                seq += 1;
+            }
+            var s = seq - 1;
+            while (s >= fseq) {
+                match (this.msgs.remove(borrow s)) {
+                    Some(m) => {
+                        bytes += memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view());
+                        purged += 1;
+                        this.removeSeqPerSubject(m.subject.view(), s)?;
+                    }
+                    null => {
+                        if (this.dmap.length > 0) {
+                            this.dmapDelete(s);
+                        }
+                    }
+                }
+                if (s == 0) {
+                    break;
+                }
+                s -= 1;
+            }
+            if (purged > this.msgCount) {
+                purged = this.msgCount;
+            }
+            this.msgCount -= purged;
+            if (this.msgCount == 0) {
+                this.firstSeq = this.lastSeq + 1;
+                this.firstTime = 0;
+            }
+            if (bytes > this.bytes) {
+                bytes = this.bytes;
+            }
+            this.bytes -= bytes;
+        } else {
+            purged = this.msgs.length() as u64;
+            this.bytes = 0;
+            this.msgCount = 0;
+            this.firstSeq = seq;
+            this.firstTime = 0;
+            this.lastSeq = seq - 1;
+            this.msgs = HashMap<u64, StoredMsg>.create();
+            this.fss = HashMap<Vector<u8>, SimpleState>.create();
+            this.dmap = Vector<u64>.create();
+        }
+        return Ok(purged);
+    }
+
+    /// Truncate: everything above `seq` goes (0: all, and the sequences start again).
+    public fn truncate(borrow mut this, seq: u64, now: i64) -> Result<void, StoreError> {
+        if (seq == 0) {
+            this.firstSeq = 0;
+            this.firstTime = 0;
+            this.lastSeq = 0;
+            this.lastTime = now;
+            this.msgCount = 0;
+            this.bytes = 0;
+            this.msgs = HashMap<u64, StoredMsg>.create();
+            this.fss = HashMap<Vector<u8>, SimpleState>.create();
+            this.dmap = Vector<u64>.create();
+            return Ok();
+        }
+        var purged: u64 = 0;
+        var bytes: u64 = 0;
+        let lastTime = match (this.msgs.get(borrow seq)) {
+            Some(m) => m.ts,
+            null => this.lastTime,
+        };
+        var i = this.lastSeq;
+        while (i > seq) {
+            match (this.msgs.remove(borrow i)) {
+                Some(m) => {
+                    purged += 1;
+                    bytes += memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view());
+                    this.removeSeqPerSubject(m.subject.view(), i)?;
+                }
+                null => {
+                    if (this.dmap.length > 0) {
+                        this.dmapDelete(i);
+                    }
+                }
+            }
+            i -= 1;
+        }
+        this.lastSeq = seq;
+        this.lastTime = lastTime;
+        if (purged > this.msgCount) {
+            purged = this.msgCount;
+        }
+        this.msgCount -= purged;
+        if (bytes > this.bytes) {
+            bytes = this.bytes;
+        }
+        this.bytes -= bytes;
+        if (this.msgCount == 0) {
+            this.firstSeq = this.lastSeq + 1;
+            this.firstTime = 0;
+        }
+        return Ok();
+    }
+
+    fn copyOut(borrow this, seq: u64) -> Result<StoredMsg, StoreError> {
+        match (this.msgs.get(borrow seq)) {
+            Some(m) => {
+                return Ok(StoredMsg {
+                    subject: copyBytes(m.subject.view())?,
+                    hdr: copyBytes(m.hdr.view())?,
+                    msg: copyBytes(m.msg.view())?,
+                    seq: m.seq,
+                    ts: m.ts,
+                });
+            }
+            null => { return Err(StoreError.NotFound); }
+        }
+    }
+
+    /// LoadMsg.
+    public fn loadMsg(borrow this, seq: u64) -> Result<StoredMsg, StoreError> {
+        if (!this.msgs.contains(borrow seq)) {
+            return Err(if (seq <= this.lastSeq) StoreError.NotFound else StoreError.Eof);
+        }
+        return this.copyOut(seq);
+    }
+
+    /// SubjectForSeq.
+    public fn subjectForSeq(borrow this, seq: u64) -> Result<Vector<u8>, StoreError> {
+        if (seq < this.firstSeq) {
+            return Err(StoreError.NotFound);
+        }
+        match (this.subjectOf(seq)) {
+            Some(s) => { return copyBytes(s); }
+            null => { return Err(StoreError.NotFound); }
+        }
+    }
+
+    /// LoadNextMsg: the first message at or after `start` matching `filter`; `skip` is its sequence, or the last
+    /// sequence when there is none.
+    public fn loadNextMsg(
+        borrow mut this,
+        filter: Slice<u8>,
+        start: u64,
+        skip: borrow mut u64,
+    ) -> Result<StoredMsg, StoreError> {
+        var from = start;
+        if (from < this.firstSeq) {
+            from = this.firstSeq;
+        }
+        *skip = this.lastSeq;
+        if (from > this.lastSeq || this.msgCount == 0) {
+            return Err(StoreError.Eof);
+        }
+        var nseq = from;
+        while (nseq <= this.lastSeq) {
+            let hit = match (this.subjectOf(nseq)) {
+                Some(s) => storeMatches(s, filter),
+                null => false,
+            };
+            if (hit) {
+                *skip = nseq;
+                return this.copyOut(nseq);
+            }
+            nseq += 1;
+        }
+        return Err(StoreError.Eof);
+    }
+
+    /// LoadPrevMsg: the last message at or before `start` matching `filter`; `skip` as LoadNextMsg's, the first
+    /// sequence when there is none.
+    public fn loadPrevMsg(
+        borrow mut this,
+        filter: Slice<u8>,
+        start: u64,
+        skip: borrow mut u64,
+    ) -> Result<StoredMsg, StoreError> {
+        *skip = this.firstSeq;
+        if (this.msgCount == 0 || start < this.firstSeq) {
+            return Err(StoreError.Eof);
+        }
+        var seq = if (start > this.lastSeq) this.lastSeq else start;
+        while (seq >= this.firstSeq) {
+            let hit = match (this.subjectOf(seq)) {
+                Some(s) => storeMatches(s, filter),
+                null => false,
+            };
+            if (hit) {
+                *skip = seq;
+                return this.copyOut(seq);
+            }
+            if (seq == 0) {
+                break;
+            }
+            seq -= 1;
+        }
+        return Err(StoreError.Eof);
+    }
+
+    /// lastSeqLocked.
+    fn lastSeqOf(borrow mut this, subject: Slice<u8>) -> Result<u64, StoreError> {
+        if (subject.length == 0 || subject == ">".bytes()) {
+            return Ok(this.lastSeq);
+        }
+        if (!hasWildcard(subject)) {
+            let key = copyBytes(subject)?;
+            let present = match (this.fss.get(borrow key)) {
+                Some(ss) => ss.msgs > 0,
+                null => false,
+            };
+            if (!present) {
+                return Ok(0);
+            }
+            let stale = match (this.fss.get(borrow key)) {
+                Some(ss) => ss.lastNeedsUpdate,
+                null => false,
+            };
+            if (stale) {
+                this.recalculate(subject)?;
+            }
+            return Ok(match (this.fss.get(borrow key)) {
+                Some(ss) => ss.last,
+                null => 0,
+            });
+        }
+        let ss = this.filteredStateLocked(1, subject, true)?;
+        return Ok(if (ss.msgs > 0) ss.last else 0);
+    }
+
+    /// LoadLastMsg.
+    public fn loadLastMsg(borrow mut this, subject: Slice<u8>) -> Result<StoredMsg, StoreError> {
+        let seq = this.lastSeqOf(subject)?;
+        return this.copyOut(seq);
+    }
+
+    /// LoadLastSeq.
+    public fn loadLastSeq(borrow mut this, subject: Slice<u8>) -> Result<u64, StoreError> {
+        let seq = this.lastSeqOf(subject)?;
+        if (!this.msgs.contains(borrow seq)) {
+            return Err(StoreError.NotFound);
+        }
+        return Ok(seq);
+    }
+
+    /// The subjects matching a filter, brought up to date (fss.Match with recalculateForSubj).
+    fn matching(borrow mut this, filter: Slice<u8>, refresh: bool) -> Result<Vector<Vector<u8>>, StoreError> {
+        var keys = Vector<Vector<u8>>.create();
+        for (i in 0..this.fss.length()) {
+            let k = this.fss.keyAt(i);
+            if (storeMatches(k.view(), filter)) {
+                if (!keys.push(copyBytes(k.view())?).isOk()) {
+                    return Err(StoreError.NoMemory);
+                }
+            }
+        }
+        if (refresh) {
+            for (i in 0..keys.length) {
+                if (this.needsUpdate(borrow keys[i])) {
+                    let k = copyBytes(keys[i].view())?;
+                    this.recalculate(k.view())?;
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
+    /// filteredStateLocked: the messages at or after `sseq` matching `filter`, or with `lastPerSubject` the subjects
+    /// with one.
+    fn filteredStateLocked(
+        borrow mut this,
+        start: u64,
+        given: Slice<u8>,
+        lastPerSubject: bool,
+    ) -> Result<SimpleState, StoreError> {
+        var sseq = start;
+        if (sseq < this.firstSeq) {
+            sseq = this.firstSeq;
+        }
+        if (sseq > this.lastSeq) {
+            return Ok(SimpleState.of(0, this.firstSeq, this.lastSeq));
+        }
+        let filter = if (given.length == 0) ">".bytes() else given;
+        let isAll = filter == ">".bytes();
+        if (isAll && sseq <= this.firstSeq) {
+            let total = if (lastPerSubject) this.fss.length() as u64 else this.msgCount;
+            return Ok(SimpleState.of(total, this.firstSeq, this.lastSeq));
+        }
+        let keys = this.matching(filter, true)?;
+        // Each subject with a message at or after sseq.
+        var ss = SimpleState.of(0, 0, 0);
+        var partial = false;
+        for (i in 0..keys.length) {
+            let fss = match (this.subjectState(borrow keys[i])) {
+                Some(s) => s,
+                null => { continue; }
+            };
+            if (sseq <= fss.first || sseq <= fss.last) {
+                if (sseq > fss.first) {
+                    partial = true;
+                }
+                let msgs = if (lastPerSubject) 1 else fss.msgs;
+                let first = if (lastPerSubject) fss.last else fss.first;
+                ss.msgs += msgs;
+                if (ss.first == 0 || first < ss.first) {
+                    ss.first = first;
+                }
+                if (fss.last > ss.last) {
+                    ss.last = fss.last;
+                }
+            }
+        }
+        if (!partial) {
+            return Ok(ss);
+        }
+        // A subject begins before sseq: count its messages from sseq on (or, per subject, whether it has one).
+        var first = ss.first;
+        if (first < sseq) {
+            first = sseq;
+        }
+        let last = ss.last;
+        ss.msgs = 0;
+        ss.first = 0;
+        var seen = Vector<Vector<u8>>.create();
+        var seq = first;
+        while (seq <= last) {
+            match (this.msgs.get(borrow seq)) {
+                Some(m) => {
+                    if (storeMatches(m.subject.view(), filter)) {
+                        var counted = true;
+                        if (lastPerSubject) {
+                            for (k in 0..seen.length) {
+                                if (seen[k].view() == m.subject.view()) {
+                                    counted = false;
+                                }
+                            }
+                            if (counted && !seen.push(copyBytes(m.subject.view())?).isOk()) {
+                                return Err(StoreError.NoMemory);
+                            }
+                        }
+                        if (counted) {
+                            ss.msgs += 1;
+                            if (ss.first == 0) {
+                                ss.first = seq;
+                            }
+                        }
+                    }
+                }
+                null => {}
+            }
+            seq += 1;
+        }
+        return Ok(ss);
+    }
+
+    /// FilteredState.
+    public fn filteredState(borrow mut this, sseq: u64, subject: Slice<u8>) -> Result<SimpleState, StoreError> {
+        var ss = this.filteredStateLocked(sseq, subject, false)?;
+        if (ss.msgs > 0 && (subject.length == 0 || subject == ">".bytes())) {
+            ss.last = this.lastSeq;
+        }
+        return Ok(ss);
+    }
+
+    /// NumPending.
+    public fn numPending(
+        borrow mut this,
+        sseq: u64,
+        filter: Slice<u8>,
+        lastPerSubject: bool,
+    ) -> Result<u64, StoreError> {
+        let ss = this.filteredStateLocked(sseq, filter, lastPerSubject)?;
+        return Ok(ss.msgs);
+    }
+
+    /// SubjectsState.
+    public fn subjectsState(borrow mut this, given: Slice<u8>) -> Result<Vector<SubjectState>, StoreError> {
+        var out = Vector<SubjectState>.create();
+        if (this.fss.length() == 0) {
+            return Ok(out);
+        }
+        let filter = if (given.length == 0) ">".bytes() else given;
+        let keys = this.matching(filter, true)?;
+        for (i in 0..keys.length) {
+            match (this.subjectState(borrow keys[i])) {
+                Some(s) => {
+                    if (!out.push(SubjectState { subject: copyBytes(keys[i].view())?, state: s }).isOk()) {
+                        return Err(StoreError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(out);
+    }
+
+    /// SubjectsTotals: each matching subject's count, in `state.msgs`.
+    public fn subjectsTotals(borrow mut this, filter: Slice<u8>) -> Result<Vector<SubjectState>, StoreError> {
+        var out = Vector<SubjectState>.create();
+        if (this.fss.length() == 0) {
+            return Ok(out);
+        }
+        let keys = this.matching(filter, false)?;
+        for (i in 0..keys.length) {
+            let n = match (this.fss.get(borrow keys[i])) {
+                Some(s) => s.msgs,
+                null => 0,
+            };
+            if (!out.push(
+                SubjectState { subject: copyBytes(keys[i].view())?, state: SimpleState.of(n, 0, 0) },
+            ).isOk()) {
+                return Err(StoreError.NoMemory);
+            }
+        }
+        return Ok(out);
+    }
+
+    /// AllLastSeqs: each subject's last sequence, in order.
+    public fn allLastSeqs(borrow mut this) -> Result<Vector<u64>, StoreError> {
+        var seqs = Vector<u64>.create();
+        if (this.msgs.length() == 0) {
+            return Ok(seqs);
+        }
+        let keys = this.matching(">".bytes(), false)?;
+        for (i in 0..keys.length) {
+            let stale = match (this.fss.get(borrow keys[i])) {
+                Some(s) => s.lastNeedsUpdate,
+                null => false,
+            };
+            if (stale) {
+                let k = copyBytes(keys[i].view())?;
+                this.recalculate(k.view())?;
+            }
+            let last = match (this.fss.get(borrow keys[i])) {
+                Some(s) => s.last,
+                null => { continue; }
+            };
+            var at: usize = 0;
+            while (at < seqs.length && seqs[at] <= last) {
+                at += 1;
+            }
+            if (!seqs.insert(at, last).isOk()) {
+                return Err(StoreError.NoMemory);
+            }
+        }
+        return Ok(seqs);
+    }
+
+    /// State: the counts, and the deleted sequences between the first and the last (those outside go from the map).
+    public fn state(borrow mut this) -> Result<StreamState, StoreError> {
+        var st = StreamState {
+            msgs: this.msgCount,
+            bytes: this.bytes,
+            firstSeq: this.firstSeq,
+            firstTime: this.firstTime,
+            lastSeq: this.lastSeq,
+            lastTime: this.lastTime,
+            numSubjects: this.fss.length() as u64,
+            numDeleted: 0,
+            deleted: Vector<u64>.create(),
+        };
+        let span = if (st.lastSeq + 1 >= st.firstSeq) st.lastSeq + 1 - st.firstSeq else 0;
+        if (span > st.msgs && st.firstSeq > 0) {
+            var kept = Vector<u64>.create();
+            for (i in 0..this.dmap.length) {
+                let seq = this.dmap[i];
+                if (seq >= st.firstSeq && seq <= st.lastSeq) {
+                    if (!kept.push(seq).isOk() || !st.deleted.push(seq).isOk()) {
+                        return Err(StoreError.NoMemory);
+                    }
+                }
+            }
+            this.dmap = kept;
+        }
+        st.numDeleted = st.deleted.length as u64;
+        return Ok(st);
+    }
+
+    /// UpdateConfig: the new limits, applied at once (a lower per-subject limit to every subject).
+    public fn updateConfig(borrow mut this, cfg: StoreConfig) -> Result<void, StoreError> {
+        let oldMaxp = this.cfg.maxMsgsPer;
+        this.cfg = cfg;
+        this.enforceMsgLimit()?;
+        this.enforceBytesLimit()?;
+        if (this.cfg.maxMsgsPer < -1) {
+            this.cfg.maxMsgsPer = -1;
+        }
+        let maxp = this.cfg.maxMsgsPer;
+        if (maxp > 0 && (oldMaxp <= 0 || maxp < oldMaxp)) {
+            let keys = this.matching(">".bytes(), false)?;
+            for (i in 0..keys.length) {
+                let over = match (this.fss.get(borrow keys[i])) {
+                    Some(s) => s.msgs > truncate<u64>(maxp),
+                    null => false,
+                };
+                if (over) {
+                    let k = copyBytes(keys[i].view())?;
+                    this.enforcePerSubjectLimit(k.view())?;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    fn tsOf(borrow this, seq: u64) -> i64? => match (this.msgs.get(borrow seq)) {
+        Some(m) => Some(m.ts),
+        null => null,
+    };
+
+    /// GetSeqFromTime: the first sequence stored at or after `ts` (a binary search over the times).
+    public fn getSeqFromTime(borrow this, ts: i64) -> u64 {
+        if (this.msgs.length() == 0) {
+            return this.lastSeq + 1;
+        }
+        let firstTs = this.tsOf(this.firstSeq) ?? 0;
+        if (ts <= firstTs) {
+            return this.firstSeq;
+        }
+        var lastSeqFound: u64? = null;
+        var l = this.lastSeq;
+        while (l > this.firstSeq) {
+            if (this.msgs.contains(borrow l)) {
+                lastSeqFound = l;
+                break;
+            }
+            l -= 1;
+        }
+        let lseqFound = match (lastSeqFound) {
+            Some(s) => s,
+            null => { return this.lastSeq + 1; }
+        };
+        let last = this.tsOf(lseqFound) ?? 0;
+        if (ts == last) {
+            return lseqFound;
+        }
+        if (ts > last) {
+            return this.lastSeq + 1;
+        }
+        var fseq = this.firstSeq;
+        var lseq = this.lastSeq;
+        var seq = lseq + 1;
+        while (fseq <= lseq) {
+            let mid = fseq + (lseq - fseq) / 2;
+            var off: u64 = 0;
+            var cts: i64 = 0;
+            var cseq: u64 = 0;
+            var gap = false;
+            loop {
+                match (this.tsOf(mid + off)) {
+                    Some(t) => {
+                        cts = t;
+                        cseq = mid + off;
+                        break;
+                    }
+                    null => {
+                        off += 1;
+                        if (mid + off > lseq) {
+                            gap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (gap) {
+                if (mid == 0) {
+                    break;
+                }
+                lseq = mid - 1;
+                continue;
+            }
+            if (cts >= ts) {
+                seq = cseq;
+                if (mid == fseq || mid == 0) {
+                    break;
+                }
+                lseq = mid - 1;
+            } else {
+                fseq = mid + off + 1;
+            }
+        }
+        return seq;
+    }
+
+    /// MultiLastSeqs: the last sequence of each subject matching any filter, at most `maxSeq` (0: any), in order.
+    public fn multiLastSeqs(
+        borrow mut this,
+        filters: borrow Vector<Vector<u8>>,
+        given: u64,
+        maxAllowed: i64,
+    ) -> Result<Vector<u64>, StoreError> {
+        var seqs = Vector<u64>.create();
+        if (this.msgs.length() == 0) {
+            return Ok(seqs);
+        }
+        // filterIsAll (the stream's subjects being ">")
+        let all = filters.length == 1 && filters[0].view() == ">".bytes();
+        if (given == 0 && maxAllowed <= 0 && all) {
+            return this.allLastSeqs();
+        }
+        let maxSeq = if (given == 0) this.lastSeq else given;
+        for (f in 0..filters.length) {
+            let filter = copyBytes(filters[f].view())?;
+            let keys = this.matching(filter.view(), false)?;
+            for (i in 0..keys.length) {
+                let stale = match (this.fss.get(borrow keys[i])) {
+                    Some(s) => s.lastNeedsUpdate,
+                    null => false,
+                };
+                if (stale) {
+                    let k = copyBytes(keys[i].view())?;
+                    this.recalculate(k.view())?;
+                }
+                let ss = match (this.subjectState(borrow keys[i])) {
+                    Some(s) => s,
+                    null => { continue; }
+                };
+                var found: u64? = null;
+                if (ss.last <= maxSeq) {
+                    found = ss.last;
+                } else if (ss.msgs > 1) {
+                    var seq = maxSeq;
+                    while (seq >= ss.first) {
+                        let same = match (this.subjectOf(seq)) {
+                            Some(s) => s == keys[i].view(),
+                            null => false,
+                        };
+                        if (same) {
+                            found = seq;
+                            break;
+                        }
+                        if (seq == 0) {
+                            break;
+                        }
+                        seq -= 1;
+                    }
+                }
+                match (found) {
+                    Some(s) => {
+                        var dupe = false;
+                        for (k in 0..seqs.length) {
+                            if (seqs[k] == s) {
+                                dupe = true;
+                            }
+                        }
+                        if (!dupe && !seqs.push(s).isOk()) {
+                            return Err(StoreError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
+            }
+            if (maxAllowed > 0 && seqs.length > truncate<usize>(maxAllowed)) {
+                return Err(StoreError.TooManyResults);
+            }
+        }
+        // In order.
+        var sorted = Vector<u64>.create();
+        for (i in 0..seqs.length) {
+            var at: usize = 0;
+            while (at < sorted.length && sorted[at] <= seqs[i]) {
+                at += 1;
+            }
+            if (!sorted.insert(at, seqs[i]).isOk()) {
+                return Err(StoreError.NoMemory);
+            }
+        }
+        return Ok(sorted);
+    }
+
+    public fn msgCountNow(borrow this) -> u64 => this.msgCount;
+    public fn lastSeqNow(borrow this) -> u64 => this.lastSeq;
+}
