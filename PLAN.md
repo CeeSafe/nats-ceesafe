@@ -1718,7 +1718,7 @@ dependency order. Each step has an oracle outside the code under test:
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
-| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b next (pull delivery and acks) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion) |
+| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c next (push delivery, flow control, heartbeats) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
@@ -1835,6 +1835,43 @@ What was run, 2026-12-01:
   policies and pending counts, updates, work queues, an inactive ephemeral going): all the same, in repeated runs.
   An ephemeral's deletion first showed as a difference in some runs only: nats-server deleted it when the case ran
   past 5s.
+
+**Step 3b, pull consumers and acks** (2026-12-01; consumer.go's processNextMsgRequest, nextReqFromMsg,
+processWaiting, nextWaiting, loopAndGatherMsgs, getNextMsg, deliverMsg, processAck, processAckMsg, processNak,
+processTerm, checkPending, hasMaxDeliveries, deleteNotActive, purge; memstore.go's consumerMemStore; `pull.cee`):
+- **Requests** on `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, taken by the consumer's own subscription as in
+  nats-server (the API's `$JS.API.>` subscription passes them by, so one for a consumer not there gets no
+  responders). A number or JSON (batch, expires, max_bytes, no_wait, idle_heartbeat), Go's errors for bad JSON (a
+  JSON scanner with Go's error texts, now also for the API's requests), the consumer's limits (max batch, expires,
+  bytes, waiting), no-wait's 404 and 408, push consumers' 409. Statuses go as header-only messages.
+- **Delivery** to the request's reply, showing the stored subject (the router's new JsMsg command, c.pa.deliver),
+  with nats-server's v2 ack reply `$JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.<stream seq>.
+  <consumer seq>.<time>.<pending>`. Requests take turns; a request with bytes left gets 409 Batch Completed, one past
+  them 409 Message Size Exceeds MaxBytes; expired requests 408 Request Timeout; heartbeats 100 Idle Heartbeat.
+  Redeliveries first, max ack pending's stall, deliver last per subject's list, headers only.
+- **Acks** on both ack subscriptions (`$JS.ACK.<stream>.<consumer>.*.*.*.*.*` and the v2 form; none for ack none):
+  +ACK (and empty), +NXT, -NAK (with a delay as JSON or a duration), +WPI, +TERM; ack all and explicit; the reply
+  to an ack as nats-server gives it (not for ack none, nor past what was delivered).
+- **Redelivery** after ack wait (the pending check's timer), max deliver, backoff; the consumer's store kept apart
+  from the consumer, as nats-server's info reads delivered and the ack floor from the store; last_active times.
+- **Deletion:** waiting requests get 409 Consumer Deleted (after the API's answer for a consumer delete, before it
+  for a stream delete); an inactive pull consumer is kept while requests wait or acks can still come.
+- Not yet: interest in a request's reply is not checked (a request with no subscriber still takes messages), the
+  advisories (nak, term, max deliveries), replay at the original rate, priority groups.
+
+What was run, 2026-12-01:
+- **Suite `js`** (23 cases now; seven new for pull consumers: batches, no wait, expiry and acks; nak, progress, term,
+  redelivery and max deliver; a nak's delay; ack all, ack none, max ack pending and +NXT; refused requests, a push
+  consumer, a deleted consumer and one not there; last per subject, headers only and max bytes; idle heartbeats and
+  backoff): all the same in three runs in a row, and in the full regression with the alloc sweep (130 tests, 0
+  failures in 9,192 sweep runs).
+- **Go's JSON errors:** a unit test of the scanner against Go 1.27.3's json.Unmarshal on 38 documents (the toolchain
+  of the nats-server binary used here).
+- Three differences were nats-server's timing, not ours, and the cases were changed to avoid them. When a stream is
+  deleted, the "409 Consumer Deleted" statuses of requests still waiting are queued on the stream's send queue as it
+  stops, so how many get out varies between runs. A consumer delete's answer and its statuses arrive in either
+  order. The cases now leave no request waiting when a stream is deleted, and the requests a consumer delete
+  releases are on a second connection.
 
 ## Later phases
 

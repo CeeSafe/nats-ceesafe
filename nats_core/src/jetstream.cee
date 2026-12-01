@@ -329,7 +329,7 @@ public fn decodeStreamCfg(body: Slice<u8>) -> Result<StreamCfg, JsError> {
     }
     let doc = match (Json.parse(body)) {
         Ok(d) => d,
-        Err(_) => { return Err(jsInvalidJson(jsParseError(body))); }
+        Err(_) => { return Err(jsInvalidJson(jsGoParseError(body).view())); }
     };
     let obj = match (doc.asObject()) {
         Some(o) => o,
@@ -531,6 +531,301 @@ fn jsParseError(body: Slice<u8>) -> StringView {
         return "unexpected EOF";
     }
     return "invalid character in request";
+}
+
+/// A request's JSON error as nats-server's decoder gives it: the scanner's, "unexpected EOF" for a cut-off one.
+fn jsGoParseError(body: Slice<u8>) -> String {
+    let e = goJsonError(body, "unexpected EOF");
+    if (e.view().length() == 0) {
+        return jsText(jsParseError(body));
+    }
+    return e;
+}
+
+/// Go's JSON scanner (encoding/json's checkValid): its syntax error for `body` ("invalid character 'x' looking for
+/// beginning of value", ...), or `eof` when the document stops short; empty when the document is valid.
+public fn goJsonError(body: Slice<u8>, eof: StringView) -> String {
+    // States: 0 begin value, 1 object key or '}', 2 object key, 3 after key, 4 after object value, 5 array value
+    // or ']', 6 after array element, 7 end (after the top-level value).
+    var stack = Vector<u8>.create();
+    var state: u8 = 0;
+    var i: usize = 0;
+    while (i < body.length) {
+        let c = body[i];
+        let space = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8;
+        if (space) {
+            i += 1;
+            continue;
+        }
+        if (state == 0 || state == 5 || state == 1 || state == 2) {
+            if (state == 5 && c == 93u8) {
+                let _ = stack.pop();
+                state = jsAfterValue(borrow stack);
+                i += 1;
+                continue;
+            }
+            if (state == 1 && c == 125u8) {
+                let _ = stack.pop();
+                state = jsAfterValue(borrow stack);
+                i += 1;
+                continue;
+            }
+            if (state == 1 || state == 2) {
+                if (c != 34u8) {
+                    return jsBadChar(c, "looking for beginning of object key string");
+                }
+            }
+            let isKey = state == 1 || state == 2;
+            if (c == 123u8) {
+                let _ = stack.push(1u8);
+                state = 1;
+                i += 1;
+                continue;
+            }
+            if (c == 91u8) {
+                let _ = stack.push(2u8);
+                state = 5;
+                i += 1;
+                continue;
+            }
+            if (c == 34u8) {
+                // A string.
+                i += 1;
+                var closed = false;
+                while (i < body.length) {
+                    let s = body[i];
+                    if (s == 34u8) {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if (s == 92u8) {
+                        i += 1;
+                        if (i >= body.length) {
+                            break;
+                        }
+                        let e = body[i];
+                        if (e == 117u8) {
+                            let start = i - 1;
+                            var good = true;
+                            for (k in 0..4) {
+                                i += 1;
+                                if (i >= body.length) {
+                                    break;
+                                }
+                                let h = body[i];
+                                let hex =
+                                    (h >= 48u8 && h <= 57u8) || (h >= 97u8 && h <= 102u8) || (h >= 65u8 && h <= 70u8);
+                                good = good && hex;
+                            }
+                            if (i >= body.length) {
+                                return jsText(eof);
+                            }
+                            if (!good) {
+                                return jsBadEscape(body[start..i + 1]);
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let ok = e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 ||
+                            e == 114u8 || e == 116u8;
+                        if (!ok) {
+                            return jsBadEscape(body[i - 1..i + 1]);
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if (s < 32u8) {
+                        return jsBadChar(s, "in string");
+                    }
+                    i += 1;
+                }
+                if (!closed) {
+                    return jsText(eof);
+                }
+                state = if (isKey) 3 else jsAfterValue(borrow stack);
+                continue;
+            }
+            if (c == 45u8 || (c >= 48u8 && c <= 57u8)) {
+                // A number.
+                if (c == 45u8) {
+                    i += 1;
+                    if (i >= body.length) {
+                        return jsText(eof);
+                    }
+                    if (body[i] < 48u8 || body[i] > 57u8) {
+                        return jsBadChar(body[i], "in numeric literal");
+                    }
+                }
+                if (body[i] == 48u8) {
+                    i += 1;
+                } else {
+                    while (i < body.length && body[i] >= 48u8 && body[i] <= 57u8) {
+                        i += 1;
+                    }
+                }
+                if (i < body.length && body[i] == 46u8) {
+                    i += 1;
+                    if (i >= body.length) {
+                        return jsText(eof);
+                    }
+                    if (body[i] < 48u8 || body[i] > 57u8) {
+                        return jsBadChar(body[i], "in numeric literal");
+                    }
+                    while (i < body.length && body[i] >= 48u8 && body[i] <= 57u8) {
+                        i += 1;
+                    }
+                }
+                if (i < body.length && (body[i] == 101u8 || body[i] == 69u8)) {
+                    i += 1;
+                    if (i < body.length && (body[i] == 43u8 || body[i] == 45u8)) {
+                        i += 1;
+                    }
+                    if (i >= body.length) {
+                        return jsText(eof);
+                    }
+                    if (body[i] < 48u8 || body[i] > 57u8) {
+                        return jsBadChar(body[i], "in numeric literal");
+                    }
+                    while (i < body.length && body[i] >= 48u8 && body[i] <= 57u8) {
+                        i += 1;
+                    }
+                }
+                state = jsAfterValue(borrow stack);
+                if (stack.length == 0 && i >= body.length) {
+                    return String.create();
+                }
+                continue;
+            }
+            if (c == 116u8 || c == 102u8 || c == 110u8) {
+                let word: StringView = if (c == 116u8) "true" else if (c == 102u8) "false" else "null";
+                let w = word.bytes();
+                for (k in 1..w.length) {
+                    if (i + k >= body.length) {
+                        return jsText(eof);
+                    }
+                    if (body[i + k] != w[k]) {
+                        var ctx = String.create();
+                        let _ = ctx.append("in literal ");
+                        let _ = ctx.append(word);
+                        let _ = ctx.append(" (expecting ");
+                        let _ = ctx.append(jsQuoteChar(w[k]).view());
+                        let _ = ctx.append(")");
+                        return jsBadChar(body[i + k], ctx.view());
+                    }
+                }
+                i += w.length;
+                state = jsAfterValue(borrow stack);
+                continue;
+            }
+            return jsBadChar(c, "looking for beginning of value");
+        }
+        if (state == 3) {
+            if (c != 58u8) {
+                return jsBadChar(c, "after object key");
+            }
+            state = 0;
+            i += 1;
+            continue;
+        }
+        if (state == 4) {
+            if (c == 44u8) {
+                state = 2;
+            } else if (c == 125u8) {
+                let _ = stack.pop();
+                state = jsAfterValue(borrow stack);
+            } else {
+                return jsBadChar(c, "after object key:value pair");
+            }
+            i += 1;
+            continue;
+        }
+        if (state == 6) {
+            if (c == 44u8) {
+                state = 0;
+                // An array's next value (no ']' allowed right after a comma).
+                i += 1;
+                continue;
+            } else if (c == 93u8) {
+                let _ = stack.pop();
+                state = jsAfterValue(borrow stack);
+            } else {
+                return jsBadChar(c, "after array element");
+            }
+            i += 1;
+            continue;
+        }
+        return jsBadChar(c, "after top-level value");
+    }
+    if (state != 7) {
+        return jsText(eof);
+    }
+    return String.create();
+}
+
+/// The state after a value: in an object, after its value; in an array, after an element; else the end.
+fn jsAfterValue(stack: borrow Vector<u8>) -> u8 {
+    if (stack.length == 0) {
+        return 7;
+    }
+    return if (stack[stack.length - 1] == 1u8) 4 else 6;
+}
+
+fn jsText(s: StringView) -> String {
+    var out = String.create();
+    let _ = out.append(s);
+    return out;
+}
+
+/// quoteChar: 'x', with Go's escapes.
+fn jsQuoteChar(c: u8) -> String {
+    var out = String.create();
+    if (c == 39u8) {
+        let _ = out.append("'\\''");
+        return out;
+    }
+    if (c == 34u8) {
+        let _ = out.append("'\"'");
+        return out;
+    }
+    let _ = out.append("'");
+    if (c >= 32u8 && c < 127u8) {
+        if (c == 92u8) {
+            let _ = out.append("\\\\");
+        } else {
+            let b = [c];
+            let _ = out.append(StringView.fromUtf8(b[0..1]) ?? "?");
+        }
+    } else {
+        let hex = "0123456789abcdef".bytes();
+        let names = ["\\a", "\\b", "\\t", "\\n", "\\v", "\\f", "\\r"];
+        if (c >= 7u8 && c <= 13u8) {
+            let _ = out.append(names[(c - 7u8) as usize]);
+        } else {
+            let b = [92u8, 120u8, hex[(c >> 4) as usize], hex[(c & 15u8) as usize]];
+            let _ = out.append(StringView.fromUtf8(b[0..4]) ?? "?");
+        }
+    }
+    let _ = out.append("'");
+    return out;
+}
+
+/// "invalid escape sequence `\q` in string".
+fn jsBadEscape(seq: Slice<u8>) -> String {
+    var out = String.create();
+    let _ = out.append("invalid escape sequence `");
+    let _ = out.append(StringView.fromUtf8(seq) ?? "?");
+    let _ = out.append("` in string");
+    return out;
+}
+
+fn jsBadChar(c: u8, context: StringView) -> String {
+    var out = String.create();
+    let _ = out.append("invalid character ");
+    let _ = out.append(jsQuoteChar(c).view());
+    let _ = out.append(" ");
+    let _ = out.append(context);
+    return out;
 }
 
 /// A metadata key set, kept in key order.

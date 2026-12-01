@@ -73,9 +73,24 @@ impl JetStream {
         staticOnly: bool,
     ) -> Result<void, RouterError> {
         let pending = this.jsCheckNumPending(stream, index);
+        let account = this.streams[stream].account;
+        let waiting = if (this.streams[stream].consumers[index].isPull()) this.jsProcessWaiting(
+            account,
+            stream,
+            index,
+            false,
+        )?.count else 0;
         let s = borrow this.streams[stream];
         let c = borrow s.consumers[index];
-        let ok = out.extend(",\"stream_name\":".bytes()).isOk() && jsonText(
+        // Delivered from the store once it has a state, the ack floor always from it (infoWithSnapAndReply).
+        var dCons = if (c.dseq == 0) 0 else c.dseq - 1;
+        var dStream = if (c.sseq == 0) 0 else c.sseq - 1;
+        if (c.st.dCons != 0 || c.st.dStream != 0) {
+            dCons = c.st.dCons;
+            dStream = c.st.dStream;
+        }
+        let redelivered: u64 = if (c.cfg.maxDeliver == 1) 0 else c.rdc.length as u64;
+        var ok = out.extend(",\"stream_name\":".bytes()).isOk() && jsonText(
             mut out,
             s.cfg.name.view().bytes(),
         ).isOk() &&
@@ -83,13 +98,21 @@ impl JetStream {
             out.extend(",\"created\":".bytes()).isOk() && jsonTime(mut out, c.created).isOk() &&
             out.extend(",\"config\":".bytes()).isOk() &&
             writeConsumerCfg(mut out, borrow c.cfg, if (staticOnly) "" else PROTOCOL_VERSION, JS_API_LEVEL).isOk() &&
-            out.extend(",\"delivered\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut out, c.dseq - 1).isOk() &&
-            out.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut out, c.sseq - 1).isOk() &&
-            out.extend("},\"ack_floor\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut out, c.adflr).isOk() &&
-            out.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut out, c.asflr).isOk() &&
-            out.extend(
-                "},\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0,\"num_pending\":".bytes(),
-            ).isOk() &&
+            out.extend(",\"delivered\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut out, dCons).isOk() &&
+            out.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut out, dStream).isOk();
+        if (c.ldt != 0) {
+            ok = ok && out.extend(",\"last_active\":".bytes()).isOk() && jsonTime(mut out, c.ldt).isOk();
+        }
+        ok = ok && out.extend("},\"ack_floor\":{\"consumer_seq\":".bytes()).isOk() &&
+            jsonNumber(mut out, c.st.afCons).isOk() && out.extend(",\"stream_seq\":".bytes()).isOk() &&
+            jsonNumber(mut out, c.st.afStream).isOk();
+        if (c.lat != 0) {
+            ok = ok && out.extend(",\"last_active\":".bytes()).isOk() && jsonTime(mut out, c.lat).isOk();
+        }
+        ok = ok && out.extend("},\"num_ack_pending\":".bytes()).isOk() &&
+            jsonNumber(mut out, c.pending.length as u64).isOk() && out.extend(",\"num_redelivered\":".bytes()).isOk() &&
+            jsonNumber(mut out, redelivered).isOk() && out.extend(",\"num_waiting\":".bytes()).isOk() &&
+            jsonNumber(mut out, waiting as u64).isOk() && out.extend(",\"num_pending\":".bytes()).isOk() &&
             jsonNumber(mut out, pending).isOk() && out.extend(",\"ts\":".bytes()).isOk() &&
             jsonTime(mut out, truncate<i64>(nowNs())).isOk();
         if (!ok) {
@@ -127,7 +150,13 @@ impl JetStream {
     }
 
     /// selectStartingSeqNo: the first stream sequence a new consumer looks at.
-    fn jsStartingSeq(borrow mut this, stream: usize, cfg: borrow ConsumerCfg) -> Result<u64, RouterError> {
+    fn jsStartingSeq(
+        borrow mut this,
+        stream: usize,
+        cfg: borrow ConsumerCfg,
+        lss: borrow mut Vector<u64>,
+        lssResume: borrow mut u64,
+    ) -> Result<u64, RouterError> {
         let st = match (this.streams[stream].store.state()) {
             Ok(s) => s,
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -168,7 +197,11 @@ impl JetStream {
                             }
                         }
                         match (this.streams[stream].store.multiLastSeqs(borrow fs, 0, 0)) {
-                            Ok(seqs) => { sseq = if (seqs.length == 0) st.lastSeq else seqs[0]; }
+                            Ok(seqs) => {
+                                sseq = if (seqs.length == 0) st.lastSeq else seqs[0];
+                                *lssResume = st.lastSeq;
+                                *lss = seqs;
+                            }
                             Err(_) => { return Err(RouterError.NoMemory); }
                         }
                     }
@@ -447,7 +480,9 @@ impl JetStream {
                 }
             }
         }
-        let sseq = this.jsStartingSeq(stream, borrow cfg)?;
+        var lss = Vector<u64>.create();
+        var lssResume: u64 = 0;
+        let sseq = this.jsStartingSeq(stream, borrow cfg, mut lss, mut lssResume)?;
         jsEphemeralThreshold(mut cfg);
         let consumer = JsConsumer {
             name: name,
@@ -460,6 +495,19 @@ impl JetStream {
             npc: 0,
             npf: 0,
             deleteAt: 0,
+            dthresh: 0,
+            pending: Vector<JsPending>.create(),
+            rdc: Vector<JsCount>.create(),
+            rdq: Vector<u64>.create(),
+            lss: lss,
+            lssResume: lssResume,
+            waiting: Vector<JsWaiting>.create(),
+            wlast: 0,
+            ldt: 0,
+            lat: 0,
+            ptmrAt: 0,
+            wexpAt: 0,
+            st: emptyConsumerStore(),
         };
         if (!this.streams[stream].consumers.push(consumer).isOk()) {
             return Err(RouterError.NoMemory);
@@ -467,6 +515,7 @@ impl JetStream {
         let index = this.streams[stream].consumers.length - 1;
         this.jsRecount(stream, index)?;
         this.jsArmDeletion(stream, index);
+        this.jsConsumerStarts(stream, index)?;
         return this.jsConsumerAnswer(account, reply, rk, stream, index);
     }
 
@@ -532,13 +581,16 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), ""); }
         };
-        let _ = this.streams[stream].consumers.remove(index);
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsSend(account, reply, out, Counted.Request);
+        this.jsSend(account, reply, out, Counted.Request)?;
+        // The waiting requests hear after the answer (the stream's queue sends them).
+        this.jsConsumerGone(stream, index)?;
+        let _ = this.streams[stream].consumers.remove(index);
+        return Ok();
     }
 
     /// CONSUMER.NAMES.<stream> and CONSUMER.LIST.<stream> (with an offset).
@@ -665,6 +717,75 @@ impl JetStream {
         }
     }
 
+    /// consumer.purge: past the purge's first sequence (`s`, 0 for all), the pending acks below the floor go, and
+    /// those whose messages went when the consumer's filters are wider than the purge.
+    fn jsPurgeConsumer(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        start: u64,
+        lseq: u64,
+        wider: bool,
+    ) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        var s = start;
+        if (s == 0 && !wider) {
+            s = lseq + 1;
+        }
+        {
+            let c = borrow mut this.streams[stream].consumers[index];
+            if (c.sseq < s) {
+                c.sseq = s;
+            }
+            if (c.asflr < s) {
+                c.asflr = s - 1;
+            }
+        }
+        var k: usize = 0;
+        while (k < this.streams[stream].consumers[index].pending.length) {
+            let seq = this.streams[stream].consumers[index].pending[k].sseq;
+            let gone = wider && this.streams[stream].store.loadMsg(seq).isErr();
+            let c = borrow mut this.streams[stream].consumers[index];
+            if (seq <= c.asflr) {
+                let p = c.pending.remove(k);
+                if (p.dseq > c.adflr) {
+                    c.adflr = p.dseq;
+                    if (c.adflr > c.dseq) {
+                        c.dseq = c.adflr;
+                    }
+                }
+                jcRemove(mut c.rdc, seq);
+                c.stAcks(p.dseq, seq, false, now);
+                continue;
+            }
+            if (gone) {
+                let p = c.pending.remove(k);
+                jcRemove(mut c.rdc, seq);
+                c.moveAckFloor(p.dseq, seq);
+                c.stAcks(p.dseq, seq, true, now);
+                continue;
+            }
+            k += 1;
+        }
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.pending.length == 0) {
+            c.rdc = Vector<JsCount>.create();
+            c.adflr = c.dseq - 1;
+            c.asflr = c.sseq - 1;
+        }
+        var kept = Vector<u64>.create();
+        for (r in 0..c.rdq.length) {
+            if (c.rdq[r] >= c.sseq && !kept.push(c.rdq[r]).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        c.rdq = kept;
+        if (!c.stWrite().isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
     /// The stream's purge for its consumers (purgeLocked, consumer.purge): those it covers move past it.
     fn jsPurgeConsumers(
         borrow mut this,
@@ -703,20 +824,7 @@ impl JetStream {
             if (!doPurge) {
                 continue;
             }
-            let c = borrow mut this.streams[stream].consumers[i];
-            var s = start;
-            if (s == 0 && !wider) {
-                s = lseq + 1;
-            }
-            if (c.sseq < s) {
-                c.sseq = s;
-            }
-            if (c.asflr < s) {
-                c.asflr = s - 1;
-            }
-            // No pending acks yet: the floors follow.
-            c.adflr = c.dseq - 1;
-            c.asflr = c.sseq - 1;
+            this.jsPurgeConsumer(stream, i, start, lseq, wider)?;
         }
         return Ok();
     }
@@ -737,36 +845,83 @@ impl JetStream {
             Ok(n) => truncate<i64>(n),
             Err(_) => 0,
         };
-        c.deleteAt = truncate<i64>(nowNs()) + threshold + 100000000 + jitter * 1000000;
+        c.dthresh = threshold + 100000000 + jitter * 1000000;
+        c.deleteAt = truncate<i64>(nowNs()) + c.dthresh;
     }
 
-    /// The earliest deletion due, 0 for none.
+    /// The earliest timer due (an inactive consumer's deletion, a pending check, a waiting request's expiry or
+    /// heartbeat), 0 for none.
     public fn nextDeletion(borrow this) -> i64 {
         var next: i64 = 0;
         for (s in 0..this.streams.length) {
             for (i in 0..this.streams[s].consumers.length) {
-                let at = this.streams[s].consumers[i].deleteAt;
-                if (at > 0 && (next == 0 || at < next)) {
-                    next = at;
+                let c = borrow this.streams[s].consumers[i];
+                let times = [c.deleteAt, c.ptmrAt, c.wexpAt];
+                for (k in 0..3) {
+                    let at = times[k];
+                    if (at > 0 && (next == 0 || at < next)) {
+                        next = at;
+                    }
                 }
             }
         }
         return next;
     }
 
-    /// deleteNotActive: consumers past their time go.
-    public fn deleteInactive(borrow mut this, now: i64) {
+    /// The timers due by `now`: pending checks, waiting requests, and deleteNotActive (a pull consumer goes once
+    /// no request waits, none came within its threshold, and no ack it waits for can still come).
+    public fn deleteInactive(borrow mut this, now: i64) -> Result<void, RouterError> {
         for (s in 0..this.streams.length) {
             var i: usize = 0;
             while (i < this.streams[s].consumers.length) {
+                this.jsConsumerTimers(s, i, now)?;
                 let at = this.streams[s].consumers[i].deleteAt;
-                if (at > 0 && at <= now) {
+                if (at > 0 && at <= now && !this.jsStillActive(s, i, now)?) {
+                    this.jsConsumerGone(s, i)?;
                     let _ = this.streams[s].consumers.remove(i);
                 } else {
                     i += 1;
                 }
             }
         }
+        return Ok();
+    }
+
+    /// deleteNotActive's checks for a pull consumer: false when it is to go, else its timer set again.
+    fn jsStillActive(borrow mut this, stream: usize, index: usize, now: i64) -> Result<bool, RouterError> {
+        let account = this.streams[stream].account;
+        let ws = this.jsProcessWaiting(account, stream, index, true)?;
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (ws.count > 0) {
+            c.deleteAt = now + c.dthresh;
+            return Ok(true);
+        }
+        let elapsed = now - c.wlast;
+        if (elapsed < c.dthresh) {
+            c.deleteAt = now + c.dthresh - elapsed;
+            return Ok(true);
+        }
+        var delay: i64 = 0;
+        let l = c.cfg.backoff.length;
+        for (k in 0..c.pending.length) {
+            var wait = c.ackWaitFor(0);
+            if (l > 0) {
+                var bi = truncate<usize>(jcGet(borrow c.rdc, c.pending[k].sseq));
+                if (bi >= l) {
+                    bi = l - 1;
+                }
+                wait = c.ackWaitFor(c.cfg.backoff[bi]);
+            }
+            let ts = c.pending[k].ts + wait + c.dthresh;
+            if (ts > now && ts - now > delay) {
+                delay = ts - now;
+            }
+        }
+        if (delay > 0) {
+            c.deleteAt = now + delay;
+            return Ok(true);
+        }
+        return Ok(false);
     }
 }
 

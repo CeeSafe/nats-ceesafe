@@ -1,0 +1,1693 @@
+// Pull consumers (PLAN.md, phase 4 step 3b): requests for messages ($JS.API.CONSUMER.MSG.NEXT), their delivery with
+// an ack reply, the acks ($JS.ACK), redelivery after the ack wait, and max deliver: consumer.go's
+// processNextMsgRequest, processWaiting, nextWaiting, loopAndGatherMsgs, getNextMsg, deliverMsg, processAck,
+// processAckMsg, processNak, processTerm and checkPending, and the consumer's memory store (memstore.go's
+// consumerMemStore). Requests are taken as having interest: this task does not see the subscriptions (a gap).
+
+import json.Json;
+import json.JsonValue;
+
+/// A delivered message waiting for its ack (Pending): its delivery sequence and when it went.
+struct JsPending {
+    sseq: u64;
+    dseq: u64;
+    ts: i64;
+}
+
+/// A message's count (rdc's redeliveries, or the store's).
+struct JsCount {
+    sseq: u64;
+    n: u64;
+}
+
+/// A pull request waiting for messages (waitingRequest): messages and bytes still wanted, messages given, when it
+/// expires, its heartbeat and when the next is due, and when it came (0s for none).
+struct JsWaiting {
+    reply: Vector<u8>;
+    n: i64;
+    d: i64;
+    b: i64;
+    expires: i64;
+    hb: i64;
+    hbt: i64;
+    noWait: bool;
+    received: i64;
+}
+
+/// What the consumer's store holds (consumerMemStore's ConsumerState): delivered and ack floor pairs, pending and
+/// redelivered.
+struct JsConsumerStore {
+    dCons: u64;
+    dStream: u64;
+    afCons: u64;
+    afStream: u64;
+    pending: Vector<JsPending>;
+    rdc: Vector<JsCount>;
+}
+
+fn emptyConsumerStore() -> JsConsumerStore => JsConsumerStore {
+    dCons: 0,
+    dStream: 0,
+    afCons: 0,
+    afStream: 0,
+    pending: Vector<JsPending>.create(),
+    rdc: Vector<JsCount>.create(),
+};
+
+/// A pull request's target for one message (the request popped by nextWaiting): its reply, and what it still
+/// wants.
+struct JsTarget {
+    reply: Vector<u8>;
+    n: i64;
+    b: i64;
+}
+
+/// Why getNextMsg gave nothing.
+enum JsNextErr {
+    Eof,
+    NotFound,
+    MaxAckPending,
+    NoMemory,
+}
+
+/// A message to deliver and its delivery count.
+struct JsNext {
+    msg: StoredMsg;
+    dc: u64;
+}
+
+/// What processWaiting saw: requests left, their messages wanted (brp), the next expiry or heartbeat (0 none).
+struct JsWaitState {
+    count: usize;
+    brp: i64;
+    fexp: i64;
+}
+
+const ACK_WAIT_DELAY: i64 = 1000000;
+
+// Sorted lists by stream sequence.
+
+fn jpLower(list: borrow Vector<JsPending>, sseq: u64) -> usize {
+    var lo: usize = 0;
+    var hi = list.length;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (list[mid].sseq < sseq) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn jpIndex(list: borrow Vector<JsPending>, sseq: u64) -> usize? {
+    let at = jpLower(list, sseq);
+    if (at < list.length && list[at].sseq == sseq) {
+        return at;
+    }
+    return null;
+}
+
+fn jpTake(list: borrow mut Vector<JsPending>, sseq: u64) -> JsPending? {
+    match (jpIndex(list, sseq)) {
+        Some(i) => { return list.remove(i); }
+        null => { return null; }
+    }
+}
+
+fn jcLower(list: borrow Vector<JsCount>, sseq: u64) -> usize {
+    var lo: usize = 0;
+    var hi = list.length;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (list[mid].sseq < sseq) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn jcGet(list: borrow Vector<JsCount>, sseq: u64) -> u64 {
+    let at = jcLower(list, sseq);
+    if (at < list.length && list[at].sseq == sseq) {
+        return list[at].n;
+    }
+    return 0;
+}
+
+fn jcHas(list: borrow Vector<JsCount>, sseq: u64) -> bool {
+    let at = jcLower(list, sseq);
+    return at < list.length && list[at].sseq == sseq;
+}
+
+fn jcSet(list: borrow mut Vector<JsCount>, sseq: u64, n: u64) -> Result<void, AllocError> {
+    let at = jcLower(list, sseq);
+    if (at < list.length && list[at].sseq == sseq) {
+        list[at].n = n;
+        return Ok();
+    }
+    return list.insert(at, JsCount { sseq: sseq, n: n });
+}
+
+fn jcRemove(list: borrow mut Vector<JsCount>, sseq: u64) {
+    let at = jcLower(list, sseq);
+    if (at < list.length && list[at].sseq == sseq) {
+        let _ = list.remove(at);
+    }
+}
+
+/// nextPending: the first pending entry after `sseq`, up to `last`.
+fn jpNext(list: borrow Vector<JsPending>, sseq: u64, last: u64) -> usize? {
+    if (sseq >= last) {
+        return null;
+    }
+    let at = jpLower(list, sseq + 1);
+    if (at < list.length && list[at].sseq <= last) {
+        return at;
+    }
+    return null;
+}
+
+fn jsI64Text(out: borrow mut Vector<u8>, n: i64) -> Result<void, AllocError> {
+    if (n < 0) {
+        out.push(45u8)?;
+        return appendDecimal(out, truncate<u64>(0 - n));
+    }
+    return appendDecimal(out, truncate<u64>(n));
+}
+
+/// A pull request's options (nextReqFromMsg): expires (an absolute time, 0 none), batch, max bytes, no wait,
+/// heartbeat and its first time; or Go's error.
+struct JsPullRequest {
+    expires: i64;
+    batch: i64;
+    maxBytes: i64;
+    noWait: bool;
+    hb: i64;
+    hbt: i64;
+    priority: bool;
+}
+
+fn jsPullField(v: borrow JsonValue, field: StringView, goType: StringView) -> Result<i64, String> {
+    match (v.asI64()) {
+        Some(n) => { return Ok(n); }
+        null => {}
+    }
+    if (v.isNull()) {
+        return Ok(0);
+    }
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal ");
+    let _ = d.append(jsGoKind(v));
+    let _ = d.append(" into Go struct field .");
+    let _ = d.append(field);
+    let _ = d.append(" of type ");
+    let _ = d.append(goType);
+    return Err(d);
+}
+
+fn jsPullRequest(msg: Slice<u8>, now: i64) -> Result<JsPullRequest, String> {
+    var r = JsPullRequest { expires: 0, batch: 1, maxBytes: 0, noWait: false, hb: 0, hbt: 0, priority: false };
+    var a: usize = 0;
+    var e = msg.length;
+    while (a < e && (msg[a] == 32u8 || msg[a] == 9u8 || msg[a] == 10u8 || msg[a] == 13u8)) {
+        a += 1;
+    }
+    while (e > a && (msg[e - 1] == 32u8 || msg[e - 1] == 9u8 || msg[e - 1] == 10u8 || msg[e - 1] == 13u8)) {
+        e -= 1;
+    }
+    let req = msg[a..e];
+    if (req.length == 0) {
+        return Ok(r);
+    }
+    if (req[0] != 123u8) {
+        // strconv.Atoi, else a batch of one.
+        var neg = false;
+        var i: usize = 0;
+        if (req[0] == 45u8 || req[0] == 43u8) {
+            neg = req[0] == 45u8;
+            i = 1;
+        }
+        if (i == req.length) {
+            return Ok(r);
+        }
+        var n: i64 = 0;
+        while (i < req.length) {
+            if (req[i] < 48u8 || req[i] > 57u8 || n > 100000000000000000) {
+                return Ok(r);
+            }
+            n = n * 10 + (req[i] - 48u8) as i64;
+            i += 1;
+        }
+        r.batch = if (neg) 0 - n else n;
+        return Ok(r);
+    }
+    let doc = match (Json.parse(req)) {
+        Ok(d) => d,
+        Err(_) => {
+            let why = goJsonError(req, "unexpected end of JSON input");
+            if (why.view().length() == 0) {
+                return Err(jsText("unexpected end of JSON input"));
+            }
+            return Err(why);
+        }
+    };
+    r.batch = 0;
+    var expires: i64 = 0;
+    match (doc.asObject()) {
+        Some(o) => {
+            for (i in 0..o.length()) {
+                let k = o.keyAt(i);
+                let v = o.valueAt(i);
+                if (jsLowerEq(k, "batch")) {
+                    r.batch = jsPullField(v, "batch", "int")?;
+                } else if (jsLowerEq(k, "expires")) {
+                    expires = jsPullField(v, "expires", "time.Duration")?;
+                } else if (jsLowerEq(k, "max_bytes")) {
+                    r.maxBytes = jsPullField(v, "max_bytes", "int")?;
+                } else if (jsLowerEq(k, "no_wait")) {
+                    match (v.asBool()) {
+                        Some(b) => { r.noWait = b; }
+                        null => {
+                            if (!v.isNull()) {
+                                var d = String.create();
+                                let _ = d.append("json: cannot unmarshal ");
+                                let _ = d.append(jsGoKind(v));
+                                let _ = d.append(" into Go struct field .no_wait of type bool");
+                                return Err(d);
+                            }
+                        }
+                    }
+                } else if (jsLowerEq(k, "idle_heartbeat")) {
+                    r.hb = jsPullField(v, "idle_heartbeat", "time.Duration")?;
+                } else if (jsLowerEq(k, "group") || jsLowerEq(k, "min_pending") || jsLowerEq(k, "min_ack_pending") ||
+                    jsLowerEq(k, "id") || jsLowerEq(k, "priority")) {
+                    r.priority = true;
+                }
+            }
+        }
+        null => {
+            var d = String.create();
+            let _ = d.append("json: cannot unmarshal ");
+            let _ = d.append(jsGoKind(borrow doc));
+            let _ = d.append(" into Go value of type server.JSApiConsumerGetNextRequest");
+            return Err(d);
+        }
+    }
+    if (r.hb > 0) {
+        if (r.hb * 2 > expires) {
+            var d = String.create();
+            let _ = d.append("heartbeat value too large");
+            r.batch = 1;
+            return Err(d);
+        }
+        r.hbt = now + r.hb;
+    }
+    if (expires != 0) {
+        r.expires = now + expires;
+    }
+    return Ok(r);
+}
+
+impl JsConsumer {
+    fn isPull(borrow this) -> bool => this.cfg.deliverSubject.view().length() == 0;
+
+    /// maxdc: max deliver, 0 for no limit.
+    fn maxdc(borrow this) -> u64 => if (this.cfg.maxDeliver > 0) truncate<u64>(this.cfg.maxDeliver) else 0;
+
+    /// maxp: max ack pending, for consumers that ack.
+    fn maxp(borrow this) -> usize {
+        let acks = match (this.cfg.ackPolicy) {
+            AckPolicy.None => false,
+            _ => true,
+        };
+        return if (acks && this.cfg.maxAckPending > 0) truncate<usize>(this.cfg.maxAckPending) else 0;
+    }
+
+    fn ackNone(borrow this) -> bool => match (this.cfg.ackPolicy) {
+        AckPolicy.None => true,
+        _ => false,
+    };
+
+    fn ackAll(borrow this) -> bool => match (this.cfg.ackPolicy) {
+        AckPolicy.All => true,
+        AckPolicy.FlowControl => true,
+        _ => false,
+    };
+
+    fn numPendingNow(borrow this) -> u64 => if (this.npc < 0) 0 else truncate<u64>(this.npc);
+
+    /// ackWait: the wait (or a backoff's) and a millisecond more.
+    fn ackWaitFor(borrow this, next: i64) -> i64 => if (next > 0) next + ACK_WAIT_DELAY
+        else this.cfg.ackWait + ACK_WAIT_DELAY;
+
+    fn onRdq(borrow this, seq: u64) -> bool {
+        for (i in 0..this.rdq.length) {
+            if (this.rdq[i] == seq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn removeFromRdq(borrow mut this, seq: u64) {
+        for (i in 0..this.rdq.length) {
+            if (this.rdq[i] == seq) {
+                let _ = this.rdq.remove(i);
+                return;
+            }
+        }
+    }
+
+    fn incDeliveryCount(borrow mut this, seq: u64) -> Result<u64, AllocError> {
+        let n = jcGet(borrow this.rdc, seq) + 1;
+        jcSet(mut this.rdc, seq, n)?;
+        return Ok(n + 1);
+    }
+
+    fn decDeliveryCount(borrow mut this, seq: u64) {
+        let n = jcGet(borrow this.rdc, seq);
+        if (n > 1) {
+            let _ = jcSet(mut this.rdc, seq, n - 1);
+        } else {
+            jcRemove(mut this.rdc, seq);
+        }
+    }
+
+    /// moveAckFloor: only from a pending entry just above the floor.
+    fn moveAckFloor(borrow mut this, dseq: u64, sseq: u64) {
+        if (this.pending.length == 0) {
+            this.adflr = this.dseq - 1;
+            this.asflr = this.sseq - 1;
+        } else if (dseq == this.adflr + 1) {
+            this.adflr = dseq;
+            this.asflr = sseq;
+            if (sseq < this.sseq) {
+                match (jpNext(borrow this.pending, sseq, this.sseq - 1)) {
+                    Some(i) => {
+                        if (this.pending[i].dseq > 0) {
+                            this.adflr = this.pending[i].dseq - 1;
+                            this.asflr = this.pending[i].sseq - 1;
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+    }
+
+    /// The store's UpdateDelivered.
+    fn stDelivered(borrow mut this, dseq: u64, sseq: u64, dc: u64, ts: i64, now: i64) -> Result<void, AllocError> {
+        this.ldt = now;
+        if (dc != 1 && this.ackNone()) {
+            return Ok();
+        }
+        if (dseq <= this.st.afCons) {
+            return Ok();
+        }
+        if (!this.ackNone()) {
+            if (sseq <= this.st.dStream) {
+                match (jpIndex(borrow this.st.pending, sseq)) {
+                    Some(i) => { this.st.pending[i].ts = ts; }
+                    null => {}
+                }
+            } else {
+                let at = jpLower(borrow this.st.pending, sseq);
+                this.st.pending.insert(at, JsPending { sseq: sseq, dseq: dseq, ts: ts })?;
+            }
+            if (dseq > this.st.dCons) {
+                this.st.dCons = dseq;
+            }
+            if (sseq > this.st.dStream) {
+                this.st.dStream = sseq;
+            }
+            if (dc > 1) {
+                let maxdc = this.maxdc();
+                if (maxdc > 0 && dc > maxdc) {
+                    let _ = jpTake(mut this.st.pending, sseq);
+                }
+                if (jcGet(borrow this.st.rdc, sseq) < dc - 1) {
+                    jcSet(mut this.st.rdc, sseq, dc - 1)?;
+                }
+            }
+        } else {
+            if (dseq > this.st.dCons) {
+                this.st.dCons = dseq;
+                this.st.afCons = dseq;
+            }
+            if (sseq > this.st.dStream) {
+                this.st.dStream = sseq;
+                this.st.afStream = sseq;
+            }
+        }
+        return Ok();
+    }
+
+    /// The store's UpdateAcks (explicit: this message only).
+    fn stAcks(borrow mut this, dseq0: u64, sseq: u64, explicit: bool, now: i64) {
+        this.lat = now;
+        if (this.ackNone()) {
+            return;
+        }
+        var dseq = dseq0;
+        jcRemove(mut this.st.rdc, sseq);
+        let ackAll = this.ackAll();
+        if ((ackAll && sseq <= this.st.afStream) || (!ackAll && dseq <= this.st.afCons)) {
+            return;
+        }
+        let at = match (jpIndex(borrow this.st.pending, sseq)) {
+            Some(i) => i,
+            null => { return; }
+        };
+        if (!explicit && ackAll) {
+            let p = this.st.pending[at].dseq;
+            if (dseq > p && p > 0) {
+                dseq = p;
+            }
+            this.st.afCons = dseq;
+            this.st.afStream = sseq;
+            var i: usize = 0;
+            while (i < this.st.pending.length) {
+                if (this.st.pending[i].sseq <= sseq) {
+                    let gone = this.st.pending.remove(i);
+                    jcRemove(mut this.st.rdc, gone.sseq);
+                } else {
+                    i += 1;
+                }
+            }
+            if (this.st.pending.length == 0) {
+                this.st.afCons = this.st.dCons;
+                this.st.afStream = this.st.dStream;
+            }
+            return;
+        }
+        let p = this.st.pending.remove(at);
+        if (dseq > p.dseq && p.dseq > 0) {
+            dseq = p.dseq;
+        }
+        if (this.st.pending.length == 0) {
+            this.st.afCons = this.st.dCons;
+            this.st.afStream = this.st.dStream;
+        } else if (dseq == this.st.afCons + 1) {
+            this.st.afCons = dseq;
+            this.st.afStream = sseq;
+            if (this.st.dCons > dseq) {
+                match (jpNext(borrow this.st.pending, sseq, this.st.dStream)) {
+                    Some(i) => {
+                        if (this.st.pending[i].dseq > 0) {
+                            this.st.afCons = this.st.pending[i].dseq - 1;
+                            this.st.afStream = this.st.pending[i].sseq - 1;
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+    }
+
+    /// writeStoreState: the store takes the consumer's state (consumerMemStore.Update, which refuses an older one).
+    fn stWrite(borrow mut this) -> Result<void, AllocError> {
+        let dCons = this.dseq - 1;
+        let dStream = this.sseq - 1;
+        if (this.adflr > dCons || this.asflr > dStream) {
+            return Ok();
+        }
+        for (i in 0..this.pending.length) {
+            if (this.pending[i].sseq <= this.asflr || this.pending[i].sseq > dStream) {
+                return Ok();
+            }
+        }
+        if (dCons < this.st.dCons || this.asflr < this.st.afStream) {
+            return Ok();
+        }
+        var pending = Vector<JsPending>.create();
+        for (i in 0..this.pending.length) {
+            let p = borrow this.pending[i];
+            pending.push(JsPending { sseq: p.sseq, dseq: p.dseq, ts: p.ts })?;
+        }
+        var rdc = Vector<JsCount>.create();
+        for (i in 0..this.rdc.length) {
+            rdc.push(JsCount { sseq: this.rdc[i].sseq, n: this.rdc[i].n })?;
+        }
+        this.st.dCons = dCons;
+        this.st.dStream = dStream;
+        this.st.afCons = this.adflr;
+        this.st.afStream = this.asflr;
+        this.st.pending = pending;
+        this.st.rdc = rdc;
+        return Ok();
+    }
+
+    /// trackPending: a delivery waits for its ack; the pending timer fires no later than its wait.
+    fn trackPending(borrow mut this, sseq: u64, dseq: u64, now: i64) -> Result<void, AllocError> {
+        match (jpIndex(borrow this.pending, sseq)) {
+            Some(i) => { this.pending[i].ts = now; }
+            null => {
+                let at = jpLower(borrow this.pending, sseq);
+                this.pending.insert(at, JsPending { sseq: sseq, dseq: dseq, ts: now })?;
+            }
+        }
+        var minDelay = this.ackWaitFor(0);
+        let l = this.cfg.backoff.length;
+        if (l > 0) {
+            var bi = truncate<usize>(jcGet(borrow this.rdc, sseq));
+            if (bi >= l) {
+                bi = l - 1;
+            }
+            minDelay = this.ackWaitFor(this.cfg.backoff[bi]);
+        }
+        let deadline = now + minDelay;
+        if (this.ptmrAt == 0 || this.ptmrAt > deadline) {
+            this.ptmrAt = deadline;
+        }
+        return Ok();
+    }
+
+    /// hasMaxDeliveries: a message delivered as often as allowed leaves pending.
+    fn hasMaxDeliveries(borrow mut this, seq: u64, now: i64) -> Result<bool, AllocError> {
+        let maxdc = this.maxdc();
+        if (maxdc == 0) {
+            return Ok(false);
+        }
+        let dc = jcGet(borrow this.rdc, seq) + 1;
+        if (dc >= maxdc) {
+            match (jpTake(mut this.pending, seq)) {
+                Some(p) => {
+                    this.stDelivered(p.dseq, seq, dc + 1, p.ts, now)?;
+                    this.moveAckFloor(p.dseq, seq);
+                }
+                null => {}
+            }
+            jcSet(mut this.rdc, seq, dc)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+
+impl JetStream {
+    /// A status message (a header with no payload) to a pull request's reply.
+    fn jsStatus(borrow mut this, account: u32, reply: Slice<u8>, hdr: Vector<u8>) -> Result<void, RouterError> {
+        var to = Vector<u8>.create();
+        if (!to.extend(reply).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let len = truncate<i64>(hdr.length);
+        if (!this.out.push(Cmd.JsMsg(account, to, Vector<u8>.create(), len, hdr, Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn jsStatusText(borrow mut this, account: u32, reply: Slice<u8>, text: StringView) -> Result<void, RouterError> {
+        var hdr = Vector<u8>.create();
+        if (!hdr.extend(text.bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStatus(account, reply, hdr);
+    }
+
+    /// A status with the request's pending counts: "NATS/1.0 <status>\r\nNats-Pending-Messages: n\r\n
+    /// Nats-Pending-Bytes: b\r\n\r\n".
+    fn jsStatusPending(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        status: StringView,
+        n: i64,
+        b: i64,
+    ) -> Result<void, RouterError> {
+        var hdr = Vector<u8>.create();
+        let ok = hdr.extend("NATS/1.0 ".bytes()).isOk() && hdr.extend(status.bytes()).isOk() &&
+            hdr.extend("\r\nNats-Pending-Messages: ".bytes()).isOk() && jsI64Text(mut hdr, n).isOk() &&
+            hdr.extend("\r\nNats-Pending-Bytes: ".bytes()).isOk() && jsI64Text(mut hdr, b).isOk() &&
+            hdr.extend("\r\n\r\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStatus(account, reply, hdr);
+    }
+
+    /// processNextMsgRequest: $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>, or +NXT's request.
+    fn jsNextRequest(
+        borrow mut this,
+        account: u32,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (reply.length == 0 || !this.jsHas(account)) {
+            return Ok();
+        }
+        let stream = match (this.streamIndex(account, streamName)) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        let index = match (this.consumerIndex(stream, name)) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        return this.jsPullRequestFor(account, stream, index, reply, hdr, msg);
+    }
+
+    fn jsPullRequestFor(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (!this.streams[stream].consumers[index].isPull()) {
+            return this.jsStatusText(account, reply, "NATS/1.0 409 Consumer is push based\r\n\r\n");
+        }
+        match (sliceHeader("Nats-Required-Api-Level".bytes(), hdr)) {
+            Some(level) => {
+                let need = jsDecimal(level) ?? 1000;
+                if (level.length > 0 && need > JS_API_LEVEL) {
+                    return this.jsStatusText(account, reply, "NATS/1.0 412 Required Api Level\r\n\r\n");
+                }
+            }
+            null => {}
+        }
+        let now = truncate<i64>(nowNs());
+        let r = match (jsPullRequest(msg, now)) {
+            Ok(r) => r,
+            Err(e) => {
+                var h = Vector<u8>.create();
+                let ok = h.extend("NATS/1.0 400 Bad Request - ".bytes()).isOk() && h.extend(e.view().bytes()).isOk() &&
+                    h.extend("\r\n\r\n".bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsStatus(account, reply, h);
+            }
+        };
+        let c = borrow this.streams[stream].consumers[index];
+        let maxBatch = c.cfg.maxBatch;
+        let maxExpires = c.cfg.maxExpires;
+        let maxBytes = c.cfg.maxBytes;
+        if (maxBatch > 0 && r.batch > maxBatch) {
+            var h = Vector<u8>.create();
+            let ok = h.extend("NATS/1.0 409 Exceeded MaxRequestBatch of ".bytes()).isOk() &&
+                jsI64Text(mut h, maxBatch).isOk() && h.extend("\r\n\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsStatus(account, reply, h);
+        }
+        if (r.expires != 0 && maxExpires > 0 && r.expires > now + maxExpires) {
+            var h = Vector<u8>.create();
+            let ok = h.extend("NATS/1.0 409 Exceeded MaxRequestExpires of ".bytes()).isOk() &&
+                h.extend(
+                    goDuration(truncate<u64>(maxExpires)).view().bytes(),
+                ).isOk() && h.extend("\r\n\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsStatus(account, reply, h);
+        }
+        if (r.maxBytes > 0 && maxBytes > 0 && r.maxBytes > maxBytes) {
+            var h = Vector<u8>.create();
+            let ok = h.extend("NATS/1.0 409 Exceeded MaxRequestMaxBytes of ".bytes()).isOk() &&
+                jsI64Text(mut h, maxBytes).isOk() && h.extend("\r\n\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsStatus(account, reply, h);
+        }
+        if (r.priority) {
+            // No priority policy here (configurations with one are refused).
+            return this.jsStatusText(account, reply, "NATS/1.0 400 Bad Request - Priority Group missing\r\n\r\n");
+        }
+        let maxWaiting = this.streams[stream].consumers[index].cfg.maxWaiting;
+        if (maxWaiting > 0 && truncate<i64>(this.streams[stream].consumers[index].waiting.length) >= maxWaiting) {
+            let _ = this.jsProcessWaiting(account, stream, index, false)?;
+        }
+        if (r.noWait) {
+            let c2 = borrow this.streams[stream].consumers[index];
+            let msgsPending = c2.numPendingNow() + c2.rdq.length as u64;
+            if (msgsPending == 0 && r.expires == 0) {
+                this.streams[stream].consumers[index].wlast = now;
+                return this.jsStatusText(account, reply, "NATS/1.0 404 No Messages\r\n\r\n");
+            }
+            if (msgsPending > 0) {
+                let ws = this.jsProcessWaiting(account, stream, index, false)?;
+                if (ws.brp > 0 && msgsPending < truncate<u64>(ws.brp)) {
+                    this.streams[stream].consumers[index].wlast = now;
+                    return this.jsStatusText(account, reply, "NATS/1.0 408 Requests Pending\r\n\r\n");
+                }
+            }
+        }
+        var to = Vector<u8>.create();
+        if (!to.extend(reply).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let wr = JsWaiting {
+            reply: to,
+            n: r.batch,
+            d: 0,
+            b: r.maxBytes,
+            expires: r.expires,
+            hb: r.hb,
+            hbt: r.hbt,
+            noWait: r.noWait,
+            received: now,
+        };
+        let c3 = borrow mut this.streams[stream].consumers[index];
+        if (maxWaiting > 0 && truncate<i64>(c3.waiting.length) >= maxWaiting) {
+            if (r.hb == 0) {
+                return this.jsStatusText(account, reply, "NATS/1.0 409 Exceeded MaxWaiting\r\n\r\n");
+            }
+            return Ok();
+        }
+        if (!c3.waiting.push(wr).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        c3.wlast = now;
+        return this.jsGather(account, stream, index);
+    }
+
+    /// processWaiting: expired requests get 408, finished no-wait ones 404; heartbeats due go; the next expiry or
+    /// heartbeat is kept.
+    fn jsProcessWaiting(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        eos: bool,
+    ) -> Result<JsWaitState, RouterError> {
+        var ws = JsWaitState { count: 0, brp: 0, fexp: 0 };
+        if (this.streams[stream].consumers[index].waiting.length == 0) {
+            return Ok(ws);
+        }
+        let now = truncate<i64>(nowNs());
+        var i: usize = 0;
+        while (i < this.streams[stream].consumers[index].waiting.length) {
+            let c = borrow mut this.streams[stream].consumers[index];
+            let expires = c.waiting[i].expires != 0 && now > c.waiting[i].expires;
+            if ((eos && c.waiting[i].noWait) || expires) {
+                if (expires) {
+                    let wr = c.waiting.remove(i);
+                    if (wr.expires > c.wlast) {
+                        c.wlast = wr.expires;
+                    }
+                    this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
+                    continue;
+                }
+                if (c.waiting[i].expires == 0 || c.waiting[i].d > 0) {
+                    let wr = c.waiting.remove(i);
+                    if (now > c.wlast) {
+                        c.wlast = now;
+                    }
+                    this.jsStatusText(account, wr.reply.view(), "NATS/1.0 404 No Messages\r\n\r\n")?;
+                    continue;
+                }
+            }
+            ws.brp += c.waiting[i].n;
+            if (c.waiting[i].hbt != 0) {
+                if (now > c.waiting[i].hbt) {
+                    c.waiting[i].hbt = now + c.waiting[i].hb;
+                    var reply = Vector<u8>.create();
+                    if (!reply.extend(c.waiting[i].reply.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.jsIdleHeartbeat(account, stream, index, reply.view())?;
+                }
+                let c2 = borrow this.streams[stream].consumers[index];
+                if (ws.fexp == 0 || c2.waiting[i].hbt < ws.fexp) {
+                    ws.fexp = c2.waiting[i].hbt;
+                }
+            }
+            let c3 = borrow this.streams[stream].consumers[index];
+            if (c3.waiting[i].expires != 0 && (ws.fexp == 0 || c3.waiting[i].expires < ws.fexp)) {
+                ws.fexp = c3.waiting[i].expires;
+            }
+            i += 1;
+        }
+        ws.count = this.streams[stream].consumers[index].waiting.length;
+        return Ok(ws);
+    }
+
+    /// sendIdleHeartbeat.
+    fn jsIdleHeartbeat(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        var hdr = Vector<u8>.create();
+        let ok = hdr.extend("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: ".bytes()).isOk() &&
+            appendDecimal(mut hdr, c.dseq - 1).isOk() && hdr.extend("\r\nNats-Last-Stream: ".bytes()).isOk() &&
+            appendDecimal(mut hdr, c.sseq - 1).isOk() && hdr.extend("\r\n\r\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStatus(account, reply, hdr);
+    }
+
+    /// nextWaiting: the request the next message goes to (its count taken), or null.
+    fn jsNextWaiting(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        sz: i64,
+    ) -> Result<JsTarget?, RouterError> {
+        let now = truncate<i64>(nowNs());
+        while (this.streams[stream].consumers[index].waiting.length > 0) {
+            let c = borrow mut this.streams[stream].consumers[index];
+            if (c.waiting[0].expires == 0 || now < c.waiting[0].expires) {
+                if (c.waiting[0].b > 0) {
+                    if (sz <= c.waiting[0].b) {
+                        c.waiting[0].b -= sz;
+                        if (c.waiting[0].b == 0) {
+                            c.waiting[0].n = 1;
+                        }
+                    } else {
+                        let wr = c.waiting.remove(0);
+                        this.jsStatusPending(
+                            account,
+                            wr.reply.view(),
+                            "409 Message Size Exceeds MaxBytes",
+                            wr.n,
+                            wr.b,
+                        )?;
+                        continue;
+                    }
+                }
+                // pop: the request gives one, and goes to the back while it wants more and others wait.
+                c.waiting[0].d += 1;
+                c.waiting[0].n -= 1;
+                var target = JsTarget { reply: Vector<u8>.create(), n: c.waiting[0].n, b: c.waiting[0].b };
+                if (!target.reply.extend(c.waiting[0].reply.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                if (c.waiting[0].n > 0) {
+                    if (c.waiting[0].hb > 0) {
+                        c.waiting[0].hbt = now + c.waiting[0].hb;
+                    }
+                    if (c.waiting.length > 1) {
+                        let wr = c.waiting.remove(0);
+                        c.wlast = wr.received;
+                        if (!c.waiting.push(wr).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                } else {
+                    let _ = c.waiting.remove(0);
+                }
+                return Ok(target);
+            }
+            let wr = c.waiting.remove(0);
+            if (wr.expires > c.wlast) {
+                c.wlast = wr.expires;
+            }
+            this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
+        }
+        return Ok(null);
+    }
+
+    /// getNextMsg: a redelivery first, then max ack pending's stall, the last-per-subject list, the next message.
+    fn jsGetNextMsg(borrow mut this, stream: usize, index: usize) -> Result<JsNext, JsNextErr> {
+        let now = truncate<i64>(nowNs());
+        while (this.streams[stream].consumers[index].rdq.length > 0) {
+            let seq = this.streams[stream].consumers[index].rdq.remove(0);
+            let c = borrow mut this.streams[stream].consumers[index];
+            let dc = match (c.incDeliveryCount(seq)) {
+                Ok(n) => n,
+                Err(_) => { return Err(JsNextErr.NoMemory); }
+            };
+            let maxdc = c.maxdc();
+            if (maxdc > 0 && dc > maxdc) {
+                match (jpTake(mut c.pending, seq)) {
+                    Some(p) => {
+                        if (!c.stDelivered(p.dseq, seq, dc, p.ts, now).isOk()) {
+                            return Err(JsNextErr.NoMemory);
+                        }
+                        c.moveAckFloor(p.dseq, seq);
+                    }
+                    null => {}
+                }
+                continue;
+            }
+            match (this.streams[stream].store.loadMsg(seq)) {
+                Ok(m) => { return Ok(JsNext { msg: m, dc: dc }); }
+                Err(StoreError.NoMemory) => { return Err(JsNextErr.NoMemory); }
+                Err(_) => {
+                    let c2 = borrow mut this.streams[stream].consumers[index];
+                    c2.decDeliveryCount(seq);
+                    match (jpIndex(borrow c2.pending, seq)) {
+                        Some(i) => {
+                            let pd = c2.pending[i].dseq;
+                            if (this.jsAckMsg(stream, index, seq, pd, dc - 1, true).isErr()) {
+                                return Err(JsNextErr.NoMemory);
+                            }
+                        }
+                        null => {}
+                    }
+                    continue;
+                }
+            }
+        }
+        let c = borrow mut this.streams[stream].consumers[index];
+        let maxp = c.maxp();
+        if (maxp > 0 && c.pending.length >= maxp) {
+            return Err(JsNextErr.MaxAckPending);
+        }
+        if (c.lss.length > 0) {
+            let seq = c.lss[0];
+            if (c.lss.length == 1) {
+                c.sseq = c.lssResume;
+                c.lss = Vector<u64>.create();
+            } else {
+                let _ = c.lss.remove(0);
+                c.sseq = seq;
+            }
+            c.sseq += 1;
+            return match (this.streams[stream].store.loadMsg(seq)) {
+                Ok(m) => Ok(JsNext { msg: m, dc: 1 }),
+                Err(StoreError.NoMemory) => Err(JsNextErr.NoMemory),
+                Err(StoreError.Eof) => Err(JsNextErr.Eof),
+                Err(_) => Err(JsNextErr.NotFound),
+            };
+        }
+        let filters = match (consumerFilters(borrow c.cfg)) {
+            Ok(f) => f,
+            Err(_) => { return Err(JsNextErr.NoMemory); }
+        };
+        let fseq = c.sseq;
+        var sseq: u64 = 0;
+        var got: Result<StoredMsg, StoreError> = Err(StoreError.Eof);
+        if (filters.length <= 1) {
+            let f = if (filters.length == 0) ">".bytes() else filters[0].view().bytes();
+            got = this.streams[stream].store.loadNextMsg(f, fseq, mut sseq);
+        } else {
+            // LoadNextMsgMulti: the first of the filters' next messages.
+            var best: u64 = 0;
+            for (i in 0..filters.length) {
+                var skip: u64 = 0;
+                match (this.streams[stream].store.loadNextMsg(filters[i].view().bytes(), fseq, mut skip)) {
+                    Ok(m) => {
+                        if (best == 0 || m.seq < best) {
+                            best = m.seq;
+                            got = Ok(m);
+                        }
+                    }
+                    Err(StoreError.NoMemory) => { return Err(JsNextErr.NoMemory); }
+                    Err(_) => {}
+                }
+            }
+            sseq = if (best == 0) this.streams[stream].store.lastSeqNow() else best;
+        }
+        let c2 = borrow mut this.streams[stream].consumers[index];
+        if (sseq >= c2.sseq) {
+            c2.sseq = sseq + 1;
+        }
+        return match (got) {
+            Ok(m) => Ok(JsNext { msg: m, dc: 1 }),
+            Err(StoreError.NoMemory) => Err(JsNextErr.NoMemory),
+            Err(StoreError.Eof) => Err(JsNextErr.Eof),
+            Err(_) => Err(JsNextErr.NotFound),
+        };
+    }
+
+    /// loopAndGatherMsgs, for a pull consumer: deliver while requests wait and messages are there, then process the
+    /// waiting requests.
+    fn jsGather(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
+        if (!this.streams[stream].consumers[index].isPull()) {
+            return Ok();
+        }
+        var stalled = false;
+        while (this.streams[stream].consumers[index].waiting.length > 0) {
+            let next = match (this.jsGetNextMsg(stream, index)) {
+                Ok(n) => n,
+                Err(JsNextErr.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(JsNextErr.MaxAckPending) => {
+                    stalled = true;
+                    break;
+                }
+                Err(JsNextErr.Eof) => {
+                    // checkNumPendingOnEOF.
+                    let last = this.streams[stream].store.lastSeqNow();
+                    let c = borrow mut this.streams[stream].consumers[index];
+                    if (c.sseq > last && c.npc != 0) {
+                        c.npc = 0;
+                        c.npf = last;
+                    }
+                    break;
+                }
+                Err(JsNextErr.NotFound) => { break; }
+            };
+            let dc = next.dc;
+            let seq = next.msg.seq;
+            if (dc == 1) {
+                this.streams[stream].consumers[index].npc -= 1;
+            }
+            // The ack reply (v2): $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.<stream seq>.
+            // <consumer seq>.<time>.<pending>.
+            var ack = Vector<u8>.create();
+            {
+                let s = borrow this.streams[stream];
+                let c = borrow s.consumers[index];
+                let ok = jsAckPrefix(
+                    mut ack,
+                    this.jsDomain.view(),
+                    this.jsAccountHash[account as usize].view(),
+                    s,
+                    index,
+                )
+                    .isOk() && ack.push(46u8).isOk() &&
+                    appendDecimal(mut ack, dc).isOk() && ack.push(46u8).isOk() && appendDecimal(mut ack, seq).isOk() &&
+                    ack.push(46u8).isOk() && appendDecimal(mut ack, c.dseq).isOk() && ack.push(46u8).isOk() &&
+                    jsI64Text(mut ack, next.msg.ts).isOk() && ack.push(46u8).isOk() &&
+                    appendDecimal(mut ack, c.numPendingNow()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            var hdr = next.msg.hdr;
+            var body = next.msg.msg;
+            if (this.streams[stream].consumers[index].cfg.headersOnly) {
+                // convertToHeadersOnly: the size as a header, no payload.
+                var h = Vector<u8>.create();
+                let ok = (if (hdr.length == 0) h.extend("NATS/1.0\r\n".bytes()).isOk()
+                    else h.extend(
+                        hdr.view()[0..hdr.length - 2],
+                    ).isOk()) && h.extend("Nats-Msg-Size: ".bytes()).isOk() &&
+                    appendDecimal(mut h, body.length as u64).isOk() && h.extend("\r\n\r\n".bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                hdr = h;
+                body = Vector<u8>.create();
+            }
+            let sz = truncate<i64>(next.msg.subject.length + ack.length + hdr.length + body.length);
+            let target = match (this.jsNextWaiting(account, stream, index, sz)?) {
+                Some(t) => t,
+                null => {
+                    let c = borrow mut this.streams[stream].consumers[index];
+                    if (dc == 1 && seq == c.sseq - 1) {
+                        c.sseq -= 1;
+                        c.npc += 1;
+                    } else if (!c.onRdq(seq)) {
+                        c.decDeliveryCount(seq);
+                        if (!c.rdq.push(seq).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    break;
+                }
+            };
+            this.jsDeliver(
+                account,
+                stream,
+                index,
+                target.reply.view(),
+                ack,
+                next.msg.subject,
+                hdr,
+                body,
+                seq,
+                next.msg.ts,
+                dc,
+            )?;
+            if (target.n <= 0 && target.b > 0) {
+                this.jsStatusPending(account, target.reply.view(), "409 Batch Completed", target.n, target.b)?;
+            }
+        }
+        let ws = this.jsProcessWaiting(account, stream, index, !stalled)?;
+        this.streams[stream].consumers[index].wexpAt = ws.fexp;
+        return Ok();
+    }
+
+    /// deliverMsg.
+    fn jsDeliver(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        dsubj: Slice<u8>,
+        ack: Vector<u8>,
+        subject: Vector<u8>,
+        hdr: Vector<u8>,
+        body: Vector<u8>,
+        seq: u64,
+        ts: i64,
+        dc: u64,
+    ) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let c = borrow mut this.streams[stream].consumers[index];
+        let dseq = c.dseq;
+        c.dseq += 1;
+        if (!c.stDelivered(dseq, seq, dc, ts, now).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (c.ackNone()) {
+            c.adflr = dseq;
+            c.asflr = seq;
+        } else if (!c.trackPending(seq, dseq, now).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (c.dthresh > 0) {
+            c.wlast = now;
+        }
+        var to = Vector<u8>.create();
+        var message = Vector<u8>.create();
+        let hl: i64 = if (hdr.length > 0) truncate<i64>(hdr.length) else -1;
+        let ok = to.extend(dsubj).isOk() && message.extend(hdr.view()).isOk() && message.extend(body.view()).isOk() &&
+            this.out.push(Cmd.JsMsg(account, to, ack, hl, message, subject)).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// processAckMsg: true when the ack's reply is the caller's to send.
+    fn jsAckMsg(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        dseq0: u64,
+        dc: u64,
+        explicit: bool,
+    ) -> Result<bool, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (sseq >= c.sseq && !c.cfg.flowControl) {
+            return Ok(false);
+        }
+        var dseq = dseq0;
+        match (c.cfg.ackPolicy) {
+            AckPolicy.Explicit => {
+                match (jpTake(mut c.pending, sseq)) {
+                    Some(p) => {
+                        dseq = p.dseq;
+                        c.moveAckFloor(dseq, sseq);
+                    }
+                    null => {}
+                }
+                jcRemove(mut c.rdc, sseq);
+                c.removeFromRdq(sseq);
+            }
+            AckPolicy.None => { return Ok(false); }
+            _ => {
+                if (explicit) {
+                    match (jpTake(mut c.pending, sseq)) {
+                        Some(p) => {
+                            dseq = p.dseq;
+                            c.moveAckFloor(dseq, sseq);
+                        }
+                        null => {}
+                    }
+                    jcRemove(mut c.rdc, sseq);
+                    c.removeFromRdq(sseq);
+                } else {
+                    if (dseq <= c.adflr || sseq <= c.asflr) {
+                        return Ok(true);
+                    }
+                    match (jpIndex(borrow c.pending, sseq)) {
+                        Some(i) => { dseq = c.pending[i].dseq; }
+                        null => {}
+                    }
+                    c.adflr = dseq;
+                    c.asflr = sseq;
+                    var i: usize = 0;
+                    while (i < c.pending.length) {
+                        if (c.pending[i].sseq <= sseq) {
+                            let gone = c.pending.remove(i);
+                            jcRemove(mut c.rdc, gone.sseq);
+                            c.removeFromRdq(gone.sseq);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    jcRemove(mut c.rdc, sseq);
+                    c.removeFromRdq(sseq);
+                    if (c.pending.length == 0) {
+                        c.adflr = c.dseq - 1;
+                        c.asflr = c.sseq - 1;
+                    }
+                }
+            }
+        }
+        c.stAcks(dseq, sseq, explicit, now);
+        return Ok(false);
+    }
+
+    /// processAck: $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>.
+    fn jsAck(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let subject = w.subject.view();
+        var tokens = Vector<Slice<u8>>.create();
+        var s: usize = 0;
+        for (i in 0..subject.length + 1) {
+            if (i == subject.length || subject[i] == 46u8) {
+                if (!tokens.push(subject[s..i]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                s = i + 1;
+            }
+        }
+        if ((tokens.length != 9 && tokens.length < 11) || tokens[0] != "$JS".bytes() || tokens[1] != "ACK".bytes()) {
+            return Ok();
+        }
+        let offset: usize = if (tokens.length >= 11) 4 else 2;
+        let stream = match (this.streamIndex(w.account, tokens[offset])) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        let index = match (this.consumerIndex(stream, tokens[offset + 1])) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        let dc = jsDecimal(tokens[offset + 2]) ?? 0;
+        let sseq = jsDecimal(tokens[offset + 3]) ?? 0;
+        let dseq = jsDecimal(tokens[offset + 4]) ?? 0;
+        let account = w.account;
+        let reply = w.reply.view();
+        let msg = w.body.view();
+        var skipReply = sseq == 0;
+        let now = truncate<i64>(nowNs());
+        if (msg.length == 0 || msg == "+ACK".bytes() || msg == "+OK".bytes()) {
+            let ackSync = this.jsAckReplyNow(stream, index, sseq);
+            if (!this.jsAckMsg(stream, index, sseq, dseq, dc, false)?) {
+                skipReply = true;
+                if (ackSync && reply.length > 0) {
+                    this.jsSendEmpty(account, reply)?;
+                }
+            }
+        } else if (msg.length >= 4 && msg[0..4] == "+NXT".bytes()) {
+            let _ = this.jsAckMsg(stream, index, sseq, dseq, dc, false)?;
+            this.jsPullRequestFor(account, stream, index, reply, w.hdr.view(), msg[4..msg.length])?;
+            skipReply = true;
+        } else if (msg.length >= 4 && msg[0..4] == "-NAK".bytes()) {
+            this.jsNak(stream, index, sseq, dseq, dc, msg[4..msg.length], now)?;
+        } else if (msg == "+WPI".bytes()) {
+            let c = borrow mut this.streams[stream].consumers[index];
+            match (jpIndex(borrow c.pending, sseq)) {
+                Some(i) => {
+                    c.pending[i].ts = now;
+                    let pd = c.pending[i].dseq;
+                    if (!c.stDelivered(pd, sseq, 1, now, now).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        } else if (msg.length >= 5 && msg[0..5] == "+TERM".bytes()) {
+            let ackSync = this.jsAckReplyNow(stream, index, sseq);
+            if (!this.jsAckMsg(stream, index, sseq, dseq, dc, false)?) {
+                skipReply = true;
+                if (ackSync && reply.length > 0) {
+                    this.jsSendEmpty(account, reply)?;
+                }
+            }
+        }
+        if (reply.length > 0 && !skipReply) {
+            this.jsSendEmpty(account, reply)?;
+        }
+        return this.jsGather(account, stream, index);
+    }
+
+    /// Whether processAckMsg's updateAcks answers the ack (the consumer's store takes it): not past what was
+    /// delivered, and not for ack none.
+    fn jsAckReplyNow(borrow this, stream: usize, index: usize, sseq: u64) -> bool {
+        let c = borrow this.streams[stream].consumers[index];
+        if (sseq >= c.sseq && !c.cfg.flowControl) {
+            return false;
+        }
+        return !c.ackNone();
+    }
+
+    fn jsSendEmpty(borrow mut this, account: u32, reply: Slice<u8>) -> Result<void, RouterError> {
+        var to = Vector<u8>.create();
+        if (!to.extend(reply).isOk() || !this.out.push(Cmd.JsPublish(account, to, Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// processNak: back for redelivery, now or after the delay given.
+    fn jsNak(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        dseq: u64,
+        dc: u64,
+        arg: Slice<u8>,
+        now: i64,
+    ) -> Result<void, RouterError> {
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (dseq <= c.adflr || dseq > c.dseq) {
+            return Ok();
+        }
+        if (jpIndex(borrow c.pending, sseq).isNull()) {
+            return Ok();
+        }
+        var a: usize = 0;
+        var e = arg.length;
+        while (a < e && (arg[a] == 32u8 || arg[a] == 9u8 || arg[a] == 10u8 || arg[a] == 13u8)) {
+            a += 1;
+        }
+        while (e > a && (arg[e - 1] == 32u8 || arg[e - 1] == 9u8 || arg[e - 1] == 10u8 || arg[e - 1] == 13u8)) {
+            e -= 1;
+        }
+        let text = arg[a..e];
+        if (text.length > 0) {
+            var delay: i64? = null;
+            if (text[0] == 123u8) {
+                match (Json.parse(text)) {
+                    Ok(doc) => {
+                        var d: i64 = 0;
+                        var bad = false;
+                        match (doc.asObject()) {
+                            Some(o) => {
+                                for (i in 0..o.length()) {
+                                    if (jsLowerEq(o.keyAt(i), "delay")) {
+                                        match (o.valueAt(i).asI64()) {
+                                            Some(n) => { d = n; }
+                                            null => { bad = !o.valueAt(i).isNull(); }
+                                        }
+                                    }
+                                }
+                            }
+                            null => { bad = true; }
+                        }
+                        if (!bad) {
+                            delay = d;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                delay = jsParseGoDuration(text);
+            }
+            match (delay) {
+                Some(d) => {
+                    c.removeFromRdq(sseq);
+                    match (jpIndex(borrow c.pending, sseq)) {
+                        Some(i) => {
+                            c.pending[i].ts = now - c.cfg.ackWait + d;
+                            let pd = c.pending[i].dseq;
+                            let pts = c.pending[i].ts;
+                            if (!c.stDelivered(pd, sseq, dc, pts, now).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                            if (c.ptmrAt != 0) {
+                                c.ptmrAt = now + 10000000;
+                            }
+                        }
+                        null => {}
+                    }
+                    return Ok();
+                }
+                null => {}
+            }
+        }
+        if (!c.onRdq(sseq)) {
+            if (!c.rdq.push(sseq).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// checkPending: messages past their ack wait go back for redelivery (or out, at max deliver).
+    fn jsCheckPending(borrow mut this, stream: usize, index: usize, now: i64) -> Result<void, RouterError> {
+        let fseq = match (this.streams[stream].store.state()) {
+            Ok(st) => st.firstSeq,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let c = borrow mut this.streams[stream].consumers[index];
+        let ttl = c.cfg.ackWait;
+        if (ttl == 0) {
+            c.ptmrAt = 0;
+            return Ok();
+        }
+        var shouldUpdate = false;
+        var next = c.ackWaitFor(0);
+        let l = c.cfg.backoff.length;
+        if (l > 0) {
+            next = c.cfg.backoff[l - 1];
+        }
+        var expired = Vector<u64>.create();
+        var i: usize = 0;
+        while (i < c.pending.length) {
+            let seq = c.pending[i].sseq;
+            if (seq < fseq || seq <= c.asflr) {
+                let p = c.pending.remove(i);
+                jcRemove(mut c.rdc, seq);
+                c.removeFromRdq(seq);
+                shouldUpdate = true;
+                if (seq > c.asflr) {
+                    c.asflr = seq;
+                }
+                if (p.dseq > c.adflr) {
+                    c.adflr = p.dseq;
+                }
+                continue;
+            }
+            let elapsed = now - c.pending[i].ts;
+            var deadline = ttl;
+            if (l > 0) {
+                var dc = truncate<usize>(jcGet(borrow c.rdc, seq));
+                var nbi = dc + 1;
+                if (dc + 1 >= l) {
+                    dc = l - 1;
+                    nbi = dc;
+                }
+                deadline = c.cfg.backoff[dc];
+                if (c.cfg.backoff[nbi] < next) {
+                    next = c.cfg.backoff[nbi];
+                }
+            }
+            if (elapsed >= deadline) {
+                let before = c.pending.length;
+                if (!c.onRdq(seq)) {
+                    let maxed = match (c.hasMaxDeliveries(seq, now)) {
+                        Ok(b) => b,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                    if (!maxed) {
+                        if (!expired.push(seq).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                }
+                if (c.pending.length < before) {
+                    continue;
+                }
+            } else if (deadline - elapsed < next) {
+                next = deadline - elapsed;
+            }
+            i += 1;
+        }
+        if (expired.length > 0) {
+            var off: i64 = 0;
+            match (jpIndex(borrow c.pending, expired[0])) {
+                Some(k) => { off = now - c.pending[k].ts; }
+                null => {}
+            }
+            for (k in 0..expired.length) {
+                if (!c.rdq.push(expired[k]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                match (jpIndex(borrow c.pending, expired[k])) {
+                    Some(j) => { c.pending[j].ts += off; }
+                    null => {}
+                }
+            }
+        }
+        if (c.pending.length > 0) {
+            c.ptmrAt = now + next;
+        } else {
+            c.ptmrAt = 0;
+            c.rdq = Vector<u64>.create();
+            c.adflr = c.dseq - 1;
+            c.asflr = c.sseq - 1;
+        }
+        if (shouldUpdate && !c.stWrite().isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The consumer's time-driven work due by `now`: the pending check, waiting requests' expiry and heartbeats.
+    fn jsConsumerTimers(borrow mut this, stream: usize, index: usize, now: i64) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let p = this.streams[stream].consumers[index].ptmrAt;
+        if (p != 0 && p <= now) {
+            this.jsCheckPending(stream, index, now)?;
+            this.jsGather(account, stream, index)?;
+        }
+        let w = this.streams[stream].consumers[index].wexpAt;
+        if (w != 0 && w <= now) {
+            this.streams[stream].consumers[index].wexpAt = 0;
+            let _ = this.jsProcessWaiting(account, stream, index, true)?;
+            this.jsGather(account, stream, index)?;
+        }
+        return Ok();
+    }
+
+    /// releaseAnyPendingRequests and the ack subscription's end, as a consumer goes.
+    fn jsConsumerGone(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let waiting = replace(mut this.streams[stream].consumers[index].waiting, Vector<JsWaiting>.create());
+        for (i in 0..waiting.length) {
+            this.jsStatusText(account, waiting[i].reply.view(), "NATS/1.0 409 Consumer Deleted\r\n\r\n")?;
+        }
+        return this.jsAckSubs(stream, index, false);
+    }
+
+    /// The ack subscriptions of a consumer that acks: $JS.ACK.<stream>.<consumer>.*.*.*.*.* (ackSubjOld) and
+    /// $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.*.*.*.*.> (ackSubj).
+    fn jsAckSubs(borrow mut this, stream: usize, index: usize, on: bool) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        // The request subscription (reqSub), every consumer's.
+        var req = Vector<u8>.create();
+        let made = req.extend("$JS.API.CONSUMER.MSG.NEXT.".bytes()).isOk() &&
+            req.extend(this.streams[stream].cfg.name.view().bytes()).isOk() && req.push(46u8).isOk() &&
+            req.extend(this.streams[stream].consumers[index].name.view().bytes()).isOk() &&
+            this.out.push(if (on) Cmd.JsSub(account, req) else Cmd.JsUnsub(account, req)).isOk();
+        if (!made) {
+            return Err(RouterError.NoMemory);
+        }
+        let acks = match (this.streams[stream].consumers[index].cfg.ackPolicy) {
+            AckPolicy.None => false,
+            AckPolicy.FlowControl => false,
+            _ => true,
+        };
+        if (!acks) {
+            return Ok();
+        }
+        var old = Vector<u8>.create();
+        var v2 = Vector<u8>.create();
+        let ok = old.extend("$JS.ACK.".bytes()).isOk() &&
+            old.extend(this.streams[stream].cfg.name.view().bytes()).isOk() && old.push(46u8).isOk() &&
+            old.extend(this.streams[stream].consumers[index].name.view().bytes()).isOk() &&
+            old.extend(".*.*.*.*.*".bytes()).isOk() &&
+            jsAckPrefix(
+                mut v2,
+                this.jsDomain.view(),
+                this.jsAccountHash[account as usize].view(),
+                borrow this.streams[stream],
+                index,
+            ).isOk() && v2.extend(".*.*.*.*.>".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let a = if (on) Cmd.JsSub(account, old) else Cmd.JsUnsub(account, old);
+        let b = if (on) Cmd.JsSub(account, v2) else Cmd.JsUnsub(account, v2);
+        if (!this.out.push(a).isOk() || !this.out.push(b).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A new consumer's store start (SetStarting) and ack subscription.
+    fn jsConsumerStarts(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let c = borrow mut this.streams[stream].consumers[index];
+        c.st.dStream = c.sseq - 1;
+        c.st.afStream = c.sseq - 1;
+        return this.jsAckSubs(stream, index, true);
+    }
+
+    /// After a message is stored: each pull consumer with requests waiting delivers.
+    fn jsGatherAll(borrow mut this, stream: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        for (i in 0..this.streams[stream].consumers.length) {
+            if (this.streams[stream].consumers[i].waiting.length > 0) {
+                this.jsGather(account, stream, i)?;
+            }
+        }
+        return Ok();
+    }
+}
+
+/// $JS.ACK.<domain>.<account hash>.<stream>.<consumer> (jsAckTv2).
+fn jsAckPrefix(
+    out: borrow mut Vector<u8>,
+    domain: StringView,
+    hash: Slice<u8>,
+    s: borrow JsStream,
+    index: usize,
+) -> Result<void, AllocError> {
+    out.extend("$JS.ACK.".bytes())?;
+    out.extend(domain.bytes())?;
+    out.push(46u8)?;
+    out.extend(hash)?;
+    out.push(46u8)?;
+    out.extend(s.cfg.name.view().bytes())?;
+    out.push(46u8)?;
+    return out.extend(s.consumers[index].name.view().bytes());
+}
+
+/// time.ParseDuration, for a NAK's delay: a sequence of numbers with units (ns, us, µs, ms, s, m, h).
+fn jsParseGoDuration(text: Slice<u8>) -> i64? {
+    var i: usize = 0;
+    var neg = false;
+    if (i < text.length && (text[i] == 45u8 || text[i] == 43u8)) {
+        neg = text[i] == 45u8;
+        i += 1;
+    }
+    if (i == text.length) {
+        return null;
+    }
+    if (text.length - i == 1 && text[i] == 48u8) {
+        return 0;
+    }
+    var total: f64 = 0.0;
+    while (i < text.length) {
+        var whole: f64 = 0.0;
+        var digits = 0;
+        while (i < text.length && text[i] >= 48u8 && text[i] <= 57u8) {
+            whole = whole * 10.0 + (text[i] - 48u8) as f64;
+            i += 1;
+            digits += 1;
+        }
+        if (i < text.length && text[i] == 46u8) {
+            i += 1;
+            var scale: f64 = 0.1;
+            while (i < text.length && text[i] >= 48u8 && text[i] <= 57u8) {
+                whole += (text[i] - 48u8) as f64 * scale;
+                scale /= 10.0;
+                i += 1;
+                digits += 1;
+            }
+        }
+        if (digits == 0) {
+            return null;
+        }
+        var u = i;
+        while (u < text.length && !(text[u] >= 48u8 && text[u] <= 57u8) && text[u] != 46u8) {
+            u += 1;
+        }
+        let unit = text[i..u];
+        let mult: f64 = if (unit == "ns".bytes()) 1.0
+            else if (unit == "us".bytes() || unit == "µs".bytes() ||
+                unit == "μs".bytes()) 1000.0
+            else if (unit == "ms".bytes()) 1000000.0
+            else if (unit == "s".bytes()) 1000000000.0
+            else if (unit == "m".bytes()) 60000000000.0
+            else if (unit == "h".bytes()) 3600000000000.0
+            else -1.0;
+        if (mult < 0.0) {
+            return null;
+        }
+        total += whole * mult;
+        i = u;
+    }
+    let n = checkedTruncate<i64>(total) ?? 0;
+    return if (neg) 0 - n else n;
+}

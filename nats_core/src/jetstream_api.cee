@@ -49,8 +49,29 @@ struct JsConsumer {
     /// them: counted when made and after removals in bulk, up for each new message, down for each removed one.
     npc: i64;
     npf: u64;
-    /// When an inactive consumer goes (deleteNotActive), 0 for never.
+    /// When an inactive consumer goes (deleteNotActive), 0 for never, and its threshold with jitter (dthresh).
     deleteAt: i64;
+    dthresh: i64;
+    /// Delivered messages waiting for their acks (pending), by stream sequence; redeliveries so far (rdc); those
+    /// to redeliver next (rdq).
+    pending: Vector<JsPending>;
+    rdc: Vector<JsCount>;
+    rdq: Vector<u64>;
+    /// Deliver last per subject's sequences still to give, and where to go on after them (lss).
+    lss: Vector<u64>;
+    lssResume: u64;
+    /// Pull requests waiting (waiting), and the last activity of requests (waiting.last).
+    waiting: Vector<JsWaiting>;
+    wlast: i64;
+    /// The last delivery and the last ack (ldt, lat), 0 for none.
+    ldt: i64;
+    lat: i64;
+    /// When the pending acks are next checked (ptmr), and when waiting requests next expire or need a heartbeat;
+    /// 0 for never.
+    ptmrAt: i64;
+    wexpAt: i64;
+    /// The consumer's store (consumerMemStore).
+    st: JsConsumerStore;
 }
 
 /// JetStream's state: the accounts with it (by the router's account index), their streams, the API's counts, and
@@ -61,6 +82,9 @@ public struct JetStream {
     jsApiTotal: Vector<u64>;
     jsApiErrors: Vector<u64>;
     jsServerId: String;
+    /// Each account's name hash (getHash) and the domain ("_" for none), for ack replies.
+    jsAccountHash: Vector<Vector<u8>>;
+    jsDomain: String;
     out: Vector<Cmd>;
 }
 
@@ -107,7 +131,10 @@ public async fn jetStreamTask(
                 Err(_) => {}
             }
         }
-        state.deleteInactive(truncate<i64>(nowNs()));
+        match (state.deleteInactive(truncate<i64>(nowNs()))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
         match (got) {
             Some(w) => {
                 match (state.handle(borrow w)) {
@@ -164,7 +191,7 @@ fn jsOptions(body: Slice<u8>, known: Slice<StringView>, goType: StringView) -> R
     }
     let doc = match (Json.parse(body)) {
         Ok(d) => d,
-        Err(_) => { return Err(jsInvalidJson(jsParseError(body))); }
+        Err(_) => { return Err(jsInvalidJson(jsGoParseError(body).view())); }
     };
     match (doc.asObject()) {
         Some(o) => {
@@ -277,6 +304,7 @@ impl JetStream {
         accounts: borrow Vector<String>,
         system: u32,
         serverId: StringView,
+        domain: StringView,
     ) -> Result<JetStream, AllocError> {
         var js = JetStream {
             jsAccounts: Vector<bool>.create(),
@@ -284,6 +312,8 @@ impl JetStream {
             jsApiTotal: Vector<u64>.create(),
             jsApiErrors: Vector<u64>.create(),
             jsServerId: jsDup(serverId)?,
+            jsAccountHash: Vector<Vector<u8>>.create(),
+            jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
             out: Vector<Cmd>.create(),
         };
         for (a in 0..names.length) {
@@ -299,6 +329,7 @@ impl JetStream {
             js.jsAccounts.push(on && truncate<u32>(a) != system)?;
             js.jsApiTotal.push(0)?;
             js.jsApiErrors.push(0)?;
+            js.jsAccountHash.push(hashSize(names[a].view().bytes(), 8))?;
         }
         return Ok(js);
     }
@@ -309,6 +340,29 @@ impl JetStream {
         }
         if (w.api) {
             return this.jsApi(w);
+        }
+        if (w.subject.length > 8 && w.subject.view()[0..8] == "$JS.ACK.".bytes()) {
+            return this.jsAck(w);
+        }
+        let next = "$JS.API.CONSUMER.MSG.NEXT.".bytes();
+        if (w.subject.length > next.length && w.subject.view()[0..next.length] == next) {
+            // The consumer's own subscription (reqSub): $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>.
+            let rest = w.subject.view()[next.length..w.subject.length];
+            var dot: usize = 0;
+            while (dot < rest.length && rest[dot] != 46u8) {
+                dot += 1;
+            }
+            if (dot >= rest.length) {
+                return Ok();
+            }
+            return this.jsNextRequest(
+                w.account,
+                rest[0..dot],
+                rest[dot + 1..rest.length],
+                w.reply.view(),
+                w.hdr.view(),
+                w.body.view(),
+            );
         }
         return this.jsIngest(w);
     }
@@ -841,6 +895,10 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
         };
+        // The consumers' waiting requests hear first (the stream stops them), then the answer.
+        for (i in 0..this.streams[index].consumers.length) {
+            this.jsConsumerGone(index, i)?;
+        }
         let gone = this.streams.remove(index);
         this.jsSubscribe(account, borrow gone.cfg.subjects, false)?;
         var out = Vector<u8>.create();
@@ -1340,7 +1398,8 @@ impl JetStream {
             }
         }
         this.jsStoreEvents(index)?;
-        return this.jsPubAck(account, reply, index, seq, false);
+        this.jsPubAck(account, reply, index, seq, false)?;
+        return this.jsGatherAll(index);
     }
 
     /// checkMsgId within the window: the sequence a message id was stored at, if it is still remembered (ids older
