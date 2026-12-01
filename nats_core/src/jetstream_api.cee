@@ -4,6 +4,7 @@
 // (jetstream_api.go; stream.go's processInboundJetStreamMsg). Streams live in memory stores (store.cee) for now.
 
 import json.Json;
+import json.JsonValue;
 
 /// What the router hands JetStream: an API request or a message on a stream's subject.
 public struct JsWork {
@@ -15,12 +16,22 @@ public struct JsWork {
     public body: Vector<u8>;
 }
 
-/// A stream on this server: its account, checked configuration, creation time and store.
+/// A message id seen in the duplicate window (ddentry).
+struct DedupeEntry {
+    id: Vector<u8>;
+    seq: u64;
+    ts: i64;
+}
+
+/// A stream on this server: its account, checked configuration, creation time and store; the ids of its recent
+/// messages (the duplicate window) and the last message's id (lmsgId).
 struct JsStream {
     account: u32;
     cfg: StreamCfg;
     created: i64;
     store: MemStore;
+    dedupe: Vector<DedupeEntry>;
+    lastMsgId: Vector<u8>;
 }
 
 /// JetStream's state: the accounts with it (by the router's account index), their streams, the API's counts, and
@@ -32,6 +43,14 @@ public struct JetStream {
     jsApiErrors: Vector<u64>;
     jsServerId: String;
     out: Vector<Cmd>;
+}
+
+/// How an answer counts in the account's API statistics: sendAPIResponse (a request), sendAPIErrResponse (a
+/// request and an error), or sendInternalAccountMsg (neither, as a message get's answer).
+enum Counted {
+    Request,
+    Failure,
+    Uncounted,
 }
 
 /// JetStream's task: each piece of work, then its commands to the router as one batch.
@@ -59,6 +78,148 @@ public async fn jetStreamTask(
             }
         }
     }
+}
+
+const NOT_ENABLED: StringView = "JetStream not enabled for account";
+
+/// isJSONObjectOrArray: a request body with options.
+fn jsHasOptions(body: Slice<u8>) -> bool {
+    for (i in 0..body.length) {
+        let c = body[i];
+        if (c == 123u8 || c == 91u8) {
+            return true;
+        }
+        if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/// isEmptyRequest: nothing, or an empty JSON object.
+fn jsEmptyRequest(body: Slice<u8>) -> bool {
+    var seen = Vector<u8>.create();
+    for (i in 0..body.length) {
+        let c = body[i];
+        if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) {
+            if (!seen.push(c).isOk()) {
+                return false;
+            }
+        }
+    }
+    return seen.length == 0 || seen.view() == "{}".bytes();
+}
+
+/// A request's options, decoded strictly (unknown fields refused), as an object; null for an empty body.
+fn jsOptions(body: Slice<u8>, known: Slice<StringView>, goType: StringView) -> Result<JsonValue?, JsError> {
+    if (!jsHasOptions(body)) {
+        return Ok(null);
+    }
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return Err(jsInvalidJson(jsParseError(body))); }
+    };
+    match (doc.asObject()) {
+        Some(o) => {
+            for (i in 0..o.length()) {
+                var ok = false;
+                for (k in 0..known.length) {
+                    if (jsLowerEq(o.keyAt(i), known[k])) {
+                        ok = true;
+                    }
+                }
+                if (!ok) {
+                    return Err(jsUnknownField(o.keyAt(i)));
+                }
+            }
+        }
+        null => {
+            var d = String.create();
+            let _ = d.append("json: cannot unmarshal array into Go value of type server.");
+            let _ = d.append(goType);
+            return Err(jsInvalidJson(d.view()));
+        }
+    }
+    return Ok(doc);
+}
+
+/// An option of a decoded request (any case), or null.
+fn jsOpt(doc: borrow JsonValue?, key: StringView) -> borrow(doc) JsonValue? {
+    match (doc) {
+        Some(d) => {
+            match (d.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        if (jsLowerEq(o.keyAt(i), key)) {
+                            return Some(o.valueAt(i));
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return null;
+}
+
+fn jsOptU64(doc: borrow JsonValue?, key: StringView) -> u64 => match (jsOpt(doc, key)) {
+    Some(v) => v.asU64() ?? 0,
+    null => 0,
+};
+
+fn jsOptI64(doc: borrow JsonValue?, key: StringView) -> i64 => match (jsOpt(doc, key)) {
+    Some(v) => v.asI64() ?? 0,
+    null => 0,
+};
+
+fn jsOptBool(doc: borrow JsonValue?, key: StringView) -> bool => match (jsOpt(doc, key)) {
+    Some(v) => v.asBool() ?? false,
+    null => false,
+};
+
+fn jsOptText(doc: borrow JsonValue?, key: StringView) -> Result<Vector<u8>, JsError> {
+    var out = Vector<u8>.create();
+    match (jsOpt(doc, key)) {
+        Some(v) => {
+            if (!out.extend((v.asStr() ?? "").bytes()).isOk()) {
+                return Err(jsNoMemory());
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// A header's value (sliceHeader), copied; empty when absent.
+fn jsHeader(hdr: Slice<u8>, key: StringView) -> Result<Vector<u8>, RouterError> {
+    var out = Vector<u8>.create();
+    match (sliceHeader(key.bytes(), hdr)) {
+        Some(v) => {
+            if (!out.extend(v).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+fn jsHasHeader(hdr: Slice<u8>, key: StringView) -> bool => sliceHeader(key.bytes(), hdr).isSome();
+
+fn jsDecimal(text: Slice<u8>) -> u64? {
+    if (text.length == 0) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (i in 0..text.length) {
+        let c = text[i];
+        if (c < 48u8 || c > 57u8) {
+            return null;
+        }
+        n = n * 10 + (c - 48u8) as u64;
+    }
+    return n;
 }
 
 impl JetStream {
@@ -118,8 +279,22 @@ impl JetStream {
         return null;
     }
 
-    /// An answer in the requester's account, with no reply (sendInternalAccountMsg).
-    fn jsAnswer(borrow mut this, account: u32, reply: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
+    /// An answer in the requester's account, with no reply (sendInternalAccountMsg), counted as `counted` says.
+    fn jsSend(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        body: Vector<u8>,
+        counted: Counted,
+    ) -> Result<void, RouterError> {
+        match (counted) {
+            Counted.Request => { this.jsApiTotal[account as usize] += 1; }
+            Counted.Failure => {
+                this.jsApiTotal[account as usize] += 1;
+                this.jsApiErrors[account as usize] += 1;
+            }
+            Counted.Uncounted => {}
+        }
         if (reply.length == 0) {
             return Ok();
         }
@@ -130,24 +305,26 @@ impl JetStream {
         return Ok();
     }
 
-    /// An API error answer, counted as one.
-    fn jsApiError(
+    /// An API error answer: `{"type":..,"error":{..}` and `tail` (a paged response's counts, a purge's count).
+    fn jsFail(
         borrow mut this,
         account: u32,
         reply: Slice<u8>,
         kind: StringView,
         e: JsError,
-        paged: bool,
+        tail: StringView,
     ) -> Result<void, RouterError> {
-        this.jsApiErrors[account as usize] += 1;
         var out = Vector<u8>.create();
         let err: JsError? = e;
-        let ok = apiStart(mut out, kind, borrow err).isOk() &&
-            (!paged || out.extend(",\"total\":0,\"offset\":0,\"limit\":0".bytes()).isOk()) && out.push(125u8).isOk();
+        let ok = apiStart(
+            mut out,
+            kind,
+            borrow err,
+        ).isOk() && out.extend(tail.bytes()).isOk() && out.push(125u8).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Failure);
     }
 
     /// The API's requests ($JS.API.<...>), by subject.
@@ -159,7 +336,6 @@ impl JetStream {
             return Ok();
         }
         let rest = subject[prefix.length..subject.length];
-        // The request's kind and, for a stream's, the stream's name (one token).
         var tokens = Vector<Slice<u8>>.create();
         var s: usize = 0;
         for (i in 0..rest.length + 1) {
@@ -171,59 +347,70 @@ impl JetStream {
             }
         }
         let reply = req.reply.view();
+        let body = req.body.view();
         if (tokens.length == 1 && tokens[0] == "INFO".bytes()) {
             return this.jsAccountInfo(account, reply);
         }
-        if (tokens.length == 2 && tokens[0] == "STREAM".bytes() && tokens[1] == "NAMES".bytes()) {
-            return this.jsStreamNames(account, reply, req.body.view());
+        if (tokens.length == 2 && tokens[0] == "STREAM".bytes()) {
+            if (tokens[1] == "NAMES".bytes()) {
+                return this.jsStreamNames(account, reply, body, false);
+            }
+            if (tokens[1] == "LIST".bytes()) {
+                return this.jsStreamNames(account, reply, body, true);
+            }
         }
         if (tokens.length == 3 && tokens[0] == "STREAM".bytes()) {
             let op = tokens[1];
             let name = tokens[2];
             if (op == "CREATE".bytes()) {
-                return this.jsStreamCreate(account, reply, name, req.body.view());
+                return this.jsStreamCreate(account, reply, name, body);
+            }
+            if (op == "UPDATE".bytes()) {
+                return this.jsStreamUpdate(account, reply, name, body);
             }
             if (op == "INFO".bytes()) {
-                return this.jsStreamInfo(account, reply, name);
+                return this.jsStreamInfo(account, reply, name, body);
             }
             if (op == "DELETE".bytes()) {
                 return this.jsStreamDelete(account, reply, name);
+            }
+            if (op == "PURGE".bytes()) {
+                return this.jsStreamPurge(account, reply, name, body);
+            }
+        }
+        if (tokens.length == 4 && tokens[0] == "STREAM".bytes() && tokens[1] == "MSG".bytes()) {
+            if (tokens[2] == "GET".bytes()) {
+                return this.jsMsgGet(account, reply, tokens[3], body);
+            }
+            if (tokens[2] == "DELETE".bytes()) {
+                return this.jsMsgDelete(account, reply, tokens[3], body);
             }
         }
         return Ok();
     }
 
-    /// The account's usage, limits and API counts (JSApiAccountInfoResponse).
+    /// The account's usage, limits and API counts (JSApiAccountInfoResponse); the request itself counts after.
     fn jsAccountInfo(borrow mut this, account: u32, reply: Slice<u8>) -> Result<void, RouterError> {
         let kind = "account_info_response";
         if (!this.jsHas(account)) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(503, 10039, "JetStream not enabled for account"),
-                false,
-            );
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
         }
         var memory: u64 = 0;
         var streams: u64 = 0;
         for (i in 0..this.streams.length) {
             if (this.streams[i].account == account) {
                 streams += 1;
-                let st = this.streams[i].store.state();
-                match (st) {
-                    Ok(s) => { memory += s.bytes; }
-                    Err(_) => { return Err(RouterError.NoMemory); }
-                }
+                memory += this.streams[i].store.bytesNow();
             }
         }
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"memory\":".bytes()).isOk() &&
             jsonNumber(mut out, memory).isOk() &&
             out.extend(",\"storage\":0,\"reserved_memory\":0,\"reserved_storage\":0,\"streams\":".bytes()).isOk() &&
-            jsonNumber(mut out, streams).isOk() && out.extend(
-            ",\"consumers\":0,\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false},\"api\":{\"level\":".bytes(),
-        ).isOk() &&
+            jsonNumber(mut out, streams).isOk() &&
+            out.extend(
+                ",\"consumers\":0,\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false},\"api\":{\"level\":".bytes(),
+            ).isOk() &&
             jsonNumber(mut out, JS_API_LEVEL).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
             jsonNumber(mut out, this.jsApiTotal[account as usize]).isOk() &&
             out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(
@@ -234,16 +421,20 @@ impl JetStream {
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        this.jsApiTotal[account as usize] += 1;
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Request);
     }
 
-    /// A stream's info (StreamInfo), after `head` (the response's type and any paging).
+    /// A stream's info (StreamInfo) after what `out` has: its config (with the dynamic metadata unless
+    /// `staticOnly`), created time, state (with the subjects and deleted sequences given), the cluster's leader
+    /// when `withCluster`, and the time.
     fn jsStreamInfoBody(
         borrow mut this,
         out: borrow mut Vector<u8>,
         index: usize,
         withCluster: bool,
+        staticOnly: bool,
+        subjects: borrow Vector<SubjectState>,
+        withDeleted: bool,
     ) -> Result<void, RouterError> {
         let st = match (this.streams[index].store.state()) {
             Ok(s) => s,
@@ -251,23 +442,109 @@ impl JetStream {
         };
         let s = borrow this.streams[index];
         let ok = out.extend(",\"config\":".bytes()).isOk() &&
-            writeStreamCfg(mut out, borrow s.cfg, PROTOCOL_VERSION, JS_API_LEVEL).isOk() &&
+            writeStreamCfg(mut out, borrow s.cfg, if (staticOnly) "" else PROTOCOL_VERSION, JS_API_LEVEL).isOk() &&
             out.extend(",\"created\":".bytes()).isOk() && jsonTime(mut out, s.created).isOk() &&
-            out.extend(",\"state\":".bytes()).isOk() && writeStreamState(mut out, borrow st, 0, false).isOk();
+            out.extend(",\"state\":".bytes()).isOk() && writeStreamState(
+            mut out,
+            borrow st,
+            0,
+            subjects,
+            withDeleted,
+        ).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
         if (withCluster) {
-            let leader = copyText(this.jsServerId.view());
             let ok2 = out.extend(",\"cluster\":{\"leader\":".bytes()).isOk() &&
-                jsonText(mut out, leader.view().bytes()).isOk() && out.push(125u8).isOk();
+                jsonText(mut out, this.jsServerId.view().bytes()).isOk() && out.push(125u8).isOk();
             if (!ok2) {
                 return Err(RouterError.NoMemory);
             }
         }
-        let ok3 = out.extend(",\"ts\":".bytes()).isOk() && jsonTime(mut out, truncate<i64>(nowNs())).isOk();
-        if (!ok3) {
+        if (!out.extend(",\"ts\":".bytes()).isOk() || !jsonTime(mut out, truncate<i64>(nowNs())).isOk()) {
             return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The checks a stream's configuration from a create or an update passes first: decoded, with the static
+    /// metadata, nats-server's defaults and checks, and the subject's name.
+    fn jsRequestedCfg(borrow mut this, name: Slice<u8>, body: Slice<u8>, create: bool) -> Result<StreamCfg, JsError> {
+        var given = decodeStreamCfg(body)?;
+        if (create) {
+            if (!setStaticMetadata(mut given).isOk()) {
+                return Err(jsNoMemory());
+            }
+            if (given.name.view().bytes() != name) {
+                return Err(jsError(400, 10056, "stream name in subject does not match request"));
+            }
+            for (i in 0..name.length) {
+                if (name[i] == 92u8 || name[i] == 47u8) {
+                    return Err(jsError(400, 10128, "Stream name can not contain path separators"));
+                }
+            }
+            if (given.sealed) {
+                return Err(jsError(500, 10052, "stream configuration for create can not be sealed"));
+            }
+            if (given.mirrorDirect) {
+                return Err(jsError(500, 10052, "stream has no mirror but does have mirror direct"));
+            }
+            return checkStreamCfg(borrow given);
+        }
+        var cfg = checkStreamCfg(borrow given)?;
+        if (cfg.name.view().bytes() != name) {
+            return Err(jsError(400, 10056, "stream name in subject does not match request"));
+        }
+        if (!setStaticMetadata(mut cfg).isOk()) {
+            return Err(jsNoMemory());
+        }
+        return Ok(cfg);
+    }
+
+    /// Whether `cfg`'s subjects overlap another stream's in the account (other than `except`).
+    fn jsOverlaps(borrow this, account: u32, cfg: borrow StreamCfg, except: usize?) -> bool {
+        for (i in 0..this.streams.length) {
+            if (this.streams[i].account != account) {
+                continue;
+            }
+            match (except) {
+                Some(e) => {
+                    if (e == i) {
+                        continue;
+                    }
+                }
+                null => {}
+            }
+            for (a in 0..cfg.subjects.length) {
+                for (b in 0..this.streams[i].cfg.subjects.length) {
+                    if (subjectsCollide(
+                        cfg.subjects[a].view().bytes(),
+                        this.streams[i].cfg.subjects[b].view().bytes(),
+                    )) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The router's subscription for each subject, or its end.
+    fn jsSubscribe(
+        borrow mut this,
+        account: u32,
+        subjects: borrow Vector<String>,
+        on: bool,
+    ) -> Result<void, RouterError> {
+        for (i in 0..subjects.length) {
+            var s = Vector<u8>.create();
+            if (!s.extend(subjects[i].view().bytes()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            let cmd = if (on) Cmd.JsSub(account, s) else Cmd.JsUnsub(account, s);
+            if (!this.out.push(cmd).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
         }
         return Ok();
     }
@@ -282,261 +559,272 @@ impl JetStream {
     ) -> Result<void, RouterError> {
         let kind = "stream_create_response";
         if (!this.jsHas(account)) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(503, 10039, "JetStream not enabled for account"),
-                false,
-            );
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
         }
-        this.jsApiTotal[account as usize] += 1;
-        var given = match (decodeStreamCfg(body)) {
+        let cfg = match (this.jsRequestedCfg(name, body, true)) {
             Ok(c) => c,
-            Err(e) => { return this.jsApiError(account, reply, kind, e, false); }
-        };
-        if (!setStaticMetadata(mut given).isOk()) {
-            return Err(RouterError.NoMemory);
-        }
-        if (given.name.view().bytes() != name) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(400, 10056, "stream name in subject does not match request"),
-                false,
-            );
-        }
-        for (i in 0..name.length) {
-            if (name[i] == 92u8 || name[i] == 47u8) {
-                return this.jsApiError(
-                    account,
-                    reply,
-                    kind,
-                    jsError(400, 10128, "Stream name can not contain path separators"),
-                    false,
-                );
-            }
-        }
-        if (given.sealed) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(500, 10052, "stream configuration for create can not be sealed"),
-                false,
-            );
-        }
-        if (given.mirrorDirect) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(500, 10052, "stream has no mirror but does have mirror direct"),
-                false,
-            );
-        }
-        // jsNonClusteredStreamLimitsCheck: replicas on one server.
-        let cfg = match (checkStreamCfg(borrow given)) {
-            Ok(c) => c,
-            Err(e) => { return this.jsApiError(account, reply, kind, e, false); }
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
         };
         if (cfg.replicas > 1) {
-            return this.jsApiError(
+            return this.jsFail(
                 account,
                 reply,
                 kind,
                 jsError(500, 10074, "replicas > 1 not supported in non-clustered mode"),
-                false,
+                "",
             );
         }
         if (!jsMemoryStorage(borrow cfg)) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(500, 10049, "file storage is not supported yet"),
-                false,
-            );
+            return this.jsFail(account, reply, kind, jsError(500, 10049, "file storage is not supported yet"), "");
         }
         // An existing stream: the same configuration gives it back; another is an error.
         match (this.streamIndex(account, name)) {
             Some(i) => {
                 if (!sameStreamCfg(borrow this.streams[i].cfg, borrow cfg)) {
-                    return this.jsApiError(
+                    return this.jsFail(
                         account,
                         reply,
                         kind,
                         jsError(400, 10058, "stream name already in use with a different configuration"),
-                        false,
+                        "",
                     );
                 }
-                return this.jsCreated(account, reply, i);
+                return this.jsCreated(account, reply, i, kind, true);
             }
             null => {}
         }
-        // Subjects already a stream's.
-        for (i in 0..this.streams.length) {
-            if (this.streams[i].account != account) {
-                continue;
-            }
-            for (a in 0..cfg.subjects.length) {
-                for (b in 0..this.streams[i].cfg.subjects.length) {
-                    if (subjectsCollide(
-                        cfg.subjects[a].view().bytes(),
-                        this.streams[i].cfg.subjects[b].view().bytes(),
-                    )) {
-                        return this.jsApiError(
-                            account,
-                            reply,
-                            kind,
-                            jsError(400, 10065, "subjects overlap with an existing stream"),
-                            false,
-                        );
-                    }
-                }
-            }
+        if (this.jsOverlaps(account, borrow cfg, null)) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(400, 10065, "subjects overlap with an existing stream"),
+                "",
+            );
         }
-        for (a in 0..cfg.subjects.length) {
-            var s = Vector<u8>.create();
-            if (!s.extend(cfg.subjects[a].view().bytes()).isOk() || !this.out.push(Cmd.JsSub(account, s)).isOk()) {
-                return Err(RouterError.NoMemory);
-            }
-        }
-        let store = MemStore.create(StoreConfig {
-            maxMsgs: cfg.maxMsgs,
-            maxBytes: cfg.maxBytes,
-            maxMsgsPer: cfg.maxMsgsPer,
-            discardNew: cfg.discardNew,
-            discardNewPer: cfg.discardNewPer,
-        });
+        this.jsSubscribe(account, borrow cfg.subjects, true)?;
+        let store = MemStore.create(jsStoreConfig(borrow cfg));
         let stream = JsStream {
             account: account,
             cfg: cfg,
             created: truncate<i64>(nowNs()),
             store: store,
+            dedupe: Vector<DedupeEntry>.create(),
+            lastMsgId: Vector<u8>.create(),
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsCreated(account, reply, this.streams.length - 1);
+        return this.jsCreated(account, reply, this.streams.length - 1, kind, true);
     }
 
-    fn jsCreated(borrow mut this, account: u32, reply: Slice<u8>, index: usize) -> Result<void, RouterError> {
+    /// A create's or an update's answer: the stream's info (and did_create for a create).
+    fn jsCreated(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        index: usize,
+        kind: StringView,
+        created: bool,
+    ) -> Result<void, RouterError> {
         var out = Vector<u8>.create();
-        if (!apiHead(mut out, "stream_create_response").isOk()) {
+        if (!apiHead(mut out, kind).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        this.jsStreamInfoBody(mut out, index, false)?;
-        if (!out.extend(",\"did_create\":true}".bytes()).isOk()) {
+        let none = Vector<SubjectState>.create();
+        this.jsStreamInfoBody(mut out, index, false, false, borrow none, false)?;
+        if (!out.extend(if (created) ",\"did_create\":true}".bytes() else "}".bytes()).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Request);
     }
 
-    /// STREAM.INFO.<name>.
-    fn jsStreamInfo(borrow mut this, account: u32, reply: Slice<u8>, name: Slice<u8>) -> Result<void, RouterError> {
-        let kind = "stream_info_response";
+    /// STREAM.UPDATE.<name> (jsStreamUpdateRequest, configUpdateCheck, stream.update).
+    fn jsStreamUpdate(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_update_response";
         if (!this.jsHas(account)) {
-            return this.jsApiError(
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let cfg = match (this.jsRequestedCfg(name, body, false)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        let index = match (this.streamIndex(account, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        let checked = match (jsUpdateCheck(borrow this.streams[index].cfg, cfg)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        if (this.jsOverlaps(account, borrow checked, index)) {
+            return this.jsFail(
                 account,
                 reply,
                 kind,
-                jsError(503, 10039, "JetStream not enabled for account"),
-                true,
+                jsError(400, 10065, "subjects overlap with an existing stream"),
+                "",
             );
         }
-        this.jsApiTotal[account as usize] += 1;
+        // The subjects that went and came.
+        let old = match (copyStreamCfg(borrow this.streams[index].cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var gone = Vector<String>.create();
+        var came = Vector<String>.create();
+        for (i in 0..old.subjects.length) {
+            if (!jsContains(borrow checked.subjects, old.subjects[i].view()) &&
+                !gone.push(copyText(old.subjects[i].view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        for (i in 0..checked.subjects.length) {
+            if (!jsContains(borrow old.subjects, checked.subjects[i].view()) &&
+                !came.push(copyText(checked.subjects[i].view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.jsSubscribe(account, borrow gone, false)?;
+        this.jsSubscribe(account, borrow came, true)?;
+        let storeCfg = jsStoreConfig(borrow checked);
+        this.streams[index].cfg = checked;
+        match (this.streams[index].store.updateConfig(storeCfg)) {
+            Ok() => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        return this.jsCreated(account, reply, index, kind, false);
+    }
+
+    /// STREAM.INFO.<name>, with deleted_details, subjects_filter and its offset.
+    fn jsStreamInfo(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_info_response";
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["deleted_details", "subjects_filter", "offset"];
+        let opts = match (jsOptions(body, known[..], "JSApiStreamInfoRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let details = jsOptBool(borrow opts, "deleted_details");
+        let filter = match (jsOptText(borrow opts, "subjects_filter")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
         let index = match (this.streamIndex(account, name)) {
             Some(i) => i,
-            null => { return this.jsApiError(account, reply, kind, jsError(404, 10059, "stream not found"), true); }
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), paged); }
         };
+        var subjects = Vector<SubjectState>.create();
+        var total: u64 = 0;
+        var offset: u64 = 0;
+        var limit: u64 = 0;
+        if (filter.length > 0) {
+            let all = match (this.streams[index].store.subjectsTotals(filter.view())) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (all.length > 0) {
+                total = all.length as u64;
+                offset = if (given > 0) truncate<u64>(given) else 0;
+                limit = 100000;
+                // The page, in subject order.
+                let sorted = jsSortSubjects(all)?;
+                let from = if (offset > total) total else offset;
+                let to = if (from + limit > total) total else from + limit;
+                var k = from;
+                while (k < to) {
+                    let e = borrow sorted[truncate<usize>(k)];
+                    var copy = Vector<u8>.create();
+                    if (!copy.extend(e.subject.view()).isOk() ||
+                        !subjects.push(
+                            SubjectState { subject: copy, state: SimpleState.of(e.state.msgs, 0, 0) },
+                        ).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    k += 1;
+                }
+            }
+        }
         var out = Vector<u8>.create();
-        let ok = apiHead(mut out, kind).isOk() &&
-            out.extend(",\"total\":0,\"offset\":0,\"limit\":0".bytes()).isOk();
+        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, total).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, offset).isOk() && out.extend(",\"limit\":".bytes()).isOk() &&
+            jsonNumber(mut out, limit).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        this.jsStreamInfoBody(mut out, index, true)?;
+        this.jsStreamInfoBody(mut out, index, true, false, borrow subjects, details)?;
         if (!out.push(125u8).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Request);
     }
 
     /// STREAM.DELETE.<name>.
     fn jsStreamDelete(borrow mut this, account: u32, reply: Slice<u8>, name: Slice<u8>) -> Result<void, RouterError> {
         let kind = "stream_delete_response";
         if (!this.jsHas(account)) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(503, 10039, "JetStream not enabled for account"),
-                false,
-            );
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
         }
-        this.jsApiTotal[account as usize] += 1;
         let index = match (this.streamIndex(account, name)) {
             Some(i) => i,
-            null => { return this.jsApiError(account, reply, kind, jsError(404, 10059, "stream not found"), false); }
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
         };
         let gone = this.streams.remove(index);
-        for (i in 0..gone.cfg.subjects.length) {
-            var s = Vector<u8>.create();
-            if (!s.extend(
-                gone.cfg.subjects[i].view().bytes(),
-            ).isOk() || !this.out.push(Cmd.JsUnsub(account, s)).isOk()) {
-                return Err(RouterError.NoMemory);
-            }
-        }
+        this.jsSubscribe(account, borrow gone.cfg.subjects, false)?;
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Request);
     }
 
-    /// STREAM.NAMES (with an optional subject the streams must cover).
-    fn jsStreamNames(borrow mut this, account: u32, reply: Slice<u8>, body: Slice<u8>) -> Result<void, RouterError> {
-        let kind = "stream_names_response";
+    /// STREAM.NAMES and STREAM.LIST (with a subject the streams must cover, and an offset).
+    fn jsStreamNames(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        body: Slice<u8>,
+        list: bool,
+    ) -> Result<void, RouterError> {
+        let kind = if (list) "stream_list_response" else "stream_names_response";
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0";
         if (!this.jsHas(account)) {
-            return this.jsApiError(
-                account,
-                reply,
-                kind,
-                jsError(503, 10039, "JetStream not enabled for account"),
-                true,
-            );
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
         }
-        this.jsApiTotal[account as usize] += 1;
-        var filter = Vector<u8>.create();
-        if (body.length > 0) {
-            match (Json.parse(body)) {
-                Ok(doc) => {
-                    match (doc.get("subject")) {
-                        Some(v) => {
-                            if (!filter.extend((v.asStr() ?? "").bytes()).isOk()) {
-                                return Err(RouterError.NoMemory);
-                            }
-                        }
-                        null => {}
-                    }
-                }
-                Err(_) => {
-                    return this.jsApiError(
-                        account,
-                        reply,
-                        kind,
-                        jsError(400, 10025, "invalid JSON: unexpected EOF"),
-                        true,
-                    );
-                }
-            }
-        }
-        // In name order.
-        var names = Vector<String>.create();
+        let known = ["subject", "offset"];
+        let opts = match (jsOptions(
+            body,
+            known[..],
+            if (list) "JSApiStreamListRequest" else "JSApiStreamNamesRequest",
+        )) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let filter = match (jsOptText(borrow opts, "subject")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        // The account's streams (covering the subject), in name order.
+        var order = Vector<usize>.create();
         for (i in 0..this.streams.length) {
             if (this.streams[i].account != account) {
                 continue;
@@ -554,34 +842,270 @@ impl JetStream {
             }
             let n = this.streams[i].cfg.name.view();
             var at: usize = 0;
-            while (at < names.length && names[at].view().compare(n) < 0) {
+            while (at < order.length && this.streams[order[at]].cfg.name.view().compare(n) < 0) {
                 at += 1;
             }
-            if (!names.insert(at, copyText(n)).isOk()) {
+            if (!order.insert(at, i).isOk()) {
                 return Err(RouterError.NoMemory);
             }
         }
+        let total = order.length;
+        let offset = if (given > 0) truncate<usize>(given) else 0;
+        let from = if (offset > total) total else offset;
+        let limit: usize = if (list) 256 else 1024;
+        let to = if (from + limit > total) total else from + limit;
         var out = Vector<u8>.create();
         var ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
-            jsonNumber(mut out, names.length as u64).isOk() &&
-            out.extend(",\"offset\":0,\"limit\":1024,\"streams\":".bytes()).isOk();
-        if (names.length == 0) {
-            ok = ok && out.extend("null}".bytes()).isOk();
+            jsonNumber(mut out, total as u64).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, offset as u64).isOk() && out.extend(",\"limit\":".bytes()).isOk() &&
+            jsonNumber(mut out, limit as u64).isOk() && out.extend(",\"streams\":".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (to == from && !list) {
+            ok = out.extend("null}".bytes()).isOk();
         } else {
-            ok = ok && out.push(91u8).isOk();
-            for (i in 0..names.length) {
-                ok = ok && (i == 0 || out.push(44u8).isOk()) && jsonText(mut out, names[i].view().bytes()).isOk();
+            ok = out.push(91u8).isOk();
+            for (k in from..to) {
+                ok = ok && (k == from || out.push(44u8).isOk());
+                if (list) {
+                    ok = ok && out.push(123u8).isOk();
+                    // StreamInfo's fields after an empty object's '{': its config's comma comes first.
+                    var entry = Vector<u8>.create();
+                    let none = Vector<SubjectState>.create();
+                    this.jsStreamInfoBody(mut entry, order[k], false, true, borrow none, false)?;
+                    ok = ok && out.extend(entry.view()[1..entry.length]).isOk() && out.push(125u8).isOk();
+                } else {
+                    ok = ok && jsonText(mut out, this.streams[order[k]].cfg.name.view().bytes()).isOk();
+                }
             }
             ok = ok && out.extend("]}".bytes()).isOk();
         }
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
+        return this.jsSend(account, reply, out, Counted.Request);
     }
 
-    /// A message published to a stream's subject (processInboundJetStreamMsg): stored, and acknowledged when it has
-    /// a reply and the stream acks.
+    /// STREAM.PURGE.<name>: all, or by filter, below a sequence, or keeping the last ones.
+    fn jsStreamPurge(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_purge_response";
+        let tail = ",\"purged\":0";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), tail);
+        }
+        let known = ["seq", "filter", "keep"];
+        let opts = match (jsOptions(body, known[..], "JSApiStreamPurgeRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, tail); }
+        };
+        let seq = jsOptU64(borrow opts, "seq");
+        let keep = jsOptU64(borrow opts, "keep");
+        let filter = match (jsOptText(borrow opts, "filter")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (seq > 0 && keep > 0) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), tail);
+        }
+        let index = match (this.streamIndex(account, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), tail); }
+        };
+        if (this.streams[index].cfg.sealed) {
+            return this.jsFail(account, reply, kind, jsError(400, 10109, "invalid operation on sealed stream"), tail);
+        }
+        if (this.streams[index].cfg.denyPurge) {
+            return this.jsFail(account, reply, kind, jsError(500, 10110, "stream purge not permitted"), tail);
+        }
+        let purged = if (opts.isSome()) match (this.streams[index].store.purgeEx(filter.view(), seq, keep)) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        } else this.streams[index].store.purge();
+        var out = Vector<u8>.create();
+        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true,\"purged\":".bytes()).isOk() &&
+            jsonNumber(mut out, purged).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// STREAM.MSG.GET.<name>: by sequence, the last of a subject, or the next of one from a sequence.
+    fn jsMsgGet(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_msg_get_response";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        if (jsEmptyRequest(body)) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let known = [
+            "seq", "last_by_subj", "next_by_subj", "batch", "max_bytes", "start_time", "multi_last", "up_to_seq",
+            "up_to_time", "no_hdr",
+        ];
+        let opts = match (jsOptions(body, known[..], "JSApiMsgGetRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        let seq = jsOptU64(borrow opts, "seq");
+        let lastFor = match (jsOptText(borrow opts, "last_by_subj")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let nextFor = match (jsOptText(borrow opts, "next_by_subj")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let noHdr = jsOptBool(borrow opts, "no_hdr");
+        let unsupported = jsOpt(borrow opts, "batch").isSome() || jsOpt(borrow opts, "max_bytes").isSome() ||
+            jsOpt(borrow opts, "start_time").isSome() || jsOpt(borrow opts, "multi_last").isSome() ||
+            jsOpt(borrow opts, "up_to_seq").isSome() || jsOpt(borrow opts, "up_to_time").isSome();
+        let bad =
+            unsupported || (seq > 0 && lastFor.length > 0) ||
+                (seq == 0 && lastFor.length == 0 && nextFor.length == 0) ||
+                (lastFor.length > 0 && nextFor.length > 0);
+        if (bad) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let index = match (this.streamIndex(account, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        var skip: u64 = 0;
+        let found = if (seq > 0 && nextFor.length == 0) this.streams[index].store.loadMsg(seq)
+            else if (nextFor.length > 0) this.streams[index].store.loadNextMsg(nextFor.view(), seq, mut skip)
+            else this.streams[index].store.loadLastMsg(lastFor.view());
+        var m = match (found) {
+            Ok(m) => m,
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return this.jsFail(account, reply, kind, jsError(404, 10037, "no message found"), ""); }
+        };
+        if (noHdr) {
+            m.hdr.clear();
+        }
+        var out = Vector<u8>.create();
+        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"message\":".bytes()).isOk() &&
+            writeStoredMsg(mut out, borrow m).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Uncounted);
+    }
+
+    /// STREAM.MSG.DELETE.<name>.
+    fn jsMsgDelete(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_msg_delete_response";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        if (jsEmptyRequest(body)) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let known = ["seq", "no_erase"];
+        let opts = match (jsOptions(body, known[..], "JSApiMsgDeleteRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        let seq = jsOptU64(borrow opts, "seq");
+        let noErase = jsOptBool(borrow opts, "no_erase");
+        let index = match (this.streamIndex(account, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        if (this.streams[index].cfg.sealed) {
+            return this.jsFail(account, reply, kind, jsError(400, 10109, "invalid operation on sealed stream"), "");
+        }
+        if (this.streams[index].cfg.denyDelete) {
+            return this.jsFail(account, reply, kind, jsError(500, 10057, "message delete not permitted"), "");
+        }
+        let removed = match (this.streams[index].store.removeMsg(seq, !noErase)) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, kind).isOk();
+        if (removed) {
+            ok = ok && out.extend(",\"success\":true}".bytes()).isOk();
+        } else {
+            // NewJSSequenceNotFoundError, sent as an answer (sendAPIResponse): not counted as an error.
+            var d = String.create();
+            ok = ok && d.append("sequence ").isOk() && d.appendNumber(seq).isOk() && d.append(" not found").isOk();
+            let e = jsError(400, 10043, d.view());
+            ok = ok && writeApiError(mut out, borrow e).isOk() && out.push(125u8).isOk();
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// A PubAck with an error (the error first, then the stream and seq 0).
+    fn jsPubFail(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        index: usize,
+        e: JsError,
+    ) -> Result<void, RouterError> {
+        if (reply.length == 0 || this.streams[index].cfg.noAck) {
+            return Ok();
+        }
+        var out = Vector<u8>.create();
+        var tmp = Vector<u8>.create();
+        let ok = out.push(123u8).isOk() && writeApiError(mut tmp, borrow e).isOk() &&
+            out.extend(tmp.view()[1..tmp.length]).isOk() && out.extend(",\"stream\":".bytes()).isOk() &&
+            jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
+            out.extend(",\"seq\":0}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Uncounted);
+    }
+
+    /// A PubAck: the stream and sequence, and `"duplicate": true` (as nats-server writes it) for a duplicate.
+    fn jsPubAck(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        index: usize,
+        seq: u64,
+        duplicate: bool,
+    ) -> Result<void, RouterError> {
+        if (reply.length == 0 || this.streams[index].cfg.noAck) {
+            return Ok();
+        }
+        var out = Vector<u8>.create();
+        let ok = out.extend("{\"stream\":".bytes()).isOk() &&
+            jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
+            out.extend(",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() &&
+            out.extend(if (duplicate) ",\"duplicate\": true}".bytes() else "}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Uncounted);
+    }
+
+    /// A message published to a stream's subject (processJetStreamMsg): its checks in nats-server's order, then
+    /// stored and acknowledged.
     fn jsIngest(borrow mut this, req: borrow JsWork) -> Result<void, RouterError> {
         let account = req.account;
         let subject = req.subject.view();
@@ -601,46 +1125,299 @@ impl JetStream {
             null => { return Ok(); }
         };
         let reply = req.reply.view();
-        let noAck = this.streams[index].cfg.noAck;
+        let hdr = req.hdr.view();
+        let msg = req.body.view();
+        let now = truncate<i64>(nowNs());
+        if (this.streams[index].cfg.sealed) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
+        }
         let maxSize = this.streams[index].cfg.maxMsgSize;
-        var err: JsError? = null;
-        var seq: u64 = 0;
-        if (maxSize > 0 && truncate<i64>(req.hdr.length + req.body.length) > maxSize) {
-            err = jsError(400, 10054, "message size exceeds maximum allowed");
-        } else {
-            match (this.streams[index].store.storeMsg(
-                subject,
-                req.hdr.view(),
-                req.body.view(),
-                truncate<i64>(nowNs()),
-            )) {
-                Ok(s) => { seq = s; }
-                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
-                Err(e) => { err = jsError(503, 10077, storeErrorText(e)); }
+        if (maxSize >= 0 && truncate<i64>(hdr.length + msg.length) > maxSize) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
+        }
+        if (hdr.length > 65535) {
+            return this.jsPubFail(
+                account,
+                reply,
+                index,
+                jsError(400, 10097, "header size exceeds maximum allowed of 64k"),
+            );
+        }
+        var msgId = Vector<u8>.create();
+        var rollupSub = false;
+        var rollupAll = false;
+        if (hdr.length > 0) {
+            if (jsHasHeader(hdr, "Nats-Incr")) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10168, "message counters is disabled"));
+            }
+            let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
+            if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10060, "expected stream does not match"));
+            }
+            if (jsHasHeader(hdr, "Nats-TTL") && !this.streams[index].cfg.allowMsgTtl) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10166, "per-message TTL is disabled"));
+            }
+            let perSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence")?;
+            let forSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence-Subject")?;
+            match (jsDecimal(perSubject.view())) {
+                Some(want) => {
+                    let seqSubj = if (forSubject.length > 0) forSubject.view() else subject;
+                    var last: u64 = 0;
+                    var failed = false;
+                    match (this.streams[index].store.loadLastSeq(seqSubj)) {
+                        Ok(s) => { last = s; }
+                        Err(StoreError.NotFound) => { failed = want != 0; }
+                        Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                        Err(_) => { failed = true; }
+                    }
+                    if (failed || last != want) {
+                        return this.jsPubFail(account, reply, index, jsWrongLastSequence(last)?);
+                    }
+                }
+                null => {
+                    if (forSubject.length > 0) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(400, 10193, "missing sequence for expected last sequence per subject"),
+                        );
+                    }
+                }
+            }
+            match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
+                Some(want) => {
+                    let last = this.streams[index].store.lastSeqNow();
+                    if (want != last) {
+                        return this.jsPubFail(account, reply, index, jsWrongLastSequence(last)?);
+                    }
+                }
+                null => {}
+            }
+            if (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next")) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10188, "message schedules is disabled"));
+            }
+            if (jsHasHeader(hdr, "Nats-Scheduler")) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10212, "message schedules invalid scheduler"),
+                );
+            }
+            if (jsHasHeader(hdr, "Nats-Stream-Source")) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10227, "message stream source header is not allowed"),
+                );
+            }
+            msgId = jsHeader(hdr, "Nats-Msg-Id")?;
+            if (msgId.length > 0) {
+                let window = this.streams[index].cfg.duplicates;
+                let dup = this.jsDuplicate(index, msgId.view(), window, now)?;
+                match (dup) {
+                    Some(seq) => { return this.jsPubAck(account, reply, index, seq, true); }
+                    null => {}
+                }
+            }
+            let lastId = jsHeader(hdr, "Nats-Expected-Last-Msg-Id")?;
+            if (lastId.length > 0 && lastId.view() != this.streams[index].lastMsgId.view()) {
+                var d = String.create();
+                let ok = d.append("wrong last msg ID: ").isOk() &&
+                    d.append(StringView.fromUtf8(this.streams[index].lastMsgId.view()) ?? "").isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsPubFail(account, reply, index, jsError(400, 10070, d.view()));
+            }
+            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            if (rollup.length > 0) {
+                if (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge) {
+                    return this.jsPubFail(account, reply, index, jsError(500, 10111, "rollup not permitted"));
+                }
+                if (rollup.view() == "sub".bytes()) {
+                    rollupSub = true;
+                } else if (rollup.view() == "all".bytes()) {
+                    rollupAll = true;
+                } else {
+                    var d = String.create();
+                    var q = Vector<u8>.create();
+                    let ok = jsonText(mut q, rollup.view()).isOk() && d.append("rollup value invalid: ").isOk() &&
+                        d.append(StringView.fromUtf8(q.view()) ?? "").isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return this.jsPubFail(account, reply, index, jsError(500, 10111, d.view()));
+                }
             }
         }
-        if (noAck || reply.length == 0) {
-            return Ok();
-        }
-        // PubAck: {"stream":..,"seq":..}, or the error first and seq 0.
-        var out = Vector<u8>.create();
-        var ok = out.push(123u8).isOk();
-        match (borrow err) {
-            Some(e) => {
-                var tmp = Vector<u8>.create();
-                ok = ok && writeApiError(mut tmp, e).isOk() && out.extend(tmp.view()[1..tmp.length]).isOk() &&
-                    out.push(44u8).isOk();
+        let seq = match (this.streams[index].store.storeMsg(subject, hdr, msg, now)) {
+            Ok(s) => s,
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(e) => { return this.jsPubFail(account, reply, index, jsError(503, 10077, storeErrorText(e))); }
+        };
+        this.streams[index].lastMsgId = msgId;
+        if (this.streams[index].lastMsgId.length > 0 && this.streams[index].cfg.duplicates > 0) {
+            var id = Vector<u8>.create();
+            if (!id.extend(this.streams[index].lastMsgId.view()).isOk() ||
+                !this.streams[index].dedupe.push(DedupeEntry { id: id, seq: seq, ts: now }).isOk()) {
+                return Err(RouterError.NoMemory);
             }
-            null => {}
         }
-        ok = ok && out.extend("\"stream\":".bytes()).isOk() &&
-            jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
-            out.extend(",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() && out.push(125u8).isOk();
-        if (!ok) {
+        // processJetStreamMsgWithRollup: the subject's (or the stream's) other messages go.
+        if (rollupSub) {
+            match (this.streams[index].store.purgeEx(subject, 0, 1)) {
+                Ok(_) => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        } else if (rollupAll) {
+            match (this.streams[index].store.purgeEx("".bytes(), 0, 1)) {
+                Ok(_) => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return this.jsPubAck(account, reply, index, seq, false);
+    }
+
+    /// checkMsgId within the window: the sequence a message id was stored at, if it is still remembered (ids older
+    /// than the window are forgotten, as purgeMsgIds does).
+    fn jsDuplicate(borrow mut this, index: usize, id: Slice<u8>, window: i64, now: i64) -> Result<u64?, RouterError> {
+        var kept = Vector<DedupeEntry>.create();
+        var entries = replace(mut this.streams[index].dedupe, Vector<DedupeEntry>.create());
+        var found: u64? = null;
+        while (entries.length > 0) {
+            let e = entries.remove(0);
+            if (now - e.ts < window) {
+                if (e.id.view() == id) {
+                    found = e.seq;
+                }
+                if (!kept.push(e).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        this.streams[index].dedupe = kept;
+        return Ok(found);
+    }
+}
+
+/// NewJSStreamWrongLastSequenceError.
+fn jsWrongLastSequence(last: u64) -> Result<JsError, RouterError> {
+    var d = String.create();
+    if (!d.append("wrong last sequence: ").isOk() || !d.appendNumber(last).isOk()) {
+        return Err(RouterError.NoMemory);
+    }
+    return Ok(jsError(400, 10071, d.view()));
+}
+
+fn jsContains(list: borrow Vector<String>, s: StringView) -> bool {
+    for (i in 0..list.length) {
+        if (list[i].view() == s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Subjects in order.
+fn jsSortSubjects(given: Vector<SubjectState>) -> Result<Vector<SubjectState>, RouterError> {
+    var all = given;
+    var sorted = Vector<SubjectState>.create();
+    while (all.length > 0) {
+        let e = all.remove(0);
+        var at: usize = 0;
+        while (at < sorted.length && sorted[at].subject.view().compare(e.subject.view()) < 0) {
+            at += 1;
+        }
+        if (!sorted.insert(at, e).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsAnswer(account, reply, out);
     }
+    return Ok(sorted);
+}
+
+/// A stream's limits as its store keeps them.
+fn jsStoreConfig(cfg: borrow StreamCfg) -> StoreConfig => StoreConfig {
+    maxMsgs: cfg.maxMsgs,
+    maxBytes: cfg.maxBytes,
+    maxMsgsPer: cfg.maxMsgsPer,
+    discardNew: cfg.discardNew,
+    discardNewPer: cfg.discardNewPer,
+};
+
+/// configUpdateCheck (the checks after checkStreamCfg): what an update may change, and a sealed stream's settings.
+fn jsUpdateCheck(old: borrow StreamCfg, new: StreamCfg) -> Result<StreamCfg, JsError> {
+    var cfg = new;
+    if (cfg.name.view() != old.name.view()) {
+        return Err(jsInvalidConfig("stream configuration name must match original"));
+    }
+    if (cfg.replicas > 1) {
+        return Err(jsError(500, 10074, "replicas > 1 not supported in non-clustered mode"));
+    }
+    if (jsMemoryStorage(borrow cfg) != jsMemoryStorage(old)) {
+        return Err(jsInvalidConfig("stream configuration update can not change storage type"));
+    }
+    let oldWq = match (old.retention) {
+        Retention.WorkQueue => true,
+        _ => false,
+    };
+    let newWq = match (cfg.retention) {
+        Retention.WorkQueue => true,
+        _ => false,
+    };
+    let sameRetention = match (old.retention) {
+        Retention.Limits => match (cfg.retention) {
+            Retention.Limits => true,
+            _ => false,
+        },
+        Retention.Interest => match (cfg.retention) {
+            Retention.Interest => true,
+            _ => false,
+        },
+        Retention.WorkQueue => newWq,
+    };
+    if (!sameRetention && (oldWq || newWq)) {
+        return Err(jsInvalidConfig("stream configuration update can not change retention policy to/from workqueue"));
+    }
+    if (!cfg.sealed && old.sealed) {
+        return Err(jsInvalidConfig("stream configuration update can not unseal a sealed stream"));
+    }
+    if (!cfg.denyDelete && old.denyDelete) {
+        return Err(jsInvalidConfig("stream configuration update can not cancel deny message deletes"));
+    }
+    if (!cfg.denyPurge && old.denyPurge) {
+        return Err(jsInvalidConfig("stream configuration update can not cancel deny purge"));
+    }
+    if (cfg.discardNewPer) {
+        if (!cfg.discardNew) {
+            return Err(jsInvalidConfig("discard new per subject requires discard new policy to be set"));
+        }
+        if (cfg.maxMsgsPer <= 0) {
+            return Err(jsInvalidConfig("discard new per subject requires max msgs per subject > 0"));
+        }
+    }
+    if (old.allowMsgTtl && !cfg.allowMsgTtl) {
+        return Err(jsInvalidConfig("message TTL status can not be disabled"));
+    }
+    if (cfg.allowMsgCounter != old.allowMsgCounter) {
+        return Err(jsInvalidConfig("stream configuration update can not change message counter setting"));
+    }
+    if (old.allowSchedules && !cfg.allowSchedules) {
+        return Err(jsInvalidConfig("message schedules can not be disabled"));
+    }
+    if (old.asyncPersist != cfg.asyncPersist) {
+        return Err(jsInvalidConfig("stream configuration update can not change persist mode"));
+    }
+    if (cfg.sealed) {
+        cfg.maxAge = 0;
+        cfg.discardNew = true;
+        cfg.denyDelete = true;
+        cfg.denyPurge = true;
+        cfg.allowRollup = false;
+    }
+    return Ok(cfg);
 }
 
 fn jsMemoryStorage(cfg: borrow StreamCfg) -> bool => match (cfg.storage) {

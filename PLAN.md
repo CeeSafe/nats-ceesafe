@@ -1717,7 +1717,7 @@ dependency order. Each step has an oracle outside the code under test:
 | Step | State | Where |
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
-| 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | 2a **done** 2026-12-01 (enable, INFO, create, info, names, delete, PubAcks, limits); 2b next | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
+| 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | | |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
@@ -1785,6 +1785,30 @@ What was run, 2026-12-01:
   lengths. Metadata is now one vector of entries, and the copies of a configuration (and the token walks of the
   overlap checks, which could have let an overlapping stream through) fail as a whole instead of dropping a
   subject or a token. Then 0 failures in 9,034 runs.
+
+**Step 2b, the rest of the streams' API** (2026-12-01; jetstream_api.go's update, list, purge, msg get and delete
+and info requests; stream.go's configUpdateCheck, processJetStreamMsg and processJetStreamMsgWithRollup):
+- **Update:** checkStreamCfg, then the name, then configUpdateCheck (no storage change, no workqueue change, no
+  unsealing or cancelled denies, no counter or persist-mode change); a sealed stream takes discard new, the denies
+  and no rollups. Subjects that come and go change the router's subscriptions; the store takes the new limits.
+- **List** (limit 256, the static metadata only, `[]` when empty), **purge** (all; or by filter, below a sequence,
+  keeping some; sealed and deny_purge refused), **message get** (by sequence, last or next of a subject, `no_hdr`;
+  the other forms are refused as a bad request for now) and **message delete** (erasing or not; a missing sequence
+  answered with an error that is not counted as one, as nats-server sends it), **info** with `deleted_details` and
+  `subjects_filter` (paged, limit 100000).
+- **The API's counts** follow nats-server's: a request counts when its answer goes out (sendAPIResponse), an error
+  too when it is one (sendAPIErrResponse); a message get's answer counts neither.
+- **Publishing**, in processJetStreamMsg's order: sealed, maximum size, a header over 64k, counters (refused),
+  expected stream, TTLs (refused unless allowed), expected last subject sequence (and its subject), expected last
+  sequence, schedules and source headers (refused), de-duplication (a duplicate acks the first sequence with
+  `"duplicate": true`, as nats-server writes it), expected last message id, rollups (sub, all; refused unless
+  allowed). A stored message sets the last message id, empty when it had none. Ids older than the duplicate window
+  are forgotten when ids are checked.
+
+What was run, 2026-12-01:
+- **Suite `js`** (10 cases now: update with its refusals and sealing, list, purge, message get and delete, info's
+  details, duplicates, the expected headers and rollups): all the same, in repeated runs.
+- **Unit tests** (129) pass; `ceesafec test --sweep alloc` gave 0 failures in 9,032 runs.
 
 ## Later phases
 
