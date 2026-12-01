@@ -9,11 +9,23 @@ import json.JsonValue;
 /// What the router hands JetStream: an API request or a message on a stream's subject.
 public struct JsWork {
     public api: bool;
+    /// A watched deliver subject's interest (1 now, 0 gone; the queue group in `reply`), -1 for other work.
+    public interest: i8;
     public account: u32;
     public subject: Vector<u8>;
     public reply: Vector<u8>;
     public hdr: Vector<u8>;
     public body: Vector<u8>;
+}
+
+/// A deliver subject JetStream watches (the router's): its account, subject and queue group, how many consumers
+/// watch it, and the interest they were last told.
+struct JsWatch {
+    account: u32;
+    subject: Vector<u8>;
+    queue: Vector<u8>;
+    count: u32;
+    interest: bool;
 }
 
 /// A message id seen in the duplicate window (ddentry).
@@ -72,6 +84,26 @@ struct JsConsumer {
     wexpAt: i64;
     /// The consumer's store (consumerMemStore).
     st: JsConsumerStore;
+    /// A push consumer: whether its deliver subject has interest (active); flow control's bytes in flight, window
+    /// and limit, the outstanding request's reply and size (pbytes, maxpb, pblimit, fcid, fcsz); the next idle
+    /// heartbeat (0 none).
+    active: bool;
+    pbytes: i64;
+    maxpb: i64;
+    pblimit: i64;
+    fcid: Vector<u8>;
+    fcsz: i64;
+    hbAt: i64;
+    /// Whether the inactive threshold is the ephemeral default (it takes jitter for push consumers too).
+    defaultThreshold: bool;
+}
+
+/// A push consumer create's deliver subject and queue group, with the interest the router gave for it.
+struct JsPushHint {
+    account: u32;
+    subject: Vector<u8>;
+    queue: Vector<u8>;
+    interest: bool;
 }
 
 /// JetStream's state: the accounts with it (by the router's account index), their streams, the API's counts, and
@@ -85,6 +117,8 @@ public struct JetStream {
     /// Each account's name hash (getHash) and the domain ("_" for none), for ack replies.
     jsAccountHash: Vector<Vector<u8>>;
     jsDomain: String;
+    /// The interest asked of the router for the push consumer the request at hand may create; taken by it.
+    pushHint: JsPushHint?;
     out: Vector<Cmd>;
 }
 
@@ -131,6 +165,46 @@ public async fn jetStreamTask(
                 Err(_) => {}
             }
         }
+        // A push consumer's create: its deliver subject's interest, asked of the router first and watched from then
+        // on (registerNotification answers at once).
+        match (borrow got) {
+            Some(w) => {
+                match (jsPushTarget(w)) {
+                    Some(target) => {
+                        let answer = match (Channel<bool>.create(1)) {
+                            Ok(c) => c,
+                            Err(_) => { return Err(ServeError.NoMemory); }
+                        };
+                        var subject = Vector<u8>.create();
+                        var queue = Vector<u8>.create();
+                        if (!subject.extend(target.subject.view()).isOk() ||
+                            !queue.extend(target.queue.view()).isOk()) {
+                            return Err(ServeError.NoMemory);
+                        }
+                        var cmds = Vector<Cmd>.create();
+                        if (!cmds.push(Cmd.JsInterest(w.account, subject, queue, answer.clone())).isOk()) {
+                            return Err(ServeError.NoMemory);
+                        }
+                        match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+                            Ok() => {}
+                            Err(_) => { return Ok(); }
+                        }
+                        let interest = match (await answer.recvAsync()) {
+                            Ok(Some(b)) => b,
+                            _ => false,
+                        };
+                        state.pushHint = JsPushHint {
+                            account: w.account,
+                            subject: target.subject,
+                            queue: target.queue,
+                            interest: interest,
+                        };
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
         match (state.deleteInactive(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -140,6 +214,15 @@ public async fn jetStreamTask(
                 match (state.handle(borrow w)) {
                     Ok() => {}
                     Err(_) => { return Err(ServeError.NoMemory); }
+                }
+                // A watch no consumer took ends.
+                match (replace(mut state.pushHint, null)) {
+                    Some(h) => {
+                        if (!state.out.push(Cmd.JsUnwatch(h.account, h.subject, h.queue)).isOk()) {
+                            return Err(ServeError.NoMemory);
+                        }
+                    }
+                    null => {}
                 }
             }
             null => {}
@@ -314,6 +397,7 @@ impl JetStream {
             jsServerId: jsDup(serverId)?,
             jsAccountHash: Vector<Vector<u8>>.create(),
             jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
+            pushHint: null,
             out: Vector<Cmd>.create(),
         };
         for (a in 0..names.length) {
@@ -338,8 +422,14 @@ impl JetStream {
         if ((w.account as usize) >= this.jsAccounts.length) {
             return Ok();
         }
+        if (w.interest >= 0) {
+            return this.jsDeliveryInterest(w.account, w.subject.view(), w.reply.view(), w.interest == 1);
+        }
         if (w.api) {
             return this.jsApi(w);
+        }
+        if (w.subject.length > 7 && w.subject.view()[0..7] == "$JS.FC.".bytes()) {
+            return this.jsFlowControlReply(w);
         }
         if (w.subject.length > 8 && w.subject.view()[0..8] == "$JS.ACK.".bytes()) {
             return this.jsAck(w);
@@ -1558,6 +1648,83 @@ impl Router {
         return Ok();
     }
 
+    /// Whether a subscription here is on exactly `subject` (with `queue`, else none): registerNotification's
+    /// interest. A remote gateway's does not count (nats-server keeps it apart from the account's sublist).
+    fn deliveryInterest(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        queue: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        var result = replace(mut this.result, MatchResult.create());
+        match (this.accounts[account as usize].matchSubject(subject, mut result)) {
+            Ok() => {}
+            Err(_) => {
+                this.result = result;
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var found = false;
+        if (queue.length == 0) {
+            let plain = result.psubs();
+            for (i in 0..plain.length) {
+                let s = borrow this.subs[plain[i] as usize];
+                if (s.subject.view() == subject && !this.jsGatewayConn(s.conn)) {
+                    found = true;
+                }
+            }
+        } else {
+            for (g in 0..result.queueCount()) {
+                let members = result.queueMembers(g);
+                for (k in 0..members.length) {
+                    let s = borrow this.subs[members[k] as usize];
+                    if (s.subject.view() == subject && s.queue.view() == queue && !this.jsGatewayConn(s.conn)) {
+                        found = true;
+                    }
+                }
+            }
+        }
+        this.result = result;
+        return Ok(found);
+    }
+
+    fn jsGatewayConn(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.gwOut || c.gwIn,
+        null => false,
+    };
+
+    /// After a batch: each watched deliver subject whose interest changed is told to JetStream.
+    fn checkJsWatches(borrow mut this) -> Result<void, RouterError> {
+        for (i in 0..this.jsWatches.length) {
+            let account = this.jsWatches[i].account;
+            var subject = Vector<u8>.create();
+            var queue = Vector<u8>.create();
+            if (!subject.extend(this.jsWatches[i].subject.view()).isOk() ||
+                !queue.extend(this.jsWatches[i].queue.view()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            let now = this.deliveryInterest(account, subject.view(), queue.view())?;
+            if (now == this.jsWatches[i].interest) {
+                continue;
+            }
+            this.jsWatches[i].interest = now;
+            let w = JsWork {
+                api: false,
+                interest: if (now) 1 else 0,
+                account: account,
+                subject: subject,
+                reply: queue,
+                hdr: Vector<u8>.create(),
+                body: Vector<u8>.create(),
+            };
+            match (borrow this.jsWork) {
+                Some(c) => { let _ = c.trySend(w); }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
     /// The account names, for JetStream's accounts.
     public fn accountNames(borrow this) -> Result<Vector<String>, AllocError> {
         var names = Vector<String>.create();
@@ -1610,6 +1777,7 @@ impl Router {
     fn toJetStream(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
         var w = JsWork {
             api: req.kind == JS_API,
+            interest: -1,
             account: req.account,
             subject: Vector<u8>.create(),
             reply: Vector<u8>.create(),

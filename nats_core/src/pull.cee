@@ -845,9 +845,15 @@ impl JetStream {
     ) -> Result<void, RouterError> {
         let c = borrow this.streams[stream].consumers[index];
         var hdr = Vector<u8>.create();
-        let ok = hdr.extend("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: ".bytes()).isOk() &&
+        var ok = hdr.extend("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: ".bytes()).isOk() &&
             appendDecimal(mut hdr, c.dseq - 1).isOk() && hdr.extend("\r\nNats-Last-Stream: ".bytes()).isOk() &&
-            appendDecimal(mut hdr, c.sseq - 1).isOk() && hdr.extend("\r\n\r\n".bytes()).isOk();
+            appendDecimal(mut hdr, c.sseq - 1).isOk() && hdr.extend("\r\n".bytes()).isOk();
+        if (c.fcid.length > 0) {
+            // Stalled on flow control.
+            ok = ok && hdr.extend("Nats-Consumer-Stalled: ".bytes()).isOk() && hdr.extend(c.fcid.view()).isOk() &&
+                hdr.extend("\r\n".bytes()).isOk();
+        }
+        ok = ok && hdr.extend("\r\n".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
@@ -1023,11 +1029,17 @@ impl JetStream {
     /// loopAndGatherMsgs, for a pull consumer: deliver while requests wait and messages are there, then process the
     /// waiting requests.
     fn jsGather(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
-        if (!this.streams[stream].consumers[index].isPull()) {
-            return Ok();
-        }
+        let push = !this.streams[stream].consumers[index].isPull();
         var stalled = false;
-        while (this.streams[stream].consumers[index].waiting.length > 0) {
+        loop {
+            {
+                let c = borrow this.streams[stream].consumers[index];
+                // Push mode stops without interest or with flow control's window full; pull mode with no request.
+                let go = if (push) c.active && !(c.maxpb > 0 && c.pbytes > c.maxpb) else c.waiting.length > 0;
+                if (!go) {
+                    break;
+                }
+            }
             let next = match (this.jsGetNextMsg(stream, index)) {
                 Ok(n) => n,
                 Err(JsNextErr.NoMemory) => { return Err(RouterError.NoMemory); }
@@ -1091,7 +1103,16 @@ impl JetStream {
                 body = Vector<u8>.create();
             }
             let sz = truncate<i64>(next.msg.subject.length + ack.length + hdr.length + body.length);
-            let target = match (this.jsNextWaiting(account, stream, index, sz)?) {
+            let pushed: JsTarget? = if (push) JsTarget {
+                reply: jsCopyBytes(this.streams[stream].consumers[index].cfg.deliverSubject.view().bytes())?,
+                n: 1,
+                b: 0,
+            } else null;
+            let found = match (pushed) {
+                Some(t) => Some(t),
+                null => this.jsNextWaiting(account, stream, index, sz)?,
+            };
+            let target = match (found) {
                 Some(t) => t,
                 null => {
                     let c = borrow mut this.streams[stream].consumers[index];
@@ -1120,9 +1141,17 @@ impl JetStream {
                 next.msg.ts,
                 dc,
             )?;
-            if (target.n <= 0 && target.b > 0) {
+            if (!push && target.n <= 0 && target.b > 0) {
                 this.jsStatusPending(account, target.reply.view(), "409 Batch Completed", target.n, target.b)?;
             }
+            // The idle heartbeat's timer starts again.
+            let c = borrow mut this.streams[stream].consumers[index];
+            if (push && c.cfg.heartbeat > 0) {
+                c.hbAt = truncate<i64>(nowNs()) + c.cfg.heartbeat;
+            }
+        }
+        if (push) {
+            return Ok();
         }
         let ws = this.jsProcessWaiting(account, stream, index, !stalled)?;
         this.streams[stream].consumers[index].wexpAt = ws.fexp;
@@ -1160,6 +1189,17 @@ impl JetStream {
         if (c.dthresh > 0) {
             c.wlast = now;
         }
+        var needFc = false;
+        if (c.maxpb > 0) {
+            // needFlowControl: past half the window with none outstanding; else the outstanding one grows.
+            let psz = truncate<i64>(dsubj.length + ack.length + hdr.length + body.length);
+            c.pbytes += psz;
+            if (c.fcid.length == 0 && c.pbytes > c.maxpb / 2) {
+                needFc = true;
+            } else if (c.fcid.length > 0 && c.pbytes - c.fcsz >= c.maxpb) {
+                c.fcsz += psz;
+            }
+        }
         var to = Vector<u8>.create();
         var message = Vector<u8>.create();
         let hl: i64 = if (hdr.length > 0) truncate<i64>(hdr.length) else -1;
@@ -1167,6 +1207,9 @@ impl JetStream {
             this.out.push(Cmd.JsMsg(account, to, ack, hl, message, subject)).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
+        }
+        if (needFc) {
+            this.jsSendFlowControl(account, stream, index)?;
         }
         return Ok();
     }
@@ -1530,6 +1573,18 @@ impl JetStream {
             this.jsCheckPending(stream, index, now)?;
             this.jsGather(account, stream, index)?;
         }
+        let hb = this.streams[stream].consumers[index].hbAt;
+        if (hb != 0 && hb <= now) {
+            let c = borrow mut this.streams[stream].consumers[index];
+            c.hbAt = now + c.cfg.heartbeat;
+            if (c.active) {
+                var subject = Vector<u8>.create();
+                if (!subject.extend(c.cfg.deliverSubject.view().bytes()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.jsIdleHeartbeat(account, stream, index, subject.view())?;
+            }
+        }
         let w = this.streams[stream].consumers[index].wexpAt;
         if (w != 0 && w <= now) {
             this.streams[stream].consumers[index].wexpAt = 0;
@@ -1546,6 +1601,16 @@ impl JetStream {
         for (i in 0..waiting.length) {
             this.jsStatusText(account, waiting[i].reply.view(), "NATS/1.0 409 Consumer Deleted\r\n\r\n")?;
         }
+        let c = borrow this.streams[stream].consumers[index];
+        if (!c.isPull()) {
+            var s = Vector<u8>.create();
+            var q = Vector<u8>.create();
+            if (!s.extend(c.cfg.deliverSubject.view().bytes()).isOk() ||
+                !q.extend(c.cfg.deliverGroup.view().bytes()).isOk() ||
+                !this.out.push(Cmd.JsUnwatch(account, s, q)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
         return this.jsAckSubs(stream, index, false);
     }
 
@@ -1561,6 +1626,26 @@ impl JetStream {
             this.out.push(if (on) Cmd.JsSub(account, req) else Cmd.JsUnsub(account, req)).isOk();
         if (!made) {
             return Err(RouterError.NoMemory);
+        }
+        if (this.streams[stream].consumers[index].cfg.flowControl) {
+            // The flow control subscriptions: $JS.FC.<stream>.<consumer>.* and the v2 form.
+            var old = Vector<u8>.create();
+            var v2 = Vector<u8>.create();
+            let ok = old.extend("$JS.FC.".bytes()).isOk() &&
+                old.extend(this.streams[stream].cfg.name.view().bytes()).isOk() && old.push(46u8).isOk() &&
+                old.extend(this.streams[stream].consumers[index].name.view().bytes()).isOk() &&
+                old.extend(".*".bytes()).isOk() && jsFcPrefix(
+                mut v2,
+                this.jsDomain.view(),
+                this.jsAccountHash[account as usize].view(),
+                borrow this.streams[stream],
+                index,
+            ).isOk() && v2.extend(".*".bytes()).isOk();
+            if (!ok ||
+                !this.out.push(if (on) Cmd.JsSub(account, old) else Cmd.JsUnsub(account, old)).isOk() ||
+                !this.out.push(if (on) Cmd.JsSub(account, v2) else Cmd.JsUnsub(account, v2)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
         }
         let acks = match (this.streams[stream].consumers[index].cfg.ackPolicy) {
             AckPolicy.None => false,
@@ -1603,16 +1688,227 @@ impl JetStream {
         return this.jsAckSubs(stream, index, true);
     }
 
+    /// A new push consumer (or one with a new deliver subject): the interest the router gave, flow control's window
+    /// (setMaxPendingBytes) and the idle heartbeat's timer.
+    fn jsPushStarts(borrow mut this, stream: usize, index: usize) {
+        let account = this.streams[stream].account;
+        let hint = replace(mut this.pushHint, null);
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.isPull()) {
+            this.pushHint = hint;
+            return;
+        }
+        match (hint) {
+            Some(h) => {
+                if (h.account == account && h.subject.view() == c.cfg.deliverSubject.view().bytes() &&
+                    h.queue.view() == c.cfg.deliverGroup.view().bytes()) {
+                    c.active = h.interest;
+                } else {
+                    this.pushHint = h;
+                }
+            }
+            null => {}
+        }
+        let c2 = borrow mut this.streams[stream].consumers[index];
+        if (c2.cfg.flowControl) {
+            c2.pblimit = 32 * 1024 * 1024;
+            c2.maxpb = c2.pblimit / 16;
+        }
+        if (c2.cfg.heartbeat > 0) {
+            c2.hbAt = truncate<i64>(nowNs()) + c2.cfg.heartbeat;
+        }
+    }
+
+    /// updateDeliveryInterest: a watched deliver subject's interest came or went.
+    fn jsDeliveryInterest(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        queue: Slice<u8>,
+        interest: bool,
+    ) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        for (s in 0..this.streams.length) {
+            if (this.streams[s].account != account) {
+                continue;
+            }
+            for (i in 0..this.streams[s].consumers.length) {
+                let c = borrow mut this.streams[s].consumers[i];
+                if (c.isPull() || c.cfg.deliverSubject.view().bytes() != subject ||
+                    c.cfg.deliverGroup.view().bytes() != queue) {
+                    continue;
+                }
+                let was = c.active;
+                c.active = interest;
+                if (interest) {
+                    c.deleteAt = 0;
+                } else if (c.dthresh > 0 && c.deleteAt == 0) {
+                    c.deleteAt = now + c.dthresh;
+                }
+                if (interest && !was) {
+                    this.jsGather(account, s, i)?;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// sendFlowControl: a request on the deliver subject, its reply $JS.FC.<domain>.<account hash>.<stream>.
+    /// <consumer>.<four random characters>.
+    fn jsSendFlowControl(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
+        var reply = Vector<u8>.create();
+        let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
+        var ok = jsFcPrefix(
+            mut reply,
+            this.jsDomain.view(),
+            this.jsAccountHash[account as usize].view(),
+            borrow this.streams[stream],
+            index,
+        ).isOk() && reply.push(46u8).isOk();
+        for (k in 0..4) {
+            let d = match (Random.below(62)) {
+                Ok(n) => truncate<usize>(n),
+                Err(_) => 0,
+            };
+            ok = ok && reply.push(digits[d]).isOk();
+        }
+        let c = borrow mut this.streams[stream].consumers[index];
+        var to = Vector<u8>.create();
+        var hdr = Vector<u8>.create();
+        var fc = Vector<u8>.create();
+        ok = ok && to.extend(c.cfg.deliverSubject.view().bytes()).isOk() &&
+            hdr.extend("NATS/1.0 100 FlowControl Request\r\n\r\n".bytes()).isOk() && fc.extend(reply.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        c.fcsz = c.pbytes;
+        c.fcid = fc;
+        let len = truncate<i64>(hdr.length);
+        if (!this.out.push(Cmd.JsMsg(account, to, reply, len, hdr, Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// processFlowControl: the latest request answered, the window grows and delivery goes on.
+    fn jsFlowControlReply(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        for (s in 0..this.streams.length) {
+            if (this.streams[s].account != w.account) {
+                continue;
+            }
+            for (i in 0..this.streams[s].consumers.length) {
+                let c = borrow mut this.streams[s].consumers[i];
+                if (c.fcid.length == 0 || c.fcid.view() != w.subject.view()) {
+                    continue;
+                }
+                if (c.maxpb < c.pblimit) {
+                    c.maxpb *= 2;
+                    if (c.maxpb > c.pblimit) {
+                        c.maxpb = c.pblimit;
+                    }
+                }
+                c.pbytes -= c.fcsz;
+                if (c.pbytes < 0) {
+                    c.pbytes = 0;
+                }
+                c.fcid = Vector<u8>.create();
+                c.fcsz = 0;
+                return this.jsGather(w.account, s, i);
+            }
+        }
+        return Ok();
+    }
+
     /// After a message is stored: each pull consumer with requests waiting delivers.
     fn jsGatherAll(borrow mut this, stream: usize) -> Result<void, RouterError> {
         let account = this.streams[stream].account;
         for (i in 0..this.streams[stream].consumers.length) {
-            if (this.streams[stream].consumers[i].waiting.length > 0) {
+            let c = borrow this.streams[stream].consumers[i];
+            if (c.waiting.length > 0 || (!c.isPull() && c.active)) {
                 this.jsGather(account, stream, i)?;
             }
         }
         return Ok();
     }
+}
+
+/// $JS.FC.<domain>.<account hash>.<stream>.<consumer> (jsFlowControlV2's prefix).
+fn jsFcPrefix(
+    out: borrow mut Vector<u8>,
+    domain: StringView,
+    hash: Slice<u8>,
+    s: borrow JsStream,
+    index: usize,
+) -> Result<void, AllocError> {
+    out.extend("$JS.FC.".bytes())?;
+    out.extend(domain.bytes())?;
+    out.push(46u8)?;
+    out.extend(hash)?;
+    out.push(46u8)?;
+    out.extend(s.cfg.name.view().bytes())?;
+    out.push(46u8)?;
+    return out.extend(s.consumers[index].name.view().bytes());
+}
+
+fn jsCopyBytes(b: Slice<u8>) -> Result<Vector<u8>, RouterError> {
+    var out = Vector<u8>.create();
+    if (!out.extend(b).isOk()) {
+        return Err(RouterError.NoMemory);
+    }
+    return Ok(out);
+}
+
+/// A push consumer's deliver subject and queue group in a create request, for the interest to ask first.
+struct JsPushTarget {
+    subject: Vector<u8>;
+    queue: Vector<u8>;
+}
+
+fn jsPushTarget(w: borrow JsWork) -> JsPushTarget? {
+    if (!w.api || w.interest >= 0) {
+        return null;
+    }
+    let s = w.subject.view();
+    let a = "$JS.API.CONSUMER.CREATE.".bytes();
+    let b = "$JS.API.CONSUMER.DURABLE.CREATE.".bytes();
+    let creates = (s.length > a.length && s[0..a.length] == a) || (s.length > b.length && s[0..b.length] == b);
+    if (!creates) {
+        return null;
+    }
+    let doc = match (Json.parse(w.body.view())) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    var target = JsPushTarget { subject: Vector<u8>.create(), queue: Vector<u8>.create() };
+    match (doc.asObject()) {
+        Some(o) => {
+            for (i in 0..o.length()) {
+                if (!jsLowerEq(o.keyAt(i), "config")) {
+                    continue;
+                }
+                match (o.valueAt(i).asObject()) {
+                    Some(c) => {
+                        for (k in 0..c.length()) {
+                            let text = c.valueAt(k).asStr() ?? "";
+                            if (jsLowerEq(c.keyAt(k), "deliver_subject")) {
+                                target.subject = Vector<u8>.create();
+                                let _ = target.subject.extend(text.bytes());
+                            } else if (jsLowerEq(c.keyAt(k), "deliver_group")) {
+                                target.queue = Vector<u8>.create();
+                                let _ = target.queue.extend(text.bytes());
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    if (target.subject.length == 0) {
+        return null;
+    }
+    return target;
 }
 
 /// $JS.ACK.<domain>.<account hash>.<stream>.<consumer> (jsAckTv2).

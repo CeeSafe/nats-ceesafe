@@ -1718,7 +1718,7 @@ dependency order. Each step has an oracle outside the code under test:
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
-| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c next (push delivery, flow control, heartbeats) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
+| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d next (interest and work-queue retention) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
@@ -1872,6 +1872,41 @@ What was run, 2026-12-01:
   stops, so how many get out varies between runs. A consumer delete's answer and its statuses arrive in either
   order. The cases now leave no request waiting when a stream is deleted, and the requests a consumer delete
   releases are on a second connection.
+
+**Step 3c, push consumers** (2026-12-01; consumer.go's setLeader, updateDeliveryInterest, loopAndGatherMsgs,
+sendIdleHeartbeat, needFlowControl, sendFlowControl, processFlowControl, deleteNotActive; sublist.go's
+registerNotification):
+- **Interest:** a push consumer delivers while a subscription is on exactly its deliver subject (in its deliver
+  group, if it has one), as registerNotification sees it: a wildcard subscription does not count, nor does a remote
+  gateway's. The router watches the deliver subjects JetStream gives it and, after each batch, tells it of changes
+  (the JsInterest and JsUnwatch commands, interest work items). A push consumer's create first asks the router for
+  its subject's interest and waits for the answer, so its create answer shows push_bound and delivery starts at once,
+  as nats-server's does.
+- **Delivery** to the deliver subject with the ack reply; push_bound in info; MSG.NEXT to a push consumer gets 409.
+- **Idle heartbeats** on the deliver subject while it has interest, the timer starting again after each delivery;
+  Nats-Consumer-Stalled while flow control waits.
+- **Flow control:** the window (32 MB / 16), a request past half of it on the deliver subject with a
+  `$JS.FC.<domain>.<account hash>.<stream>.<consumer>.<random>` reply, a stall past the window, and the window
+  doubling when the latest request is answered.
+- **Inactivity:** a push consumer's deletion timer runs only while its subject has no interest (its own threshold
+  without jitter; an ephemeral's default with it).
+- Not yet: rate limits, replay at the original rate, gateway interest for a deliver subject, a delivery lost to
+  interest that went in the meantime (didNotDeliver).
+
+What was run, 2026-12-01:
+- **Suite `js`** (26 cases now; three new for push consumers: interest coming and going with acks and push_bound;
+  a subscription made before the create, a queue group and a wildcard; idle heartbeats, flow control's
+  configuration, and an inactive ephemeral going): all the same in three runs in a row, and in the full regression
+  with the alloc sweep (130 tests, 0 failures in 9,194 sweep runs).
+- **Flow control at volume**, by a probe outside the tree (scratchpad `js/hbprobe/fc.py`) against both servers: 15
+  and 30 messages of 100 KB to a push consumer with flow control. Both sent the request after 11 messages, stalled
+  after 21, and sent the other 9 once the request was answered.
+- **Heartbeat timing**, by a probe against both servers: heartbeats every 500 ms from the create, the same times.
+- Differences that were nats-server's timing, and the cases were changed to avoid them. Two consumers on one
+  subject deliver a new message in either order, and a create's answer and a push consumer's first delivery arrive
+  in either order (each push subscriber now has its own connection). A step of the harness lasts about 450 ms (a
+  150 ms quiet time after each send and pause), so heartbeat counts are kept away from the ticks: a 2 s heartbeat,
+  and a 1 s threshold for the inactive consumer.
 
 ## Later phases
 
