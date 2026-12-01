@@ -1717,7 +1717,7 @@ dependency order. Each step has an oracle outside the code under test:
 | Step | State | Where |
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
-| 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | | |
+| 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | 2a **done** 2026-12-01 (enable, INFO, create, info, names, delete, PubAcks, limits); 2b next | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | | |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
@@ -1751,6 +1751,40 @@ What was run, 2026-12-01:
   the store: all the same, after one fix in the test's own formatting (the driver prints `skip=` on every load
   error).
 - **Unit tests** (128) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,866 runs.
+
+**Step 2a, streams on one server** (2026-12-01; jetstream.go's enableJetStream, jetstream_api.go, stream.go's
+checkStreamCfg and processInboundJetStreamMsg, jetstream_versioning.go):
+- **JetStream is a task of its own**, as nats-server's API and streams run apart from client traffic: the router's
+  internal subscriptions (`$JS.API.>` in every account but the system's, and each stream's subjects) hand what they
+  take to it over a channel, and it answers and asks for its streams' subscriptions with command batches. A first
+  version answered inside the router: every answer came before the PONG of the read that asked, where nats-server's
+  come after it.
+- **Config:** `jetstream` as true, "enabled" or a map (`store_dir`, the memory and file limits, `enabled`; other
+  keys, `domain` among them, are refused as not supported yet), `-js` and `-sd`; an account's `jetstream` (true,
+  "enabled"; its limits are refused). Without accounts, `$G` has JetStream; with them, the accounts that enable it.
+- **The API:** `INFO` (usage, limits -1, API level 5, request and error counts), `STREAM.CREATE`, `INFO`, `DELETE`
+  and `NAMES` (with a subject). Stream configurations are decoded as Go's strict decoder does (unknown fields,
+  field names in any case, enum values, Go's messages for the common errors), take nats-server's defaults and
+  checks (checkStreamCfg's limits, windows, subjects and their overlaps, discard-new rules), and are written back
+  in StreamConfig's order with its omitempty rules and the `_nats.*` metadata. Errors are nats-server's codes and
+  texts. A create of an existing stream gives it back when the configuration is the same.
+- **Publishing:** a message on a stream's subjects is stored and, with a reply, acknowledged (`{"stream","seq"}`,
+  or the error first and seq 0: discard new's limits, the maximum message size).
+- **Not yet:** file storage (refused, "file storage is not supported yet"; nats-server's default is file, so
+  clients must ask for memory), mirrors, sources, placement, transforms, republish and pedantic mode (refused),
+  max age, the rest of the API (step 2b), consumers (step 3).
+
+What was run, 2026-12-01:
+- **Suite `js`** (7 cases: account info before and after, a stream's life, creating again, 17 refused requests,
+  limits and discard on four streams, headers, metadata and names by subject), nats-server and nats-ceesafe each
+  alone with `-js`: all the same, in repeated runs. Times, `_nats.ver` (nats-server says 2.16.0-dev) and the stream
+  leader's id are set aside. nats-server answers requests in one read in parallel, in an order that changes from
+  run to run, so each request waits for its answer, as clients do.
+- **`jetstream_tests`** (9 configurations: their JSON as nats-server wrote it, or its error) pass. Its first alloc
+  sweep found 6 panics: the metadata kept keys and values in two vectors that a failed insert left of different
+  lengths. Metadata is now one vector of entries, and the copies of a configuration (and the token walks of the
+  overlap checks, which could have let an overlapping stream through) fail as a whole instead of dropping a
+  subject or a token. Then 0 failures in 9,034 runs.
 
 ## Later phases
 

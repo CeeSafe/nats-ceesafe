@@ -192,7 +192,14 @@ struct InternalRequest {
     from: u64;
     /// The request's payload: its options as JSON, if any.
     body: Vector<u8>;
+    /// JetStream's: the account it was published in, and its header.
+    account: u32;
+    hdr: Vector<u8>;
 }
+
+/// JetStream's API ($JS.API.>, in every account) and a stream's subjects.
+const JS_API: u8 = 28;
+const JS_STREAM: u8 = 29;
 
 /// What the system client's subscriptions answer: per account (user info, connz, statz, subsz, leafz, jsz, info,
 /// conns) and per server (statsz, varz, connz, subsz, healthz, idz, accountz, routez, gatewayz, leafz, jsz).
@@ -389,6 +396,10 @@ public enum Cmd {
     LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool),
     /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
     RouteOrigin(u64, Vector<u8>),
+    /// JetStream's: an answer published in an account (no reply), and a stream's subject subscribed or not.
+    JsPublish(u32, Vector<u8>, Vector<u8>),
+    JsSub(u32, Vector<u8>),
+    JsUnsub(u32, Vector<u8>),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
     GatewayUp(u64, bool, Vector<u8>),
     /// A line for every route (forwardNewGatewayToLocalCluster).
@@ -852,6 +863,8 @@ public struct Router {
     lazy: HashMap<u64, bool>;
     eventSeq: u64;
     internalQueue: Vector<InternalRequest>;
+    /// JetStream's task (jetstream_api.cee): what its subscriptions take goes to it.
+    jsWork: Channel<JsWork>?;
     serving: bool;
     deferred: Vector<DeferredEvent>;
     counters: Vector<AccountCounters>;
@@ -1007,6 +1020,7 @@ public struct Router {
             lazy: HashMap<u64, bool>.create(),
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
+            jsWork: null,
             serving: false,
             deferred: Vector<DeferredEvent>.create(),
             counters: counters,
@@ -3473,6 +3487,10 @@ public struct Router {
                     this.remoteEvent(req)?;
                     continue;
                 }
+                if (req.kind == JS_STREAM || req.kind == JS_API) {
+                    this.toJetStream(req)?;
+                    continue;
+                }
                 if (req.reply.length == 0) {
                     continue;
                 }
@@ -4521,6 +4539,20 @@ public struct Router {
                 this.leafUp(id, account, spoke, perms, cluster, isolated)?;
             }
             Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
+            Cmd.JsPublish(account, subject, body) => {
+                this.publishIn(SYSTEM_CONN, account, subject.view(), null, -1, body.view())?;
+            }
+            Cmd.JsSub(account, subject) => { let _ = this.addInternalSub(account, subject.view(), JS_STREAM)?; }
+            Cmd.JsUnsub(account, subject) => {
+                for (i in 0..this.subs.length) {
+                    let s = borrow this.subs[i];
+                    if (s.used && s.conn == SYSTEM_CONN && s.handler == JS_STREAM && s.account == account &&
+                        s.subject.view() == subject.view()) {
+                        this.endSubscription(truncate<u32>(i));
+                        break;
+                    }
+                }
+            }
             Cmd.GatewayUp(id, outbound, name) => { this.gatewayUp(id, outbound, name.view())?; }
             Cmd.ToRoutes(line) => {
                 for (i in 0..this.routes.length) {
@@ -5215,7 +5247,16 @@ public struct Router {
                     reply: Vector<u8>.create(),
                     from: from,
                     body: Vector<u8>.create(),
+                    account: account,
+                    hdr: Vector<u8>.create(),
                 };
+                if (hdr > 0 && truncate<usize>(hdr) <= message.length &&
+                    (req.kind == JS_API || req.kind == JS_STREAM)) {
+                    if (!req.hdr.extend(message[0..truncate<usize>(hdr)]).isOk()) {
+                        this.result = result;
+                        return Err(RouterError.NoMemory);
+                    }
+                }
                 let payload = if (hdr > 0 && truncate<usize>(
                     hdr,
                 ) <= message.length) message[truncate<usize>(hdr)..message.length]
