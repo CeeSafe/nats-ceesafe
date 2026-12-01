@@ -401,6 +401,7 @@ impl JsConsumer {
 
     /// The store's UpdateDelivered.
     fn stDelivered(borrow mut this, dseq: u64, sseq: u64, dc: u64, ts: i64, now: i64) -> Result<void, AllocError> {
+        this.dirty = true;
         this.ldt = now;
         if (dc != 1 && this.ackNone()) {
             return Ok();
@@ -448,6 +449,7 @@ impl JsConsumer {
 
     /// The store's UpdateAcks (explicit: this message only).
     fn stAcks(borrow mut this, dseq0: u64, sseq: u64, explicit: bool, now: i64) {
+        this.dirty = true;
         this.lat = now;
         if (this.ackNone()) {
             return;
@@ -510,6 +512,7 @@ impl JsConsumer {
 
     /// writeStoreState: the store takes the consumer's state (consumerMemStore.Update, which refuses an older one).
     fn stWrite(borrow mut this) -> Result<void, AllocError> {
+        this.dirty = true;
         let dCons = this.dseq - 1;
         let dStream = this.sseq - 1;
         if (this.adflr > dCons || this.asflr > dStream) {
@@ -1735,6 +1738,28 @@ impl JetStream {
         for (i in 0..waiting.length) {
             this.jsStatusText(account, waiting[i].reply.view(), "NATS/1.0 409 Consumer Deleted\r\n\r\n")?;
         }
+        // Its directory goes (a deleted stream's goes whole anyway).
+        let odir = match (borrow this.streams[stream].disk) {
+            Some(d) => {
+                var p = String.create();
+                let ok = p.append(d.dir.view()).isOk() && p.append("/obs/").isOk() &&
+                    p.append(this.streams[stream].consumers[index].name.view()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                let r: String? = p;
+                r
+            }
+            null => null,
+        };
+        match (odir) {
+            Some(p) => {
+                if (!this.diskOps.push(DiskOp.RemoveDir(p)).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
         let c = borrow this.streams[stream].consumers[index];
         if (!c.isPull()) {
             var s = Vector<u8>.create();
@@ -1819,7 +1844,69 @@ impl JetStream {
         let c = borrow mut this.streams[stream].consumers[index];
         c.st.dStream = c.sseq - 1;
         c.st.afStream = c.sseq - 1;
+        this.jsConsumerDiskMeta(stream, index, true)?;
         return this.jsAckSubs(stream, index, true);
+    }
+
+    /// A file stream's consumer on disk (ConsumerStore): obs/<name> made when new, meta.inf and meta.sum written;
+    /// its o.dat follows with the state. None for a memory stream or a consumer kept in memory.
+    fn jsConsumerDiskMeta(borrow mut this, stream: usize, index: usize, fresh: bool) -> Result<void, RouterError> {
+        let dir = match (borrow this.streams[stream].disk) {
+            Some(d) => copyText(d.dir.view()),
+            null => { return Ok(); }
+        };
+        let streamName = copyText(this.streams[stream].cfg.name.view());
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.cfg.memStorage) {
+            return Ok();
+        }
+        c.dirty = true;
+        var odir = String.create();
+        let made = odir.append(dir.view()).isOk() && odir.append("/obs/").isOk() && odir.append(c.name.view()).isOk();
+        let meta = match (consumerMeta(c.name.view(), borrow c.cfg, c.created)) {
+            Ok(m) => m,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let sum = match (consumerMetaSum(streamName.view(), c.name.view(), meta.view())) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (!made) {
+            return Err(RouterError.NoMemory);
+        }
+        if (fresh && !this.diskOps.push(DiskOp.CreateDir(copyText(odir.view()))).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!this.diskOps.push(DiskOp.WriteMeta(odir, meta, sum)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The o.dat of each file stream's consumer whose state changed (the consumer store's flush).
+    public fn jsFlushConsumers(borrow mut this) -> Result<void, AllocError> {
+        let now = truncate<i64>(nowNs());
+        for (s in 0..this.streams.length) {
+            let dir = match (borrow this.streams[s].disk) {
+                Some(d) => copyText(d.dir.view()),
+                null => { continue; }
+            };
+            for (i in 0..this.streams[s].consumers.length) {
+                let c = borrow mut this.streams[s].consumers[i];
+                if (!c.dirty || c.cfg.memStorage) {
+                    continue;
+                }
+                c.dirty = false;
+                var path = String.create();
+                path.append(dir.view())?;
+                path.append("/obs/")?;
+                path.append(c.name.view())?;
+                path.append("/o.dat")?;
+                let bytes = encodeConsumerState(borrow c.st, now)?;
+                this.diskOps.push(DiskOp.WriteFile(path, bytes))?;
+            }
+        }
+        return Ok();
     }
 
     /// A new push consumer (or one with a new deliver subject): the interest the router gave, flow control's window

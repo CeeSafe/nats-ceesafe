@@ -1,0 +1,258 @@
+// A consumer's state on disk (PLAN.md, phase 4 step 4c), as nats-server's consumerFileStore keeps it under its
+// stream's directory: obs/<name>/meta.inf (FileConsumerInfo: {"Created":..,"Name":.., then the configuration}),
+// meta.sum (its HighwayHash, keyed by the SHA-256 of "<stream>/<consumer>") and o.dat (encodeConsumerState: the
+// ack floor and delivered pairs, the pending acks and the redelivery counts as varints, store.go).
+
+/// o.dat's header: magic, version.
+const CS_MAGIC: u8 = 22;
+const CS_VERSION: u8 = 2;
+
+fn csUvarint(out: borrow mut Vector<u8>, v0: u64) -> Result<void, AllocError> {
+    var v = v0;
+    while (v >= 0x80) {
+        out.push(truncate<u8>(v) | 0x80)?;
+        v >>= 7;
+    }
+    return out.push(truncate<u8>(v));
+}
+
+/// binary.PutVarint: zigzag.
+fn csVarint(out: borrow mut Vector<u8>, v: i64) -> Result<void, AllocError> {
+    let u = if (v < 0) (truncate<u64>(0 - (v + 1)) << 1) | 1 else truncate<u64>(v) << 1;
+    return csUvarint(out, u);
+}
+
+/// A varint reader over o.dat; `bad` once anything is short.
+struct CsReader<region r> {
+    buf: Slice<r, u8>;
+    at: usize;
+    bad: bool;
+}
+
+impl<region r> CsReader<r> {
+    fn uvarint(borrow mut this) -> u64 {
+        var v: u64 = 0;
+        var shift: u64 = 0;
+        loop {
+            if (this.at >= this.buf.length || shift > 63) {
+                this.bad = true;
+                return 0;
+            }
+            let b = this.buf[this.at];
+            this.at += 1;
+            v |= ((b & 0x7f) as u64) << shift;
+            if (b < 0x80) {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+
+    fn varint(borrow mut this) -> i64 {
+        let u = this.uvarint();
+        let half = truncate<i64>(u >> 1);
+        return if ((u & 1) != 0) 0 - half - 1 else half;
+    }
+}
+
+/// encodeConsumerState: version 2, pending times in seconds below a base (now, in seconds).
+fn encodeConsumerState(st: borrow JsConsumerStore, nowNs: i64) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(CS_MAGIC)?;
+    out.push(CS_VERSION)?;
+    csUvarint(mut out, st.afCons)?;
+    csUvarint(mut out, st.afStream)?;
+    csUvarint(mut out, st.dCons)?;
+    csUvarint(mut out, st.dStream)?;
+    csUvarint(mut out, st.pending.length as u64)?;
+    if (st.pending.length > 0) {
+        // time.Now().Round(time.Second).Unix()
+        let mints = (nowNs + 500000000) / 1000000000;
+        csVarint(mut out, mints)?;
+        for (i in 0..st.pending.length) {
+            let p = borrow st.pending[i];
+            csUvarint(mut out, p.sseq - st.afStream)?;
+            csUvarint(mut out, p.dseq - st.afCons)?;
+            csVarint(mut out, mints - p.ts / 1000000000)?;
+        }
+    }
+    csUvarint(mut out, st.rdc.length as u64)?;
+    for (i in 0..st.rdc.length) {
+        csUvarint(mut out, st.rdc[i].sseq - st.afStream)?;
+        csUvarint(mut out, st.rdc[i].n)?;
+    }
+    return Ok(out);
+}
+
+/// decodeConsumerState (versions 1 and 2), null when it does not hold together.
+fn decodeConsumerState(buf: Slice<u8>) -> JsConsumerStore? {
+    if (buf.length < 2 || buf[0] != CS_MAGIC || (buf[1] != 1u8 && buf[1] != 2u8)) {
+        return null;
+    }
+    let version = buf[1];
+    var r = CsReader { buf: buf, at: 2, bad: false };
+    var st = emptyConsumerStore();
+    st.afCons = r.uvarint();
+    st.afStream = r.uvarint();
+    st.dCons = r.uvarint();
+    st.dStream = r.uvarint();
+    if (r.bad) {
+        return null;
+    }
+    if (version == 1u8) {
+        if (st.afCons > 1) {
+            st.dCons += st.afCons - 1;
+        }
+        if (st.afStream > 1) {
+            st.dStream += st.afStream - 1;
+        }
+    }
+    if ((st.afStream >> 63) != 0 || (st.dStream >> 63) != 0) {
+        return null;
+    }
+    let numPending = r.uvarint();
+    if (numPending > 0 && !r.bad) {
+        let mints = r.varint();
+        for (k in 0..numPending) {
+            let sseq = r.uvarint() + st.afStream;
+            var dseq: u64 = 0;
+            if (version == 2u8) {
+                dseq = r.uvarint() + st.afCons;
+            }
+            let t = r.varint();
+            if (r.bad || sseq == 0) {
+                return null;
+            }
+            let ts = if (version == 1u8) (t + mints) * 1000000000 else (mints - t) * 1000000000;
+            let at = jpLower(borrow st.pending, sseq);
+            if (!st.pending.insert(at, JsPending { sseq: sseq, dseq: dseq, ts: ts }).isOk()) {
+                return null;
+            }
+        }
+    }
+    let numRedelivered = r.uvarint();
+    if (!r.bad) {
+        for (k in 0..numRedelivered) {
+            let seq = r.uvarint();
+            let n = r.uvarint();
+            if (r.bad) {
+                break;
+            }
+            if (seq > 0 && n > 0 && !jcSet(mut st.rdc, seq + st.afStream, n).isOk()) {
+                return null;
+            }
+        }
+    }
+    return st;
+}
+
+/// meta.inf for a consumer: {"Created":<time>,"Name":<name>, then its configuration without dynamic metadata.
+public fn consumerMeta(name: StringView, cfg: borrow ConsumerCfg, created: i64) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    writeConsumerCfg(mut body, cfg, "", JS_API_LEVEL)?;
+    var out = Vector<u8>.create();
+    out.extend("{\"Created\":".bytes())?;
+    jsonTime(mut out, created)?;
+    out.extend(",\"Name\":".bytes())?;
+    jsonText(mut out, name.bytes())?;
+    if (body.length > 2) {
+        out.push(44u8)?;
+    }
+    out.extend(body.view()[1..body.length])?;
+    return Ok(out);
+}
+
+/// meta.sum for a consumer: the hex HighwayHash of meta.inf keyed by the SHA-256 of "<stream>/<consumer>".
+public fn consumerMetaSum(stream: StringView, name: StringView, meta: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var key = Vector<u8>.create();
+    key.extend(stream.bytes())?;
+    key.push(47u8)?;
+    key.extend(name.bytes())?;
+    var hh = HighwayHash.create(Sha256.of(key.view())[..]);
+    hh.write(meta);
+    var sum = Vector<u8>.create();
+    hh.sum(mut sum)?;
+    let digits = "0123456789abcdef".bytes();
+    var out = Vector<u8>.create();
+    for (i in 0..sum.length) {
+        out.push(digits[(sum[i] >> 4) as usize])?;
+        out.push(digits[(sum[i] & 15u8) as usize])?;
+    }
+    return Ok(out);
+}
+
+/// A consumer found under a stream's obs directory at start: its name, configuration (meta.inf without its
+/// creation time and name), creation time, and state (o.dat; empty when missing).
+public struct FoundConsumer {
+    public name: String;
+    public cfg: Vector<u8>;
+    public created: i64;
+    public state: Vector<u8>;
+}
+
+/// A stream's obs directory read back.
+public fn findConsumers(streamDir: StringView) -> Result<Vector<FoundConsumer>, DiskError> {
+    var out = Vector<FoundConsumer>.create();
+    let obs = fsJoin(streamDir, "obs")?;
+    let names = match (Directory.list(obs.view())) {
+        Ok(n) => n,
+        Err(_) => { return Ok(out); }
+    };
+    for (i in 0..names.length) {
+        let dir = fsJoin(obs.view(), names[i].view())?;
+        let inf = fsJoin(dir.view(), "meta.inf")?;
+        let raw = match (fsReadFile(inf.view())) {
+            Ok(r) => r,
+            Err(DiskError.NoMemory) => { return Err(DiskError.NoMemory); }
+            Err(_) => { continue; }
+        };
+        let dat = fsJoin(dir.view(), "o.dat")?;
+        let state = match (fsReadFile(dat.view())) {
+            Ok(s) => s,
+            Err(DiskError.NoMemory) => { return Err(DiskError.NoMemory); }
+            Err(_) => Vector<u8>.create(),
+        };
+        // {"Created":"<time>","Name":"<name>", then the configuration.
+        var created: i64 = 0;
+        var cfg = Vector<u8>.create();
+        let b = raw.view();
+        let prefix = "{\"Created\":\"".bytes();
+        var rest: usize = 0;
+        if (b.length > prefix.length && b[0..prefix.length] == prefix) {
+            var end = prefix.length;
+            while (end < b.length && b[end] != 34u8) {
+                end += 1;
+            }
+            created = parseGoTime(b[prefix.length..end]) ?? 0;
+            rest = end + 1;
+            if (rest < b.length && b[rest] == 44u8) {
+                rest += 1;
+            }
+            let namePrefix = "\"Name\":\"".bytes();
+            if (rest + namePrefix.length < b.length && b[rest..rest + namePrefix.length] == namePrefix) {
+                var e = rest + namePrefix.length;
+                while (e < b.length && b[e] != 34u8) {
+                    if (b[e] == 92u8) {
+                        e += 1;
+                    }
+                    e += 1;
+                }
+                rest = e + 1;
+                if (rest < b.length && b[rest] == 44u8) {
+                    rest += 1;
+                }
+            }
+            if (!cfg.push(123u8).isOk()) {
+                return Err(DiskError.NoMemory);
+            }
+        }
+        if (!cfg.extend(b[rest..b.length]).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        let found = FoundConsumer { name: copyText(names[i].view()), cfg: cfg, created: created, state: state };
+        if (!out.push(found).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+    }
+    return Ok(out);
+}

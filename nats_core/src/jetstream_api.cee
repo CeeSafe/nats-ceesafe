@@ -98,6 +98,8 @@ struct JsConsumer {
     hbAt: i64;
     /// Whether the inactive threshold is the ephemeral default (it takes jitter for push consumers too).
     defaultThreshold: bool;
+    /// Whether its store's state changed since o.dat was last written (a file stream's consumer).
+    dirty: bool;
 }
 
 /// A push consumer create's deliver subject and queue group, with the interest the router gave for it.
@@ -168,6 +170,40 @@ public async fn jetStreamTask(
         }
         Err(DiskError.NoMemory) => { return Err(ServeError.NoMemory); }
         Err(_) => {}
+    }
+    // Recovered push consumers: their deliver subjects' interest asked of the router, and watched from then on.
+    for (s in 0..state.streams.length) {
+        for (i in 0..state.streams[s].consumers.length) {
+            let c = borrow state.streams[s].consumers[i];
+            if (c.isPull()) {
+                continue;
+            }
+            let answer = match (Channel<bool>.create(1)) {
+                Ok(ch) => ch,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let account = state.streams[s].account;
+            let subject = copyBytesOf(c.cfg.deliverSubject.view().bytes());
+            let queue = copyBytesOf(c.cfg.deliverGroup.view().bytes());
+            let subjectAgain = copyBytesOf(subject.view());
+            let queueAgain = copyBytesOf(queue.view());
+            var cmds = replace(mut state.out, Vector<Cmd>.create());
+            if (!cmds.push(Cmd.JsInterest(account, subject, queue, answer.clone())).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+                Ok() => {}
+                Err(_) => { return Ok(); }
+            }
+            let interest = match (await answer.recvAsync()) {
+                Ok(Some(b)) => b,
+                _ => false,
+            };
+            match (state.jsDeliveryInterest(account, subjectAgain.view(), queueAgain.view(), interest)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
     }
     let first = replace(mut state.out, Vector<Cmd>.create());
     if (first.length > 0) {
@@ -266,7 +302,11 @@ public async fn jetStreamTask(
             }
             null => {}
         }
-        // The disk first: a message is written before its PubAck goes.
+        // The disk first: a message is written before its PubAck goes; consumers' state after it.
+        match (state.jsFlushConsumers()) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
         let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
         if (ops.length > 0) {
             let _ = await Async.blocking(() => runDiskOps(borrow ops));
@@ -1805,6 +1845,7 @@ impl JetStream {
     public fn jsAdoptStream(borrow mut this, found: FoundStream) -> Result<void, RouterError> {
         let account = found.account;
         var rec = found.rec;
+        var consumers = found.consumers;
         let dir = found.dir.view();
         let name = found.name.view();
         var given = match (decodeStreamCfg(rec.meta.view())) {
@@ -1849,8 +1890,79 @@ impl JetStream {
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
         }
+        // Its consumers (obs): configurations and states read back.
+        let index = this.streams.length - 1;
+        while (consumers.length > 0) {
+            let fc = consumers.remove(0);
+            this.jsAdoptConsumer(index, fc)?;
+        }
         return Ok();
     }
+}
+
+impl JetStream {
+    /// A consumer read back at start (loadConsumers): its configuration as stored, its state from o.dat (delivered,
+    /// ack floor, pending, redeliveries), its subscriptions; a push consumer's interest is asked by the task next.
+    fn jsAdoptConsumer(borrow mut this, stream: usize, fc: FoundConsumer) -> Result<void, RouterError> {
+        let doc = match (Json.parse(fc.cfg.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        var cfg = match (decodeConsumerCfg(borrow doc)) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        if (setStaticConsumerMetadata(mut cfg).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        let defaulted = cfg.durable.view().length() == 0 && cfg.inactiveThreshold == 5000000000;
+        var lss = Vector<u64>.create();
+        var lssResume: u64 = 0;
+        let st = match (decodeConsumerState(fc.state.view())) {
+            Some(s) => s,
+            null => {
+                // No state written yet: it starts as a new one would.
+                let sseq = this.jsStartingSeq(stream, borrow cfg, mut lss, mut lssResume)?;
+                var s = emptyConsumerStore();
+                s.dStream = sseq - 1;
+                s.afStream = sseq - 1;
+                s
+            }
+        };
+        var c = newJsConsumer(fc.name, cfg, fc.created, st.dStream + 1, lss, lssResume, defaulted);
+        c.dseq = st.dCons + 1;
+        c.adflr = st.afCons;
+        c.asflr = st.afStream;
+        for (i in 0..st.pending.length) {
+            let p = borrow st.pending[i];
+            if (!c.pending.push(JsPending { sseq: p.sseq, dseq: p.dseq, ts: p.ts }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        for (i in 0..st.rdc.length) {
+            if (!c.rdc.push(JsCount { sseq: st.rdc[i].sseq, n: st.rdc[i].n }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (c.pending.length > 0 && c.cfg.ackWait > 0) {
+            c.ptmrAt = truncate<i64>(nowNs()) + c.ackWaitFor(0);
+        }
+        c.st = st;
+        if (!this.streams[stream].consumers.push(c).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let index = this.streams[stream].consumers.length - 1;
+        this.jsRecount(stream, index)?;
+        this.jsPushStarts(stream, index);
+        this.jsArmDeletion(stream, index);
+        return this.jsAckSubs(stream, index, true);
+    }
+}
+
+fn copyBytesOf(b: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let _ = out.extend(b);
+    return out;
 }
 
 /// meta.inf: {"Created":<time>, then the stream's configuration as the API writes it without its dynamic

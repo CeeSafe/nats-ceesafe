@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c next (consumer state and recovery) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d next (compression), then 4e (encryption: XChaCha20-Poly1305 and AES-GCM) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -2009,6 +2009,29 @@ What was run, 2026-12-01:
   and the mixes) give the same stream infos and message gets. Erased payloads are absent from the blocks of both.
 - The store's restart seeds again, with 300-byte blocks in the test (several blocks per script): 30 seeds the same.
 - Suite `js` (29 cases) and the full regression with the alloc sweep (132 tests, 0 failures in 9,588 sweep runs).
+
+**Step 4c, consumers on disk and recovered** (2026-12-01; filestore.go's ConsumerStore, writeConsumerMeta,
+consumerFileStore's state; store.go's encodeConsumerState and decodeConsumerState; jetstream.go's consumer recovery;
+`consumerstore.cee`):
+- **On disk** as nats-server keeps them, for the consumers of file streams (not those with mem_storage):
+  obs/<name>/meta.inf ({"Created":..,"Name":.., then the configuration without dynamic metadata}), meta.sum (keyed
+  by "<stream>/<consumer>"), o.dat (version 2: ack floor and delivered pairs, pending acks with second-resolution
+  times below a base, redelivery counts, as varints). The meta is written at create and update; o.dat after each
+  piece of work in which the consumer's store state changed (nats-server writes it from a flusher; the contents are
+  the same); a deleted consumer's directory goes.
+- **Recovery:** each stream's obs directories read back after its messages: the configuration as stored, the state
+  from o.dat (delivered and ack floor, pending with their delivery sequences, redeliveries; a missing o.dat starts
+  the consumer as a new one would), the pending check's timer started, the subscriptions made; a push consumer's
+  deliver subject's interest is asked of the router as a create asks it. In-memory state is not kept, as in
+  nats-server: a nak's queued redelivery and waiting requests are gone after a restart.
+
+What was run, 2026-12-01:
+- **Consumers across restarts and servers:** a probe (scratchpad `fsprobe/rwc.py`) makes four consumers on a file
+  stream (an explicit-ack pull consumer with three delivered, one acked and one naked; a filtered ephemeral; a push
+  consumer; an ack-all consumer with an ack), restarts, and reads names, the four infos, a fetch of four and the
+  info after it. nats-server on its own directory, this server on its own, and each on the other's: the same.
+- **o.dat:** a unit test decodes two files nats-server wrote, and writes them again with the same contents.
+- Suite `js` (29 cases) and the full regression with the alloc sweep (133 tests, 0 failures in 9,631 sweep runs).
 
 ## Later phases
 
