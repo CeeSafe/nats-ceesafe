@@ -1197,7 +1197,7 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 | 4. Route TLS and route permissions (import and export) | **done** 2026-11-30 | `secure.cee` (`RouteTls`), `routes.cee` (`RouteWire`, `routeTasks`, the TLS pump), `router.cee` (`canImport`, `canExport`), `options.cee`, `route.cee` (INFO); tests `cluster_tests`; suite `routes_perms`; certificates `conformance/configs/certs` |
 | 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | **done** 2026-12-01 | `router.cee` (`remoteEvent`, `remoteCount`, `connsRequest`, `shutdownEvent`, `Cmd.Shutdown`), `server.cee` (`announceShutdown`), `system.cee` (`cluster` in the server object) |
 | 6. Leaf nodes: the hub, the leaf, TLS, credentials, deny lists, and clusters on both sides | **done** 2026-12-01 (6a to 6d) | `leafs.cee` (options, both sides' connections), `router.cee` (smap, origins, `$LDS`), `route.cee` (LS+, LS-, LMSG), `nkeys.cee` (seeds); suites `leaf`, `leaf_accounts`, `leaf_cluster`, `leaf_deny`, `leaf_clusters` |
-| 7. Gateways | 7a **done** 2026-12-01 (single-server clusters); 7b next (clusters behind gateways, gossip, TLS) | `gateways.cee` (options, hashes, both sides' connections), `router.cee` (`gatewayUp`, `gwInterest`, reply mapping), `options.cee`, `cli.cee` (`validateLinks`); suite `gateway` |
+| 7. Gateways: both connections of a pair, interest-only mode, queue groups across clusters, `_GR_` replies, clusters behind gateways, implicit gateways and gossip, TLS | **done** 2026-12-01 (7a, 7b) | `gateways.cee` (options, hashes, both sides' connections), `router.cee` (`gatewayUp`, `gwInterest`, reply mapping), `options.cee`, `cli.cee` (`validateLinks`), `routes.cee` (gateway URLs and gossip over routes); suites `gateway`, `gateway_clusters` |
 
 Step 1 relies on nats-server's compatibility with older servers: a peer whose INFO advertises no route pool size
 and no compression gets one plain route, so a pre-2.10 route is the smallest route nats-server accepts.
@@ -1618,6 +1618,39 @@ What was run, 2026-12-01:
 - **A nats-server B's trace** with a nats-ceesafe A: interest-only switch, `HMSG A req.foo _GR_.<c>.<s>._R_...` and
   the answer `RMSG A _GR_...` both ways.
 - **Config errors:** the five above give nats-server's text (`gatewayOptionsAndErrors`).
+- **Unit tests** (127) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,666 runs; every earlier suite is
+  unchanged.
+
+**Step 7b, clusters behind gateways** (2026-12-01; handleGatewayReply, getRouteByHash, processImplicitGateway,
+forwardNewGatewayToLocalCluster, sendGatewayConfigsToRoute, gossipGatewaysToInboundGateway, addGatewayURL,
+createGateway's TLS, validateCluster):
+- **Replies for another server:** a `_GR_` reply arriving from a gateway for this cluster but another server goes to
+  the route to that server (the one carrying the account) with its subject as it came; that server delivers it.
+- **The super-cluster as a server knows it** (`GatewayState` in `Shared`): its cluster's gateway URLs (its own, then
+  those its routes' INFOs give as `gateway_url`, which route INFO now carries) and every remote gateway, configured or
+  implicit, with the URLs to dial it at. A gateway INFO's `gateway_urls` are the cluster's.
+- **Implicit gateways:** an inbound gateway's INFO (after its CONNECT) names a gateway this server may not know; it is
+  then dialed. A new inbound gateway is told to the routes (an INFO with `gateway`, `gateway_urls` and
+  `gateway_cmd` 1, server_id `GW<id>`), a new route of the gateways this server has an outbound connection to, and a
+  new inbound gateway of the other gateways known here (a full mesh). An implicit gateway none of whose URLs answers
+  is forgotten; a lost connection is dialed again after up to 100ms (the configured delay too for an explicit one).
+- **TLS:** `gateway { tls {...} }` as a cluster's: TLS at once, both ways, client certificates required; INFO says
+  `tls_required` and `tls_verify`, CONNECT `tls_required`.
+- **The cluster's name:** a cluster without a name takes the gateway's, which clients' INFO and events now carry
+  without a cluster port too.
+
+What was run, 2026-12-01:
+- **Suite `gateway_clusters`** (7 cases over clusters A = A1, A2 and B = B1, B2, routed within each, every server with
+  a gateway: each direction, both servers of a cluster hearing the other, a queue group kept in its cluster, a queue
+  group only in the other, requests both ways): the same as all nats-server with any one node nats-ceesafe, a
+  cluster, mixed pairs and all four; and with cluster A naming no remote gateway and B naming only A1 (implicit
+  gateways; A2 learns of B through its route). The tests give gateways `host: 127.0.0.1`: from 0.0.0.0 nats-server
+  advertises the machine's address, which here does not answer, so its implicit connections hung.
+- **The wire:** a nats-server A2 behind a nats-ceesafe A1 receives `RMSG $G _GR_.<A>.<A2>.inbox.9` over the route.
+- **A full mesh:** three one-server clusters, A and C naming only B: A and C reach each other (a gateway never relays
+  to another) with each one nats-ceesafe, and all three.
+- **TLS:** suite `gateway` over TLS (configs/certs) the same in all four arrangements (nats-server's debug log shows
+  both handshakes with a nats-ceesafe peer); certificates from different CAs are refused at the handshake in all.
 - **Unit tests** (127) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,666 runs; every earlier suite is
   unchanged.
 

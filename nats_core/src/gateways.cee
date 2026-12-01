@@ -11,6 +11,8 @@
 import json.Json;
 import json.JsonValue;
 import encoding.Base64;
+import tls.TlsError;
+import tls.TlsErrors;
 import tls.TlsStream;
 
 /// A remote gateway: its name (the remote cluster's) and its URLs.
@@ -31,6 +33,8 @@ public struct GatewayOptions {
     public remotes: Vector<GatewayRemote>;
     /// The delay before connecting to a remote again.
     public reconnectMs: u64;
+    /// tls: gateways start TLS at once, both ways, with client certificates (as routes).
+    public tls: TlsOptions;
 }
 
 public fn noGateway() -> GatewayOptions => GatewayOptions {
@@ -41,6 +45,7 @@ public fn noGateway() -> GatewayOptions => GatewayOptions {
     pass: String.create(),
     remotes: Vector<GatewayRemote>.create(),
     reconnectMs: 1000,
+    tls: TlsOptions.none(),
 };
 
 public fn copyGateway(o: borrow GatewayOptions) -> GatewayOptions {
@@ -62,6 +67,7 @@ public fn copyGateway(o: borrow GatewayOptions) -> GatewayOptions {
         pass: copyText(o.pass.view()),
         remotes: remotes,
         reconnectMs: o.reconnectMs,
+        tls: o.tls.copy(),
     };
 }
 
@@ -105,6 +111,9 @@ fn gatewayInfoJson(shared: borrow Shared) -> Result<Vector<u8>, AllocError> {
     if (o.user.view().length() > 0) {
         out.extend(",\"auth_required\":true".bytes())?;
     }
+    if (o.tls.enabled) {
+        out.extend(",\"tls_required\":true,\"tls_verify\":true".bytes())?;
+    }
     jsonKey(mut out, "max_payload", false)?;
     jsonNumber(mut out, truncate<u64>(shared.maxPayload))?;
     jsonKey(mut out, "gateway", false)?;
@@ -114,9 +123,7 @@ fn gatewayInfoJson(shared: borrow Shared) -> Result<Vector<u8>, AllocError> {
     url.append(":")?;
     url.appendNumber(o.port as u64)?;
     jsonKey(mut out, "gateway_urls", false)?;
-    out.push(91u8)?;
-    jsonText(mut out, url.view().bytes())?;
-    out.push(93u8)?;
+    gatewayUrlsJson(shared, mut out)?;
     jsonKey(mut out, "gateway_url", false)?;
     jsonText(mut out, url.view().bytes())?;
     out.extend(",\"gateway_nrp\":true,\"gateway_iom\":true}\r\n".bytes())?;
@@ -135,7 +142,8 @@ fn gatewayConnectJson(shared: borrow Shared, url: borrow RouteUrl) -> Result<Vec
         jsonKey(mut out, "pass", false)?;
         jsonText(mut out, pass.bytes())?;
     }
-    out.extend(",\"tls_required\":false,\"headers\":false".bytes())?;
+    out.extend(if (shared.gateway.tls.enabled) ",\"tls_required\":true,\"headers\":false".bytes()
+        else ",\"tls_required\":false,\"headers\":false".bytes())?;
     jsonKey(mut out, "name", false)?;
     jsonText(mut out, shared.serverId.view())?;
     out.extend(",\"cluster\":\"\"".bytes())?;
@@ -201,7 +209,17 @@ async fn gatewayInbound(
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    var wire = RouteWire.Tcp(stream);
+    // TLS first, both ways, when the gateway has it (createGateway): the accepting server requires the client's.
+    var wire = match (borrow shared.get().gatewayTls) {
+        Some(rt) => match (await TlsStream.acceptWithin(stream, borrow rt.server, rt.timeoutMs)) {
+            Ok(session) => RouteWire.Tls(session),
+            Err(e) => {
+                await gatewayTlsFailed(e);
+                return Ok();
+            }
+        },
+        null => RouteWire.Tcp(stream),
+    };
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
     input.gateway = true;
@@ -244,6 +262,40 @@ async fn gatewayInbound(
         Some(v) => copyText(v.asStr() ?? ""),
         null => String.create(),
     };
+    // The remote's INFO, on which it is registered (processGatewayInfo for an inbound connection): its gateway's
+    // URLs make it known here (processImplicitGateway), and this cluster's other servers hear of it
+    // (forwardNewGatewayToLocalCluster).
+    let remoteInfo = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut ops, false, 0)) {
+        Some(i) => i,
+        null => { return Ok(); }
+    };
+    let infoDoc = match (Json.parse(remoteInfo.view())) {
+        Ok(d) => d,
+        Err(_) => { return Ok(); }
+    };
+    let urls = gatewayUrlsOf(borrow infoDoc);
+    await processImplicitGateway(shared.get(), name.view(), borrow urls);
+    var forward = Vector<u8>.create();
+    var gossip = Vector<u8>.create();
+    let built = forward.extend("INFO {\"server_id\":\"GW".bytes()).isOk() &&
+        forward.extend(shared.get().serverId.view()).isOk() && forward.push(34u8).isOk() &&
+        gossipBody(mut forward, name.view(), borrow urls, false).isOk() &&
+        gatewayGossip(shared.get(), name.view(), false, shared.get().serverId.view(), mut gossip).isOk();
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    // gossipGatewaysToInboundGateway: the other gateways this server knows, for a full mesh.
+    if (gossip.length > 0 && !await wire.write(gossip.view())) {
+        return Ok();
+    }
+    var tell = Vector<Cmd>.create();
+    if (!tell.push(Cmd.ToRoutes(forward)).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: tell })) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
     parser.handshakeDone();
     match (parser.parse([], mut ops)) {
         Ok() => {}
@@ -252,7 +304,268 @@ async fn gatewayInbound(
     return await gatewayRun(wire, parser, input, ops, id, false, name, peer, address, shared, commands);
 }
 
-/// solicitGateways: each remote gateway in a task of its own.
+/// What this server knows of the super-cluster (srvGateway): its cluster's gateway URLs (its own first, then those
+/// its routes' INFOs name), and every remote gateway, configured or implicit (met through a gateway or a route), with
+/// the URLs to dial it at and whether an outbound connection to it is up.
+struct GatewayState {
+    urls: Vector<String>;
+    known: Vector<KnownGateway>;
+}
+
+struct KnownGateway {
+    name: String;
+    urls: Vector<String>;
+    implicit: bool;
+    connected: bool;
+}
+
+/// The state at start: this server's gateway URL and the configured remotes.
+fn newGatewayState(o: borrow GatewayOptions) -> GatewayState {
+    var state = GatewayState { urls: Vector<String>.create(), known: Vector<KnownGateway>.create() };
+    if (o.port != 0) {
+        let _ = state.urls.push(ownGatewayUrl(o));
+    }
+    for (r in 0..o.remotes.length) {
+        var urls = Vector<String>.create();
+        for (u in 0..o.remotes[r].urls.length) {
+            let _ = urls.push(copyText(o.remotes[r].urls[u].view()));
+        }
+        let _ = state.known.push(KnownGateway {
+            name: copyText(o.remotes[r].name.view()),
+            urls: urls,
+            implicit: false,
+            connected: false,
+        });
+    }
+    return state;
+}
+
+/// getGatewayURL: host:port, the listen host (0.0.0.0 when none).
+fn ownGatewayUrl(o: borrow GatewayOptions) -> String {
+    var url = String.create();
+    let _ = url.append(if (o.host.view().length() == 0) "0.0.0.0" else o.host.view());
+    let _ = url.append(":");
+    let _ = url.appendNumber(o.port as u64);
+    return url;
+}
+
+/// A URL's host:port (u.Host), the key URLs are compared by.
+fn urlHost(text: StringView) -> String {
+    let rest = match (text.indexOf("://")) {
+        Some(i) => text.sliceFrom(i + 3),
+        null => text,
+    };
+    let noPath = match (rest.indexOf("/")) {
+        Some(i) => rest.sliceTo(i),
+        null => rest,
+    };
+    let host = match (noPath.lastIndexOf("@")) {
+        Some(i) => noPath.sliceFrom(i + 1),
+        null => noPath,
+    };
+    return copyText(host);
+}
+
+/// The state, locked (the lock is only ever held briefly).
+fn lockGateways(shared: borrow Shared) -> MutexGuard<GatewayState> {
+    loop {
+        match (shared.gatewayState.tryLock()) {
+            Some(g) => { return g; }
+            null => {}
+        }
+    }
+}
+
+/// `["host:port",...]`: this cluster's gateway URLs.
+fn gatewayUrlsJson(shared: borrow Shared, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    out.push(91u8)?;
+    for (i in 0..state.urls.length) {
+        if (i > 0) {
+            out.push(44u8)?;
+        }
+        jsonText(mut out, state.urls[i].view().bytes())?;
+    }
+    out.push(93u8)?;
+    return Ok();
+}
+
+/// addGatewayURL: a route's server's gateway URL joins this cluster's.
+fn addGatewayUrl(shared: borrow Shared, url: StringView) {
+    if (url.length() == 0) {
+        return;
+    }
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (i in 0..state.urls.length) {
+        if (state.urls[i].view() == url) {
+            return;
+        }
+    }
+    let _ = state.urls.push(copyText(url));
+}
+
+/// An INFO's "gateway_urls".
+fn gatewayUrlsOf(doc: borrow JsonValue) -> Vector<String> {
+    var urls = Vector<String>.create();
+    match (doc.get("gateway_urls")) {
+        Some(list) => {
+            for (i in 0..list.length()) {
+                match (list.at(i)) {
+                    Some(item) => { let _ = urls.push(copyText(item.asStr() ?? "")); }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    return urls;
+}
+
+/// processImplicitGateway: a gateway named in an INFO. A known one gains the URLs it did not have (addURLs); an
+/// unknown one, not this cluster, with URLs, is remembered as implicit and dialed.
+async fn processImplicitGateway(shared: borrow Shared, name: StringView, urls: borrow Vector<String>) {
+    if (name.length() == 0 || name == shared.gateway.name.view()) {
+        return;
+    }
+    var dial = false;
+    {
+        var guard = lockGateways(shared);
+        let state = guard.data();
+        var found = false;
+        for (k in 0..state.known.length) {
+            if (state.known[k].name.view() == name) {
+                found = true;
+                for (u in 0..urls.length) {
+                    var present = false;
+                    for (h in 0..state.known[k].urls.length) {
+                        if (urlHost(state.known[k].urls[h].view()).view() == urls[u].view()) {
+                            present = true;
+                        }
+                    }
+                    if (!present) {
+                        var full = String.create();
+                        let _ = full.append("nats://");
+                        let _ = full.append(urls[u].view());
+                        let _ = state.known[k].urls.push(full);
+                    }
+                }
+            }
+        }
+        if (!found && urls.length > 0) {
+            var list = Vector<String>.create();
+            for (u in 0..urls.length) {
+                var full = String.create();
+                let _ = full.append("nats://");
+                let _ = full.append(urls[u].view());
+                let _ = list.push(full);
+            }
+            let _ = state.known.push(
+                KnownGateway { name: copyText(name), urls: list, implicit: true, connected: false },
+            );
+            dial = true;
+        }
+    }
+    if (dial) {
+        var n = Vector<u8>.create();
+        if (n.extend(name.bytes()).isOk()) {
+            let _ = await shared.implicit.sendAsync(SolicitRequest.Gateway(n));
+        }
+    }
+}
+
+/// A gateway's URLs to dial now, and whether it is implicit; null once it is forgotten.
+fn gatewayDialUrls(shared: borrow Shared, name: StringView) -> (Vector<String>)? {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.known.length) {
+        if (state.known[k].name.view() == name) {
+            var urls = Vector<String>.create();
+            for (u in 0..state.known[k].urls.length) {
+                let _ = urls.push(copyText(state.known[k].urls[u].view()));
+            }
+            return urls;
+        }
+    }
+    return null;
+}
+
+fn setGatewayConnected(shared: borrow Shared, name: StringView, connected: bool) {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.known.length) {
+        if (state.known[k].name.view() == name) {
+            state.known[k].connected = connected;
+        }
+    }
+}
+
+/// An implicit gateway none of whose URLs answered is forgotten.
+fn forgetGateway(shared: borrow Shared, name: StringView) {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    var kept = Vector<KnownGateway>.create();
+    while (state.known.length > 0) {
+        let k = state.known.remove(0);
+        if (k.name.view() != name) {
+            let _ = kept.push(k);
+        }
+    }
+    state.known = kept;
+}
+
+/// Gossip INFOs (gatewayCmdGossip), one per known gateway but `except` (with `connected`: only those with an
+/// outbound connection up, sendGatewayConfigsToRoute); `id` is the INFO's server_id.
+fn gatewayGossip(
+    shared: borrow Shared,
+    except: StringView,
+    connected: bool,
+    id: Slice<u8>,
+    out: borrow mut Vector<u8>,
+) -> Result<void, AllocError> {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.known.length) {
+        let g = borrow state.known[k];
+        if (g.name.view() == except || (connected && !g.connected) || g.urls.length == 0) {
+            continue;
+        }
+        out.extend("INFO {".bytes())?;
+        jsonKey(mut out, "server_id", true)?;
+        jsonText(mut out, id)?;
+        gossipBody(mut out, g.name.view(), borrow g.urls, true)?;
+    }
+    return Ok();
+}
+
+/// The rest of a gossip INFO: the gateway, its URLs (host:port) and the command.
+fn gossipBody(
+    out: borrow mut Vector<u8>,
+    name: StringView,
+    urls: borrow Vector<String>,
+    full: bool,
+) -> Result<void, AllocError> {
+    jsonKey(mut out, "gateway", false)?;
+    jsonText(mut out, name.bytes())?;
+    jsonKey(mut out, "gateway_urls", false)?;
+    out.push(91u8)?;
+    for (u in 0..urls.length) {
+        if (u > 0) {
+            out.push(44u8)?;
+        }
+        if (full) {
+            jsonText(mut out, urlHost(urls[u].view()).view().bytes())?;
+        } else {
+            jsonText(mut out, urls[u].view().bytes())?;
+        }
+    }
+    out.push(93u8)?;
+    out.extend(",\"gateway_cmd\":1}\r\n".bytes())?;
+    return Ok();
+}
+
+/// solicitGateways: each configured remote gateway in a task of its own.
 async fn solicitGateways(
     set: borrow TaskSet<ServeError>,
     shared: borrow Arc<Shared>,
@@ -261,36 +574,64 @@ async fn solicitGateways(
     for (r in 0..shared.get().gateway.remotes.length) {
         let mine = commands.clone();
         let sharedHere = shared.clone();
-        await set.spawnSend(async move () => await solicitGateway(r, sharedHere, mine))?;
+        let here = shared.get();
+        let name = copyText(here.gateway.remotes[r].name.view());
+        await set.spawnSend(async move () => await solicitGateway(name, false, sharedHere, mine))?;
     }
     return Ok();
 }
 
-/// solicitGateway, reconnectGateway: the remote's URLs in turn, again after each connection ends.
-async fn solicitGateway(index: usize, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
-    var next: usize = 0;
+/// solicitGateway, reconnectGateway: every URL of the gateway in turn, again after each connection ends. An implicit
+/// gateway none of whose URLs answers is forgotten (no connect_retries).
+async fn solicitGateway(
+    name: String,
+    implicit: bool,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
     loop {
-        let here = shared.get();
-        let count = here.gateway.remotes[index].urls.length;
-        if (count == 0) {
+        let urls = match (gatewayDialUrls(shared.get(), name.view())) {
+            Some(u) => u,
+            null => { return Ok(); }
+        };
+        if (urls.length == 0) {
             return Ok();
         }
-        let text = copyText(here.gateway.remotes[index].urls[next % count].view());
-        let name = copyText(here.gateway.remotes[index].name.view());
-        next += 1;
-        match (parseRouteUrl(text.view())) {
-            Some(url) => {
-                match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
-                    Ok(stream) => {
-                        let id = shared.get().nextRoute.fetchAdd(1);
-                        let _ = await gatewayOutbound(stream, id, url, name, shared.clone(), commands.clone());
+        var connected = false;
+        for (i in 0..urls.length) {
+            match (parseRouteUrl(urls[i].view())) {
+                Some(url) => {
+                    match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+                        Ok(stream) => {
+                            connected = true;
+                            let id = shared.get().nextRoute.fetchAdd(1);
+                            let _ = await gatewayOutbound(
+                                stream,
+                                id,
+                                url,
+                                copyText(name.view()),
+                                shared.clone(),
+                                commands.clone(),
+                            );
+                            setGatewayConnected(shared.get(), name.view(), false);
+                            break;
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
+                null => {}
             }
-            null => {}
         }
-        await Timer.sleep(shared.get().gateway.reconnectMs)?;
+        if (!connected && implicit) {
+            forgetGateway(shared.get(), name.view());
+            return Ok();
+        }
+        // reconnectGateway: up to 100ms, and the configured delay for an explicit gateway.
+        let jitter = match (Random.below(100)) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        await Timer.sleep(jitter + if (implicit) 0 else shared.get().gateway.reconnectMs)?;
     }
 }
 
@@ -306,7 +647,17 @@ async fn gatewayOutbound(
 ) -> Result<void, ServeError> {
     let _ = stream.setNoDelay(true);
     let address = stream.peerAddress();
-    var wire = RouteWire.Tcp(stream);
+    // TLS first: the soliciting server as the client, checking the remote's certificate for the URL's host.
+    var wire = match (borrow shared.get().gatewayTls) {
+        Some(rt) => match (await TlsStream.connectWithin(stream, borrow rt.client, url.host.view(), rt.timeoutMs)) {
+            Ok(session) => RouteWire.Tls(session),
+            Err(e) => {
+                await gatewayTlsFailed(e);
+                return Ok();
+            }
+        },
+        null => RouteWire.Tcp(stream),
+    };
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
     input.gateway = true;
@@ -354,6 +705,10 @@ async fn gatewayOutbound(
         Ok() => {}
         Err(_) => { return Ok(); }
     }
+    // The remote's URLs join the configured ones (updateURLs).
+    let urls = gatewayUrlsOf(borrow doc);
+    await processImplicitGateway(shared.get(), name.view(), borrow urls);
+    setGatewayConnected(shared.get(), name.view(), true);
     return await gatewayRun(wire, parser, input, ops, id, true, name, peer, address, shared, commands);
 }
 
@@ -511,4 +866,14 @@ public fn subjectMatches(subject: Slice<u8>, pattern: Slice<u8>) -> bool {
         s = se + 1;
         p = pe + 1;
     }
+}
+
+async fn gatewayTlsFailed(e: TlsError) {
+    var line = String.create();
+    let _ = line.append("[ERR] TLS gateway handshake error: ");
+    var reason = [0u8; 256];
+    let n = TlsErrors.describe(e, mut reason[..]);
+    let _ = line.append(StringView.fromUtf8(reason[0..n]) ?? "failed");
+    let _ = line.append("\n");
+    await log(line.view());
 }
