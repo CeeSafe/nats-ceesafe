@@ -1089,7 +1089,7 @@ fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resu
 
 fn isUnsupportedFeature(k: StringView) -> bool {
     let keys = [
-        "gateway", "websocket", "ws", "mqtt", "jetstream", "system_account",
+        "websocket", "ws", "mqtt", "jetstream", "system_account",
         "https", "https_port", "http_base_path", "trusted", "trusted_keys", "mappings", "maps",
         "write_deadline", "lame_duck_duration", "lame_duck_grace_period", "proxy_protocol", "client_advertise",
         "connect_error_reports", "reconnect_error_reports", "no_header_support", "max_traced_msg_len",
@@ -1124,6 +1124,8 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         let v = config.valueAt(i);
         if (k == "listen") {
             listen(v, mut options)?;
+        } else if (k == "gateway") {
+            gatewayBlock(v, mut options)?;
         } else if (k == "leafnodes" || k == "leaf") {
             leafBlock(v, mut options)?;
         } else if (k == "cluster") {
@@ -1226,8 +1228,148 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         }
     }
     validateNoAuthUser(options)?;
-    validateLeafRemotes(options)?;
     return Ok(report);
+}
+
+/// validateOptions' leaf node and gateway checks, after the flags: their errors name no file.
+public fn validateLinks(options: borrow ServerOptions) -> Result<void, ConfError> {
+    validateLeafRemotes(options)?;
+    validateGateway(options)?;
+    return Ok();
+}
+
+/// validateGatewayOptions: a name when there is a port, the cluster's name if it has one, and each remote named with
+/// a URL.
+fn validateGateway(options: borrow ServerOptions) -> Result<void, ConfError> {
+    let g = borrow options.gateway;
+    if (g.port == 0 && g.name.view().length() == 0) {
+        return Ok();
+    }
+    if (g.name.view().length() == 0) {
+        return Err(configError("gateway has no name", "", ""));
+    }
+    if (options.cluster.name.view().length() > 0 && options.cluster.name.view() != g.name.view()) {
+        return Err(configError("cluster name conflicts between cluster and gateway definitions", "", ""));
+    }
+    for (i in 0..g.remotes.length) {
+        if (g.remotes[i].name.view().length() == 0) {
+            var n = String.create();
+            let _ = n.appendNumber(i as u64);
+            return Err(configError("gateway in the list ", n.view(), " has no name"));
+        }
+        if (g.remotes[i].urls.length == 0) {
+            return Err(configError("gateway ", q(g.remotes[i].name.view()).view(), " has no URL"));
+        }
+    }
+    return Ok();
+}
+
+/// parseGateway: the name, the port, its authorization and the remote gateways; TLS is refused as not supported yet.
+fn gatewayBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected gateway to be a map, got ", goTypeOf(v), "")); }
+    };
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        let value = m.valueAt(i);
+        if (k == "name") {
+            let name = textValue(value, k)?;
+            if (name.view().contains(" ")) {
+                return Err(configError("gateway name cannot contain spaces", "", ""));
+            }
+            options.gateway.name = name;
+        } else if (k == "listen") {
+            hostPort(value, mut options.gateway.host, mut options.gateway.port)?;
+        } else if (k == "port") {
+            options.gateway.port = match (checkedTruncate<u16>(intOf(value, k)?)) {
+                Some(p) => p,
+                null => { return Err(configError("port", " is out of range", "")); }
+            };
+        } else if (k == "host" || k == "net") {
+            options.gateway.host = textValue(value, k)?;
+        } else if (k == "authorization") {
+            let block = match (value) {
+                ConfValue.Map(b) => b,
+                _ => { return Err(configError("Expected map to define authorization", "", "")); }
+            };
+            for (a in 0..block.length()) {
+                let ak = lowerKey(block.keyAt(a));
+                if (ak.view() == "user" || ak.view() == "username") {
+                    options.gateway.user = textValue(block.valueAt(a), "user")?;
+                } else if (ak.view() == "password" || ak.view() == "pass") {
+                    options.gateway.pass = textValue(block.valueAt(a), "password")?;
+                } else if (ak.view() == "users" || ak.view() == "nkeys") {
+                    return Err(configError("Gateway authorization does not allow multiple users", "", ""));
+                } else if (ak.view() == "token") {
+                    return Err(configError("Gateway authorization does not support tokens", "", ""));
+                } else if (ak.view() != "timeout") {
+                    return Err(
+                        configError("gateway authorization's ", q(block.keyAt(a)).view(), " is not supported yet"),
+                    );
+                }
+            }
+        } else if (k == "gateways") {
+            let list = match (value) {
+                ConfValue.Array(l) => l,
+                _ => { return Err(configError("Expected gateways field to be an array, got ", goTypeOf(value), "")); }
+            };
+            for (r in 0..list.length) {
+                let e = match (borrow list[r]) {
+                    ConfValue.Map(e) => e,
+                    _ => { return Err(configError("Expected gateway entry to be a map/struct", "", "")); }
+                };
+                var remote = GatewayRemote { name: String.create(), urls: Vector<String>.create() };
+                for (f in 0..e.length()) {
+                    let fk = lowerKey(e.keyAt(f));
+                    let fv = e.valueAt(f);
+                    if (fk.view() == "name") {
+                        remote.name = textValue(fv, "name")?;
+                    } else if (fk.view() == "url" || fk.view() == "urls") {
+                        match (fv) {
+                            ConfValue.Array(us) => {
+                                for (u in 0..us.length) {
+                                    let url = textValue(borrow us[u], "url")?;
+                                    if (parseRouteUrl(url.view()).isNull()) {
+                                        return Err(configError("error parsing gateway url ", q(url.view()).view(), ""));
+                                    }
+                                    if (!remote.urls.push(url).isOk()) {
+                                        return Err(configError("out of memory", "", ""));
+                                    }
+                                }
+                            }
+                            _ => {
+                                let url = textValue(fv, "url")?;
+                                if (parseRouteUrl(url.view()).isNull()) {
+                                    return Err(configError("error parsing gateway url ", q(url.view()).view(), ""));
+                                }
+                                if (!remote.urls.push(url).isOk()) {
+                                    return Err(configError("out of memory", "", ""));
+                                }
+                            }
+                        }
+                    } else if (fk.view() == "tls") {
+                        return Err(configError("gateway tls is not supported yet", "", ""));
+                    } else {
+                        return Err(configError("unknown field ", q(e.keyAt(f)).view(), ""));
+                    }
+                }
+                if (!options.gateway.remotes.push(remote).isOk()) {
+                    return Err(configError("out of memory", "", ""));
+                }
+            }
+        } else if (k == "tls") {
+            return Err(configError("gateway tls is not supported yet", "", ""));
+        } else if (k == "reject_unknown" || k == "reject_unknown_cluster" || k == "connect_retries" ||
+            k == "connect_backoff" || k == "advertise" || k == "gateway_advertise" || k == "write_deadline" ||
+            k == "write_timeout") {
+            // accepted; gateways here keep nats-server's defaults for now
+        } else {
+            return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
+        }
+    }
+    return Ok();
 }
 
 /// A remote's local account must be one of the accounts (setLeafNodeNonExportedOptions; $G when none is named).

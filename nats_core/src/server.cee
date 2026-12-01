@@ -46,6 +46,8 @@ public struct ServerOptions {
     public cluster: ClusterOptions;
     /// Leaf nodes (PLAN.md, phase 3 step 6).
     public leafnodes: LeafOptions;
+    /// The gateway (PLAN.md, phase 3 step 7).
+    public gateway: GatewayOptions;
     /// system_account (empty: $SYS), and no_system_account.
     public systemAccount: String;
     public noSystemAccount: bool;
@@ -86,6 +88,7 @@ public struct ServerOptions {
         configFile: String.create(),
         cluster: noCluster(),
         leafnodes: noLeafnodes(),
+        gateway: noGateway(),
         systemAccount: String.create(),
         noSystemAccount: false,
         operatorJwt: String.create(),
@@ -130,6 +133,9 @@ struct Shared {
     /// The leafnodes block (PLAN.md, phase 3 step 6), and its port's TLS configuration.
     leafnodes: LeafOptions;
     leafTls: TlsConfig?;
+    /// The gateway block, and this cluster's gateway hash.
+    gateway: GatewayOptions;
+    gatewayHash: Vector<u8>;
     clusterState: Mutex<ClusterState>;
     nextRoute: AtomicU64;
     /// Routes to dial: servers met through a route's INFO (processImplicitRoute), and pools' other connections.
@@ -2069,6 +2075,8 @@ public struct Server {
             routeTls: routeTls,
             leafnodes: copyLeafnodes(borrow options.leafnodes),
             leafTls: leafTls,
+            gateway: copyGateway(borrow options.gateway),
+            gatewayHash: gatewayHash(options.gateway.name.view().bytes()),
             clusterState: match (Mutex<ClusterState>.create(ClusterState {
                 name: clusterName,
                 urls: ownUrls,
@@ -2107,6 +2115,7 @@ public struct Server {
             Err(_) => { return Err(ServeError.NoMemory); }
         }
         router.setRoutePool(routePool, borrow pinned);
+        router.setGateway(options.gateway.name.view().bytes(), shared.get().serverId.view());
         match (borrow options.cluster.permissions) {
             Some(p) => {
                 match (router.setRoutePermissions(p)) {
@@ -2219,6 +2228,25 @@ public struct Server {
             let _ = line.append("\n");
             await log(line.view());
         }
+        // The gateway port (startGatewayAcceptLoop).
+        var gatewayListener: AsyncTcpListener? = null;
+        if (options.gateway.port != 0) {
+            let gwHost = if (options.gateway.host.view().length() == 0) "0.0.0.0" else options.gateway.host.view();
+            gatewayListener = match (AsyncTcpListener.bind(gwHost, options.gateway.port)) {
+                Ok(l) => l,
+                Err(_) => {
+                    await log("[ERR] Error listening on gateway port\n");
+                    return Err(ServeError.Closed);
+                }
+            };
+            var line = String.create();
+            let _ = line.append("[INF] Listening for gateways connections on ");
+            let _ = line.append(gwHost);
+            let _ = line.append(":");
+            let _ = line.appendNumber(options.gateway.port as u64);
+            let _ = line.append("\n");
+            await log(line.view());
+        }
         // Claims updates and deletes, from the router to the control task.
         let claims = match (Channel<ClaimRequest>.create(64)) {
             Ok(c) => c,
@@ -2245,6 +2273,21 @@ public struct Server {
                     1000,
                     ServeError.NoMemory,
                     async (set) => await solicitLeafs(set, borrow shared, borrow commands),
+                ),
+            );
+            s.spawn(async () => match (borrow gatewayListener) {
+                Some(l) => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await gatewayAcceptLoop(l, set, borrow shared, borrow commands),
+                ),
+                null => Ok(),
+            });
+            s.spawn(
+                async () => await Async.tasks(
+                    1000,
+                    ServeError.NoMemory,
+                    async (set) => await solicitGateways(set, borrow shared, borrow commands),
                 ),
             );
             s.spawn(async () => match (borrow leafListener) {

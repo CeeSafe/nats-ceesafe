@@ -228,6 +228,20 @@ const REMOTE_CONNS: u8 = 25;
 const REMOTE_STATSZ: u8 = 26;
 const REMOTE_SHUTDOWN: u8 = 27;
 
+/// A reply given to a client without its _GR_ prefix: what it saw, the routed subject, and until when.
+struct GwReply {
+    short: Vector<u8>;
+    full: Vector<u8>;
+    until: u64;
+}
+
+/// A subscription made in the last two seconds (the gateway's rsubs).
+struct RecentSub {
+    account: u32;
+    subject: Vector<u8>;
+    until: u64;
+}
+
 /// A route a publish found: the queue groups chosen for it.
 struct RouteTarget {
     conn: u64;
@@ -375,6 +389,8 @@ public enum Cmd {
     LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool),
     /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
     RouteOrigin(u64, Vector<u8>),
+    /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
+    GatewayUp(u64, bool, Vector<u8>),
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
     Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
@@ -493,6 +509,15 @@ struct Conn {
     lnoc: bool;
     /// isIsolatedLeafNode: it hears no other leaf's interest.
     isolated: bool;
+    /// A gateway connection: outbound (it carries this server's messages to the remote cluster, whose interest it
+    /// hears; with that cluster's hash) or inbound (it is told this cluster's interest, which it keeps count of).
+    gwOut: bool;
+    gwIn: bool;
+    gwHash: Vector<u8>;
+    gwMap: HashMap<Vector<u8>, i64>;
+    /// trackGWReply: replies this client was given without their _GR_ prefix, for two seconds; its publish to one
+    /// goes back as the routed subject.
+    gwReplies: Vector<GwReply>;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
 }
@@ -783,6 +808,16 @@ public struct Router {
     pendingOrigin: Vector<u8>;
     interestOrigin: Vector<u8>;
     msgOrigin: Vector<u8>;
+    /// The gateway connections, this cluster's gateway name and hash, and the gateway a message came from.
+    gwIns: Vector<u64>;
+    gwOuts: Vector<u64>;
+    gwName: Vector<u8>;
+    gwHash: Vector<u8>;
+    fromGateway: u64;
+    /// This server's hash in a _GR_ reply, and the subscriptions made in the last two seconds (the gateway's rsubs:
+    /// a reply that matches one is mapped to come back here).
+    gwServerHash: Vector<u8>;
+    recentSubs: Vector<RecentSub>;
     /// The cluster's permissions as a route's (setRoutePermissions): import as publish, export as subscribe.
     routePerms: ConnPermissions?;
     fromRoute: bool;
@@ -940,6 +975,13 @@ public struct Router {
             pendingOrigin: Vector<u8>.create(),
             interestOrigin: Vector<u8>.create(),
             msgOrigin: Vector<u8>.create(),
+            gwIns: Vector<u64>.create(),
+            gwOuts: Vector<u64>.create(),
+            gwName: Vector<u8>.create(),
+            gwHash: Vector<u8>.create(),
+            fromGateway: 0,
+            gwServerHash: Vector<u8>.create(),
+            recentSubs: Vector<RecentSub>.create(),
             routePerms: null,
             fromRoute: false,
             routedQueues: Vector<Vector<u8>>.create(),
@@ -1683,9 +1725,29 @@ public struct Router {
             return Ok(false);
         }
         let targets = replace(mut this.routeTargets, Vector<RouteTarget>.create());
+        // To a gateway, a reply a recent subscription here listens on is mapped to come back to this server.
+        var mapped = Vector<u8>.create();
+        let mapReply = match (reply) {
+            Some(r) => !isGatewayReply(r) && this.gwOuts.length > 0 && this.replyIsRecent(account, r),
+            null => false,
+        };
+        if (mapReply) {
+            let ok = mapped.extend("_GR_.".bytes()).isOk() && mapped.extend(this.gwHash.view()).isOk() &&
+                mapped.push(46u8).isOk() && mapped.extend(
+                this.gwServerHash.view(),
+            ).isOk() && mapped.push(46u8).isOk() &&
+                match (reply) {
+                    Some(r) => mapped.extend(r).isOk(),
+                    null => true,
+                };
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
         for (i in 0..targets.length) {
             var line = Vector<u8>.create();
             let t = borrow targets[i];
+            let useReply: Slice<u8>? = if (mapReply && this.isGatewayOut(t.conn)) Some(mapped.view()) else reply;
             let named = !this.isAccountRoute(t.conn) && !this.isLeaf(t.conn);
             // A message straight from a leaf goes to a route that reads origins as LMSG with the leaf's cluster first,
             // and always a header size (msgHeaderForRouteOrLeaf).
@@ -1706,7 +1768,7 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
             if (t.queues.length > 0) {
-                match (reply) {
+                match (useReply) {
                     Some(r) => {
                         if (!line.extend("+ ".bytes()).isOk() || !line.extend(r).isOk() || !line.push(32u8).isOk()) {
                             return Err(RouterError.NoMemory);
@@ -1724,7 +1786,7 @@ public struct Router {
                     }
                 }
             } else {
-                match (reply) {
+                match (useReply) {
                     Some(r) => {
                         if (!line.extend(r).isOk() || !line.push(32u8).isOk()) {
                             return Err(RouterError.NoMemory);
@@ -2021,6 +2083,7 @@ public struct Router {
         // The origin: a leaf's cluster, or what a route's LS+ said.
         let given = replace(mut this.pendingOrigin, Vector<u8>.create());
         let leaf = this.isLeaf(id);
+        let gateway = this.isGateway(id);
         let origin = if (leaf) this.leafClusterOf(id) else given;
         let account = match (this.accountNamed(accountName)) {
             Some(a) => a,
@@ -2036,7 +2099,7 @@ public struct Router {
             null => { return Ok(); }
         }
         // canExport: interest the cluster's permissions do not export is ignored.
-        if (!leaf && !this.canExport(subject.view())) {
+        if (!leaf && !gateway && !this.canExport(subject.view())) {
             return Ok();
         }
         // A leaf that sends this server's own loop detection subject back has made a loop (handleLeafNodeLoop).
@@ -2130,6 +2193,10 @@ public struct Router {
         if (!subj.extend(s.subject.view()).isOk() || !qcopy.extend(s.queue.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
+        // A remote gateway's interest is that cluster's: it goes nowhere else.
+        if (gateway) {
+            return Ok();
+        }
         this.linkInterest(id, account, subj.view(), if (hasQ) qcopy.view() else null, unit, origin.view());
         // A leaf's subscription is a client's of its account: stream imports shadow it.
         if (leaf) {
@@ -2193,6 +2260,236 @@ public struct Router {
         var out = Vector<u8>.create();
         let _ = out.extend(bytes);
         return out;
+    }
+
+    /// This cluster's gateway, before the gateways start.
+    public fn setGateway(borrow mut this, name: Slice<u8>, serverId: Slice<u8>) {
+        this.gwName.clear();
+        let _ = this.gwName.extend(name);
+        this.gwHash = gatewayHash(name);
+        this.gwServerHash = gatewayHash(serverId);
+    }
+
+    /// A subscription just made, for the next two seconds (defaultGatewayRecentSubExpiration).
+    fn noteRecent(borrow mut this, account: u32, subject: Slice<u8>) {
+        let now = nowNs();
+        var kept = Vector<RecentSub>.create();
+        for (i in 0..this.recentSubs.length) {
+            if (this.recentSubs[i].until > now) {
+                let r = borrow this.recentSubs[i];
+                let _ = kept.push(
+                    RecentSub { account: r.account, subject: Router.copyOf(r.subject.view()), until: r.until },
+                );
+            }
+        }
+        let _ = kept.push(RecentSub { account: account, subject: Router.copyOf(subject), until: now + 2000000000 });
+        this.recentSubs = kept;
+    }
+
+    /// shouldMapReplyForGatewaySend: the reply matches a recent subscription of the account.
+    fn replyIsRecent(borrow this, account: u32, reply: Slice<u8>) -> bool {
+        let now = nowNs();
+        for (i in 0..this.recentSubs.length) {
+            let r = borrow this.recentSubs[i];
+            if (r.account == account && r.until > now && subjectMatches(reply, r.subject.view())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn isGatewayOut(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.gwOut,
+        null => false,
+    };
+
+    fn isGateway(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.gwOut || c.gwIn,
+        null => false,
+    };
+
+    /// A gateway's interest line: "RS+ acc subject", "RS+ acc subject queue 1", "RS- acc subject [queue]".
+    fn gwLine(account: Slice<u8>, subject: Slice<u8>, queue: Slice<u8>?, add: bool) -> Vector<u8> {
+        var line = Vector<u8>.create();
+        let _ = line.extend(if (add) "RS+ ".bytes() else "RS- ".bytes());
+        let _ = line.extend(account);
+        let _ = line.push(32u8);
+        let _ = line.extend(subject);
+        match (queue) {
+            Some(q) => {
+                let _ = line.push(32u8);
+                let _ = line.extend(q);
+                if (add) {
+                    let _ = line.extend(" 1".bytes());
+                }
+            }
+            null => {}
+        }
+        let _ = line.extend("\r\n".bytes());
+        return line;
+    }
+
+    /// gatewayUpdateSubInterest: each inbound gateway hears of this cluster's first and last listener of a subject
+    /// (or a queue group) in an account.
+    fn gwInterest(borrow mut this, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64) {
+        if (this.gwIns.length == 0 || delta == 0) {
+            return;
+        }
+        let name = Router.copyOf(this.names[account as usize].view().bytes());
+        var key = Vector<u8>.create();
+        let ok = key.extend(name.view()).isOk() && key.push(1u8).isOk() && key.extend(subject).isOk() &&
+            match (queue) {
+                Some(q) => key.push(32u8).isOk() && key.extend(q).isOk(),
+                null => true,
+            };
+        if (!ok) {
+            return;
+        }
+        for (i in 0..this.gwIns.length) {
+            let id = this.gwIns[i];
+            var line: Vector<u8>? = null;
+            match (this.conns.getMut(borrow id)) {
+                Some(c) => {
+                    let before = match (c.gwMap.get(borrow key)) {
+                        Some(n) => *n,
+                        null => 0,
+                    };
+                    let after = if (before + delta < 0) 0 else before + delta;
+                    if (after == 0) {
+                        let _ = c.gwMap.remove(borrow key);
+                    } else {
+                        var k2 = Vector<u8>.create();
+                        if (!k2.extend(key.view()).isOk() || !c.gwMap.put(k2, after).isOk()) {
+                            continue;
+                        }
+                    }
+                    if ((before == 0) != (after == 0)) {
+                        line = Router.gwLine(name.view(), subject, queue, after > 0);
+                    }
+                }
+                null => {}
+            }
+            match (line) {
+                Some(l) => { let _ = this.routeLine(id, l.view()); }
+                null => {}
+            }
+        }
+    }
+
+    /// A gateway connection is up. Outbound: its remote's interest will come. Inbound: this cluster's queue
+    /// interest, then each account switched to interest-only mode (sendQueueSubsToGateway,
+    /// gatewaySwitchAccountToSendAllSubs).
+    fn gatewayUp(borrow mut this, id: u64, outbound: bool, name: Slice<u8>) -> Result<void, RouterError> {
+        if (outbound) {
+            match (this.conns.getMut(borrow id)) {
+                Some(c) => {
+                    c.gwOut = true;
+                    c.gwHash = gatewayHash(name);
+                }
+                null => { return Ok(); }
+            }
+            if (!this.gwOuts.push(id).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok();
+        }
+        var map = HashMap<Vector<u8>, i64>.create();
+        for (s in 0..this.subs.length) {
+            let sub = borrow this.subs[s];
+            if (!sub.used || this.isGatewayOut(sub.conn) || this.isSpoke(sub.conn)) {
+                continue;
+            }
+            var key = Vector<u8>.create();
+            let ok = key.extend(this.names[sub.account as usize].view().bytes()).isOk() && key.push(1u8).isOk() &&
+                key.extend(sub.subject.view()).isOk() &&
+                (!sub.hasQueue || (key.push(32u8).isOk() && key.extend(sub.queue.view()).isOk()));
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            let before = match (map.get(borrow key)) {
+                Some(n) => *n,
+                null => 0,
+            };
+            if (!map.put(key, before + 1).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // Each account's service reply prefix (createRespWildcard): its responses come back here.
+        for (a in 0..this.names.length) {
+            if (this.replyPrefixes[a].length > 0) {
+                var key = Vector<u8>.create();
+                let ok = key.extend(this.names[a].view().bytes()).isOk() && key.push(1u8).isOk() &&
+                    key.extend(this.replyPrefixes[a].view()).isOk() && key.push(62u8).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                let before = match (map.get(borrow key)) {
+                    Some(n) => *n,
+                    null => 0,
+                };
+                if (!map.put(key, before + 1).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        var out = Vector<u8>.create();
+        // The queues first, then each account: start, its plain interest, complete.
+        for (pass in 0..2) {
+            for (a in 0..this.names.length) {
+                let account = Router.copyOf(this.names[a].view().bytes());
+                if (pass == 1) {
+                    if (!gatewayCmdJson(this.gwName.view(), 2, account.view(), mut out).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                for (i in 0..map.length()) {
+                    let key = map.keyAt(i).view();
+                    var cut: usize = 0;
+                    while (cut < key.length && key[cut] != 1u8) {
+                        cut += 1;
+                    }
+                    if (cut >= key.length || key[0..cut] != account.view()) {
+                        continue;
+                    }
+                    let rest = key[cut + 1..key.length];
+                    var space: usize? = null;
+                    for (b in 0..rest.length) {
+                        if (rest[b] == 32u8) {
+                            space = b;
+                        }
+                    }
+                    let line = match (space) {
+                        Some(sp) => if (pass == 0) Router.gwLine(
+                            account.view(),
+                            rest[0..sp],
+                            rest[sp + 1..rest.length],
+                            true,
+                        )
+                            else Vector<u8>.create(),
+                        null => if (pass == 1) Router.gwLine(account.view(), rest, null, true) else Vector<u8>.create(),
+                    };
+                    if (!out.extend(line.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                if (pass == 1) {
+                    if (!gatewayCmdJson(this.gwName.view(), 3, account.view(), mut out).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+        }
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                c.gwIn = true;
+                c.gwMap = map;
+            }
+            null => { return Ok(); }
+        }
+        if (!this.gwIns.push(id).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.routeLine(id, out.view());
     }
 
     fn routeLnoc(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
@@ -2263,6 +2560,13 @@ public struct Router {
     /// updateSmap: each leaf of the account but `source` counts the change, and hears of a subject's first and last
     /// listener, and of each change of a queue's weight.
     fn leafInterest(borrow mut this, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64, source: u64) {
+        // The gateways hear of all of this cluster's interest, but a hub's (over a spoke).
+        if (!this.isSpoke(source)) {
+            this.gwInterest(account, subject, queue, delta);
+            if (delta > 0 && this.gwOuts.length > 0) {
+                this.noteRecent(account, subject);
+            }
+        }
         if (this.leafs.length == 0 || delta == 0) {
             return;
         }
@@ -4028,6 +4332,11 @@ public struct Router {
                     leafCluster: Vector<u8>.create(),
                     lnoc: false,
                     isolated: false,
+                    gwOut: false,
+                    gwIn: false,
+                    gwHash: Vector<u8>.create(),
+                    gwMap: HashMap<Vector<u8>, i64>.create(),
+                    gwReplies: Vector<GwReply>.create(),
                     protocol: 0,
                     buf: Vector<u8>.create(),
                     live: true,
@@ -4173,6 +4482,7 @@ public struct Router {
                 this.leafUp(id, account, spoke, perms, cluster, isolated)?;
             }
             Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
+            Cmd.GatewayUp(id, outbound, name) => { this.gatewayUp(id, outbound, name.view())?; }
             Cmd.Shutdown(done) => {
                 this.shutdownEvent()?;
                 let _ = done.trySend(true);
@@ -4227,18 +4537,32 @@ public struct Router {
                 match (this.accountNamed(account.view())) {
                     Some(a) => {
                         let leaf = this.isLeaf(id);
+                        let gw = this.isGateway(id);
                         let given = replace(mut this.pendingOrigin, Vector<u8>.create());
                         this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
                         // leafMsgAllowed: what a leaf may not send here is dropped.
                         if (leaf && !this.leafAllows(id, subject.view(), false)) {
                             return Ok();
                         }
-                        this.fromRoute = !leaf;
+                        this.fromRoute = !leaf && !gw;
                         this.fromLeaf = if (leaf) id else 0;
+                        this.fromGateway = if (gw) id else 0;
                         this.routedQueues = queues;
-                        let done = this.publishIn(id, a, subject.view(), reply, hdr, message.view());
+                        // handleGatewayReply: a reply routed back to this cluster is the subject after its prefix
+                        // (before service imports' responses are looked up).
+                        let s = subject.view();
+                        let ours = isGatewayReply(s) && this.gwHash.length > 0 && s[5..11] == this.gwHash.view();
+                        let done = this.publishIn(
+                            id,
+                            a,
+                            if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
+                            reply,
+                            hdr,
+                            message.view(),
+                        );
                         this.fromRoute = false;
                         this.fromLeaf = 0;
+                        this.fromGateway = 0;
                         this.msgOrigin.clear();
                         this.routedQueues.clear();
                         done?;
@@ -4497,7 +4821,13 @@ public struct Router {
             Some(c) => c.route || c.leaf,
             null => false,
         };
-        if (link) {
+        let gatewaySub = match (this.conns.get(borrow s.conn)) {
+            Some(c) => c.gwOut || c.gwIn,
+            null => false,
+        };
+        if (gatewaySub) {
+            // A remote gateway's interest: noted nowhere.
+        } else if (link) {
             let conn = s.conn;
             let account = s.account;
             let w: i64 = if (s.hasQueue && s.weight > 1) s.weight else 1;
@@ -4576,6 +4906,22 @@ public struct Router {
                     }
                     this.leafs = kept;
                 }
+                if (c.gwIn || c.gwOut) {
+                    var ins = Vector<u64>.create();
+                    for (r in 0..this.gwIns.length) {
+                        if (this.gwIns[r] != id) {
+                            let _ = ins.push(this.gwIns[r]);
+                        }
+                    }
+                    this.gwIns = ins;
+                    var outs = Vector<u64>.create();
+                    for (r in 0..this.gwOuts.length) {
+                        if (this.gwOuts[r] != id) {
+                            let _ = outs.push(this.gwOuts[r]);
+                        }
+                    }
+                    this.gwOuts = outs;
+                }
                 // removeClient's conns update, then saveClosedClient's disconnect event.
                 if (this.system != NO_SYSTEM) {
                     if (c.connected && c.account != 0) {
@@ -4627,10 +4973,47 @@ public struct Router {
         borrow mut this,
         slot: u32,
         subject: Slice<u8>,
-        reply: Slice<u8>?,
+        given: Slice<u8>?,
         hdr: i64,
         message: Slice<u8>,
     ) -> Result<void, RouterError> {
+        // A routed reply (_GR_...) is given to a client as its subject, and remembered (trackGWReply).
+        var reply = given;
+        match (given) {
+            Some(r) => {
+                if (isGatewayReply(r)) {
+                    let short = r[GATEWAY_REPLY_OFFSET..r.length];
+                    reply = short;
+                    let conn = this.subs[slot as usize].conn;
+                    let now = nowNs();
+                    match (this.conns.getMut(borrow conn)) {
+                        Some(c) => {
+                            var kept = Vector<GwReply>.create();
+                            for (i in 0..c.gwReplies.length) {
+                                if (c.gwReplies[i].until > now && c.gwReplies[i].short.view() != short) {
+                                    let g = borrow c.gwReplies[i];
+                                    let _ = kept.push(GwReply {
+                                        short: Router.copyOf(g.short.view()),
+                                        full: Router.copyOf(g.full.view()),
+                                        until: g.until,
+                                    });
+                                }
+                            }
+                            let _ = kept.push(
+                                GwReply {
+                                    short: Router.copyOf(short),
+                                    full: Router.copyOf(r),
+                                    until: now + 2000000000,
+                                },
+                            );
+                            c.gwReplies = kept;
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
         // A shadow is a copy made at SUB time (addShadowSub), so UNSUB's maximum, set later on the subscription it
         // shadows, does not limit it: nats-server delivers imported messages past the maximum.
         let p = borrow mut this.subs[slot as usize];
@@ -4727,6 +5110,35 @@ public struct Router {
         fromEcho: bool,
         imported: bool,
     ) -> Result<bool, RouterError> {
+        // A reply routed back to this cluster (handleGatewayReply): delivered as the subject after the prefix.
+        if (isGatewayReply(subject) && this.gwHash.length > 0 && subject[5..11] == this.gwHash.view()) {
+            return this.deliverIn(
+                account,
+                subject[GATEWAY_REPLY_OFFSET..subject.length],
+                reply,
+                hdr,
+                message,
+                from,
+                fromEcho,
+                imported,
+            );
+        }
+        // A reply routed to another cluster (_GR_.<its hash>...) goes straight to its gateway.
+        if (isGatewayReply(subject) && !this.fromRoute && this.fromGateway == 0) {
+            let hash = subject[5..11];
+            for (i in 0..this.gwOuts.length) {
+                let gw = this.gwOuts[i];
+                let matches = match (this.conns.get(borrow gw)) {
+                    Some(c) => c.gwHash.view() == hash,
+                    null => false,
+                };
+                if (matches) {
+                    this.addRouteTarget(gw, null)?;
+                    let routed = this.sendRouteTargets(account, subject, reply, hdr, message)?;
+                    return Ok(routed);
+                }
+            }
+        }
         var result = replace(mut this.result, MatchResult.create());
         this.spaceStats[account as usize].matches += 1;
         match (this.accounts[account as usize].matchSubject(subject, mut result)) {
@@ -4770,6 +5182,14 @@ public struct Router {
                 }
                 this.subs[slot as usize].delivered += 1;
                 delivered = true;
+                continue;
+            }
+            if (this.isGatewayOut(this.subs[slot as usize].conn)) {
+                // A remote gateway's interest: a message published here, once per gateway; nothing a route or a
+                // gateway sent (the server it was published on sent it).
+                if (!this.fromRoute && this.fromGateway == 0) {
+                    this.addRouteTarget(this.subs[slot as usize].conn, null)?;
+                }
                 continue;
             }
             if (this.isLeaf(this.subs[slot as usize].conn)) {
@@ -4826,7 +5246,7 @@ public struct Router {
                 continue;
             }
             // A routed message reaches only the queue groups it names, and only their local members.
-            if ((this.fromRoute || this.fromLeaf != 0) && !this.routedNames(
+            if ((this.fromRoute || this.fromLeaf != 0 || this.fromGateway != 0) && !this.routedNames(
                 this.subs[members[0] as usize].queue.view(),
             )) {
                 continue;
@@ -4849,8 +5269,17 @@ public struct Router {
                 }
                 pick -= w;
             }
+            // A remote gateway's member gets the group only when none here did (sendMsgToGateways' qgroups).
+            var gatewayMember: u32? = null;
+            var groupDone = false;
             for (k in 0..members.length) {
                 let m = members[(start + k) % members.length];
+                if (this.isGatewayOut(this.subs[m as usize].conn)) {
+                    if (gatewayMember.isNull()) {
+                        gatewayMember = m;
+                    }
+                    continue;
+                }
                 let viaLeaf = this.isLeaf(this.subs[m as usize].conn);
                 if (viaLeaf || this.isRoute(this.subs[m as usize].conn)) {
                     let fromSpoke = this.isSpoke(this.fromLeaf);
@@ -4873,6 +5302,7 @@ public struct Router {
                     }
                     this.addRouteTarget(this.subs[m as usize].conn, name)?;
                     delivered = true;
+                    groupDone = true;
                     break;
                 }
                 if ((imported && this.subs[m as usize].importOf != 0) || !this.shadowLive(m) ||
@@ -4884,8 +5314,22 @@ public struct Router {
                 if (!this.deniedTo(m, target)) {
                     this.deliver(m, target, reply, hdr, message)?;
                     delivered = true;
+                    groupDone = true;
                     break;
                 }
+            }
+            match (gatewayMember) {
+                Some(m) => {
+                    if (!groupDone && !this.fromRoute && this.fromGateway == 0) {
+                        var name = Vector<u8>.create();
+                        if (!name.extend(this.subs[m as usize].queue.view()).isOk()) {
+                            this.result = result;
+                            return Err(RouterError.NoMemory);
+                        }
+                        this.addRouteTarget(this.subs[m as usize].conn, name)?;
+                    }
+                }
+                null => {}
             }
         }
         this.result = result;
@@ -4905,6 +5349,22 @@ public struct Router {
             Some(c) => c.account,
             null => 0,
         };
+        // gwReplyMapping: a client answering a reply it was given without its _GR_ prefix answers the routed one.
+        var routed = Vector<u8>.create();
+        let now = nowNs();
+        match (this.conns.get(borrow from)) {
+            Some(c) => {
+                for (i in 0..c.gwReplies.length) {
+                    if (c.gwReplies[i].until > now && c.gwReplies[i].short.view() == subject) {
+                        let _ = routed.extend(c.gwReplies[i].full.view());
+                    }
+                }
+            }
+            null => {}
+        }
+        if (routed.length > 0) {
+            return this.publishIn(from, account, routed.view(), reply, hdr, message);
+        }
         return this.publishIn(from, account, subject, reply, hdr, message);
     }
 

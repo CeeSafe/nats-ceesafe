@@ -1,0 +1,514 @@
+// Gateways (PLAN.md, phase 3 step 7; nats-server's gateway.go): clusters joined into a super-cluster.
+//
+// Each server keeps one outbound connection to each remote gateway (cluster) and accepts inbound ones. On an inbound
+// connection this server says what interest its cluster has (RS+ and RS-, queues as `RS+ acc subject queue 1`), each
+// account in interest-only mode at once (INFO with gateway_cmd 2, the account's interest, INFO with gateway_cmd 3);
+// on an outbound one it hears the remote's interest and sends it messages (RMSG, HMSG) that match it. A message
+// published here goes to each remote gateway with interest, once; one that came from a gateway goes no further than
+// this cluster. A reply subject `_GR_.<cluster hash>.<server hash>.<subject>` goes straight to the gateway of that
+// cluster.
+
+import json.Json;
+import json.JsonValue;
+import encoding.Base64;
+import tls.TlsStream;
+
+/// A remote gateway: its name (the remote cluster's) and its URLs.
+public struct GatewayRemote {
+    public name: String;
+    public urls: Vector<String>;
+}
+
+/// The gateway block.
+public struct GatewayOptions {
+    /// The name of this cluster in the super-cluster (empty: no gateway).
+    public name: String;
+    public host: String;
+    public port: u16;
+    /// authorization: one user and password.
+    public user: String;
+    public pass: String;
+    public remotes: Vector<GatewayRemote>;
+    /// The delay before connecting to a remote again.
+    public reconnectMs: u64;
+}
+
+public fn noGateway() -> GatewayOptions => GatewayOptions {
+    name: String.create(),
+    host: String.create(),
+    port: 0,
+    user: String.create(),
+    pass: String.create(),
+    remotes: Vector<GatewayRemote>.create(),
+    reconnectMs: 1000,
+};
+
+public fn copyGateway(o: borrow GatewayOptions) -> GatewayOptions {
+    var remotes = Vector<GatewayRemote>.create();
+    for (i in 0..o.remotes.length) {
+        let _ = remotes.push(GatewayRemote {
+            name: copyText(o.remotes[i].name.view()),
+            urls: match (copyTexts(borrow o.remotes[i].urls)) {
+                Ok(l) => l,
+                Err(_) => Vector<String>.create(),
+            },
+        });
+    }
+    return GatewayOptions {
+        name: copyText(o.name.view()),
+        host: copyText(o.host.view()),
+        port: o.port,
+        user: copyText(o.user.view()),
+        pass: copyText(o.pass.view()),
+        remotes: remotes,
+        reconnectMs: o.reconnectMs,
+    };
+}
+
+/// getGWHash: the first six bytes of the name's SHA-256, each a base 62 digit (a `_GR_.` reply's cluster part).
+public fn gatewayHash(name: Slice<u8>) -> Vector<u8> {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
+    let sum = Sha256.of(name);
+    var out = Vector<u8>.create();
+    for (i in 0..6) {
+        let _ = out.push(digits[(sum[i] % 62) as usize]);
+    }
+    return out;
+}
+
+/// `_GR_.` and two hashes before the subject (gwSubjectOffset).
+public const GATEWAY_REPLY_OFFSET: usize = 19;
+
+/// isGWRoutedReply: `_GR_.<cluster hash>.<server hash>.<subject>`.
+public fn isGatewayReply(subject: Slice<u8>) -> bool =>
+    subject.length > GATEWAY_REPLY_OFFSET && subject[0..5] == "_GR_.".bytes();
+
+/// The inbound side's INFO (generateInfoJSON for gateways): this cluster's gateway name and URL, interest-only mode
+/// (gateway_iom) and the newer reply prefix (gateway_nrp).
+fn gatewayInfoJson(shared: borrow Shared) -> Result<Vector<u8>, AllocError> {
+    let o = borrow shared.gateway;
+    var out = Vector<u8>.create();
+    out.extend("INFO {".bytes())?;
+    jsonKey(mut out, "server_id", true)?;
+    jsonText(mut out, shared.serverId.view())?;
+    jsonKey(mut out, "server_name", false)?;
+    jsonText(mut out, shared.serverName.view())?;
+    jsonKey(mut out, "version", false)?;
+    jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    out.extend(",\"proto\":1".bytes())?;
+    let host = if (o.host.view().length() == 0) "0.0.0.0" else o.host.view();
+    jsonKey(mut out, "host", false)?;
+    jsonText(mut out, host.bytes())?;
+    jsonKey(mut out, "port", false)?;
+    jsonNumber(mut out, o.port as u64)?;
+    out.extend(",\"headers\":true".bytes())?;
+    if (o.user.view().length() > 0) {
+        out.extend(",\"auth_required\":true".bytes())?;
+    }
+    jsonKey(mut out, "max_payload", false)?;
+    jsonNumber(mut out, truncate<u64>(shared.maxPayload))?;
+    jsonKey(mut out, "gateway", false)?;
+    jsonText(mut out, o.name.view().bytes())?;
+    var url = String.create();
+    url.append(host)?;
+    url.append(":")?;
+    url.appendNumber(o.port as u64)?;
+    jsonKey(mut out, "gateway_urls", false)?;
+    out.push(91u8)?;
+    jsonText(mut out, url.view().bytes())?;
+    out.push(93u8)?;
+    jsonKey(mut out, "gateway_url", false)?;
+    jsonText(mut out, url.view().bytes())?;
+    out.extend(",\"gateway_nrp\":true,\"gateway_iom\":true}\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// sendGatewayConnect: this server's id and gateway name, and the URL's user and password.
+fn gatewayConnectJson(shared: borrow Shared, url: borrow RouteUrl) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend("CONNECT {\"echo\":false,\"verbose\":false,\"pedantic\":false".bytes())?;
+    let user = if (url.user.view().length() > 0) url.user.view() else shared.gateway.user.view();
+    let pass = if (url.user.view().length() > 0) url.pass.view() else shared.gateway.pass.view();
+    if (user.length() > 0) {
+        jsonKey(mut out, "user", false)?;
+        jsonText(mut out, user.bytes())?;
+        jsonKey(mut out, "pass", false)?;
+        jsonText(mut out, pass.bytes())?;
+    }
+    out.extend(",\"tls_required\":false,\"headers\":false".bytes())?;
+    jsonKey(mut out, "name", false)?;
+    jsonText(mut out, shared.serverId.view())?;
+    out.extend(",\"cluster\":\"\"".bytes())?;
+    jsonKey(mut out, "gateway", false)?;
+    jsonText(mut out, shared.gateway.name.view().bytes())?;
+    out.extend("}\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// gatewaySwitchAccountToSendAllSubs's INFO: gateway_cmd 2 (start) or 3 (complete), with the account's name as Go
+/// marshals bytes (standard base64).
+public fn gatewayCmdJson(
+    gateway: Slice<u8>,
+    cmd: u64,
+    account: Slice<u8>,
+    out: borrow mut Vector<u8>,
+) -> Result<void, AllocError> {
+    out.extend(
+        "INFO {\"server_id\":\"\",\"server_name\":\"\",\"version\":\"\",\"proto\":0,\"go\":\"\",\"host\":\"\",\"port\":0,\"headers\":false,\"max_payload\":0".bytes(),
+    )?;
+    jsonKey(mut out, "gateway", false)?;
+    jsonText(mut out, gateway)?;
+    jsonKey(mut out, "gateway_cmd", false)?;
+    jsonNumber(mut out, cmd)?;
+    var b64 = Vector<u8>.create();
+    Base64.encode(account, mut b64)?;
+    jsonKey(mut out, "gateway_cmd_payload", false)?;
+    jsonText(mut out, b64.view())?;
+    out.extend("}\r\n".bytes())?;
+    return Ok();
+}
+
+/// startGatewayAcceptLoop: each inbound gateway in its own task.
+async fn gatewayAcceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let stream = await listener.accept()?;
+        let id = shared.get().nextRoute.fetchAdd(1);
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => {
+            let _ = await gatewayInbound(stream, id, sharedHere, mine);
+            return Ok();
+        })?;
+    }
+}
+
+/// An inbound gateway (createGateway, processGatewayConnect): this server's INFO, the remote's CONNECT (its gateway
+/// name, and the authorization's user and password), then this cluster's interest to it.
+async fn gatewayInbound(
+    stream: AsyncTcpStream,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let _ = stream.setNoDelay(true);
+    let address = stream.peerAddress();
+    let info = match (gatewayInfoJson(shared.get())) {
+        Ok(i) => i,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var wire = RouteWire.Tcp(stream);
+    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
+    var input = RouteIn.create();
+    input.gateway = true;
+    var ops = Vector<RouteOp>.create();
+    if (!await wire.write(info.view())) {
+        return Ok();
+    }
+    let connect = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut ops, true, 0)) {
+        Some(c) => c,
+        null => { return Ok(); }
+    };
+    let doc = match (Json.parse(connect.view())) {
+        Ok(d) => d,
+        Err(_) => { return Ok(); }
+    };
+    let name = match (doc.get("gateway")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    if (name.view().length() == 0) {
+        let _ = await wire.write("-ERR 'Attempted To Connect To Gateway Port'\r\n".bytes());
+        return Ok();
+    }
+    let o = borrow shared.get().gateway;
+    if (o.user.view().length() > 0) {
+        let user = match (doc.get("user")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        };
+        let pass = match (doc.get("pass")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        };
+        if (user != o.user.view() || !comparePasswords(o.pass.view().bytes(), pass.bytes())) {
+            let _ = await wire.write("-ERR 'Authorization Violation'\r\n".bytes());
+            return Ok();
+        }
+    }
+    let peer = match (doc.get("name")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    parser.handshakeDone();
+    match (parser.parse([], mut ops)) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    return await gatewayRun(wire, parser, input, ops, id, false, name, peer, address, shared, commands);
+}
+
+/// solicitGateways: each remote gateway in a task of its own.
+async fn solicitGateways(
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    for (r in 0..shared.get().gateway.remotes.length) {
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await solicitGateway(r, sharedHere, mine))?;
+    }
+    return Ok();
+}
+
+/// solicitGateway, reconnectGateway: the remote's URLs in turn, again after each connection ends.
+async fn solicitGateway(index: usize, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
+    var next: usize = 0;
+    loop {
+        let here = shared.get();
+        let count = here.gateway.remotes[index].urls.length;
+        if (count == 0) {
+            return Ok();
+        }
+        let text = copyText(here.gateway.remotes[index].urls[next % count].view());
+        let name = copyText(here.gateway.remotes[index].name.view());
+        next += 1;
+        match (parseRouteUrl(text.view())) {
+            Some(url) => {
+                match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+                    Ok(stream) => {
+                        let id = shared.get().nextRoute.fetchAdd(1);
+                        let _ = await gatewayOutbound(stream, id, url, name, shared.clone(), commands.clone());
+                    }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        await Timer.sleep(shared.get().gateway.reconnectMs)?;
+    }
+}
+
+/// An outbound gateway (processGatewayInfo when soliciting): the remote's INFO, which must name the gateway it was
+/// configured as; this server's CONNECT; then the remote's interest, and this server's messages to it.
+async fn gatewayOutbound(
+    stream: AsyncTcpStream,
+    id: u64,
+    url: RouteUrl,
+    name: String,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let _ = stream.setNoDelay(true);
+    let address = stream.peerAddress();
+    var wire = RouteWire.Tcp(stream);
+    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
+    var input = RouteIn.create();
+    input.gateway = true;
+    var ops = Vector<RouteOp>.create();
+    let info = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut ops, false, 0)) {
+        Some(i) => i,
+        null => { return Ok(); }
+    };
+    let doc = match (Json.parse(info.view())) {
+        Ok(d) => d,
+        Err(_) => { return Ok(); }
+    };
+    let remote = match (doc.get("gateway")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    if (remote.view() != name.view()) {
+        var line = String.create();
+        let _ = line.append("[ERR] Failing connection to gateway ");
+        let _ = line.append(q(name.view()).view());
+        let _ = line.append(", remote gateway name is ");
+        let _ = line.append(q(remote.view()).view());
+        let _ = line.append("\n");
+        await log(line.view());
+        return Ok();
+    }
+    let peer = match (doc.get("server_id")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    let connect = match (gatewayConnectJson(shared.get(), borrow url)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    // CONNECT, then this server's INFO, on which the remote registers this connection as its inbound.
+    let mine = match (gatewayInfoJson(shared.get())) {
+        Ok(i) => i,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!await wire.write(connect.view()) || !await wire.write(mine.view())) {
+        return Ok();
+    }
+    parser.handshakeDone();
+    match (parser.parse([], mut ops)) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    return await gatewayRun(wire, parser, input, ops, id, true, name, peer, address, shared, commands);
+}
+
+/// A gateway connection after its handshake: registered with the router like a connection, then as a gateway
+/// (outbound or inbound), then its operations until it ends.
+async fn gatewayRun(
+    wire: RouteWire,
+    handshakeParser: RouteParser,
+    handshakeInput: RouteIn,
+    handshakeOps: Vector<RouteOp>,
+    id: u64,
+    outbound: bool,
+    name: String,
+    peer: String,
+    address: Result<SocketAddress, IoError>,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var parser = handshakeParser;
+    var input = handshakeInput;
+    var ops = handshakeOps;
+    let out = match (Channel<Vector<u8>>.create(65536)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let answer = match (Channel<Arc<AtomicU64>?>.create(4)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let permits = match (PermitSlot.create()) {
+        Ok(slot) => match (Arc<PermitSlot>.create(slot)) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var ip = Vector<u8>.create();
+    var remotePort: u16 = 0;
+    match (address) {
+        Ok(a) => {
+            remotePort = match (a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
+            let _ = appendIp(mut ip, a);
+        }
+        Err(_) => {}
+    }
+    let handle = ConnHandle {
+        permits: permits.clone(),
+        out: out.clone(),
+        pending: pending.clone(),
+        answer: answer.clone(),
+        ip: copyText(StringView.fromUtf8(ip.view()) ?? ""),
+        port: remotePort,
+        startNs: nowNs(),
+    };
+    var gwName = Vector<u8>.create();
+    if (!gwName.extend(name.view().bytes()).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    var register = Vector<Cmd>.create();
+    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.GatewayUp(id, outbound, gwName)).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    while (ops.length > 0) {
+        match (routeCommand(id, ops.remove(0))) {
+            Some(cmd) => {
+                if (!register.push(cmd).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            null => {}
+        }
+    }
+    match (await commands.sendAsync(Batch { from: id, cmds: register })) {
+        Ok() => {}
+        Err(_) => { return Ok(); }
+    }
+    match (await answer.recvAsync()) {
+        Ok(_) => {}
+        Err(_) => { return Ok(); }
+    }
+    let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let writing = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pingSent = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var plain: AsyncTcpStream? = null;
+    var session: TlsStream? = null;
+    match (wire) {
+        RouteWire.Tcp(s) => { plain = s; }
+        RouteWire.Tls(s) => { session = s; }
+    }
+    let _ = await routeTasks(
+        borrow plain,
+        mut session,
+        mut parser,
+        mut input,
+        id,
+        peer.view(),
+        shared.get(),
+        borrow commands,
+        borrow answer,
+        borrow out,
+        borrow pending,
+        borrow unanswered,
+        borrow writing,
+        borrow pingSent,
+        null,
+    );
+    return Ok();
+}
+
+/// Whether the literal subject `subject` matches the subscription subject `pattern` (with * and >).
+public fn subjectMatches(subject: Slice<u8>, pattern: Slice<u8>) -> bool {
+    var s: usize = 0;
+    var p: usize = 0;
+    loop {
+        // The next token of each.
+        var se = s;
+        while (se < subject.length && subject[se] != 46u8) {
+            se += 1;
+        }
+        var pe = p;
+        while (pe < pattern.length && pattern[pe] != 46u8) {
+            pe += 1;
+        }
+        let pt = pattern[p..pe];
+        if (pt.length == 1 && pt[0] == 62u8) {
+            return s < subject.length;
+        }
+        if (s >= subject.length || p >= pattern.length) {
+            return s >= subject.length && p >= pattern.length;
+        }
+        if (!(pt.length == 1 && pt[0] == 42u8) && pt != subject[s..se]) {
+            return false;
+        }
+        let sDone = se >= subject.length;
+        let pDone = pe >= pattern.length;
+        if (sDone || pDone) {
+            return sDone && pDone;
+        }
+        s = se + 1;
+        p = pe + 1;
+    }
+}

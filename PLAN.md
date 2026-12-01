@@ -1196,8 +1196,8 @@ cluster. The route protocol is shared, so a mixed cluster is the oracle: nats-se
 | 3. Route compression (s2), which needs an s2 codec in CeeSafe | **done** 2026-11-30 | `nats_core/src/s2.cee` (the codec), `route.cee` (modes, negotiation rules), `routes.cee` (the switch, `RouteIn`, `routeWriter`), `options.cee` (`compression`); tests `s2_tests`, `compression_tests` |
 | 4. Route TLS and route permissions (import and export) | **done** 2026-11-30 | `secure.cee` (`RouteTls`), `routes.cee` (`RouteWire`, `routeTasks`, the TLS pump), `router.cee` (`canImport`, `canExport`), `options.cee`, `route.cee` (INFO); tests `cluster_tests`; suite `routes_perms`; certificates `conformance/configs/certs` |
 | 5. The system account across the cluster: remote servers' events, statsz and requests answered by every server | **done** 2026-12-01 | `router.cee` (`remoteEvent`, `remoteCount`, `connsRequest`, `shutdownEvent`, `Cmd.Shutdown`), `server.cee` (`announceShutdown`), `system.cee` (`cluster` in the server object) |
-| 6. Leaf nodes | | |
-| 7. Gateways | | |
+| 6. Leaf nodes: the hub, the leaf, TLS, credentials, deny lists, and clusters on both sides | **done** 2026-12-01 (6a to 6d) | `leafs.cee` (options, both sides' connections), `router.cee` (smap, origins, `$LDS`), `route.cee` (LS+, LS-, LMSG), `nkeys.cee` (seeds); suites `leaf`, `leaf_accounts`, `leaf_cluster`, `leaf_deny`, `leaf_clusters` |
+| 7. Gateways | 7a **done** 2026-12-01 (single-server clusters); 7b next (clusters behind gateways, gossip, TLS) | `gateways.cee` (options, hashes, both sides' connections), `router.cee` (`gatewayUp`, `gwInterest`, reply mapping), `options.cee`, `cli.cee` (`validateLinks`); suite `gateway` |
 
 Step 1 relies on nats-server's compatibility with older servers: a peer whose INFO advertises no route pool size
 and no compression gets one plain route, so a pre-2.10 route is the smallest route nats-server accepts.
@@ -1582,6 +1582,43 @@ What was run, 2026-12-01:
   the same deliveries as nats-server; in this arrangement nats-server delivers in all three too, so isolation is
   implemented as nats-server describes it but not shown here to change a delivery.
 - **Unit tests** (126) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,506 runs; every earlier suite is
+  unchanged.
+
+**Step 7, gateways: what nats-server does** (recorded 2026-12-01 by tracing two single-server nats-server clusters,
+A and B, each dialing the other; gateway.go):
+- **Two connections per pair:** each side dials (outbound) and is dialed (inbound). The inbound side sends INFO
+  (`gateway`, `gateway_url`, `gateway_urls`, `gateway_nrp`, `gateway_iom`); the outbound reads it, checks its
+  `gateway` is the name it was configured with, and answers CONNECT (`gateway`, `name`, `echo:false`) then its own
+  INFO, on which the inbound registers it. Messages flow outbound only (RMSG and HMSG with the account).
+- **Interest-only mode at once:** on registering, the inbound side sends its cluster's queue interest
+  (`RS+ acc subj queue 1`), then per account INFO `gateway_cmd` 2 (the account in base64), the plain interest
+  (`RS+ acc subj`) and `gateway_cmd` 3; afterwards the first and last subscriber of a subject (or group) in the cluster
+  is sent as RS+ or RS-. `A+` and `A-` (optimistic mode) are not needed.
+- **Delivery:** a message published here goes to each gateway with interest; a queue group goes to one gateway member
+  (with its name) only when no member in the cluster took it. A message from a gateway goes to local subscribers,
+  routes and leafs, never to a gateway. A spoke's (hub's) interest is not told to gateways.
+- **Replies:** a reply that matches a subscription made in the last two seconds is sent as
+  `_GR_.<cluster hash>.<server hash>.<reply>` (the first 6 bytes of sha256(name) in base62 digits); the other cluster
+  delivers it without the prefix and remembers it for two seconds, so its client's answer goes back as the routed
+  subject, straight to the gateway with that hash; the cluster it names delivers the subject after the prefix
+  (handleGatewayReply), service imports' responses included.
+- **Config errors** come from validateOptions, without the file's name: `gateway has no name`, `cluster name
+  conflicts between cluster and gateway definitions`, `gateway in the list 0 has no name`, `gateway "B" has no URL`;
+  `gateway name cannot contain spaces` is a parse error.
+
+**Step 7a, two clusters of one server each** (2026-12-01): all of the above. A gateway connection runs on the route
+tasks (`RouteIn.gateway` keeps its INFOs from being taken as route gossip). The leaf node and gateway checks moved
+from `applyConfig` to `validateLinks`, run after the flags.
+
+What was run, 2026-12-01:
+- **Suite `gateway`** (the 13 route cases, node 0 in A and node 1 in B): the same as nats-server with A, B or both
+  nats-ceesafe. First found: nats-server registers an inbound gateway only on the INFO after CONNECT.
+- **`routes_imports` across the gateway** (configs/imports.conf on both): the same in all four arrangements. First
+  found: a reply routed back was delivered after service imports' responses were looked up, so the response was lost.
+- **A nats-server B's trace** with a nats-ceesafe A: interest-only switch, `HMSG A req.foo _GR_.<c>.<s>._R_...` and
+  the answer `RMSG A _GR_...` both ways.
+- **Config errors:** the five above give nats-server's text (`gatewayOptionsAndErrors`).
+- **Unit tests** (127) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,666 runs; every earlier suite is
   unchanged.
 
 ## Later phases
