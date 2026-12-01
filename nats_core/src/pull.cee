@@ -1211,6 +1211,10 @@ impl JetStream {
         if (needFc) {
             this.jsSendFlowControl(account, stream, index)?;
         }
+        // Ack none on an interest or work-queue stream: the delivery is its ack (the stream's ack queue).
+        if (this.streams[stream].consumers[index].ackNone()) {
+            let _ = this.jsAckStreamMsg(stream, null, seq)?;
+        }
         return Ok();
     }
 
@@ -1225,6 +1229,13 @@ impl JetStream {
         explicit: bool,
     ) -> Result<bool, RouterError> {
         let now = truncate<i64>(nowNs());
+        // Interest and work-queue streams take the ack in place: the message goes when nobody else needs it, and
+        // the caller answers the ack.
+        let inPlace = match (this.streams[stream].cfg.retention) {
+            Retention.Limits => false,
+            _ => true,
+        };
+        var acked = Vector<u64>.create();
         let c = borrow mut this.streams[stream].consumers[index];
         if (sseq >= c.sseq && !c.cfg.flowControl) {
             return Ok(false);
@@ -1242,7 +1253,7 @@ impl JetStream {
                 jcRemove(mut c.rdc, sseq);
                 c.removeFromRdq(sseq);
             }
-            AckPolicy.None => { return Ok(false); }
+            AckPolicy.None => { return Ok(inPlace); }
             _ => {
                 if (explicit) {
                     match (jpTake(mut c.pending, sseq)) {
@@ -1268,6 +1279,9 @@ impl JetStream {
                     while (i < c.pending.length) {
                         if (c.pending[i].sseq <= sseq) {
                             let gone = c.pending.remove(i);
+                            if (inPlace && gone.sseq != sseq && !acked.push(gone.sseq).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
                             jcRemove(mut c.rdc, gone.sseq);
                             c.removeFromRdq(gone.sseq);
                         } else {
@@ -1284,7 +1298,127 @@ impl JetStream {
             }
         }
         c.stAcks(dseq, sseq, explicit, now);
-        return Ok(false);
+        if (!inPlace) {
+            return Ok(false);
+        }
+        this.jsAckStreamMsg(stream, index, sseq)?;
+        for (k in 0..acked.length) {
+            this.jsAckStreamMsg(stream, index, acked[k])?;
+        }
+        return Ok(true);
+    }
+
+    /// needAck: whether a consumer still needs a message (filtered out: no; else past its ack floor and not acked,
+    /// or held for having reached max deliver).
+    fn jsNeedAck(borrow mut this, stream: usize, index: usize, seq: u64) -> Result<bool, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        let filtered = c.cfg.filterSubject.view().length() > 0 || c.cfg.filterSubjects.length > 0;
+        if (filtered) {
+            let subject = match (this.streams[stream].store.subjectForSeq(seq)) {
+                Ok(s) => s,
+                Err(StoreError.NotFound) => { return Ok(false); }
+                Err(_) => { return Ok(true); }
+            };
+            if (!jsConsumerMatches(borrow this.streams[stream].consumers[index].cfg, subject.view())) {
+                return Ok(false);
+            }
+        }
+        let c2 = borrow this.streams[stream].consumers[index];
+        var need = false;
+        match (c2.cfg.ackPolicy) {
+            AckPolicy.Explicit => {
+                if (seq > c2.asflr) {
+                    need = seq >= c2.sseq || jpIndex(borrow c2.pending, seq).isSome();
+                }
+            }
+            _ => { need = seq > c2.asflr; }
+        }
+        if (!need) {
+            need = jcHas(borrow c2.rdc, seq);
+        }
+        return Ok(need);
+    }
+
+    /// The stream's ackMsg: on an interest or work-queue stream a message goes when no consumer (but the one acking,
+    /// if given) still needs it.
+    fn jsAckStreamMsg(borrow mut this, stream: usize, by: usize?, seq: u64) -> Result<bool, RouterError> {
+        let limits = match (this.streams[stream].cfg.retention) {
+            Retention.Limits => true,
+            _ => false,
+        };
+        if (seq == 0 || limits) {
+            return Ok(false);
+        }
+        let st = match (this.streams[stream].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (seq > st.lastSeq || seq < st.firstSeq) {
+            return Ok(false);
+        }
+        for (i in 0..this.streams[stream].consumers.length) {
+            let skip = match (by) {
+                Some(b) => b == i,
+                null => false,
+            };
+            if (!skip && this.jsNeedAck(stream, i, seq)?) {
+                return Ok(false);
+            }
+        }
+        match (this.streams[stream].store.removeMsg(seq, false)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        this.jsStoreEvents(stream)?;
+        return Ok(true);
+    }
+
+    /// cleanupNoInterestMessages, after a consumer of an interest stream went: with none left everything goes,
+    /// else what no consumer needs from its ack floor on.
+    fn jsCleanupNoInterest(borrow mut this, stream: usize, floor: u64) -> Result<void, RouterError> {
+        let interest = match (this.streams[stream].cfg.retention) {
+            Retention.Interest => true,
+            _ => false,
+        };
+        if (!interest) {
+            return Ok();
+        }
+        if (this.streams[stream].consumers.length == 0) {
+            let _ = this.streams[stream].store.purge();
+            return this.jsStoreEvents(stream);
+        }
+        let st = match (this.streams[stream].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var seq = if (floor < st.firstSeq) st.firstSeq else floor;
+        while (seq <= st.lastSeq && seq > 0) {
+            if (this.streams[stream].store.loadMsg(seq).isOk()) {
+                var needed = false;
+                for (i in 0..this.streams[stream].consumers.length) {
+                    if (this.jsNeedAck(stream, i, seq)?) {
+                        needed = true;
+                        break;
+                    }
+                }
+                if (!needed) {
+                    let _ = this.streams[stream].store.removeMsg(seq, false);
+                }
+            }
+            seq += 1;
+        }
+        return this.jsStoreEvents(stream);
+    }
+
+    /// Whether some consumer's filters take a subject (the stream's consumer sublist, csl).
+    fn jsConsumersWant(borrow this, stream: usize, subject: Slice<u8>) -> bool {
+        for (i in 0..this.streams[stream].consumers.length) {
+            if (jsConsumerMatches(borrow this.streams[stream].consumers[i].cfg, subject)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// processAck: $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>.

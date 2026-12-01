@@ -1718,7 +1718,7 @@ dependency order. Each step has an oracle outside the code under test:
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
-| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d next (interest and work-queue retention) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
+| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
@@ -1907,6 +1907,29 @@ What was run, 2026-12-01:
   in either order (each push subscriber now has its own connection). A step of the harness lasts about 450 ms (a
   150 ms quiet time after each send and pause), so heartbeat counts are kept away from the ticks: a 2 s heartbeat,
   and a 1 s threshold for the inactive consumer.
+
+**Step 3d, interest and work-queue retention** (2026-12-01; stream.go's processJetStreamMsg (the no-interest
+skip), ackMsg, checkForInterestWithSubject; consumer.go's processAckMsgLocked (acks in place), needAck, deliverMsg
+(ack none), cleanupNoInterestMessages):
+- **No interest:** an interest stream skips a message no consumer's filter takes (SkipMsgNoInterest: the sequence
+  goes by and the last time moves); the publisher's ack is as for a stored one, and a message id is remembered.
+- **Acks remove:** on interest and work-queue streams an ack, a term or an ack-all takes its message (and an ack all's
+  pending ones below it) out once no other consumer needs it (needAck: past its ack floor, pending or not yet
+  delivered, or held at max deliver); the ack is answered by the caller, as nats-server's acks in place are. An
+  ack-none consumer's delivery is its ack.
+- **A consumer going** from an interest stream (deleted, or inactive): with none left the stream is purged, else
+  the messages no consumer needs from its ack floor on go.
+- Not yet: a filter update's cleanup, the periodic interest check (checkInterestState), acks that come before their
+  message (pre-acks, a clustered matter).
+
+What was run, 2026-12-01:
+- **Suite `js`** (29 cases now; three new: interest retention with a skipped message, two consumers with filters,
+  acks and terms, consumers deleted; interest retention with ack none and ack all; a work queue's acks, nak and term):
+  all the same in three runs in a row, and in the full regression with the alloc sweep (130 tests, 0 failures in
+  9,194 sweep runs).
+- A probe against both servers printed the stream's state after each step of the first case: the same counts and
+  sequences, with messages taken out as the case expects (4 stored, 2 after both acks, all gone with the last
+  consumer).
 
 ## Later phases
 
