@@ -228,6 +228,45 @@ fn fsMetaSum(name: StringView, bytes: Slice<u8>) -> Result<Vector<u8>, AllocErro
     return Ok(out);
 }
 
+/// <msgs>/<n><suffix>.
+fn fsBlockName(msgs: StringView, block: u32, suffix: StringView) -> Result<String, DiskError> {
+    var out = String.create();
+    var digits = Vector<u8>.create();
+    let ok = out.append(msgs).isOk() && out.append("/").isOk() && appendDecimal(mut digits, block as u64).isOk() &&
+        out.append(StringView.fromUtf8(digits.view()) ?? "").isOk() && out.append(suffix).isOk();
+    if (!ok) {
+        return Err(DiskError.NoMemory);
+    }
+    return Ok(out);
+}
+
+/// Where a message's record is: its block, offset and length.
+public struct FsLoc {
+    public blk: u32;
+    public off: u64;
+    public len: u64;
+}
+
+/// dynBlkSize: a stream's block size (32 kB to 8 MB from max_bytes, which nats-server rounds to 4 MB between the
+/// two; else 8 MB for limits retention, 4 MB for the others).
+public fn fsBlockSize(maxBytes: i64, limits: bool) -> u64 {
+    if (maxBytes > 0) {
+        var blk = maxBytes / 4 + 1;
+        let m = blk % 100;
+        if (m != 0) {
+            blk += 100 - m;
+        }
+        if (blk <= 32000) {
+            return 32000;
+        }
+        if (blk >= 8 * 1024 * 1024) {
+            return 8 * 1024 * 1024;
+        }
+        return 4 * 1024 * 1024;
+    }
+    return if (limits) 8 * 1024 * 1024 else 4 * 1024 * 1024;
+}
+
 /// A change to make on disk, its bytes made already: the JetStream task runs them on a worker thread
 /// (Async.blocking), as async code must not block its thread.
 public enum DiskOp {
@@ -238,8 +277,10 @@ public enum DiskOp {
     WriteMeta(String, Vector<u8>, Vector<u8>),
     /// Bytes appended to a block file.
     Append(String, Vector<u8>),
-    /// The blocks replaced by one: the msgs directory, the new block's bytes.
-    Rewrite(String, Vector<u8>),
+    /// The blocks replaced: the msgs directory, the new blocks' bytes (1.blk, 2.blk, ...).
+    Rewrite(String, Vector<Vector<u8>>),
+    /// Bytes written over a file's at an offset (an erased record).
+    WriteAt(String, u64, Vector<u8>),
     /// A directory removed with what it holds.
     RemoveDir(String),
 }
@@ -276,9 +317,12 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     Err(_) => { return Err(DiskError.Io); }
                 }
             }
-            DiskOp.Rewrite(msgs, bytes) => {
-                let tmp = fsJoin(msgs.view(), "1.blk.tmp")?;
-                fsWriteFile(tmp.view(), bytes.view())?;
+            DiskOp.Rewrite(msgs, blocks) => {
+                // Written aside, the old blocks removed, the new ones renamed into place.
+                for (b in 0..blocks.length) {
+                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
+                    fsWriteFile(tmp.view(), blocks[b].view())?;
+                }
                 let names = match (Directory.list(msgs.view())) {
                     Ok(n) => n,
                     Err(_) => { return Err(DiskError.Io); }
@@ -289,8 +333,21 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                         let _ = File.remove(old.view());
                     }
                 }
-                let first = fsJoin(msgs.view(), "1.blk")?;
-                match (File.rename(tmp.view(), first.view())) {
+                for (b in 0..blocks.length) {
+                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
+                    let path = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk")?;
+                    match (File.rename(tmp.view(), path.view())) {
+                        Ok() => {}
+                        Err(_) => { return Err(DiskError.Io); }
+                    }
+                }
+            }
+            DiskOp.WriteAt(path, offset, bytes) => {
+                var f = match (File.openReadWrite(path.view())) {
+                    Ok(f) => f,
+                    Err(_) => { return Err(DiskError.Io); }
+                };
+                match (f.writeAt(bytes.view(), *offset)) {
                     Ok() => {}
                     Err(_) => { return Err(DiskError.Io); }
                 }
@@ -307,6 +364,12 @@ public struct StreamDisk {
     name: String;
     blk: u32;
     hh: HighwayHash;
+    /// The block size, the bytes in the block being written, where each message's record is, and the tombstones
+    /// written since the blocks were last written whole.
+    blkSize: u64;
+    blkBytes: u64;
+    locs: HashMap<u64, FsLoc>;
+    tombs: u64;
 }
 
 impl StreamDisk {
@@ -316,6 +379,7 @@ impl StreamDisk {
         dir: StringView,
         name: StringView,
         meta: Slice<u8>,
+        blkSize: u64,
     ) -> Result<StreamDisk, DiskError> {
         let disk = StreamDisk {
             dir: copyText(dir),
@@ -325,6 +389,10 @@ impl StreamDisk {
                 Ok(h) => h,
                 Err(_) => { return Err(DiskError.NoMemory); }
             },
+            blkSize: blkSize,
+            blkBytes: 0,
+            locs: HashMap<u64, FsLoc>.create(),
+            tombs: 0,
         };
         let msgs = fsJoin(dir, "msgs")?;
         let sum = match (fsMetaSum(name, meta)) {
@@ -338,9 +406,14 @@ impl StreamDisk {
         return Ok(disk);
     }
 
-    /// An existing directory, written on from its last block.
-    public fn open(dir: StringView, name: StringView, lastBlock: u32) -> Result<StreamDisk, DiskError> {
-        let block = if (lastBlock == 0) 1 else lastBlock;
+    /// An existing directory, written on from its last block (what recovery found).
+    public fn open(
+        dir: StringView,
+        name: StringView,
+        rec: borrow mut RecoveredStream,
+        blkSize: u64,
+    ) -> Result<StreamDisk, DiskError> {
+        let block = if (rec.lastBlock == 0) 1 else rec.lastBlock;
         return Ok(StreamDisk {
             dir: copyText(dir),
             name: copyText(name),
@@ -349,6 +422,10 @@ impl StreamDisk {
                 Ok(h) => h,
                 Err(_) => { return Err(DiskError.NoMemory); }
             },
+            blkSize: blkSize,
+            blkBytes: rec.lastBlockBytes,
+            locs: replace(mut rec.locs, HashMap<u64, FsLoc>.create()),
+            tombs: rec.tombs,
         });
     }
 
@@ -386,10 +463,26 @@ impl StreamDisk {
         msg: Slice<u8>,
         ts: i64,
     ) -> Result<void, DiskError> {
+        // A record that would take the block past its size starts the next one (checkLastBlock).
+        let rl = fileStoreMsgSize(subject, hdr, msg);
+        if (this.blkBytes > 0 && this.blkBytes + rl > this.blkSize) {
+            this.blk += 1;
+            this.blkBytes = 0;
+            this.hh = match (fsBlockHash(this.name.view(), this.blk)) {
+                Ok(h) => h,
+                Err(_) => { return Err(DiskError.NoMemory); }
+            };
+        }
         var rec = Vector<u8>.create();
         if (!fsRecord(mut rec, mut this.hh, seq, subject, hdr, msg, ts).isOk()) {
             return Err(DiskError.NoMemory);
         }
+        if ((seq & (FS_EBIT | FS_TBIT)) == 0) {
+            if (!this.locs.put(seq, FsLoc { blk: this.blk, off: this.blkBytes, len: rl }).isOk()) {
+                return Err(DiskError.NoMemory);
+            }
+        }
+        this.blkBytes += rl;
         let path = this.blockPath(this.blk)?;
         // Appends to the same block in a row go as one write.
         if (ops.length > 0) {
@@ -437,7 +530,49 @@ impl StreamDisk {
         ops: borrow mut Vector<DiskOp>,
         seq: u64,
         ts: i64,
-    ) -> Result<void, DiskError> => this.appendRecord(ops, seq | FS_TBIT, "".bytes(), "".bytes(), "".bytes(), ts);
+    ) -> Result<void, DiskError> {
+        let _ = this.locs.remove(borrow seq);
+        this.tombs += 1;
+        return this.appendRecord(ops, seq | FS_TBIT, "".bytes(), "".bytes(), "".bytes(), ts);
+    }
+
+    /// eraseMsg: the message's record overwritten where it is, with the erase bit, no time, random bytes and their
+    /// hash, so its contents are gone from the disk.
+    public fn erase(borrow mut this, ops: borrow mut Vector<DiskOp>, seq: u64) -> Result<void, DiskError> {
+        let loc = match (this.locs.get(borrow seq)) {
+            Some(l) => FsLoc { blk: l.blk, off: l.off, len: l.len },
+            null => { return Ok(); }
+        };
+        var hh = match (fsBlockHash(this.name.view(), loc.blk)) {
+            Ok(h) => h,
+            Err(_) => { return Err(DiskError.NoMemory); }
+        };
+        var rec = Vector<u8>.create();
+        var data = Vector<u8>.create();
+        let n = truncate<usize>(loc.len) - FS_MSG_HDR - FS_HASH;
+        for (i in 0..n) {
+            if (!data.push(0u8).isOk()) {
+                return Err(DiskError.NoMemory);
+            }
+        }
+        let _ = Random.fill(data.viewMut());
+        let ok = fsPut32(mut rec, loc.len).isOk() && fsPut64(mut rec, seq | FS_EBIT).isOk() &&
+            fsPut64(mut rec, 0).isOk() && fsPut16(mut rec, 0).isOk() && rec.extend(data.view()).isOk();
+        if (!ok) {
+            return Err(DiskError.NoMemory);
+        }
+        hh.reset();
+        hh.write(rec.view()[4..20]);
+        hh.write(data.view());
+        if (!hh.sum(mut rec).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        let path = this.blockPath(loc.blk)?;
+        if (!ops.push(DiskOp.WriteAt(path, loc.off, rec)).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        return Ok();
+    }
 
     /// The store written again as one block (after removals in bulk): its messages in order, and the last sequence
     /// as a skip when no message holds it (with no messages at all, even 0: recovery then takes the first sequence
@@ -447,18 +582,43 @@ impl StreamDisk {
         ops: borrow mut Vector<DiskOp>,
         store: borrow MemStore,
     ) -> Result<void, DiskError> {
+        var blocks = Vector<Vector<u8>>.create();
+        var out = Vector<u8>.create();
+        var blk: u32 = 1;
         var hh = match (fsBlockHash(this.name.view(), 1)) {
             Ok(h) => h,
             Err(_) => { return Err(DiskError.NoMemory); }
         };
-        var out = Vector<u8>.create();
+        this.locs = HashMap<u64, FsLoc>.create();
         var lastMsg: u64 = 0;
         let st = store.indexState();
         var seq = st.firstSeq;
         while (seq <= st.lastSeq && seq > 0) {
             match (store.loadMsg(seq)) {
                 Ok(m) => {
-                    if (!fsRecord(mut out, mut hh, seq, m.subject.view(), m.hdr.view(), m.msg.view(), m.ts).isOk()) {
+                    let rl = fileStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view());
+                    if (out.length > 0 && (out.length as u64) + rl > this.blkSize) {
+                        if (!blocks.push(replace(mut out, Vector<u8>.create())).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                        blk += 1;
+                        hh = match (fsBlockHash(this.name.view(), blk)) {
+                            Ok(h) => h,
+                            Err(_) => { return Err(DiskError.NoMemory); }
+                        };
+                    }
+                    let off = out.length as u64;
+                    let ok = fsRecord(
+                        mut out,
+                        mut hh,
+                        seq,
+                        m.subject.view(),
+                        m.hdr.view(),
+                        m.msg.view(),
+                        m.ts,
+                    ).isOk() &&
+                        this.locs.put(seq, FsLoc { blk: blk, off: off, len: rl }).isOk();
+                    if (!ok) {
                         return Err(DiskError.NoMemory);
                     }
                     lastMsg = seq;
@@ -481,12 +641,17 @@ impl StreamDisk {
                 return Err(DiskError.NoMemory);
             }
         }
-        let msgs = fsJoin(this.dir.view(), "msgs")?;
-        if (!ops.push(DiskOp.Rewrite(msgs, out)).isOk()) {
+        this.blkBytes = out.length as u64;
+        if (!blocks.push(out).isOk()) {
             return Err(DiskError.NoMemory);
         }
-        this.blk = 1;
+        let msgs = fsJoin(this.dir.view(), "msgs")?;
+        if (!ops.push(DiskOp.Rewrite(msgs, blocks)).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        this.blk = blk;
         this.hh = hh;
+        this.tombs = 0;
         return Ok();
     }
 
@@ -499,17 +664,43 @@ impl StreamDisk {
     }
 }
 
+/// A record read back: a message, a skip or an erased record (its sequence used), or a tombstone.
+public struct FsEvent {
+    public kind: u8;
+    public msg: StoredMsg;
+}
+
+const FS_EVENT_MSG: u8 = 0;
+const FS_EVENT_SKIP: u8 = 1;
+const FS_EVENT_TOMB: u8 = 2;
+/// An erased message's record (longer than an empty one): a message was there, its bytes gone.
+const FS_EVENT_ERASED: u8 = 3;
+
+fn fsEmptyMsg(seq: u64, ts: i64) -> StoredMsg => StoredMsg {
+    subject: Vector<u8>.create(),
+    hdr: Vector<u8>.create(),
+    msg: Vector<u8>.create(),
+    seq: seq,
+    ts: ts,
+};
+
 /// What a store directory held: the metadata (meta.inf, its creation time apart), the messages in order, the last
 /// sequence and its time, and the last block's number.
 public struct RecoveredStream {
     public meta: Vector<u8>;
     public created: i64;
-    public msgs: Vector<StoredMsg>;
+    /// The records in the order the blocks hold them: the stream's history (a tombstone is written when its message
+    /// goes), replayed so the limits remove what they removed then.
+    public events: Vector<FsEvent>;
     public lastSeq: u64;
     public lastTime: i64;
     public lastBlock: u32;
     /// Whether any record was there (none: a store never written, its sequences still 0).
     public records: bool;
+    /// The last block's length, the messages' records, and the tombstones read.
+    public lastBlockBytes: u64;
+    public locs: HashMap<u64, FsLoc>;
+    public tombs: u64;
 }
 
 /// RFC 3339 in UTC with an optional fraction ("2026-12-01T17:35:49.194264Z"), as Unix nanoseconds.
@@ -560,11 +751,14 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
     var rec = RecoveredStream {
         meta: Vector<u8>.create(),
         created: 0,
-        msgs: Vector<StoredMsg>.create(),
+        events: Vector<FsEvent>.create(),
         lastSeq: 0,
         lastTime: 0,
         lastBlock: 0,
         records: false,
+        lastBlockBytes: 0,
+        locs: HashMap<u64, FsLoc>.create(),
+        tombs: 0,
     };
     // meta.inf: {"Created":"<time>", then the configuration.
     let prefix = "{\"Created\":\"".bytes();
@@ -585,8 +779,11 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
     } else if (!rec.meta.extend(raw.view()).isOk()) {
         return Err(DiskError.NoMemory);
     }
-    // The blocks, by number.
+    // The blocks, by number. nats-server's stream state file goes: this server keeps the blocks, not it, so a
+    // nats-server started on the directory later rebuilds from the blocks instead of trusting an old one.
     let msgsDir = fsJoin(dir, "msgs")?;
+    let stateFile = fsJoin(msgsDir.view(), "index.db")?;
+    let _ = File.remove(stateFile.view());
     let names = match (Directory.list(msgsDir.view())) {
         Ok(n) => n,
         Err(_) => { return Err(DiskError.Io); }
@@ -613,8 +810,6 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             }
         }
     }
-    var tombstones = Vector<u64>.create();
-    var found = Vector<StoredMsg>.create();
     for (bi in 0..blocks.length) {
         let block = blocks[bi];
         rec.lastBlock = block;
@@ -626,6 +821,7 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
         }
         let path = fsJoin(msgsDir.view(), file.view())?;
         let buf = fsReadFile(path.view())?;
+        rec.lastBlockBytes = buf.length as u64;
         var hh = match (fsBlockHash(name, block)) {
             Ok(h) => h,
             Err(_) => { return Err(DiskError.NoMemory); }
@@ -670,9 +866,11 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             rec.records = true;
             if ((rawSeq & FS_TBIT) != 0) {
                 let seq = rawSeq & (FS_TBIT ^ 0xffffffffffffffff);
-                if (!tombstones.push(seq).isOk()) {
+                let _ = rec.locs.remove(borrow seq);
+                if (!rec.events.push(FsEvent { kind: FS_EVENT_TOMB, msg: fsEmptyMsg(seq, ts) }).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
+                rec.tombs += 1;
                 if (seq > rec.lastSeq) {
                     rec.lastSeq = seq;
                     rec.lastTime = ts;
@@ -686,16 +884,30 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
                 rec.lastTime = ts;
             }
             if ((rawSeq & FS_EBIT) == 0 && seq != 0 && seq > last) {
-                var m = StoredMsg {
-                    subject: Vector<u8>.create(),
-                    hdr: Vector<u8>.create(),
-                    msg: Vector<u8>.create(),
-                    seq: seq,
-                    ts: ts,
-                };
+                var m = fsEmptyMsg(seq, ts);
                 let ok = m.subject.extend(subject).isOk() && m.hdr.extend(hdr).isOk() && m.msg.extend(msg).isOk() &&
-                    found.push(m).isOk();
+                    rec.events.push(FsEvent { kind: FS_EVENT_MSG, msg: m }).isOk() &&
+                    rec.locs.put(seq, FsLoc { blk: block, off: index as u64, len: rl as u64 }).isOk();
                 if (!ok) {
+                    return Err(DiskError.NoMemory);
+                }
+            } else {
+                // An erased message keeps its record's length: replayed as a message of that size, so the limits
+                // count it until its tombstone, as they did.
+                var ev = FsEvent {
+                    kind: if (rl > FS_MSG_HDR + FS_HASH && seq != 0) FS_EVENT_ERASED else FS_EVENT_SKIP,
+                    msg: fsEmptyMsg(seq, ts),
+                };
+                if (ev.kind == FS_EVENT_ERASED) {
+                    let n = rl - FS_MSG_HDR - FS_HASH - 1;
+                    let ok = ev.msg.subject.push(95u8).isOk();
+                    for (k in 0..n) {
+                        if (!ok || !ev.msg.msg.push(0u8).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
+                }
+                if (!rec.events.push(ev).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
             }
@@ -705,49 +917,68 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             index += rl;
         }
     }
-    // Tombstones take their messages out.
-    while (found.length > 0) {
-        let m = found.remove(0);
-        var gone = false;
-        for (k in 0..tombstones.length) {
-            if (tombstones[k] == m.seq) {
-                gone = true;
-            }
-        }
-        if (!gone && !rec.msgs.push(m).isOk()) {
-            return Err(DiskError.NoMemory);
-        }
-    }
     return Ok(rec);
 }
 
-/// The recovered messages into a store in the file store's mode: the sequences before the first message and
-/// between messages skipped (a removed one in range is a deleted one), and the last sequence kept.
+/// The recovered history into a store in the file store's mode, in the order it was written: a message stored at its
+/// sequence (the sequences before it skipped: deleted ones in range), a skip's sequence used, a tombstone's message
+/// removed. The store's limits remove what they removed when the messages came (nats-server keeps those removals
+/// in index.db, not as tombstones). The last time as the last record had it.
 public fn replayInto(store: borrow mut MemStore, rec: borrow mut RecoveredStream) -> Result<void, StoreError> {
-    if (rec.msgs.length == 0) {
-        if (rec.records) {
-            store.restoreEmpty(rec.lastSeq);
-        }
-    } else {
-        let first = rec.msgs[0].seq;
-        if (first > 1) {
-            store.skipMsgs(0, first - 1)?;
-        }
-        var next = first;
-        while (rec.msgs.length > 0) {
-            let m = rec.msgs.remove(0);
-            while (next < m.seq) {
-                let _ = store.skipMsg(0)?;
-                next += 1;
+    var erased = Vector<u64>.create();
+    while (rec.events.length > 0) {
+        let ev = rec.events.remove(0);
+        let seq = ev.msg.seq;
+        let last = store.indexState().lastSeq;
+        if (ev.kind == FS_EVENT_TOMB) {
+            if (seq <= last) {
+                let _ = store.removeMsg(seq, false);
+            } else {
+                fsSkipTo(store, seq)?;
             }
-            store.storeRawMsg(m.subject.view(), m.hdr.view(), m.msg.view(), m.seq, m.ts, false)?;
-            next = m.seq + 1;
+            continue;
         }
-        if (rec.lastSeq >= next) {
-            store.skipMsgs(0, rec.lastSeq - next + 1)?;
+        if (seq <= last) {
+            continue;
+        }
+        if (ev.kind == FS_EVENT_SKIP) {
+            fsSkipTo(store, seq)?;
+            continue;
+        }
+        if (seq > last + 1) {
+            fsSkipTo(store, seq - 1)?;
+        }
+        store.storeRawMsg(ev.msg.subject.view(), ev.msg.hdr.view(), ev.msg.msg.view(), seq, ev.msg.ts, false)?;
+        if (ev.kind == FS_EVENT_ERASED && !erased.push(seq).isOk()) {
+            return Err(StoreError.NoMemory);
         }
     }
+    // An erased message whose tombstone was not written (its block emptied) is gone all the same.
+    for (i in 0..erased.length) {
+        let _ = store.removeMsg(erased[i], false);
+    }
+    if (rec.records && store.msgCountNow() == 0) {
+        let last = store.indexState().lastSeq;
+        store.restoreEmpty(last);
+    }
     store.restoreTimes(rec.lastTime);
+    return Ok();
+}
+
+/// The sequences up to `seq` used: skipped (holes in range, or the first moving when the store is empty).
+fn fsSkipTo(store: borrow mut MemStore, seq: u64) -> Result<void, StoreError> {
+    let last = store.indexState().lastSeq;
+    if (seq <= last) {
+        return Ok();
+    }
+    if (store.msgCountNow() == 0) {
+        return store.skipMsgs(0, seq - last);
+    }
+    var s = last;
+    while (s < seq) {
+        let _ = store.skipMsg(0)?;
+        s += 1;
+    }
     return Ok();
 }
 
@@ -765,7 +996,14 @@ public fn persistRemovals(
     }
     let lastTime = store.indexState().lastTime;
     for (i in 0..removed.length) {
+        if (removed[i].erase) {
+            disk.erase(ops, removed[i].seq)?;
+        }
         disk.appendTombstone(ops, removed[i].seq, lastTime)?;
+    }
+    // Compaction: once the tombstones outnumber the messages (and are many), the blocks are written again.
+    if (disk.tombs > 1000 && disk.tombs > store.msgCountNow()) {
+        return disk.rewrite(ops, store);
     }
     return Ok();
 }

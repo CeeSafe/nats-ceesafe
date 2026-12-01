@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b next (index.db, erasure, blocks, compaction) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c next (consumer state and recovery) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -1981,6 +1981,34 @@ What was run, 2026-12-01:
   other's: the four answers are the same.
 - Suite `js` (29 cases) and the full regression with the alloc sweep (132 tests, 0 failures in 9,588 sweep runs):
   the same.
+
+**Step 4b, erasure, blocks, compaction, and recovery as history** (2026-12-01; filestore.go's eraseMsg,
+dynBlkSize, checkLastBlock, compact, recoverFullState's role):
+- **Recovery replays the history.** nats-server writes no tombstone for a message its limits remove (it keeps
+  that in index.db), so reading the blocks back and applying the limits to what is left came out a message off
+  when a delete followed a limit's removal (found by the chained probe below). Recovery now replays the records in
+  the order the blocks hold them, which is the order they were written (a tombstone is appended when its message
+  goes): a message stored at its sequence, a skip's sequence used, a tombstone's message removed, and an erased
+  record (longer than an empty one) as a message of its size until its tombstone. The store's limits then remove
+  what they removed at the time. index.db is not read: this way does not need it.
+- **index.db removed** when this server takes a directory: it keeps the blocks, not that file, and a nats-server
+  started on the directory later would otherwise trust a state file that no longer matches them.
+- **Erasure:** a message deleted with erase (the API's default) is overwritten where it is, as eraseMsg does: the
+  record keeps its length, with the erase bit, no time, random bytes and their hash. The store knows where each
+  message's record is (block, offset, length).
+- **Blocks:** dynBlkSize's block size (from max_bytes: 32 kB, 8 MB, or 4 MB between, as nats-server rounds it;
+  else 8 MB for limits retention, 4 MB for the others); a record that would take a block past it starts the next.
+- **Compaction:** once tombstones pass 1,000 and outnumber the messages, the blocks are written again from the
+  index (nats-server compacts block by block; the files differ, the contents read the same).
+- Not yet: writing index.db (nats-server rebuilds without it), compaction of a single block in place.
+
+What was run, 2026-12-01:
+- **Chained directories:** the probe writes with one server, changes the directory with a second (more messages, a
+  delete, a stream with max_bytes rolling over four blocks, a stream of 1,500 messages kept to 10, which compacts),
+  and reads with a third: all seven chains of the two servers (nats-server three times, this server three times,
+  and the mixes) give the same stream infos and message gets. Erased payloads are absent from the blocks of both.
+- The store's restart seeds again, with 300-byte blocks in the test (several blocks per script): 30 seeds the same.
+- Suite `js` (29 cases) and the full regression with the alloc sweep (132 tests, 0 failures in 9,588 sweep runs).
 
 ## Later phases
 
