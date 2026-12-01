@@ -45,6 +45,8 @@ struct JsStream {
     dedupe: Vector<DedupeEntry>;
     lastMsgId: Vector<u8>;
     consumers: Vector<JsConsumer>;
+    /// A file stream's directory (null for memory storage).
+    disk: StreamDisk?;
 }
 
 /// A consumer: its name, checked configuration and creation time; the next stream sequence to look at (sseq) and
@@ -119,6 +121,11 @@ public struct JetStream {
     jsDomain: String;
     /// The interest asked of the router for the push consumer the request at hand may create; taken by it.
     pushHint: JsPushHint?;
+    /// The store directory's root (the store_dir option, or $TMPDIR/nats) and the account names, for file streams.
+    jsStoreRoot: String;
+    jsNames: Vector<String>;
+    /// File changes the work so far made, for the task to run on a worker thread.
+    diskOps: Vector<DiskOp>;
     out: Vector<Cmd>;
 }
 
@@ -137,6 +144,38 @@ public async fn jetStreamTask(
     commands: Channel<Batch>,
 ) -> Result<void, ServeError> {
     var state = js;
+    // The file streams written before: read back (on a worker thread), and their subjects subscribed before any
+    // work is taken.
+    var accounts = Vector<String?>.create();
+    for (a in 0..state.jsNames.length) {
+        let name: String? = if (state.jsAccounts[a]) copyText(state.jsNames[a].view()) else null;
+        if (!accounts.push(name).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    let root = copyText(state.jsStoreRoot.view());
+    let found = await Async.blocking(() => findStreams(root.view(), borrow accounts));
+    match (found) {
+        Ok(list) => {
+            var streams = list;
+            while (streams.length > 0) {
+                let f = streams.remove(0);
+                match (state.jsAdoptStream(f)) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+            }
+        }
+        Err(DiskError.NoMemory) => { return Err(ServeError.NoMemory); }
+        Err(_) => {}
+    }
+    let first = replace(mut state.out, Vector<Cmd>.create());
+    if (first.length > 0) {
+        match (await commands.sendAsync(Batch { from: 0, cmds: first })) {
+            Ok() => {}
+            Err(_) => { return Ok(); }
+        }
+    }
     loop {
         // The next inactive consumer's time bounds the wait.
         let next = state.nextDeletion();
@@ -226,6 +265,11 @@ public async fn jetStreamTask(
                 }
             }
             null => {}
+        }
+        // The disk first: a message is written before its PubAck goes.
+        let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+        if (ops.length > 0) {
+            let _ = await Async.blocking(() => runDiskOps(borrow ops));
         }
         let cmds = replace(mut state.out, Vector<Cmd>.create());
         if (cmds.length > 0) {
@@ -388,6 +432,7 @@ impl JetStream {
         system: u32,
         serverId: StringView,
         domain: StringView,
+        storeRoot: StringView,
     ) -> Result<JetStream, AllocError> {
         var js = JetStream {
             jsAccounts: Vector<bool>.create(),
@@ -398,6 +443,9 @@ impl JetStream {
             jsAccountHash: Vector<Vector<u8>>.create(),
             jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
             pushHint: null,
+            jsStoreRoot: jsDup(storeRoot)?,
+            jsNames: Vector<String>.create(),
+            diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
         };
         for (a in 0..names.length) {
@@ -414,6 +462,7 @@ impl JetStream {
             js.jsApiTotal.push(0)?;
             js.jsApiErrors.push(0)?;
             js.jsAccountHash.push(hashSize(names[a].view().bytes(), 8))?;
+            js.jsNames.push(jsDup(names[a].view())?)?;
         }
         return Ok(js);
     }
@@ -771,9 +820,6 @@ impl JetStream {
                 "",
             );
         }
-        if (!jsMemoryStorage(borrow cfg)) {
-            return this.jsFail(account, reply, kind, jsError(500, 10049, "file storage is not supported yet"), "");
-        }
         // An existing stream: the same configuration gives it back; another is an error.
         match (this.streamIndex(account, name)) {
             Some(i) => {
@@ -799,16 +845,36 @@ impl JetStream {
                 "",
             );
         }
+        let created = truncate<i64>(nowNs());
+        var store = MemStore.create(jsStoreConfig(borrow cfg));
+        var disk: StreamDisk? = null;
+        if (!jsMemoryStorage(borrow cfg)) {
+            // newFileStore: the stream's directory with its metadata.
+            store.fileSized = true;
+            match (this.jsCreateDisk(account, borrow cfg, created)) {
+                Ok(d) => { disk = d; }
+                Err(DiskError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {
+                    return this.jsFail(
+                        account,
+                        reply,
+                        kind,
+                        jsError(500, 10049, "could not create storage directory for stream"),
+                        "",
+                    );
+                }
+            }
+        }
         this.jsSubscribe(account, borrow cfg.subjects, true)?;
-        let store = MemStore.create(jsStoreConfig(borrow cfg));
         let stream = JsStream {
             account: account,
             cfg: cfg,
-            created: truncate<i64>(nowNs()),
+            created: created,
             store: store,
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
             consumers: Vector<JsConsumer>.create(),
+            disk: disk,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -893,6 +959,7 @@ impl JetStream {
         this.jsSubscribe(account, borrow came, true)?;
         let storeCfg = jsStoreConfig(borrow checked);
         this.streams[index].cfg = checked;
+        this.jsWriteMeta(index)?;
         match (this.streams[index].store.updateConfig(storeCfg)) {
             Ok() => {}
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -990,6 +1057,10 @@ impl JetStream {
             this.jsConsumerGone(index, i)?;
         }
         let gone = this.streams.remove(index);
+        match (borrow gone.disk) {
+            Some(d) => { let _ = d.destroy(mut this.diskOps); }
+            null => {}
+        }
         this.jsSubscribe(account, borrow gone.cfg.subjects, false)?;
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
@@ -1469,6 +1540,12 @@ impl JetStream {
                 Ok(s) => s,
                 Err(_) => { return Err(RouterError.NoMemory); }
             };
+            var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+            match (borrow mut this.streams[index].disk) {
+                Some(d) => { let _ = d.appendSkip(mut ops, seq, now); }
+                null => {}
+            }
+            this.diskOps = ops;
             this.streams[index].lastMsgId = msgId;
             if (this.streams[index].lastMsgId.length > 0 && this.streams[index].cfg.duplicates > 0) {
                 var id = Vector<u8>.create();
@@ -1487,6 +1564,22 @@ impl JetStream {
             return this.jsPubAck(account, reply, index, seq, false);
         }
         let stored = this.streams[index].store.storeMsg(subject, hdr, msg, now);
+        // The message on disk before what its limits removed.
+        match (stored) {
+            Ok(s) => {
+                var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+                let wrote = match (borrow mut this.streams[index].disk) {
+                    Some(d) => d.appendMsg(mut ops, s, subject, hdr, msg, now),
+                    null => Ok(),
+                };
+                this.diskOps = ops;
+                match (wrote) {
+                    Err(DiskError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    _ => {}
+                }
+            }
+            Err(_) => {}
+        }
         this.jsStoreEvents(index)?;
         let seq = match (stored) {
             Ok(s) => s,
@@ -1656,6 +1749,109 @@ fn jsUpdateCheck(old: borrow StreamCfg, new: StreamCfg) -> Result<StreamCfg, JsE
         cfg.allowRollup = false;
     }
     return Ok(cfg);
+}
+
+impl JetStream {
+    /// newFileStore for a new stream: its directory under the store's root, with meta.inf and meta.sum.
+    fn jsCreateDisk(
+        borrow mut this,
+        account: u32,
+        cfg: borrow StreamCfg,
+        created: i64,
+    ) -> Result<StreamDisk, DiskError> {
+        let dir = match (streamDirFor(
+            this.jsStoreRoot.view(),
+            this.jsNames[account as usize].view(),
+            cfg.name.view(),
+        )) {
+            Ok(d) => d,
+            Err(_) => { return Err(DiskError.NoMemory); }
+        };
+        let meta = match (jsStreamMeta(cfg, created)) {
+            Ok(m) => m,
+            Err(_) => { return Err(DiskError.NoMemory); }
+        };
+        // A directory left from a stream of the same name goes first (CreateStream).
+        return StreamDisk.create(mut this.diskOps, dir.view(), cfg.name.view(), meta.view());
+    }
+
+    /// writeStreamMeta after an update.
+    fn jsWriteMeta(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let meta = match (jsStreamMeta(borrow this.streams[index].cfg, this.streams[index].created)) {
+            Ok(m) => m,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+        match (borrow this.streams[index].disk) {
+            Some(d) => { let _ = d.writeMeta(mut ops, meta.view()); }
+            null => {}
+        }
+        this.diskOps = ops;
+        return Ok();
+    }
+
+    /// A stream directory read at start (recoverStreams): its configuration checked again, its messages into a store
+    /// in the file store's mode, its subjects subscribed. One that does not hold together is left out.
+    public fn jsAdoptStream(borrow mut this, found: FoundStream) -> Result<void, RouterError> {
+        let account = found.account;
+        var rec = found.rec;
+        let dir = found.dir.view();
+        let name = found.name.view();
+        var given = match (decodeStreamCfg(rec.meta.view())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        if (setStaticMetadata(mut given).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        let cfg = match (checkStreamCfg(borrow given)) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        var store = MemStore.create(jsStoreConfig(borrow cfg));
+        store.fileSized = true;
+        match (replayInto(mut store, mut rec)) {
+            Ok() => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return Ok(); }
+        }
+        var ignored = false;
+        let _ = store.takeRemovals(mut ignored);
+        let disk = match (StreamDisk.open(dir, name, rec.lastBlock)) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        this.jsSubscribe(account, borrow cfg.subjects, true)?;
+        let stream = JsStream {
+            account: account,
+            cfg: cfg,
+            created: rec.created,
+            store: store,
+            dedupe: Vector<DedupeEntry>.create(),
+            lastMsgId: Vector<u8>.create(),
+            consumers: Vector<JsConsumer>.create(),
+            disk: disk,
+        };
+        if (!this.streams.push(stream).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+}
+
+/// meta.inf: {"Created":<time>, then the stream's configuration as the API writes it without its dynamic
+/// metadata (FileStreamInfo).
+fn jsStreamMeta(cfg: borrow StreamCfg, created: i64) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    writeStreamCfg(mut body, cfg, "", JS_API_LEVEL)?;
+    var out = Vector<u8>.create();
+    out.extend("{\"Created\":".bytes())?;
+    jsonTime(mut out, created)?;
+    if (body.length > 2) {
+        out.push(44u8)?;
+    }
+    out.extend(body.view()[1..body.length])?;
+    return Ok(out);
 }
 
 fn jsMemoryStorage(cfg: borrow StreamCfg) -> bool => match (cfg.storage) {

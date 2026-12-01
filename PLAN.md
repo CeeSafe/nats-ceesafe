@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a part 1 done 2026-12-01 (HighwayHash, the file store's semantics); part 2 next (the directory written and recovered) | `highwayhash.cee`, `store.cee` (file mode) |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b next (index.db, erasure, blocks, compaction) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -1946,6 +1946,41 @@ a truncate with no block for its sequence empties the store, multi-last with a s
 GetSeqFromTime's search over the block). The store oracle (scratchpad) gained `fcfg` (nats-server's fileStore in a
 new directory) and `restart`; 15 random seeds (about 38,000 operations, without truncate) are the same, and seed 7
 is the fixture `store_file.txt`.
+
+**Step 4a, part 2: the directory written and recovered** (2026-12-01; filestore.go's writeMsgRecord,
+writeTombstone, writeStreamMeta, rebuildStateFromBufLocked, recoverMsgs; jetstream.go's stream recovery; `filestore.cee`):
+- **The directory** as nats-server's: <store_dir>/jetstream/<account>/streams/<name> (without store_dir,
+  $TMPDIR/nats), meta.inf ({"Created":..., then the configuration without its dynamic metadata}) and meta.sum (its
+  hash, hex), msgs/<n>.blk and obs. File streams are now accepted (they were refused).
+- **Records** in nats-server's format with HighwayHash: a stored message, a skip (an empty record with the erase
+  bit; an interest stream's message with no consumer), a tombstone for each removal (nats-server writes none for a
+  removal by limits and relies on index.db, which comes in 4b; a tombstone says the same to its recovery). Removals
+  in bulk (purge, compact) write the block again from the index, aside and renamed over the others; with no
+  messages it keeps the last sequence as a skip (even 0, so a purged empty stream comes back with first 1, as
+  nats-server's does).
+- **Recovery** at JetStream's start: each stream directory's metadata (decoded and checked as a create's), its
+  blocks read in order (records whose hash fails end a block), tombstones applied, the messages replayed into a
+  store in the file store's mode (holes deleted, the last sequence kept; no records at all is a store never
+  written). Not read yet: index.db (4b), the consumers (4c), the duplicate window's ids.
+- **Not blocking the task:** CeeSafe does not let async code block its thread, so the JetStream task's handlers
+  queue the changes as DiskOps with their bytes made, and the task runs them on a worker thread (Async.blocking)
+  before it sends the work's answers (a message is on disk before its PubAck goes); recovery is read the same way.
+- Not yet: erasing a deleted message's bytes in place (4b), more than one block (writes go to the last block;
+  nats-server's blocks are read), sync to disk (nats-server's default does not sync each write either).
+
+What was run, 2026-12-01:
+- **Recovery against nats-server's:** the store oracle's scripts with `restart` (about one in 25 operations, the
+  file store stopped and opened again), 30 random seeds, about 75,000 operations, all the same; seed 5 is the
+  fixture `store_file.txt` (89 restarts). Differences on the way: an empty store comes back with first 1 or 0
+  (after a purge or never written), and a purge or compact that removed nothing still moves the sequences, so it
+  is written as a change.
+- **Directories across the two servers:** a probe (scratchpad `fsprobe/rw.py`) writes two file streams (a
+  per-subject limit, headers, a delete erased and one not, an interest stream's skip), stops the server, and
+  reads them back after a start: stream info with its deleted details and subjects, message gets 1 to 11, and the
+  next publish's sequence. nats-server reading its own directory, this server reading its own, each reading the
+  other's: the four answers are the same.
+- Suite `js` (29 cases) and the full regression with the alloc sweep (132 tests, 0 failures in 9,588 sweep runs):
+  the same.
 
 ## Later phases
 
