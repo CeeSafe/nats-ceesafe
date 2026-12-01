@@ -1,0 +1,201 @@
+// HighwayHash-64, the keyed hash nats-server's file store puts on each message record and on its metadata files
+// (github.com/minio/highwayhash v1.0.4's generic implementation: highwayhash_generic.go, and highwayhash.go's
+// Digest for writes in pieces and the last partial block).
+
+/// A HighwayHash digest with a 32-byte key, written in pieces.
+public struct HighwayHash {
+    state: [u64; 16];
+    key: [u8; 32];
+    buffer: [u8; 32];
+    offset: usize;
+}
+
+const HH_V0: usize = 0;
+const HH_V1: usize = 4;
+const HH_MUL0: usize = 8;
+const HH_MUL1: usize = 12;
+
+fn hhLoad(b: Slice<u8>, at: usize) -> u64 {
+    var v: u64 = 0;
+    for (i in 0..8) {
+        v |= (b[at + i] as u64) << ((i as u64) * 8);
+    }
+    return v;
+}
+
+fn hhInit0(i: usize) -> u64 {
+    let v = [0xdbe6d5d5fe4cce2fu64, 0xa4093822299f31d0u64, 0x13198a2e03707344u64, 0x243f6a8885a308d3u64];
+    return v[i];
+}
+
+fn hhInit1(i: usize) -> u64 {
+    let v = [0x3bd39e10cb0ef593u64, 0xc0acf169b5f18a8cu64, 0xbe5466cf34e90c6cu64, 0x452821e638d01377u64];
+    return v[i];
+}
+
+/// zipperMerge(v0, v1) into its two results.
+fn hhZipper(val0: u64, val1: u64, res: borrow mut u64, res2: borrow mut u64) {
+    var r = val0 & (0xffu64 << 16);
+    var r2 = (val0 & (0xffu64 << 56)).wrappingAdd(val1 & (0xffu64 << 16));
+    r = r.wrappingAdd((val1 & (0xffu64 << 56)) >> 8);
+    r2 = r2.wrappingAdd((val0 & (0xffu64 << 48)) >> 8);
+    r = r.wrappingAdd(((val0 & (0xffu64 << 40)).wrappingAdd(val1 & (0xffu64 << 48))) >> 16);
+    r2 = r2.wrappingAdd((val1 & (0xffu64 << 40)) >> 16);
+    r = r.wrappingAdd(((val0 & (0xffu64 << 24)).wrappingAdd(val1 & (0xffu64 << 32))) >> 24);
+    r2 = r2.wrappingAdd(((val1 & (0xffu64 << 24)).wrappingAdd(val0 & (0xffu64 << 32))) >> 24);
+    r = r.wrappingAdd((val0 & (0xffu64 << 8)) << 32);
+    r2 = r2.wrappingAdd((val1 & 0xffu64) << 48);
+    r = r.wrappingAdd(val0 << 56);
+    r2 = r2.wrappingAdd((val1 & (0xffu64 << 8)) << 24);
+    *res = r;
+    *res2 = r2;
+}
+
+/// updateGeneric for one 32-byte block.
+fn hhUpdate(state: borrow mut [u64; 16], m: Slice<u8>) {
+    for (i in 0..4) {
+        state[HH_V1 + i] = state[HH_V1 + i].wrappingAdd(hhLoad(m, i * 8).wrappingAdd(state[HH_MUL0 + i]));
+        state[HH_MUL0 + i] ^= (state[HH_V1 + i] & 0xffffffffu64).wrappingMul(state[HH_V0 + i] >> 32);
+        state[HH_V0 + i] = state[HH_V0 + i].wrappingAdd(state[HH_MUL1 + i]);
+        state[HH_MUL1 + i] ^= (state[HH_V0 + i] & 0xffffffffu64).wrappingMul(state[HH_V1 + i] >> 32);
+    }
+    var a: u64 = 0;
+    var b: u64 = 0;
+    hhZipper(state[HH_V1], state[HH_V1 + 1], mut a, mut b);
+    state[HH_V0] = state[HH_V0].wrappingAdd(a);
+    state[HH_V0 + 1] = state[HH_V0 + 1].wrappingAdd(b);
+    hhZipper(state[HH_V1 + 2], state[HH_V1 + 3], mut a, mut b);
+    state[HH_V0 + 2] = state[HH_V0 + 2].wrappingAdd(a);
+    state[HH_V0 + 3] = state[HH_V0 + 3].wrappingAdd(b);
+    hhZipper(state[HH_V0], state[HH_V0 + 1], mut a, mut b);
+    state[HH_V1] = state[HH_V1].wrappingAdd(a);
+    state[HH_V1 + 1] = state[HH_V1 + 1].wrappingAdd(b);
+    hhZipper(state[HH_V0 + 2], state[HH_V0 + 3], mut a, mut b);
+    state[HH_V1 + 2] = state[HH_V1 + 2].wrappingAdd(a);
+    state[HH_V1 + 3] = state[HH_V1 + 3].wrappingAdd(b);
+}
+
+fn hhRot32(v: u64) -> u64 => (v >> 32) | (v << 32);
+
+/// hashBuffer: the last partial block, with its length mixed in.
+fn hhLastBlock(state: borrow mut [u64; 16], buffer: borrow [u8; 32], offset: usize) {
+    let off = offset as u64;
+    let mod32 = (off << 32).wrappingAdd(off);
+    for (i in 0..4) {
+        state[i] = state[i].wrappingAdd(mod32);
+    }
+    for (i in 0..4) {
+        let s = state[i + 4];
+        let t0 = truncate<u32>(s & 0xffffffffu64).rotateLeft(truncate<u32>(off));
+        let t1 = truncate<u32>(s >> 32).rotateLeft(truncate<u32>(off));
+        state[i + 4] = ((t1 as u64) << 32) | (t0 as u64);
+    }
+    var block = [0u8; 32];
+    let mod4 = offset & 3;
+    let remain = offset - mod4;
+    for (i in 0..remain) {
+        block[i] = buffer[i];
+    }
+    if (offset >= 16) {
+        for (i in 0..4) {
+            block[28 + i] = buffer[offset - 4 + i];
+        }
+    } else if (mod4 != 0) {
+        var last: u32 = buffer[remain] as u32;
+        last = last.wrappingAdd((buffer[remain + (mod4 >> 1)] as u32) << 8);
+        last = last.wrappingAdd((buffer[offset - 1] as u32) << 16);
+        for (i in 0..4) {
+            block[16 + i] = truncate<u8>(last >> (truncate<u32>(i) * 8));
+        }
+    }
+    hhUpdate(state, block[..]);
+}
+
+impl HighwayHash {
+    /// NewDigest64 with a 32-byte key.
+    public fn create(key: Slice<u8>) -> HighwayHash {
+        var h = HighwayHash { state: [0u64; 16], key: [0u8; 32], buffer: [0u8; 32], offset: 0 };
+        for (i in 0..32) {
+            h.key[i] = if (i < key.length) key[i] else 0;
+        }
+        h.reset();
+        return h;
+    }
+
+    /// initializeGeneric.
+    public fn reset(borrow mut this) {
+        var k = [0u64; 4];
+        for (i in 0..4) {
+            k[i] = hhLoad(this.key[..], i * 8);
+        }
+        for (i in 0..4) {
+            this.state[HH_MUL0 + i] = hhInit0(i);
+            this.state[HH_MUL1 + i] = hhInit1(i);
+            this.state[HH_V0 + i] = hhInit0(i) ^ k[i];
+            this.state[HH_V1 + i] = hhInit1(i) ^ hhRot32(k[i]);
+        }
+        this.offset = 0;
+    }
+
+    public fn write(borrow mut this, p: Slice<u8>) {
+        var at: usize = 0;
+        if (this.offset > 0) {
+            let remaining = 32 - this.offset;
+            if (p.length < remaining) {
+                for (i in 0..p.length) {
+                    this.buffer[this.offset + i] = p[i];
+                }
+                this.offset += p.length;
+                return;
+            }
+            for (i in 0..remaining) {
+                this.buffer[this.offset + i] = p[i];
+            }
+            let full = this.buffer;
+            hhUpdate(mut this.state, full[..]);
+            at = remaining;
+            this.offset = 0;
+        }
+        while (p.length - at >= 32) {
+            hhUpdate(mut this.state, p[at..at + 32]);
+            at += 32;
+        }
+        for (i in at..p.length) {
+            this.buffer[i - at] = p[i];
+        }
+        this.offset = p.length - at;
+    }
+
+    /// Sum64: the digest of what was written (the state is left as it is).
+    public fn sum64(borrow this) -> u64 {
+        var state = this.state;
+        if (this.offset > 0) {
+            hhLastBlock(mut state, borrow this.buffer, this.offset);
+        }
+        for (r in 0..4) {
+            var tmp = [0u8; 32];
+            let perm = [
+                hhRot32(state[HH_V0 + 2]),
+                hhRot32(state[HH_V0 + 3]),
+                hhRot32(state[HH_V0]),
+                hhRot32(state[HH_V0 + 1]),
+            ];
+            for (k in 0..4) {
+                for (i in 0..8) {
+                    tmp[k * 8 + i] = truncate<u8>(perm[k] >> ((i as u64) * 8));
+                }
+            }
+            hhUpdate(mut state, tmp[..]);
+        }
+        return state[HH_V0].wrappingAdd(state[HH_V1]).wrappingAdd(state[HH_MUL0]).wrappingAdd(state[HH_MUL1]);
+    }
+
+    /// Sum: the digest's eight bytes, little-endian, appended.
+    public fn sum(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        let h = this.sum64();
+        for (i in 0..8) {
+            out.push(truncate<u8>(h >> (truncate<u64>(i) * 8)))?;
+        }
+        return Ok();
+    }
+}

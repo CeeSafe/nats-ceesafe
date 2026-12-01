@@ -12,6 +12,8 @@ public enum StoreError {
     MaxMsgsPerSubject,
     SequenceMismatch,
     TooManyResults,
+    /// The file store's errDeletedMsg: a sequence in range whose message was removed.
+    Deleted,
     NoMemory,
 }
 
@@ -25,6 +27,7 @@ public fn storeErrorText(e: StoreError) -> StringView => match (e) {
     StoreError.MaxMsgsPerSubject => "maximum messages per subject exceeded",
     StoreError.SequenceMismatch => "expected sequence does not match store",
     StoreError.TooManyResults => "too many matching results for request",
+    StoreError.Deleted => "deleted message",
     StoreError.NoMemory => "out of memory",
 };
 
@@ -95,6 +98,11 @@ public struct SubjectState {
 /// memStoreMsgSize: the subject, header and body, and 16 for the sequence and time.
 public fn memStoreMsgSize(subject: Slice<u8>, hdr: Slice<u8>, msg: Slice<u8>) -> u64 =>
     (subject.length + hdr.length + msg.length + 16) as u64;
+
+/// fileStoreMsgSize: a message record's length (22 bytes of header, the subject, the headers with their length,
+/// the payload and the 8-byte hash).
+public fn fileStoreMsgSize(subject: Slice<u8>, hdr: Slice<u8>, msg: Slice<u8>) -> u64 =>
+    (22 + subject.length + msg.length + 8 + (if (hdr.length > 0) 4 + hdr.length else 0)) as u64;
 
 /// getHeaderKeyIndex and sliceHeader: a header's value, as nats-server finds it (the key after a CRLF, then ':').
 public fn sliceHeader<region r>(key: Slice<u8>, hdr: Slice<r, u8>) -> Slice<r, u8>? {
@@ -177,6 +185,10 @@ public struct StoreRemoval {
 
 /// The memory store (memStore).
 public struct MemStore {
+    /// Sizes as the file store counts them (fileStoreMsgSize: the record's length), for a file store's index.
+    public fileSized: bool;
+    /// The file store's last block's last record time (mb.last.ts): a skip's record carries the clock's time.
+    blockLastTs: i64;
     /// What the last operations removed, for the stream's consumers (storeUpdates).
     removals: Vector<StoreRemoval>;
     bulk: bool;
@@ -193,6 +205,8 @@ public struct MemStore {
     lastTime: i64;
 
     public fn create(cfg: StoreConfig) -> MemStore => MemStore {
+        fileSized: false,
+        blockLastTs: 0,
         removals: Vector<StoreRemoval>.create(),
         bulk: false,
         cfg: cfg,
@@ -235,6 +249,11 @@ public struct MemStore {
         return Ok();
     }
 
+    fn dmapHas(borrow this, seq: u64) -> bool {
+        let at = this.dmapFind(seq);
+        return at < this.dmap.length && this.dmap[at] == seq;
+    }
+
     fn dmapDelete(borrow mut this, seq: u64) {
         let at = this.dmapFind(seq);
         if (at < this.dmap.length && this.dmap[at] == seq) {
@@ -247,8 +266,11 @@ public struct MemStore {
         null => null,
     };
 
+    fn msgSize(borrow this, subject: Slice<u8>, hdr: Slice<u8>, msg: Slice<u8>) -> u64 =>
+        if (this.fileSized) fileStoreMsgSize(subject, hdr, msg) else memStoreMsgSize(subject, hdr, msg);
+
     fn sizeOf(borrow this, seq: u64) -> u64 => match (this.msgs.get(borrow seq)) {
-        Some(m) => memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view()),
+        Some(m) => this.msgSize(m.subject.view(), m.hdr.view(), m.msg.view()),
         null => 0,
     };
 
@@ -366,7 +388,7 @@ public struct MemStore {
             if (this.cfg.maxMsgs > 0 && this.msgCount >= truncate<u64>(this.cfg.maxMsgs) && !asl) {
                 return Err(StoreError.MaxMsgs);
             }
-            if (this.cfg.maxBytes > 0 && this.bytes + memStoreMsgSize(
+            if (this.cfg.maxBytes > 0 && this.bytes + this.msgSize(
                 subject,
                 hdr,
                 msg,
@@ -382,8 +404,8 @@ public struct MemStore {
                     null => 0,
                 };
                 let smaller = match (this.msgs.get(borrow first)) {
-                    Some(m) => memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view()) <
-                        memStoreMsgSize(subject, hdr, msg),
+                    Some(m) => this.msgSize(m.subject.view(), m.hdr.view(), m.msg.view()) <
+                        this.msgSize(subject, hdr, msg),
                     null => true,
                 };
                 if (smaller) {
@@ -413,9 +435,10 @@ public struct MemStore {
             this.firstTime = ts;
         }
         this.msgCount += 1;
-        this.bytes += memStoreMsgSize(subject, hdr, msg);
+        this.bytes += this.msgSize(subject, hdr, msg);
         this.lastSeq = seq;
         this.lastTime = ts;
+        this.blockLastTs = ts;
         if (subject.length > 0) {
             if (known) {
                 var over = false;
@@ -507,6 +530,7 @@ public struct MemStore {
 
     /// SkipMsg.
     public fn skipMsg(borrow mut this, given: u64) -> Result<u64, StoreError> {
+        this.blockLastTs = 9223372036854775807;
         var seq = given;
         if (seq != this.lastSeq + 1) {
             if (seq > 0) {
@@ -533,6 +557,7 @@ public struct MemStore {
 
     /// SkipMsgs.
     public fn skipMsgs(borrow mut this, given: u64, num: u64) -> Result<void, StoreError> {
+        this.blockLastTs = 9223372036854775807;
         var seq = given;
         if (seq != this.lastSeq + 1) {
             if (seq > 0) {
@@ -628,6 +653,20 @@ public struct MemStore {
 
     /// removeMsg (and EraseMsg, whose overwriting a map deletion makes moot here).
     public fn removeMsg(borrow mut this, seq: u64, secure: bool) -> Result<bool, StoreError> {
+        if (this.fileSized) {
+            // The file store's removeMsg: nothing to remove outside the stream's range is an error
+            // (selectMsgBlock finds no block).
+            if (seq == 0) {
+                return Err(StoreError.NotFound);
+            }
+            if (seq < this.firstSeq || seq > this.lastSeq || this.msgCount == 0) {
+                return Err(if (seq <= this.lastSeq) StoreError.NotFound else StoreError.Eof);
+            }
+            // In range but not there: deleted (in the block's delete map) is nothing to do, a hole is not found.
+            if (!this.msgs.contains(borrow seq)) {
+                return if (this.dmapHas(seq)) Ok(false) else Err(StoreError.NotFound);
+            }
+        }
         let subject = match (this.subjectOf(seq)) {
             Some(s) => copyBytes(s)?,
             null => { return Ok(false); }
@@ -657,7 +696,7 @@ public struct MemStore {
             Some(m) => m,
             null => { return Ok(false); }
         };
-        var size = memStoreMsgSize(removed.subject.view(), removed.hdr.view(), removed.msg.view());
+        var size = this.msgSize(removed.subject.view(), removed.hdr.view(), removed.msg.view());
         if (this.msgCount > 0) {
             this.msgCount -= 1;
             if (size > this.bytes) {
@@ -786,7 +825,7 @@ public struct MemStore {
             while (s >= fseq) {
                 match (this.msgs.remove(borrow s)) {
                     Some(m) => {
-                        bytes += memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view());
+                        bytes += this.msgSize(m.subject.view(), m.hdr.view(), m.msg.view());
                         purged += 1;
                         this.removeSeqPerSubject(m.subject.view(), s)?;
                     }
@@ -847,6 +886,14 @@ public struct MemStore {
             this.dmap = Vector<u64>.create();
             return Ok();
         }
+        if (this.fileSized && (seq < this.firstSeq || seq > this.lastSeq || this.msgCount == 0)) {
+            // The file store's Truncate with no block for the sequence: every block goes, and the last sequence is
+            // the one given.
+            let _ = this.purge();
+            this.lastSeq = seq;
+            this.firstSeq = seq + 1;
+            return Ok();
+        }
         var purged: u64 = 0;
         var bytes: u64 = 0;
         let lastTime = match (this.msgs.get(borrow seq)) {
@@ -858,7 +905,7 @@ public struct MemStore {
             match (this.msgs.remove(borrow i)) {
                 Some(m) => {
                     purged += 1;
-                    bytes += memStoreMsgSize(m.subject.view(), m.hdr.view(), m.msg.view());
+                    bytes += this.msgSize(m.subject.view(), m.hdr.view(), m.msg.view());
                     this.removeSeqPerSubject(m.subject.view(), i)?;
                 }
                 null => {
@@ -905,7 +952,21 @@ public struct MemStore {
     }
 
     /// LoadMsg.
-    public fn loadMsg(borrow this, seq: u64) -> Result<StoredMsg, StoreError> {
+    public fn loadMsg(borrow this, seq0: u64) -> Result<StoredMsg, StoreError> {
+        var seq = seq0;
+        if (this.fileSized) {
+            // The file store's msgForSeq: 0 for the first, outside the range not found (or EOF), a removed one in
+            // range deleted.
+            if (seq == 0) {
+                seq = this.firstSeq;
+            }
+            if (seq < this.firstSeq || seq > this.lastSeq || this.msgCount == 0) {
+                return Err(if (seq <= this.lastSeq) StoreError.NotFound else StoreError.Eof);
+            }
+            if (!this.msgs.contains(borrow seq)) {
+                return Err(if (this.dmapHas(seq)) StoreError.Deleted else StoreError.NotFound);
+            }
+        }
         if (!this.msgs.contains(borrow seq)) {
             return Err(if (seq <= this.lastSeq) StoreError.NotFound else StoreError.Eof);
         }
@@ -1288,6 +1349,53 @@ public struct MemStore {
         return Ok();
     }
 
+    /// The file store's GetSeqFromTime (one block): none when the block's last time is earlier, else a binary
+    /// search that steps over removed messages as nats-server's does.
+    fn fileSeqFromTime(borrow this, ts: i64) -> u64 {
+        if (this.blockLastTs < ts) {
+            return this.lastSeq + 1;
+        }
+        var fseq = this.firstSeq;
+        var lseq = this.lastSeq;
+        var seq = lseq + 1;
+        while (fseq <= lseq) {
+            let mid = fseq + (lseq - fseq) / 2;
+            var off: u64 = 0;
+            var found: u64? = null;
+            loop {
+                if (this.msgs.contains(borrow (mid + off))) {
+                    found = mid + off;
+                    break;
+                }
+                off += 1;
+                if (mid + off > lseq) {
+                    break;
+                }
+            }
+            let at = match (found) {
+                Some(s) => s,
+                null => {
+                    if (mid == 0) {
+                        break;
+                    }
+                    lseq = mid - 1;
+                    continue;
+                }
+            };
+            let cts = this.tsOf(at) ?? 0;
+            if (cts >= ts) {
+                seq = at;
+                if (mid == fseq || mid == 0) {
+                    break;
+                }
+                lseq = mid - 1;
+            } else {
+                fseq = mid + off + 1;
+            }
+        }
+        return seq;
+    }
+
     fn tsOf(borrow this, seq: u64) -> i64? => match (this.msgs.get(borrow seq)) {
         Some(m) => Some(m.ts),
         null => null,
@@ -1295,6 +1403,9 @@ public struct MemStore {
 
     /// GetSeqFromTime: the first sequence stored at or after `ts` (a binary search over the times).
     public fn getSeqFromTime(borrow this, ts: i64) -> u64 {
+        if (this.fileSized) {
+            return this.fileSeqFromTime(ts);
+        }
         if (this.msgs.length() == 0) {
             return this.lastSeq + 1;
         }
@@ -1375,6 +1486,10 @@ public struct MemStore {
         maxAllowed: i64,
     ) -> Result<Vector<u64>, StoreError> {
         var seqs = Vector<u64>.create();
+        if (this.fileSized && (this.msgCount == 0 || (given != 0 && (given < this.firstSeq || given > this.lastSeq)))) {
+            // The file store's multiLastSeqsLocked: no block for the sequence, nothing.
+            return Ok(seqs);
+        }
         if (this.msgs.length() == 0) {
             return Ok(seqs);
         }

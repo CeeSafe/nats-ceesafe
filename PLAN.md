@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a part 1 done 2026-12-01 (HighwayHash, the file store's semantics); part 2 next (the directory written and recovered) | `highwayhash.cee`, `store.cee` (file mode) |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -1930,6 +1930,22 @@ What was run, 2026-12-01:
 - A probe against both servers printed the stream's state after each step of the first case: the same counts and
   sequences, with messages taken out as the case expects (4 stored, 2 after both acks, all gone with the last
   consumer).
+
+**Step 4, the file store, in parts:** 4a the hash (HighwayHash-64), the file store's semantics over the memory
+store's index, the record format, the stream directory (meta.inf, meta.sum, msgs/N.blk) written and read back, and
+recovery from the blocks; 4b index.db, deletes as tombstones and erasure, more than one block, compaction; 4c the
+consumers' state (obs/<name>/o.dat) and JetStream's recovery of streams and consumers at start; 4d compression and
+encryption. Each with directories written by either server read by the other.
+
+**Step 4a, part 1** (2026-12-01): `highwayhash.cee`, github.com/minio/highwayhash's 64-bit digest (the generic
+implementation, writes in pieces); a unit test against the Go module's digests (201: 0 to 99 bytes under two keys,
+and a record written in pieces). The memory store gained the file store's mode (`fileSized`): sizes are a record's
+length (fileStoreMsgSize), and the file store's answers where they differ from the memory store's (a remove or load
+outside the range is not found or EOF, a removed message in range is "deleted message" and a hole is not found,
+a truncate with no block for its sequence empties the store, multi-last with a sequence outside the range is empty,
+GetSeqFromTime's search over the block). The store oracle (scratchpad) gained `fcfg` (nats-server's fileStore in a
+new directory) and `restart`; 15 random seeds (about 38,000 operations, without truncate) are the same, and seed 7
+is the fixture `store_file.txt`.
 
 ## Later phases
 
