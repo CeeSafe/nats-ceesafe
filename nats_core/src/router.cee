@@ -372,7 +372,7 @@ public enum Cmd {
     /// What CONNECT set
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
-    LeafUp(u64, u32, bool),
+    LeafUp(u64, u32, bool, Permissions?),
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
     Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
@@ -484,6 +484,8 @@ struct Conn {
     /// A leaf connection this server made to a hub (a spoke's, unless the remote says hub): it is told only local
     /// interest, and messages from routes do not go up it.
     spoke: bool;
+    /// A leaf's permissions: publish, what is sent over it; subscribe, what is taken from it and the interest it hears.
+    leafPerms: ConnPermissions?;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
 }
@@ -2098,6 +2100,20 @@ public struct Router {
 
     fn isLds(subject: Slice<u8>) -> bool => subject.length > 5 && subject[0..5] == "$LDS.".bytes();
 
+    /// leafSendAllowed and leafReceiveAllowed: a leaf's permissions, which service replies pass.
+    fn leafAllows(borrow mut this, conn: u64, subject: Slice<u8>, send: bool) -> bool {
+        if (subject.length > 4 && subject[0..4] == "_R_.".bytes()) {
+            return true;
+        }
+        return match (this.conns.getMut(borrow conn)) {
+            Some(c) => match (borrow mut c.leafPerms) {
+                Some(p) => if (send) p.canPublish(subject) else p.canSubscribe(subject, null),
+                null => true,
+            },
+            null => true,
+        };
+    }
+
     fn isLeaf(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
         Some(c) => c.leaf,
         null => false,
@@ -2175,6 +2191,15 @@ public struct Router {
                     if (c.account != account || c.closing) {
                         continue;
                     }
+                    if (delta > 0) {
+                        let heard = match (borrow mut c.leafPerms) {
+                            Some(p) => p.canSubscribe(subject, null),
+                            null => true,
+                        };
+                        if (!heard) {
+                            continue;
+                        }
+                    }
                     let before = match (c.leafMap.get(borrow key)) {
                         Some(n) => *n,
                         null => 0,
@@ -2208,8 +2233,15 @@ public struct Router {
     /// initLeafNodeSmapAndSendSubs: a leaf bound to `account` is told all its interest but its own: every
     /// subscription (clients', routes', other leafs'), the service imports' subjects, the reply prefix's wildcard and
     /// the loop detection subject.
-    fn leafUp(borrow mut this, id: u64, account: u32, spoke: bool) -> Result<void, RouterError> {
+    fn leafUp(borrow mut this, id: u64, account: u32, spoke: bool, perms: Permissions?) -> Result<void, RouterError> {
         let lds = this.ldsOf(account)?;
+        var checks: ConnPermissions? = match (borrow perms) {
+            Some(p) => match (ConnPermissions.create(p)) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            null => null,
+        };
         var map = HashMap<Vector<u8>, i64>.create();
         for (s in 0..this.subs.length) {
             let sub = borrow this.subs[s];
@@ -2219,6 +2251,13 @@ public struct Router {
             // localSubs: a spoke hears its server's own interest and that of the leafs connected to it, not the
             // routes' or other spokes'.
             if (spoke && !this.localInterest(sub.conn) && !Router.isLds(sub.subject.view())) {
+                continue;
+            }
+            let heard = match (borrow mut checks) {
+                Some(c) => c.canSubscribe(sub.subject.view(), null),
+                null => true,
+            };
+            if (!heard) {
                 continue;
             }
             var key = Vector<u8>.create();
@@ -2291,6 +2330,7 @@ public struct Router {
             Some(c) => {
                 c.leaf = true;
                 c.spoke = spoke;
+                c.leafPerms = checks;
                 c.account = account;
                 c.leafMap = map;
             }
@@ -3860,6 +3900,7 @@ public struct Router {
                     leaf: false,
                     leafMap: HashMap<Vector<u8>, i64>.create(),
                     spoke: false,
+                    leafPerms: null,
                     protocol: 0,
                     buf: Vector<u8>.create(),
                     live: true,
@@ -4001,7 +4042,7 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
-            Cmd.LeafUp(id, account, spoke) => { this.leafUp(id, account, spoke)?; }
+            Cmd.LeafUp(id, account, spoke, perms) => { this.leafUp(id, account, spoke, perms)?; }
             Cmd.Shutdown(done) => {
                 this.shutdownEvent()?;
                 let _ = done.trySend(true);
@@ -4056,6 +4097,10 @@ public struct Router {
                 match (this.accountNamed(account.view())) {
                     Some(a) => {
                         let leaf = this.isLeaf(id);
+                        // leafMsgAllowed: what a leaf may not send here is dropped.
+                        if (leaf && !this.leafAllows(id, subject.view(), false)) {
+                            return Ok();
+                        }
                         this.fromRoute = !leaf;
                         this.fromLeaf = if (leaf) id else 0;
                         this.routedQueues = queues;
@@ -4599,9 +4644,11 @@ public struct Router {
                                 this.result = result;
                                 return Err(RouterError.NoMemory);
                             }
-                            this.addMappedLeafTarget(conn, target.view())?;
+                            if (this.leafAllows(conn, target.view(), true)) {
+                                this.addMappedLeafTarget(conn, target.view())?;
+                            }
                         }
-                    } else {
+                    } else if (this.leafAllows(conn, subject, true)) {
                         this.addRouteTarget(conn, null)?;
                     }
                 }
@@ -4664,6 +4711,9 @@ public struct Router {
                     if ((!viaLeaf && (this.fromRoute || fromSpoke)) ||
                         (viaLeaf && this.subs[m as usize].conn == this.fromLeaf) ||
                         (viaLeaf && this.fromRoute && this.isSpoke(this.subs[m as usize].conn))) {
+                        continue;
+                    }
+                    if (viaLeaf && !this.leafAllows(this.subs[m as usize].conn, subject, true)) {
                         continue;
                     }
                     // A route picked: it gets the message, with the group named.

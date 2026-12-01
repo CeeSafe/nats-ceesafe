@@ -1454,7 +1454,7 @@ The plan:
 |---|---|---|
 | 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | **done** 2026-12-01: `nats_core/src/leafs.cee`, `router.cee` (`leafUp`, `leafInterest`, `linkInterest`, leaf targets), `route.cee` (leaf mode), `options.cee`; suites `leaf`, `leaf_accounts`, `leaf_cluster` |
 | 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | **done** 2026-12-01 (user and password in the URL; credentials move to 6c): `leafs.cee` (`solicitLeaf`, `leafSolicited`, `leafRun`), `router.cee` (spokes), `options.cee` |
-| 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | |
+| 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | **done** 2026-12-01 but `leafnode_urls` (not followed yet): `leafs.cee` (TLS, `leafIdentity`, `credsParts`, deny lists), `nkeys.cee` (`seedKey`, `signNonce`, `seedUserKey`), `secure.cee` (`leafClientTlsConfig`), `router.cee` (`leafAllows`); suite `leaf_deny` |
 | 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | |
 
 **Step 6a, the hub** (2026-12-01):
@@ -1524,6 +1524,37 @@ What was run, 2026-12-01:
   both); in repeated runs messages crossed the surviving connection in 4 or 5 of 5 runs per arrangement, 5 of 5 for
   two nats-servers.
 - **Unit tests** (125) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,494 runs; every earlier suite is
+  unchanged.
+
+**Step 6c, leaf TLS, credentials and deny lists** (2026-12-01; createLeafNode, leafClientHandshakeIfNeeded,
+sendLeafConnect, leafRemoteDenyPermissions, leafMsgAllowed):
+- **TLS:** the hub's `leafnodes { tls {...} }`: INFO in the clear with `tls_required` (and `tls_verify` with verify),
+  then the handshake; client certificates are verified only with verify (unlike routes). A remote starts TLS after
+  the hub's INFO when the hub requires it, its `tls` block is there or its URL is tls://, trusting its ca_file (else
+  the system's roots), presenting its certificate when it has one, checking the hub's chain and the URL's host
+  unless insecure; everything after (compression included) runs over it.
+- **Credentials:** a remote's `credentials` (a creds file: the user JWT and nkey seed between the -----BEGIN and
+  ------END lines) or `nkey` (a user seed) signs the hub's nonce: CONNECT then has `jwt` or `nkey`, and `sig`. The
+  seed's Ed25519 key is its PKCS #8 DER (a fixed prefix and the 32 bytes); signatures are base64.RawURLEncoding.
+  The hub side was already able to take them (the server's users and JWTs, as a client's).
+- **Deny lists:** a remote's `deny_imports` and `deny_exports` are the connection's permissions (subscribe and
+  publish); `deny_imports` also goes in CONNECT as `deny_pub`, which the hub makes its publish deny on that
+  connection. On a leaf connection publish is what is sent over it, subscribe what is taken from it and the interest
+  it is told of; service replies pass both.
+
+What was run, 2026-12-01:
+- **Seeds against nkeys** (`tests/fixtures/nkey_seed.txt`, from github.com/nats-io/nkeys): the same public key and,
+  Ed25519 being deterministic, the same signature of a nonce; a seed with a bad CRC is refused.
+- **TLS:** the `leaf` suite over TLS, and with verify and client certificates, with the hub and the leaf each
+  nats-server or nats-ceesafe: the same; a leaf without the CA, and a verifying hub's leaf without a certificate, are
+  refused at the handshake in all four arrangements.
+- **Credentials** (an operator, an account, a bearer client user and a leaf creds file, made by a Go program outside
+  this tree) and **nkeys**: messages both ways through the leaf with every pairing; a creds leaf to an nkey hub is
+  refused with `Authorization Violation` in all four.
+- **Suite `leaf_deny`** (2 cases: a subject not imported, one not exported, each beside an allowed one): the same in
+  all four arrangements; nats-server's own transcripts show only the allowed subjects delivered.
+- **Kept:** a hub's `leafnode_urls` are not followed (a leaf reconnects to its configured URLs only).
+- **Unit tests** (126) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,506 runs; every earlier suite is
   unchanged.
 
 ## Later phases

@@ -9,6 +9,8 @@
 
 import json.Json;
 import json.JsonValue;
+import tls.TlsError;
+import tls.TlsErrors;
 import tls.TlsStream;
 
 /// A user of the leafnode port (parseLeafAuthorization): its password, and the account it binds the leaf to (empty:
@@ -27,6 +29,36 @@ public struct LeafRemote {
     public hub: bool;
     public compression: Compression;
     public rttThresholds: Vector<u64>;
+    /// tls: the client side's (its CA, its certificate for a hub that verifies, insecure), or a tls:// URL.
+    public tls: TlsOptions;
+    /// credentials (a file with the user's JWT and nkey seed) or nkey (a user seed): the hub's nonce is signed.
+    public credentials: String;
+    public nkey: String;
+    /// deny_imports and deny_exports (leafRemoteDenyPermissions): subjects not taken from the hub, and not sent to it.
+    public denyImports: Vector<String>;
+    public denyExports: Vector<String>;
+}
+
+/// A leaf connection's permissions: publish, what may be sent over it; subscribe, what may be taken from it and what
+/// interest it is told of. A remote's deny lists, or on the hub the leaf's deny_pub.
+public fn leafDenyPermissions(denyExports: borrow Vector<String>, denyImports: borrow Vector<String>) -> Permissions? {
+    if (denyExports.length == 0 && denyImports.length == 0) {
+        return null;
+    }
+    var p = Permissions.none();
+    if (denyExports.length > 0) {
+        p.publish.deny = match (copyTexts(denyExports)) {
+            Ok(l) => l,
+            Err(_) => Vector<String>.create(),
+        };
+    }
+    if (denyImports.length > 0) {
+        p.subscribe.deny = match (copyTexts(denyImports)) {
+            Ok(l) => l,
+            Err(_) => Vector<String>.create(),
+        };
+    }
+    return p;
 }
 
 /// The leafnodes block: the port leafs connect to, who may connect, and the compression offered.
@@ -43,6 +75,9 @@ public struct LeafOptions {
     public compression: Compression;
     public rttThresholds: Vector<u64>;
     public noAdvertise: bool;
+    /// tls: the leafnode port's (INFO in the clear with tls_required, then the handshake; client certificates
+    /// verified only with verify).
+    public tls: TlsOptions;
     /// remotes, and the delay before connecting to one again (reconnect: 1 s).
     public remotes: Vector<LeafRemote>;
     public reconnectMs: u64;
@@ -63,6 +98,17 @@ public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
         hub: r.hub,
         compression: r.compression,
         rttThresholds: rtts,
+        tls: r.tls.copy(),
+        credentials: copyText(r.credentials.view()),
+        nkey: copyText(r.nkey.view()),
+        denyImports: match (copyTexts(borrow r.denyImports)) {
+            Ok(l) => l,
+            Err(_) => Vector<String>.create(),
+        },
+        denyExports: match (copyTexts(borrow r.denyExports)) {
+            Ok(l) => l,
+            Err(_) => Vector<String>.create(),
+        },
     };
 }
 
@@ -76,6 +122,7 @@ public fn noLeafnodes() -> LeafOptions => LeafOptions {
     compression: Compression.Auto,
     rttThresholds: defaultRttThresholds(),
     noAdvertise: false,
+    tls: TlsOptions.none(),
     remotes: Vector<LeafRemote>.create(),
     reconnectMs: 1000,
 };
@@ -107,6 +154,7 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
         compression: o.compression,
         rttThresholds: rtts,
         noAdvertise: o.noAdvertise,
+        tls: o.tls.copy(),
         remotes: remotes,
         reconnectMs: o.reconnectMs,
     };
@@ -137,6 +185,12 @@ fn leafInfoJson(
     jsonKey(mut out, "port", false)?;
     jsonNumber(mut out, o.port as u64)?;
     out.extend(",\"headers\":true,\"auth_required\":true".bytes())?;
+    if (o.tls.enabled) {
+        out.extend(
+            if (o.tls.verify) ",\"tls_required\":true,\"tls_verify\":true".bytes()
+                else ",\"tls_required\":true".bytes(),
+        )?;
+    }
     jsonKey(mut out, "max_payload", false)?;
     jsonNumber(mut out, truncate<u64>(shared.maxPayload))?;
     jsonKey(mut out, "client_id", false)?;
@@ -324,7 +378,6 @@ async fn leafConnection(
         Ok(n) => n,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    var wire = RouteWire.Tcp(stream);
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     parser.stopAtConnects();
     var input = RouteIn.create();
@@ -334,9 +387,20 @@ async fn leafConnection(
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    if (!await wire.write(info.view())) {
+    // The INFO in the clear; with TLS, then the handshake (the leaf starts it once it has read tls_required).
+    if (!(await stream.write(info.view())).isOk()) {
         return Ok();
     }
+    var wire = match (borrow shared.get().leafTls) {
+        Some(config) => match (await TlsStream.acceptWithin(stream, config, shared.get().leafnodes.tls.timeoutMs)) {
+            Ok(session) => RouteWire.Tls(session),
+            Err(e) => {
+                await leafTlsFailed(e);
+                return Ok();
+            }
+        },
+        null => RouteWire.Tcp(stream),
+    };
     var connect = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
         Some(LeafHello.Connect(json)) => json,
         Some(LeafHello.Refused(_)) => { return Ok(); }
@@ -385,6 +449,26 @@ async fn leafConnection(
     let settingsNow = settingsOf(shared.get());
     let now = settingsNow.get();
     let accountName = copyText(now.auth.accounts[account as usize].view());
+    // deny_pub: what the leaf does not import, which this server then does not send it (mergeDenyPermissions).
+    var denyPub = Vector<String>.create();
+    match (Json.parse(connect.view())) {
+        Ok(doc) => {
+            match (doc.get("deny_pub")) {
+                Some(list) => {
+                    for (k in 0..list.length()) {
+                        match (list.at(k)) {
+                            Some(v) => { let _ = denyPub.push(copyText(v.asStr() ?? "")); }
+                            null => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        Err(_) => {}
+    }
+    let noImports = Vector<String>.create();
+    let acceptedPerms = leafDenyPermissions(borrow denyPub, borrow noImports);
     // is_hub: the leaf is the hub here, so this connection is a spoke's.
     let spoke = match (Json.parse(connect.view())) {
         Ok(doc) => jsonFlag(borrow doc, "is_hub"),
@@ -432,6 +516,7 @@ async fn leafConnection(
         address,
         shared,
         commands,
+        acceptedPerms,
     );
     return Ok();
 }
@@ -453,6 +538,7 @@ async fn leafRun(
     address: Result<SocketAddress, IoError>,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
+    perms: Permissions?,
 ) -> Result<u64, ServeError> {
     let reconnect = shared.get().leafnodes.reconnectMs;
     var parser = handshakeParser;
@@ -500,7 +586,9 @@ async fn leafRun(
         startNs: nowNs(),
     };
     var register = Vector<Cmd>.create();
-    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.LeafUp(id, account, spoke)).isOk()) {
+    if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(
+        Cmd.LeafUp(id, account, spoke, perms),
+    ).isOk()) {
         return Err(ServeError.NoMemory);
     }
     while (ops.length > 0) {
@@ -583,11 +671,25 @@ fn leafConnectJson(
     compression: Compression,
     account: StringView,
     url: borrow RouteUrl,
+    id: borrow LeafIdentity,
+    denyPub: borrow Vector<String>,
 ) -> Result<Vector<u8>, AllocError> {
     var out = Vector<u8>.create();
     out.extend("CONNECT {".bytes())?;
     jsonKey(mut out, "version", true)?;
     jsonText(mut out, PROTOCOL_VERSION.bytes())?;
+    if (id.nkey.length > 0) {
+        jsonKey(mut out, "nkey", false)?;
+        jsonText(mut out, id.nkey.view())?;
+    }
+    if (id.jwt.length > 0) {
+        jsonKey(mut out, "jwt", false)?;
+        jsonText(mut out, id.jwt.view())?;
+    }
+    if (id.sig.length > 0) {
+        jsonKey(mut out, "sig", false)?;
+        jsonText(mut out, id.sig.view())?;
+    }
     if (url.user.view().length() > 0) {
         jsonKey(mut out, "user", false)?;
         jsonText(mut out, url.user.view().bytes())?;
@@ -608,10 +710,75 @@ fn leafConnectJson(
     out.extend(",\"headers\":true".bytes())?;
     jsonKey(mut out, "compress_mode", false)?;
     jsonText(mut out, compressionName(compression).bytes())?;
+    if (denyPub.length > 0) {
+        jsonKey(mut out, "deny_pub", false)?;
+        out.push(91u8)?;
+        for (i in 0..denyPub.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsonText(mut out, denyPub[i].view().bytes())?;
+        }
+        out.push(93u8)?;
+    }
     jsonKey(mut out, "remote_account", false)?;
     jsonText(mut out, account.bytes())?;
     out.extend(",\"protocol\":1}\r\n".bytes())?;
     return Ok(out);
+}
+
+/// What a remote signs in with besides the URL's user and password: a user JWT, or an nkey, and the hub's nonce
+/// signed.
+struct LeafIdentity {
+    jwt: Vector<u8>;
+    nkey: Vector<u8>;
+    sig: Vector<u8>;
+}
+
+/// A creds file's JWT and seed (credsRe): the lines between the -----BEGIN and ------END lines, in order.
+fn credsParts(text: Slice<u8>) -> Vector<Vector<u8>> {
+    var parts = Vector<Vector<u8>>.create();
+    var lines = Vector<Vector<u8>>.create();
+    for (line in (StringView.fromUtf8(text) ?? "").split("\n")) {
+        var l = Vector<u8>.create();
+        let _ = l.extend(line.trim().bytes());
+        let _ = lines.push(l);
+    }
+    var i: usize = 0;
+    while (i + 2 < lines.length) {
+        let dashes = (v: Slice<u8>) => v.length >= 3 && v[0..3] == "---".bytes();
+        if (dashes(lines[i].view()) && !dashes(lines[i + 1].view()) && lines[i + 1].length > 0 &&
+            dashes(lines[i + 2].view())) {
+            var value = Vector<u8>.create();
+            let _ = value.extend(lines[i + 1].view());
+            let _ = parts.push(value);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    return parts;
+}
+
+/// sendLeafConnect's signing: the credentials file's JWT and its seed's signature of the nonce, or the nkey's public
+/// key and signature; null when they cannot be read.
+fn leafIdentity(remote: borrow LeafRemote, nonce: Slice<u8>) -> LeafIdentity? {
+    var id = LeafIdentity { jwt: Vector<u8>.create(), nkey: Vector<u8>.create(), sig: Vector<u8>.create() };
+    if (remote.credentials.view().length() > 0) {
+        let text = readWhole(remote.credentials.view())?;
+        let parts = credsParts(text.view());
+        if (parts.length < 2) {
+            return null;
+        }
+        if (!id.jwt.extend(parts[0].view()).isOk()) {
+            return null;
+        }
+        id.sig = signNonce(parts[1].view(), nonce)?;
+    } else if (remote.nkey.view().length() > 0) {
+        id.nkey = seedUserKey(remote.nkey.view().bytes())?;
+        id.sig = signNonce(remote.nkey.view().bytes(), nonce)?;
+    }
+    return id;
 }
 
 /// solicitLeafNodeRemotes: each remote in a task of its own.
@@ -699,6 +866,27 @@ async fn leafSolicited(
         await log("[ERR] Attempted to connect to a port that is not a leafnode port\n");
         return Ok(reconnect);
     }
+    // TLS when the hub requires it, the remote has a tls block, or its URL is tls:// (leafClientHandshakeIfNeeded).
+    let urlText = remoteUrlText(shared.get(), index, url);
+    if (jsonFlag(borrow first, "tls_required") || remote.tls.enabled || urlText.view().startsWith("tls://")) {
+        let tcp = match (wire) {
+            RouteWire.Tcp(s) => s,
+            RouteWire.Tls(_) => { return Ok(reconnect); }
+        };
+        let tlsOptions = remote.tls.copy();
+        let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
+            Ok(c) => c,
+            Err(_) => { return Ok(reconnect); }
+        };
+        let session = match (await TlsStream.connectWithin(tcp, borrow config, url.host.view(), remote.tls.timeoutMs)) {
+            Ok(s) => s,
+            Err(e) => {
+                await leafTlsFailed(e);
+                return Ok(reconnect);
+            }
+        };
+        wire = RouteWire.Tls(session);
+    }
     let chosen = match (negotiated(remote.compression, info.view(), startNs, borrow remote.rttThresholds)) {
         Some(c) => c,
         null => {
@@ -732,7 +920,26 @@ async fn leafSolicited(
         null => String.create(),
     };
     let infoOnConnect = jsonFlag(borrow hubInfo, "info_on_connect");
-    let connect = match (leafConnectJson(shared.get(), remote.hub, chosen, accountName.view(), borrow url)) {
+    let nonce = match (hubInfo.get("nonce")) {
+        Some(v) => copyText(v.asStr() ?? ""),
+        null => String.create(),
+    };
+    let identity = match (await Async.blocking(() => leafIdentity(borrow remote, nonce.view().bytes()))) {
+        Some(i) => i,
+        null => {
+            await log("[ERR] Leafnode credentials could not be read or used\n");
+            return Ok(reconnect);
+        }
+    };
+    let connect = match (leafConnectJson(
+        shared.get(),
+        remote.hub,
+        chosen,
+        accountName.view(),
+        borrow url,
+        borrow identity,
+        borrow remote.denyImports,
+    )) {
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -779,6 +986,34 @@ async fn leafSolicited(
         address,
         shared,
         commands,
+        leafDenyPermissions(borrow remote.denyExports, borrow remote.denyImports),
     );
     return Ok(reconnect);
+}
+
+/// The URL this connection was made to, as configured (to see its scheme).
+fn remoteUrlText(shared: borrow Shared, index: usize, url: borrow RouteUrl) -> String {
+    let r = borrow shared.leafnodes.remotes[index];
+    for (i in 0..r.urls.length) {
+        match (parseRouteUrl(r.urls[i].view())) {
+            Some(u) => {
+                if (u.host.view() == url.host.view() && u.port == url.port) {
+                    return copyText(r.urls[i].view());
+                }
+            }
+            null => {}
+        }
+    }
+    return String.create();
+}
+
+/// A leaf's TLS handshake failed: nats-server's error line, and the connection ends.
+async fn leafTlsFailed(e: TlsError) {
+    var line = String.create();
+    let _ = line.append("[ERR] TLS leafnode handshake error: ");
+    var reason = [0u8; 256];
+    let n = TlsErrors.describe(e, mut reason[..]);
+    let _ = line.append(StringView.fromUtf8(reason[0..n]) ?? "failed");
+    let _ = line.append("\n");
+    await log(line.view());
 }
