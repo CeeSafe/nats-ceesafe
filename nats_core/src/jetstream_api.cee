@@ -32,6 +32,25 @@ struct JsStream {
     store: MemStore;
     dedupe: Vector<DedupeEntry>;
     lastMsgId: Vector<u8>;
+    consumers: Vector<JsConsumer>;
+}
+
+/// A consumer: its name, checked configuration and creation time; the next stream sequence to look at (sseq) and
+/// delivery sequence to give (dseq), and the ack floor (adflr, asflr).
+struct JsConsumer {
+    name: String;
+    cfg: ConsumerCfg;
+    created: i64;
+    sseq: u64;
+    dseq: u64;
+    adflr: u64;
+    asflr: u64;
+    /// numPending's count (npc) and the stream sequence it was counted through (npf), kept as nats-server keeps
+    /// them: counted when made and after removals in bulk, up for each new message, down for each removed one.
+    npc: i64;
+    npf: u64;
+    /// When an inactive consumer goes (deleteNotActive), 0 for never.
+    deleteAt: i64;
 }
 
 /// JetStream's state: the accounts with it (by the router's account index), their streams, the API's counts, and
@@ -61,14 +80,42 @@ public async fn jetStreamTask(
 ) -> Result<void, ServeError> {
     var state = js;
     loop {
-        let w = match (await work.recvAsync()) {
-            Ok(Some(w)) => w,
-            Ok(null) => { return Ok(); }
-            Err(_) => { return Ok(); }
-        };
-        match (state.handle(borrow w)) {
-            Ok() => {}
-            Err(_) => { return Err(ServeError.NoMemory); }
+        // The next inactive consumer's time bounds the wait.
+        let next = state.nextDeletion();
+        var got: JsWork? = null;
+        if (next == 0) {
+            got = match (await work.recvAsync()) {
+                Ok(Some(w)) => w,
+                Ok(null) => { return Ok(); }
+                Err(_) => { return Ok(); }
+            };
+        } else {
+            let now = truncate<i64>(nowNs());
+            let waitMs = if (next <= now) 0 else truncate<u64>((next - now) / 1000000) + 1;
+            let heard: Result<JsWork?, ServeError> = await Async.timeout(
+                waitMs,
+                ServeError.Closed,
+                async () => match (await work.recvAsync()) {
+                    Ok(Some(w)) => Ok(Some(w)),
+                    Ok(null) => Ok(null),
+                    Err(_) => Err(ServeError.Closed),
+                },
+            );
+            match (heard) {
+                Ok(Some(w)) => { got = w; }
+                Ok(null) => { return Ok(); }
+                Err(_) => {}
+            }
+        }
+        state.deleteInactive(truncate<i64>(nowNs()));
+        match (got) {
+            Some(w) => {
+                match (state.handle(borrow w)) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+            }
+            null => {}
         }
         let cmds = replace(mut state.out, Vector<Cmd>.create());
         if (cmds.length > 0) {
@@ -378,6 +425,9 @@ impl JetStream {
                 return this.jsStreamPurge(account, reply, name, body);
             }
         }
+        if (tokens.length >= 3 && tokens[0] == "CONSUMER".bytes()) {
+            return this.jsConsumerApi(account, reply, borrow tokens, body);
+        }
         if (tokens.length == 4 && tokens[0] == "STREAM".bytes() && tokens[1] == "MSG".bytes()) {
             if (tokens[2] == "GET".bytes()) {
                 return this.jsMsgGet(account, reply, tokens[3], body);
@@ -397,19 +447,22 @@ impl JetStream {
         }
         var memory: u64 = 0;
         var streams: u64 = 0;
+        var consumers: u64 = 0;
         for (i in 0..this.streams.length) {
             if (this.streams[i].account == account) {
                 streams += 1;
                 memory += this.streams[i].store.bytesNow();
+                consumers += this.streams[i].consumers.length as u64;
             }
         }
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"memory\":".bytes()).isOk() &&
             jsonNumber(mut out, memory).isOk() &&
             out.extend(",\"storage\":0,\"reserved_memory\":0,\"reserved_storage\":0,\"streams\":".bytes()).isOk() &&
-            jsonNumber(mut out, streams).isOk() &&
+            jsonNumber(mut out, streams).isOk() && out.extend(",\"consumers\":".bytes()).isOk() &&
+            jsonNumber(mut out, consumers).isOk() &&
             out.extend(
-                ",\"consumers\":0,\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false},\"api\":{\"level\":".bytes(),
+                ",\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false},\"api\":{\"level\":".bytes(),
             ).isOk() &&
             jsonNumber(mut out, JS_API_LEVEL).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
             jsonNumber(mut out, this.jsApiTotal[account as usize]).isOk() &&
@@ -447,7 +500,7 @@ impl JetStream {
             out.extend(",\"state\":".bytes()).isOk() && writeStreamState(
             mut out,
             borrow st,
-            0,
+            s.consumers.length as u64,
             subjects,
             withDeleted,
         ).isOk();
@@ -611,6 +664,7 @@ impl JetStream {
             store: store,
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
+            consumers: Vector<JsConsumer>.create(),
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -699,6 +753,7 @@ impl JetStream {
             Ok() => {}
             Err(_) => { return Err(RouterError.NoMemory); }
         }
+        this.jsStoreEvents(index)?;
         return this.jsCreated(account, reply, index, kind, false);
     }
 
@@ -928,6 +983,8 @@ impl JetStream {
             Ok(n) => n,
             Err(_) => { return Err(RouterError.NoMemory); }
         } else this.streams[index].store.purge();
+        this.jsStoreEvents(index)?;
+        this.jsPurgeConsumers(index, filter.view(), opts.isSome())?;
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true,\"purged\":".bytes()).isOk() &&
             jsonNumber(mut out, purged).isOk() && out.push(125u8).isOk();
@@ -1041,6 +1098,7 @@ impl JetStream {
             Ok(r) => r,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
+        this.jsStoreEvents(index)?;
         var out = Vector<u8>.create();
         var ok = apiHead(mut out, kind).isOk();
         if (removed) {
@@ -1253,11 +1311,14 @@ impl JetStream {
                 }
             }
         }
-        let seq = match (this.streams[index].store.storeMsg(subject, hdr, msg, now)) {
+        let stored = this.streams[index].store.storeMsg(subject, hdr, msg, now);
+        this.jsStoreEvents(index)?;
+        let seq = match (stored) {
             Ok(s) => s,
             Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
             Err(e) => { return this.jsPubFail(account, reply, index, jsError(503, 10077, storeErrorText(e))); }
         };
+        this.jsSignal(index, seq, subject);
         this.streams[index].lastMsgId = msgId;
         if (this.streams[index].lastMsgId.length > 0 && this.streams[index].cfg.duplicates > 0) {
             var id = Vector<u8>.create();
@@ -1278,6 +1339,7 @@ impl JetStream {
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
         }
+        this.jsStoreEvents(index)?;
         return this.jsPubAck(account, reply, index, seq, false);
     }
 

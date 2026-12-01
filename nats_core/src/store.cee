@@ -168,8 +168,18 @@ fn copyBytes(b: Slice<u8>) -> Result<Vector<u8>, StoreError> {
     return Ok(v);
 }
 
+/// A message removed one by one (the store's update callback with its sequence and subject, which consumers count
+/// down); removals in bulk set `bulk` instead (consumers count again).
+public struct StoreRemoval {
+    public seq: u64;
+    public subject: Vector<u8>;
+}
+
 /// The memory store (memStore).
 public struct MemStore {
+    /// What the last operations removed, for the stream's consumers (storeUpdates).
+    removals: Vector<StoreRemoval>;
+    bulk: bool;
     cfg: StoreConfig;
     msgs: HashMap<u64, StoredMsg>;
     fss: HashMap<Vector<u8>, SimpleState>;
@@ -183,6 +193,8 @@ public struct MemStore {
     lastTime: i64;
 
     public fn create(cfg: StoreConfig) -> MemStore => MemStore {
+        removals: Vector<StoreRemoval>.create(),
+        bulk: false,
         cfg: cfg,
         msgs: HashMap<u64, StoredMsg>.create(),
         fss: HashMap<Vector<u8>, SimpleState>.create(),
@@ -609,6 +621,30 @@ public struct MemStore {
 
     /// removeMsg (and EraseMsg, whose overwriting a map deletion makes moot here).
     public fn removeMsg(borrow mut this, seq: u64, secure: bool) -> Result<bool, StoreError> {
+        let subject = match (this.subjectOf(seq)) {
+            Some(s) => copyBytes(s)?,
+            null => { return Ok(false); }
+        };
+        if (!this.removeQuietly(seq, secure)?) {
+            return Ok(false);
+        }
+        if (subject.length > 0) {
+            if (!this.removals.push(StoreRemoval { seq: seq, subject: subject }).isOk()) {
+                this.bulk = true;
+            }
+        }
+        return Ok(true);
+    }
+
+    /// The removals since the last call, and whether any were in bulk.
+    public fn takeRemovals(borrow mut this, bulk: borrow mut bool) -> Vector<StoreRemoval> {
+        *bulk = this.bulk;
+        this.bulk = false;
+        return replace(mut this.removals, Vector<StoreRemoval>.create());
+    }
+
+    /// removeMsgNoCB.
+    fn removeQuietly(borrow mut this, seq: u64, secure: bool) -> Result<bool, StoreError> {
         let _ = secure;
         let removed = match (this.msgs.remove(borrow seq)) {
             Some(m) => m,
@@ -631,6 +667,9 @@ public struct MemStore {
     /// Purge.
     public fn purge(borrow mut this) -> u64 {
         let purged = this.msgs.length() as u64;
+        if (purged > 0) {
+            this.bulk = true;
+        }
         let fseq = this.lastSeq + 1;
         this.firstSeq = fseq;
         this.lastSeq = fseq - 1;
@@ -674,19 +713,40 @@ public struct MemStore {
             last = sequence - 1;
         }
         var purged: u64 = 0;
+        var lowSeq: u64 = 0;
+        var lowSubject = Vector<u8>.create();
         var seq = ss.first;
         while (seq <= last) {
             let hit = match (this.subjectOf(seq)) {
                 Some(s) => storeMatches(s, filter),
                 null => false,
             };
-            if (hit && this.removeMsg(seq, false)?) {
-                purged += 1;
-                if (maxp > 0 && purged >= maxp) {
-                    break;
+            if (hit) {
+                if (lowSeq == 0) {
+                    lowSubject = match (this.subjectOf(seq)) {
+                        Some(s) => copyBytes(s)?,
+                        null => Vector<u8>.create(),
+                    };
+                }
+                if (this.removeQuietly(seq, false)?) {
+                    purged += 1;
+                    if (lowSeq == 0) {
+                        lowSeq = seq;
+                    }
+                    if (maxp > 0 && purged >= maxp) {
+                        break;
+                    }
                 }
             }
             seq += 1;
+        }
+        // One removed is told as such; more, in bulk.
+        if (purged == 1) {
+            if (!this.removals.push(StoreRemoval { seq: lowSeq, subject: lowSubject }).isOk()) {
+                this.bulk = true;
+            }
+        } else if (purged > 1) {
+            this.bulk = true;
         }
         return Ok(purged);
     }
@@ -746,8 +806,14 @@ public struct MemStore {
                 bytes = this.bytes;
             }
             this.bytes -= bytes;
+            if (purged > 0) {
+                this.bulk = true;
+            }
         } else {
             purged = this.msgs.length() as u64;
+            if (purged > 0) {
+                this.bulk = true;
+            }
             this.bytes = 0;
             this.msgCount = 0;
             this.firstSeq = seq;
@@ -798,6 +864,9 @@ public struct MemStore {
         }
         this.lastSeq = seq;
         this.lastTime = lastTime;
+        if (purged > 0) {
+            this.bulk = true;
+        }
         if (purged > this.msgCount) {
             purged = this.msgCount;
         }

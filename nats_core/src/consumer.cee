@@ -1,0 +1,952 @@
+// JetStream consumers (PLAN.md, phase 4 step 3): their configuration as the API carries it (decoding,
+// setConsumerConfigDefaults, checkConsumerCfg, encoding) and their state. JetStream's task holds them with their
+// streams (jetstream_api.cee).
+
+import json.Json;
+import json.JsonValue;
+
+public enum DeliverPolicy {
+    All,
+    Last,
+    New,
+    ByStartSequence,
+    ByStartTime,
+    LastPerSubject,
+}
+
+public enum AckPolicy {
+    None,
+    All,
+    Explicit,
+    FlowControl,
+}
+
+/// A consumer's configuration, as far as this server implements it (the rest is refused when present).
+public struct ConsumerCfg {
+    public durable: String;
+    public name: String;
+    public description: String;
+    public deliverPolicy: DeliverPolicy;
+    public optStartSeq: u64;
+    public ackPolicy: AckPolicy;
+    public ackWait: i64;
+    public maxDeliver: i64;
+    public backoff: Vector<i64>;
+    public filterSubject: String;
+    public filterSubjects: Vector<String>;
+    public replayOriginal: bool;
+    public rateLimit: u64;
+    public sampleFreq: String;
+    public maxWaiting: i64;
+    public maxAckPending: i64;
+    public flowControl: bool;
+    public headersOnly: bool;
+    public maxBatch: i64;
+    public maxExpires: i64;
+    public maxBytes: i64;
+    public deliverSubject: String;
+    public deliverGroup: String;
+    public heartbeat: i64;
+    public inactiveThreshold: i64;
+    public replicas: i64;
+    public memStorage: bool;
+    public direct: bool;
+    public meta: Vector<MetaEntry>;
+    /// A field this server does not implement yet (opt_start_time, pause_until, priority groups, sourcing).
+    public unsupported: String;
+}
+
+public fn emptyConsumerCfg() -> ConsumerCfg => ConsumerCfg {
+    durable: String.create(),
+    name: String.create(),
+    description: String.create(),
+    deliverPolicy: DeliverPolicy.All,
+    optStartSeq: 0,
+    ackPolicy: AckPolicy.None,
+    ackWait: 0,
+    maxDeliver: 0,
+    backoff: Vector<i64>.create(),
+    filterSubject: String.create(),
+    filterSubjects: Vector<String>.create(),
+    replayOriginal: false,
+    rateLimit: 0,
+    sampleFreq: String.create(),
+    maxWaiting: 0,
+    maxAckPending: 0,
+    flowControl: false,
+    headersOnly: false,
+    maxBatch: 0,
+    maxExpires: 0,
+    maxBytes: 0,
+    deliverSubject: String.create(),
+    deliverGroup: String.create(),
+    heartbeat: 0,
+    inactiveThreshold: 0,
+    replicas: 0,
+    memStorage: false,
+    direct: false,
+    meta: Vector<MetaEntry>.create(),
+    unsupported: String.create(),
+};
+
+public fn copyConsumerCfg(c: borrow ConsumerCfg) -> Result<ConsumerCfg, AllocError> {
+    var backoff = Vector<i64>.create();
+    for (i in 0..c.backoff.length) {
+        backoff.push(c.backoff[i])?;
+    }
+    var filters = Vector<String>.create();
+    for (i in 0..c.filterSubjects.length) {
+        filters.push(jsDup(c.filterSubjects[i].view())?)?;
+    }
+    var meta = Vector<MetaEntry>.create();
+    for (i in 0..c.meta.length) {
+        meta.push(MetaEntry { key: jsDup(c.meta[i].key.view())?, value: jsDup(c.meta[i].value.view())? })?;
+    }
+    return Ok(ConsumerCfg {
+        durable: jsDup(c.durable.view())?,
+        name: jsDup(c.name.view())?,
+        description: jsDup(c.description.view())?,
+        deliverPolicy: c.deliverPolicy,
+        optStartSeq: c.optStartSeq,
+        ackPolicy: c.ackPolicy,
+        ackWait: c.ackWait,
+        maxDeliver: c.maxDeliver,
+        backoff: backoff,
+        filterSubject: jsDup(c.filterSubject.view())?,
+        filterSubjects: filters,
+        replayOriginal: c.replayOriginal,
+        rateLimit: c.rateLimit,
+        sampleFreq: jsDup(c.sampleFreq.view())?,
+        maxWaiting: c.maxWaiting,
+        maxAckPending: c.maxAckPending,
+        flowControl: c.flowControl,
+        headersOnly: c.headersOnly,
+        maxBatch: c.maxBatch,
+        maxExpires: c.maxExpires,
+        maxBytes: c.maxBytes,
+        deliverSubject: jsDup(c.deliverSubject.view())?,
+        deliverGroup: jsDup(c.deliverGroup.view())?,
+        heartbeat: c.heartbeat,
+        inactiveThreshold: c.inactiveThreshold,
+        replicas: c.replicas,
+        memStorage: c.memStorage,
+        direct: c.direct,
+        meta: meta,
+        unsupported: jsDup(c.unsupported.view())?,
+    });
+}
+
+/// A consumer create request (CreateConsumerRequest): the stream, the configuration and the action ("" for create
+/// or update, "create", "update").
+public struct ConsumerRequest {
+    public stream: String;
+    public cfg: ConsumerCfg;
+    public action: String;
+}
+
+fn ccField(v: borrow JsonValue, field: StringView, goType: StringView) -> JsError {
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal ");
+    let _ = d.append(jsGoKind(v));
+    let _ = d.append(" into Go struct field ConsumerConfig.config.");
+    let _ = d.append(field);
+    let _ = d.append(" of type ");
+    let _ = d.append(goType);
+    return jsInvalidJson(d.view());
+}
+
+fn ccInt(v: borrow JsonValue, field: StringView, goType: StringView) -> Result<i64, JsError> {
+    if (v.isNull()) {
+        return Ok(0);
+    }
+    match (v.asI64()) {
+        Some(n) => { return Ok(n); }
+        null => { return Err(ccField(v, field, goType)); }
+    }
+}
+
+fn ccBool(v: borrow JsonValue, field: StringView) -> Result<bool, JsError> {
+    if (v.isNull()) {
+        return Ok(false);
+    }
+    match (v.asBool()) {
+        Some(b) => { return Ok(b); }
+        null => { return Err(ccField(v, field, "bool")); }
+    }
+}
+
+fn ccText(v: borrow JsonValue, field: StringView) -> Result<String, JsError> {
+    if (v.isNull()) {
+        return Ok(String.create());
+    }
+    match (v.asStr()) {
+        Some(s) => {
+            match (jsDup(s)) {
+                Ok(t) => { return Ok(t); }
+                Err(_) => { return Err(jsNoMemory()); }
+            }
+        }
+        null => { return Err(ccField(v, field, "string")); }
+    }
+}
+
+/// The request's configuration (ConsumerConfig), strictly decoded.
+fn decodeConsumerCfg(v: borrow JsonValue) -> Result<ConsumerCfg, JsError> {
+    var cfg = emptyConsumerCfg();
+    let obj = match (v.asObject()) {
+        Some(o) => o,
+        null => {
+            if (v.isNull()) {
+                return Ok(cfg);
+            }
+            return Err(
+                jsInvalidJson(
+                    "json: cannot unmarshal array into Go struct field CreateConsumerRequest.config of type server.ConsumerConfig",
+                ),
+            );
+        }
+    };
+    for (i in 0..obj.length()) {
+        let k = obj.keyAt(i);
+        let x = obj.valueAt(i);
+        if (jsLowerEq(k, "durable_name")) {
+            cfg.durable = ccText(x, "durable_name")?;
+        } else if (jsLowerEq(k, "name")) {
+            cfg.name = ccText(x, "name")?;
+        } else if (jsLowerEq(k, "description")) {
+            cfg.description = ccText(x, "description")?;
+        } else if (jsLowerEq(k, "deliver_policy")) {
+            cfg.deliverPolicy = match (x.asStr() ?? "?") {
+                "all" | "undefined" => DeliverPolicy.All,
+                "last" => DeliverPolicy.Last,
+                "new" => DeliverPolicy.New,
+                "by_start_sequence" => DeliverPolicy.ByStartSequence,
+                "by_start_time" => DeliverPolicy.ByStartTime,
+                "last_per_subject" => DeliverPolicy.LastPerSubject,
+                _ => { return Err(jsBadEnum(x)); }
+            };
+        } else if (jsLowerEq(k, "opt_start_seq")) {
+            cfg.optStartSeq = truncate<u64>(ccInt(x, "opt_start_seq", "uint64")?);
+        } else if (jsLowerEq(k, "ack_policy")) {
+            cfg.ackPolicy = match (x.asStr() ?? "?") {
+                "none" => AckPolicy.None,
+                "all" => AckPolicy.All,
+                "explicit" => AckPolicy.Explicit,
+                "flow_control" => AckPolicy.FlowControl,
+                _ => { return Err(jsBadEnum(x)); }
+            };
+        } else if (jsLowerEq(k, "ack_wait")) {
+            cfg.ackWait = ccInt(x, "ack_wait", "time.Duration")?;
+        } else if (jsLowerEq(k, "max_deliver")) {
+            cfg.maxDeliver = ccInt(x, "max_deliver", "int")?;
+        } else if (jsLowerEq(k, "backoff")) {
+            cfg.backoff.clear();
+            if (x.isArray()) {
+                for (j in 0..x.length()) {
+                    match (x.at(j)) {
+                        Some(b) => {
+                            if (!cfg.backoff.push(ccInt(b, "backoff", "time.Duration")?).isOk()) {
+                                return Err(jsNoMemory());
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+        } else if (jsLowerEq(k, "filter_subject")) {
+            cfg.filterSubject = ccText(x, "filter_subject")?;
+        } else if (jsLowerEq(k, "filter_subjects")) {
+            cfg.filterSubjects.clear();
+            if (x.isArray()) {
+                for (j in 0..x.length()) {
+                    match (x.at(j)) {
+                        Some(f) => {
+                            if (!cfg.filterSubjects.push(ccText(f, "filter_subjects")?).isOk()) {
+                                return Err(jsNoMemory());
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+        } else if (jsLowerEq(k, "replay_policy")) {
+            cfg.replayOriginal = match (x.asStr() ?? "?") {
+                "instant" => false,
+                "original" => true,
+                _ => { return Err(jsBadEnum(x)); }
+            };
+        } else if (jsLowerEq(k, "rate_limit_bps")) {
+            cfg.rateLimit = truncate<u64>(ccInt(x, "rate_limit_bps", "uint64")?);
+        } else if (jsLowerEq(k, "sample_freq")) {
+            cfg.sampleFreq = ccText(x, "sample_freq")?;
+        } else if (jsLowerEq(k, "max_waiting")) {
+            cfg.maxWaiting = ccInt(x, "max_waiting", "int")?;
+        } else if (jsLowerEq(k, "max_ack_pending")) {
+            cfg.maxAckPending = ccInt(x, "max_ack_pending", "int")?;
+        } else if (jsLowerEq(k, "flow_control")) {
+            cfg.flowControl = ccBool(x, "flow_control")?;
+        } else if (jsLowerEq(k, "headers_only")) {
+            cfg.headersOnly = ccBool(x, "headers_only")?;
+        } else if (jsLowerEq(k, "max_batch")) {
+            cfg.maxBatch = ccInt(x, "max_batch", "int")?;
+        } else if (jsLowerEq(k, "max_expires")) {
+            cfg.maxExpires = ccInt(x, "max_expires", "time.Duration")?;
+        } else if (jsLowerEq(k, "max_bytes")) {
+            cfg.maxBytes = ccInt(x, "max_bytes", "int")?;
+        } else if (jsLowerEq(k, "deliver_subject")) {
+            cfg.deliverSubject = ccText(x, "deliver_subject")?;
+        } else if (jsLowerEq(k, "deliver_group")) {
+            cfg.deliverGroup = ccText(x, "deliver_group")?;
+        } else if (jsLowerEq(k, "idle_heartbeat")) {
+            cfg.heartbeat = ccInt(x, "idle_heartbeat", "time.Duration")?;
+        } else if (jsLowerEq(k, "inactive_threshold")) {
+            cfg.inactiveThreshold = ccInt(x, "inactive_threshold", "time.Duration")?;
+        } else if (jsLowerEq(k, "num_replicas")) {
+            cfg.replicas = ccInt(x, "num_replicas", "int")?;
+        } else if (jsLowerEq(k, "mem_storage")) {
+            cfg.memStorage = ccBool(x, "mem_storage")?;
+        } else if (jsLowerEq(k, "direct")) {
+            cfg.direct = ccBool(x, "direct")?;
+        } else if (jsLowerEq(k, "metadata")) {
+            cfg.meta.clear();
+            match (x.asObject()) {
+                Some(o) => {
+                    for (j in 0..o.length()) {
+                        let value = ccText(o.valueAt(j), "metadata")?;
+                        if (!ccSetMeta(mut cfg, o.keyAt(j), value.view()).isOk()) {
+                            return Err(jsNoMemory());
+                        }
+                    }
+                }
+                null => {}
+            }
+        } else if (jsLowerEq(k, "opt_start_time") || jsLowerEq(k, "pause_until") || jsLowerEq(k, "priority_groups") ||
+            jsLowerEq(k, "priority_policy") || jsLowerEq(k, "priority_timeout") || jsLowerEq(k, "sourcing")) {
+            if (!x.isNull() && !(x.isArray() && x.length() == 0) && !(x.asBool() == Some(false)) &&
+                !(x.asStr() == Some("none")) && !(x.asI64() == Some(0))) {
+                match (jsDup(k)) {
+                    Ok(u) => { cfg.unsupported = u; }
+                    Err(_) => { return Err(jsNoMemory()); }
+                }
+            }
+        } else {
+            return Err(jsUnknownField(k));
+        }
+    }
+    return Ok(cfg);
+}
+
+/// CreateConsumerRequest, strictly decoded.
+public fn decodeConsumerRequest(body: Slice<u8>) -> Result<ConsumerRequest, JsError> {
+    var req = ConsumerRequest { stream: String.create(), cfg: emptyConsumerCfg(), action: String.create() };
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return Err(jsInvalidJson(jsParseError(body))); }
+    };
+    let obj = match (doc.asObject()) {
+        Some(o) => o,
+        null => {
+            return Err(
+                jsInvalidJson("json: cannot unmarshal array into Go value of type server.CreateConsumerRequest"),
+            );
+        }
+    };
+    for (i in 0..obj.length()) {
+        let k = obj.keyAt(i);
+        let x = obj.valueAt(i);
+        if (jsLowerEq(k, "stream_name")) {
+            req.stream = ccText(x, "stream_name")?;
+        } else if (jsLowerEq(k, "config")) {
+            req.cfg = decodeConsumerCfg(x)?;
+        } else if (jsLowerEq(k, "action")) {
+            req.action = ccText(x, "action")?;
+            let a = req.action.view();
+            if (a != "" && a != "create" && a != "update") {
+                return Err(jsBadEnum(x));
+            }
+        } else if (jsLowerEq(k, "pedantic")) {
+            if (ccBool(x, "pedantic")?) {
+                match (jsDup("pedantic")) {
+                    Ok(u) => { req.cfg.unsupported = u; }
+                    Err(_) => { return Err(jsNoMemory()); }
+                }
+            }
+        } else {
+            return Err(jsUnknownField(k));
+        }
+    }
+    return Ok(req);
+}
+
+fn ccSetMeta(cfg: borrow mut ConsumerCfg, key: StringView, value: StringView) -> Result<void, AllocError> {
+    var at: usize = 0;
+    while (at < cfg.meta.length) {
+        let c = cfg.meta[at].key.view().compare(key);
+        if (c == 0) {
+            cfg.meta[at].value = jsDup(value)?;
+            return Ok();
+        }
+        if (c > 0) {
+            break;
+        }
+        at += 1;
+    }
+    cfg.meta.insert(at, MetaEntry { key: jsDup(key)?, value: jsDup(value)? })?;
+    return Ok();
+}
+
+/// setStaticConsumerMetadata: the API level a consumer needs (the dynamic keys dropped).
+public fn setStaticConsumerMetadata(cfg: borrow mut ConsumerCfg) -> Result<void, AllocError> {
+    for (i in 0..cfg.meta.length) {
+        let k = cfg.meta[i].key.view();
+        if (k == "_nats.ver" || k == "_nats.level") {
+            let _ = cfg.meta.remove(i);
+            return setStaticConsumerMetadata(mut cfg);
+        }
+    }
+    let level: u64 = match (cfg.ackPolicy) {
+        AckPolicy.FlowControl => 4,
+        _ => 0,
+    };
+    var n = String.create();
+    n.appendNumber(level)?;
+    ccSetMeta(mut cfg, "_nats.req.level", n.view())?;
+    return Ok();
+}
+
+fn isPush(cfg: borrow ConsumerCfg) -> bool => cfg.deliverSubject.view().length() > 0;
+
+fn ackNone(p: AckPolicy) -> bool => match (p) {
+    AckPolicy.None => true,
+    _ => false,
+};
+
+/// setConsumerConfigDefaults (no server or account limits).
+public fn setConsumerDefaults(cfg: borrow mut ConsumerCfg, stream: borrow StreamCfg) {
+    if (cfg.maxDeliver == 0 || cfg.maxDeliver < -1) {
+        cfg.maxDeliver = -1;
+    }
+    if (cfg.maxWaiting < 0) {
+        cfg.maxWaiting = 0;
+    }
+    if (cfg.maxAckPending < -1) {
+        cfg.maxAckPending = -1;
+    }
+    if (cfg.maxBatch < 0) {
+        cfg.maxBatch = 0;
+    }
+    if (cfg.maxExpires < 0) {
+        cfg.maxExpires = 0;
+    }
+    if (cfg.maxBytes < 0) {
+        cfg.maxBytes = 0;
+    }
+    if (cfg.heartbeat < 0) {
+        cfg.heartbeat = 0;
+    }
+    if (cfg.inactiveThreshold < 0) {
+        cfg.inactiveThreshold = 0;
+    }
+    if (!isPush(cfg) && cfg.maxWaiting == 0) {
+        cfg.maxWaiting = 512;
+    }
+    let explicitOrAll = match (cfg.ackPolicy) {
+        AckPolicy.Explicit => true,
+        AckPolicy.All => true,
+        _ => false,
+    };
+    if (cfg.ackWait == 0 && explicitOrAll) {
+        cfg.ackWait = 30000000000;
+    }
+    if (cfg.backoff.length > 0) {
+        cfg.ackWait = cfg.backoff[0];
+    }
+    if (cfg.maxAckPending == 0) {
+        cfg.maxAckPending = stream.maxAckPending;
+    }
+    if (cfg.inactiveThreshold == 0) {
+        cfg.inactiveThreshold = stream.inactiveThreshold;
+    }
+    if (cfg.maxAckPending == 0 && !ackNone(cfg.ackPolicy)) {
+        cfg.maxAckPending = 1000;
+    }
+    match (cfg.ackPolicy) {
+        AckPolicy.FlowControl => {
+            cfg.flowControl = true;
+            if (cfg.heartbeat == 0) {
+                cfg.heartbeat = 1000000000;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ccError(errCode: u64, description: StringView) -> JsError => jsError(400, errCode, description);
+
+/// checkConsumerCfg (no server or account limits).
+public fn checkConsumerCfg(cfg: borrow ConsumerCfg, stream: borrow StreamCfg) -> Result<void, JsError> {
+    if (cfg.unsupported.view().length() > 0) {
+        var d = String.create();
+        let _ = d.append("consumer ");
+        let _ = d.append(cfg.unsupported.view());
+        let _ = d.append(" is not supported yet");
+        return Err(jsError(500, 10012, d.view()));
+    }
+    if (cfg.name.view().length() > 0 && !jsValidName(cfg.name.view())) {
+        return Err(jsInvalidConfig("consumer name can not contain '.', '*', '>', '\\', '/'"));
+    }
+    if (cfg.durable.view().length() > 0 && !jsValidName(cfg.durable.view())) {
+        return Err(jsInvalidConfig("consumer durable name can not contain '.', '*', '>', '\\', '/'"));
+    }
+    if (cfg.replicas > 0 && cfg.replicas > stream.replicas) {
+        return Err(ccError(10126, "consumer config replica count exceeds parent stream"));
+    }
+    if (cfg.replicas < 0) {
+        return Err(ccError(10133, "replicas count cannot be negative"));
+    }
+    let interestOrWq = match (stream.retention) {
+        Retention.Limits => false,
+        _ => true,
+    };
+    if (interestOrWq && cfg.replicas != 0 && cfg.replicas != stream.replicas) {
+        return Err(ccError(10134, "consumer config replicas must match interest retention stream's replicas"));
+    }
+    for (i in 0..cfg.backoff.length) {
+        if (cfg.backoff[i] < 0) {
+            return Err(ccError(10184, "consumer backoff needs to be positive"));
+        }
+    }
+    if (cfg.ackWait < 0) {
+        return Err(ccError(10183, "consumer ack wait needs to be positive"));
+    }
+    match (cfg.ackPolicy) {
+        AckPolicy.FlowControl => {
+            return Err(jsError(500, 10012, "consumer flow_control ack policy is not supported yet"));
+        }
+        _ => {}
+    }
+    if (cfg.backoff.length > 0 && cfg.maxDeliver != -1 && truncate<i64>(cfg.backoff.length) > cfg.maxDeliver) {
+        return Err(ccError(10116, "max deliver is required to be > length of backoff values"));
+    }
+    if (cfg.description.view().length() > 4096) {
+        return Err(ccError(10107, "consumer description is too long, maximum allowed is 4096"));
+    }
+    if (isPush(cfg)) {
+        let ds = cfg.deliverSubject.view().bytes();
+        if (hasWildcard(ds)) {
+            return Err(ccError(10079, "consumer deliver subject has wildcards"));
+        }
+        if (!isValidSubject(ds) || jsReservedDestination(ds)) {
+            return Err(ccError(10112, "invalid push consumer deliver subject"));
+        }
+        for (i in 0..stream.subjects.length) {
+            if (subjectMatches(ds, stream.subjects[i].view().bytes())) {
+                return Err(ccError(10081, "consumer deliver subject forms a cycle"));
+            }
+        }
+        if (cfg.maxWaiting != 0) {
+            return Err(ccError(10080, "consumer in push mode can not set max waiting"));
+        }
+        if (cfg.maxAckPending > 0 && ackNone(cfg.ackPolicy)) {
+            return Err(ccError(10082, "consumer requires ack policy for max ack pending"));
+        }
+        if (cfg.heartbeat > 0 && cfg.heartbeat < 100000000) {
+            return Err(ccError(10083, "consumer idle heartbeat needs to be >= 100ms"));
+        }
+    } else {
+        let wq = match (stream.retention) {
+            Retention.WorkQueue => true,
+            _ => false,
+        };
+        if (ackNone(cfg.ackPolicy) && wq) {
+            return Err(ccError(10084, "consumer in pull mode requires explicit ack policy on workqueue stream"));
+        }
+        if (cfg.rateLimit > 0) {
+            return Err(ccError(10086, "consumer in pull mode can not have rate limit set"));
+        }
+        if (cfg.maxWaiting < 0) {
+            return Err(ccError(10087, "consumer max waiting needs to be positive"));
+        }
+        if (cfg.heartbeat > 0) {
+            return Err(ccError(10088, "consumer idle heartbeat requires a push based consumer"));
+        }
+        if (cfg.flowControl) {
+            return Err(ccError(10089, "consumer flow control requires a push based consumer"));
+        }
+        if (cfg.maxBatch < 0) {
+            return Err(ccError(10114, "consumer max request batch needs to be > 0"));
+        }
+        if (cfg.maxExpires != 0 && cfg.maxExpires < 1000000) {
+            return Err(ccError(10115, "consumer max request expires needs to be >= 1ms"));
+        }
+    }
+    if (stream.maxAckPending > 0 && cfg.maxAckPending > stream.maxAckPending) {
+        var d = String.create();
+        let _ = d.append("consumer max ack pending exceeds system limit of ");
+        let _ = d.appendNumber(truncate<u64>(stream.maxAckPending));
+        return Err(ccError(10121, d.view()));
+    }
+    if (cfg.direct) {
+        if (!isPush(cfg)) {
+            return Err(ccError(10090, "consumer direct requires a push based consumer"));
+        }
+        if (cfg.durable.view().length() > 0) {
+            return Err(ccError(10091, "consumer direct requires an ephemeral consumer"));
+        }
+    }
+    if (cfg.filterSubject.view().length() > 0 && cfg.filterSubjects.length > 0) {
+        return Err(ccError(10136, "consumer cannot have both FilterSubject and FilterSubjects specified"));
+    }
+    if (cfg.filterSubject.view().length() > 0 && !isValidSubject(cfg.filterSubject.view().bytes())) {
+        return Err(jsInvalidConfig("invalid subject"));
+    }
+    for (i in 0..cfg.filterSubjects.length) {
+        if (cfg.filterSubjects[i].view().length() == 0) {
+            return Err(ccError(10139, "consumer filter in FilterSubjects cannot be empty"));
+        }
+    }
+    let filters = consumerFilters(cfg)?;
+    for (i in 0..filters.length) {
+        if (!isValidSubject(filters[i].view().bytes())) {
+            return Err(jsInvalidConfig("invalid subject"));
+        }
+        for (j in 0..filters.length) {
+            if (i != j && jsSubsetOf(filters[i].view().bytes(), filters[j].view().bytes())) {
+                return Err(ccError(10138, "consumer subject filters cannot overlap"));
+            }
+        }
+    }
+    let lastPer = match (cfg.deliverPolicy) {
+        DeliverPolicy.LastPerSubject => true,
+        _ => false,
+    };
+    match (cfg.deliverPolicy) {
+        DeliverPolicy.All => {
+            if (cfg.optStartSeq > 0) {
+                return Err(
+                    ccError(10094, "consumer delivery policy is deliver all, but optional start sequence is also set"),
+                );
+            }
+        }
+        DeliverPolicy.Last => {
+            if (cfg.optStartSeq > 0) {
+                return Err(
+                    ccError(10094, "consumer delivery policy is deliver last, but optional start sequence is also set"),
+                );
+            }
+        }
+        DeliverPolicy.LastPerSubject => {
+            if (cfg.optStartSeq > 0) {
+                return Err(
+                    ccError(
+                        10094,
+                        "consumer delivery policy is deliver last per subject, but optional start sequence is also set",
+                    ),
+                );
+            }
+            if (filters.length == 0) {
+                return Err(
+                    ccError(
+                        10094,
+                        "consumer delivery policy is deliver last per subject, but optional filter subject is not set",
+                    ),
+                );
+            }
+        }
+        DeliverPolicy.New => {
+            if (cfg.optStartSeq > 0) {
+                return Err(
+                    ccError(10094, "consumer delivery policy is deliver new, but optional start sequence is also set"),
+                );
+            }
+        }
+        DeliverPolicy.ByStartSequence => {
+            if (cfg.optStartSeq == 0) {
+                return Err(
+                    ccError(
+                        10094,
+                        "consumer delivery policy is deliver by start sequence, but optional start sequence is not set",
+                    ),
+                );
+            }
+        }
+        DeliverPolicy.ByStartTime => {
+            return Err(
+                ccError(10094, "consumer delivery policy is deliver by start time, but optional start time is not set"),
+            );
+        }
+    }
+    let _ = lastPer;
+    return Ok();
+}
+
+/// isReservedDestination: subjects in $JS, $JSC, $NRG, $SYS and _INBOX's are kept for the server... nats-server
+/// keeps only its own reply prefixes reserved here.
+fn jsReservedDestination(s: Slice<u8>) -> bool {
+    let reserved = ["$JS.ACK.", "$JSC.", "$NRG."];
+    for (i in 0..reserved.length) {
+        let r = reserved[i].bytes();
+        if (s.length >= r.length && s[0..r.length] == r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// gatherSubjectFilters: the filter subject, or the filter subjects.
+public fn consumerFilters(cfg: borrow ConsumerCfg) -> Result<Vector<String>, JsError> {
+    var out = Vector<String>.create();
+    if (cfg.filterSubject.view().length() > 0) {
+        match (jsDup(cfg.filterSubject.view())) {
+            Ok(s) => {
+                if (!out.push(s).isOk()) {
+                    return Err(jsNoMemory());
+                }
+            }
+            Err(_) => { return Err(jsNoMemory()); }
+        }
+    }
+    for (i in 0..cfg.filterSubjects.length) {
+        match (jsDup(cfg.filterSubjects[i].view())) {
+            Ok(s) => {
+                if (!out.push(s).isOk()) {
+                    return Err(jsNoMemory());
+                }
+            }
+            Err(_) => { return Err(jsNoMemory()); }
+        }
+    }
+    return Ok(out);
+}
+
+/// checkNewConsumerConfig: what an update of a consumer may not change.
+public fn checkConsumerUpdate(old: borrow ConsumerCfg, new: borrow ConsumerCfg) -> Result<void, JsError> {
+    if (ccDeliverCode(old.deliverPolicy) != ccDeliverCode(new.deliverPolicy)) {
+        return Err(jsError(500, 10012, "deliver policy can not be updated"));
+    }
+    if (old.memStorage != new.memStorage) {
+        return Err(jsError(500, 10012, "storage type can not be updated"));
+    }
+    if (old.direct != new.direct) {
+        return Err(jsError(500, 10012, "direct can not be updated"));
+    }
+    if (old.optStartSeq != new.optStartSeq) {
+        return Err(jsError(500, 10012, "start sequence can not be updated"));
+    }
+    if (ccAckCode(old.ackPolicy) != ccAckCode(new.ackPolicy)) {
+        return Err(jsError(500, 10012, "ack policy can not be updated"));
+    }
+    if (old.replayOriginal != new.replayOriginal) {
+        return Err(jsError(500, 10012, "replay policy can not be updated"));
+    }
+    if (old.heartbeat != new.heartbeat) {
+        return Err(jsError(500, 10012, "heart beats can not be updated"));
+    }
+    if (old.flowControl != new.flowControl) {
+        return Err(jsError(500, 10012, "flow control can not be updated"));
+    }
+    if (old.deliverSubject.view() != new.deliverSubject.view()) {
+        if (old.deliverSubject.view().length() == 0) {
+            return Err(jsError(500, 10012, "can not update pull consumer to push based"));
+        }
+        if (new.deliverSubject.view().length() == 0) {
+            return Err(jsError(500, 10012, "can not update push consumer to pull based"));
+        }
+    }
+    if (old.deliverGroup.view() != new.deliverGroup.view()) {
+        return Err(jsError(500, 10012, "deliver group can not be updated"));
+    }
+    if (old.maxWaiting != new.maxWaiting) {
+        return Err(jsError(500, 10012, "max waiting can not be updated"));
+    }
+    if (old.replicas != new.replicas) {
+        return Err(jsError(500, 10012, "replicas can not be updated"));
+    }
+    return Ok();
+}
+
+fn ccDeliverCode(p: DeliverPolicy) -> u8 => match (p) {
+    DeliverPolicy.All => 0,
+    DeliverPolicy.Last => 1,
+    DeliverPolicy.New => 2,
+    DeliverPolicy.ByStartSequence => 3,
+    DeliverPolicy.ByStartTime => 4,
+    DeliverPolicy.LastPerSubject => 5,
+};
+
+fn ccAckCode(p: AckPolicy) -> u8 => match (p) {
+    AckPolicy.None => 0,
+    AckPolicy.All => 1,
+    AckPolicy.Explicit => 2,
+    AckPolicy.FlowControl => 3,
+};
+
+/// The configurations' equality for a create of an existing consumer.
+public fn sameConsumerCfg(a: borrow ConsumerCfg, b: borrow ConsumerCfg) -> bool {
+    var x = Vector<u8>.create();
+    var y = Vector<u8>.create();
+    let ok = writeConsumerCfg(mut x, a, "", 0).isOk() && writeConsumerCfg(mut y, b, "", 0).isOk();
+    return ok && x.view() == y.view();
+}
+
+/// ConsumerConfig's JSON, in its fields' order and with their omitempty rules; `version` and `level` as
+/// writeStreamCfg's.
+public fn writeConsumerCfg(
+    out: borrow mut Vector<u8>,
+    c: borrow ConsumerCfg,
+    version: StringView,
+    level: u64,
+) -> Result<void, AllocError> {
+    out.push(123u8)?;
+    var first = true;
+    if (c.durable.view().length() > 0) {
+        jsonKey(mut out, "durable_name", first)?;
+        jsonText(mut out, c.durable.view().bytes())?;
+        first = false;
+    }
+    if (c.name.view().length() > 0) {
+        jsonKey(mut out, "name", first)?;
+        jsonText(mut out, c.name.view().bytes())?;
+        first = false;
+    }
+    if (c.description.view().length() > 0) {
+        jsonKey(mut out, "description", first)?;
+        jsonText(mut out, c.description.view().bytes())?;
+        first = false;
+    }
+    jsonKey(mut out, "deliver_policy", first)?;
+    jsonText(mut out, match (c.deliverPolicy) {
+        DeliverPolicy.All => "all".bytes(),
+        DeliverPolicy.Last => "last".bytes(),
+        DeliverPolicy.New => "new".bytes(),
+        DeliverPolicy.ByStartSequence => "by_start_sequence".bytes(),
+        DeliverPolicy.ByStartTime => "by_start_time".bytes(),
+        DeliverPolicy.LastPerSubject => "last_per_subject".bytes(),
+    })?;
+    if (c.optStartSeq > 0) {
+        jsonKey(mut out, "opt_start_seq", false)?;
+        jsonNumber(mut out, c.optStartSeq)?;
+    }
+    jsonKey(mut out, "ack_policy", false)?;
+    jsonText(mut out, match (c.ackPolicy) {
+        AckPolicy.None => "none".bytes(),
+        AckPolicy.All => "all".bytes(),
+        AckPolicy.Explicit => "explicit".bytes(),
+        AckPolicy.FlowControl => "flow_control".bytes(),
+    })?;
+    if (c.ackWait != 0) {
+        jsonKey(mut out, "ack_wait", false)?;
+        jsInt(mut out, c.ackWait)?;
+    }
+    if (c.maxDeliver != 0) {
+        jsonKey(mut out, "max_deliver", false)?;
+        jsInt(mut out, c.maxDeliver)?;
+    }
+    if (c.backoff.length > 0) {
+        jsonKey(mut out, "backoff", false)?;
+        out.push(91u8)?;
+        for (i in 0..c.backoff.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsInt(mut out, c.backoff[i])?;
+        }
+        out.push(93u8)?;
+    }
+    if (c.filterSubject.view().length() > 0) {
+        jsonKey(mut out, "filter_subject", false)?;
+        jsonText(mut out, c.filterSubject.view().bytes())?;
+    }
+    if (c.filterSubjects.length > 0) {
+        jsonKey(mut out, "filter_subjects", false)?;
+        out.push(91u8)?;
+        for (i in 0..c.filterSubjects.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsonText(mut out, c.filterSubjects[i].view().bytes())?;
+        }
+        out.push(93u8)?;
+    }
+    jsonKey(mut out, "replay_policy", false)?;
+    jsonText(mut out, if (c.replayOriginal) "original".bytes() else "instant".bytes())?;
+    if (c.rateLimit > 0) {
+        jsonKey(mut out, "rate_limit_bps", false)?;
+        jsonNumber(mut out, c.rateLimit)?;
+    }
+    if (c.sampleFreq.view().length() > 0) {
+        jsonKey(mut out, "sample_freq", false)?;
+        jsonText(mut out, c.sampleFreq.view().bytes())?;
+    }
+    if (c.maxWaiting != 0) {
+        jsonKey(mut out, "max_waiting", false)?;
+        jsInt(mut out, c.maxWaiting)?;
+    }
+    if (c.maxAckPending != 0) {
+        jsonKey(mut out, "max_ack_pending", false)?;
+        jsInt(mut out, c.maxAckPending)?;
+    }
+    if (c.flowControl) {
+        jsBool(mut out, "flow_control", true)?;
+    }
+    if (c.headersOnly) {
+        jsBool(mut out, "headers_only", true)?;
+    }
+    if (c.maxBatch != 0) {
+        jsonKey(mut out, "max_batch", false)?;
+        jsInt(mut out, c.maxBatch)?;
+    }
+    if (c.maxExpires != 0) {
+        jsonKey(mut out, "max_expires", false)?;
+        jsInt(mut out, c.maxExpires)?;
+    }
+    if (c.maxBytes != 0) {
+        jsonKey(mut out, "max_bytes", false)?;
+        jsInt(mut out, c.maxBytes)?;
+    }
+    if (c.deliverSubject.view().length() > 0) {
+        jsonKey(mut out, "deliver_subject", false)?;
+        jsonText(mut out, c.deliverSubject.view().bytes())?;
+    }
+    if (c.deliverGroup.view().length() > 0) {
+        jsonKey(mut out, "deliver_group", false)?;
+        jsonText(mut out, c.deliverGroup.view().bytes())?;
+    }
+    if (c.heartbeat != 0) {
+        jsonKey(mut out, "idle_heartbeat", false)?;
+        jsInt(mut out, c.heartbeat)?;
+    }
+    if (c.inactiveThreshold != 0) {
+        jsonKey(mut out, "inactive_threshold", false)?;
+        jsInt(mut out, c.inactiveThreshold)?;
+    }
+    jsonKey(mut out, "num_replicas", false)?;
+    jsInt(mut out, c.replicas)?;
+    if (c.memStorage) {
+        jsBool(mut out, "mem_storage", true)?;
+    }
+    if (c.direct) {
+        jsBool(mut out, "direct", true)?;
+    }
+    var withDynamic = emptyConsumerCfg();
+    for (i in 0..c.meta.length) {
+        withDynamic.meta.push(MetaEntry { key: jsDup(c.meta[i].key.view())?, value: jsDup(c.meta[i].value.view())? })?;
+    }
+    if (version.length() > 0) {
+        var l = String.create();
+        l.appendNumber(level)?;
+        ccSetMeta(mut withDynamic, "_nats.level", l.view())?;
+        ccSetMeta(mut withDynamic, "_nats.ver", version)?;
+    }
+    if (withDynamic.meta.length > 0) {
+        jsonKey(mut out, "metadata", false)?;
+        out.push(123u8)?;
+        for (i in 0..withDynamic.meta.length) {
+            jsonKey(mut out, withDynamic.meta[i].key.view(), i == 0)?;
+            jsonText(mut out, withDynamic.meta[i].value.view().bytes())?;
+        }
+        out.push(125u8)?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}

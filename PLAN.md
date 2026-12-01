@@ -1718,7 +1718,7 @@ dependency order. Each step has an oracle outside the code under test:
 |---|---|---|
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
-| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | | |
+| 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b next (pull delivery and acks) | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | | |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
@@ -1809,6 +1809,32 @@ What was run, 2026-12-01:
 - **Suite `js`** (10 cases now: update with its refusals and sealing, list, purge, message get and delete, info's
   details, duplicates, the expected headers and rollups): all the same, in repeated runs.
 - **Unit tests** (129) pass; `ceesafec test --sweep alloc` gave 0 failures in 9,032 runs.
+
+**Step 3a, the consumer API** (2026-12-01; jetstream_api.go's jsConsumer*Request, consumer.go's
+setConsumerConfigDefaults, checkConsumerCfg, addConsumerWithAssignment, selectStartingSeqNo, checkNewConsumerConfig,
+updateInactiveThreshold, deleteNotActive, purge; stream.go's storeUpdates and purgeLocked):
+- **Create** by the three subjects (an ephemeral by the older one, a name with an optional filter, DURABLE.CREATE),
+  their name and filter checks in the handler's order, nats-server's defaults (max_waiting 512 for pull, ack_wait
+  30s and max_ack_pending 1000 with acks, the stream's consumer limits) and checkConsumerCfg's refusals. An existing
+  consumer with the same configuration is given back; another is refused with action `create`, else updated within
+  checkNewConsumerConfig's rules. Work-queue streams' rules (explicit acks, deliver all, filters unique). Not yet:
+  start times, pause, priority groups, flow-control acks (refused).
+- **Start and pending:** the start sequence as selectStartingSeqNo chooses it for each deliver policy. The pending
+  count is kept as nats-server keeps it, not counted afresh: counted when made and after removals in bulk, one up
+  for each new matching message past what was counted, one down for each removal (the store now reports its
+  removals: one by one with the subject, or in bulk), and clamped in info (checkNumPending). For a last-per-subject
+  consumer this differs from a recount, and nats-server's numbers are its counter's.
+- **Ephemerals** take a 5s inactive threshold in their own copy of the configuration (so creating one again with
+  action `create` finds it different, as nats-server does); a generated name stays out of the configuration. An
+  inactive pull consumer goes after its threshold and 100ms to 1s more; JetStream's task waits for the next such
+  time. Push consumers are kept for now (the task does not yet see their deliver subject's interest).
+- **Info, names, list, delete**; stream info's consumer count and account info's consumers.
+
+What was run, 2026-12-01:
+- **Suite `js`** (16 cases now; consumers: create forms and the rest of the API, 27 refused configurations, deliver
+  policies and pending counts, updates, work queues, an inactive ephemeral going): all the same, in repeated runs.
+  An ephemeral's deletion first showed as a difference in some runs only: nats-server deleted it when the case ran
+  past 5s.
 
 ## Later phases
 

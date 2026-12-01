@@ -1,0 +1,833 @@
+// JetStream's consumer API (PLAN.md, phase 4 step 3): CONSUMER.CREATE (ephemeral, named with an optional filter,
+// and the older DURABLE.CREATE), INFO, DELETE, NAMES and LIST (jetstream_api.go's jsConsumer*Request; consumer.go's
+// addConsumerWithAssignment and selectStartingSeqNo).
+
+impl JetStream {
+    /// $JS.API.CONSUMER.<...>: `tokens` are the subject's after $JS.API.
+    fn jsConsumerApi(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        tokens: borrow Vector<Slice<u8>>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let op = tokens[1];
+        if (op == "CREATE".bytes()) {
+            // CONSUMER.CREATE.<stream> (an ephemeral), CONSUMER.CREATE.<stream>.<name>[.<filter>].
+            let stream = tokens[2];
+            var name = Vector<u8>.create();
+            var filter = Vector<u8>.create();
+            if (tokens.length >= 4 && !name.extend(tokens[3]).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            for (k in 4..tokens.length) {
+                if ((k > 4 && !filter.push(46u8).isOk()) || !filter.extend(tokens[k]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            let kind: u8 = if (tokens.length == 3) 0 else 1;
+            return this.jsConsumerCreate(account, reply, stream, name.view(), filter.view(), kind, body);
+        }
+        if (op == "DURABLE".bytes() && tokens.length >= 3 && tokens[2] == "CREATE".bytes()) {
+            if (tokens.length != 5) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    "consumer_create_response",
+                    jsError(400, 10016, "consumer expected to be durable but no durable name set in subject"),
+                    "",
+                );
+            }
+            return this.jsConsumerCreate(account, reply, tokens[3], tokens[4], "".bytes(), 2, body);
+        }
+        if (tokens.length == 3 && op == "NAMES".bytes()) {
+            return this.jsConsumerNames(account, reply, tokens[2], body, false);
+        }
+        if (tokens.length == 3 && op == "LIST".bytes()) {
+            return this.jsConsumerNames(account, reply, tokens[2], body, true);
+        }
+        if (tokens.length == 4 && op == "INFO".bytes()) {
+            return this.jsConsumerInfo(account, reply, tokens[2], tokens[3]);
+        }
+        if (tokens.length == 4 && op == "DELETE".bytes()) {
+            return this.jsConsumerDelete(account, reply, tokens[2], tokens[3]);
+        }
+        return Ok();
+    }
+
+    fn consumerIndex(borrow this, stream: usize, name: Slice<u8>) -> usize? {
+        for (i in 0..this.streams[stream].consumers.length) {
+            if (this.streams[stream].consumers[i].name.view().bytes() == name) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// The consumer's info (ConsumerInfo) after what `out` has: with the dynamic metadata unless `staticOnly`.
+    fn jsConsumerInfoBody(
+        borrow mut this,
+        out: borrow mut Vector<u8>,
+        stream: usize,
+        index: usize,
+        staticOnly: bool,
+    ) -> Result<void, RouterError> {
+        let pending = this.jsCheckNumPending(stream, index);
+        let s = borrow this.streams[stream];
+        let c = borrow s.consumers[index];
+        let ok = out.extend(",\"stream_name\":".bytes()).isOk() && jsonText(
+            mut out,
+            s.cfg.name.view().bytes(),
+        ).isOk() &&
+            out.extend(",\"name\":".bytes()).isOk() && jsonText(mut out, c.name.view().bytes()).isOk() &&
+            out.extend(",\"created\":".bytes()).isOk() && jsonTime(mut out, c.created).isOk() &&
+            out.extend(",\"config\":".bytes()).isOk() &&
+            writeConsumerCfg(mut out, borrow c.cfg, if (staticOnly) "" else PROTOCOL_VERSION, JS_API_LEVEL).isOk() &&
+            out.extend(",\"delivered\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut out, c.dseq - 1).isOk() &&
+            out.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut out, c.sseq - 1).isOk() &&
+            out.extend("},\"ack_floor\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut out, c.adflr).isOk() &&
+            out.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut out, c.asflr).isOk() &&
+            out.extend(
+                "},\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0,\"num_pending\":".bytes(),
+            ).isOk() &&
+            jsonNumber(mut out, pending).isOk() && out.extend(",\"ts\":".bytes()).isOk() &&
+            jsonTime(mut out, truncate<i64>(nowNs())).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The messages a consumer has still to deliver: at or after its next sequence, matching its filters (one per
+    /// subject for deliver last per subject).
+    fn jsNumPending(borrow mut this, stream: usize, index: usize) -> Result<u64, RouterError> {
+        let sseq = this.streams[stream].consumers[index].sseq;
+        let lastPer = match (this.streams[stream].consumers[index].cfg.deliverPolicy) {
+            DeliverPolicy.LastPerSubject => true,
+            _ => false,
+        };
+        let filters = match (consumerFilters(borrow this.streams[stream].consumers[index].cfg)) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (filters.length == 0) {
+            return match (this.streams[stream].store.numPending(sseq, ">".bytes(), lastPer)) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(RouterError.NoMemory),
+            };
+        }
+        var total: u64 = 0;
+        for (i in 0..filters.length) {
+            match (this.streams[stream].store.numPending(sseq, filters[i].view().bytes(), lastPer)) {
+                Ok(n) => { total += n; }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return Ok(total);
+    }
+
+    /// selectStartingSeqNo: the first stream sequence a new consumer looks at.
+    fn jsStartingSeq(borrow mut this, stream: usize, cfg: borrow ConsumerCfg) -> Result<u64, RouterError> {
+        let st = match (this.streams[stream].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let filters = match (consumerFilters(cfg)) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var sseq: u64 = 0;
+        if (cfg.optStartSeq == 0) {
+            match (cfg.deliverPolicy) {
+                DeliverPolicy.All => { sseq = st.firstSeq; }
+                DeliverPolicy.Last => {
+                    if (filters.length == 0) {
+                        sseq = st.lastSeq;
+                    } else {
+                        for (i in 0..filters.length) {
+                            match (this.streams[stream].store.filteredState(1, filters[i].view().bytes())) {
+                                Ok(ss) => {
+                                    if (ss.last > sseq) {
+                                        sseq = ss.last;
+                                    }
+                                }
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            }
+                        }
+                    }
+                }
+                DeliverPolicy.LastPerSubject => {
+                    if (this.streams[stream].cfg.maxMsgsPer == 1) {
+                        sseq = st.firstSeq;
+                    } else {
+                        var fs = Vector<Vector<u8>>.create();
+                        for (i in 0..filters.length) {
+                            var f = Vector<u8>.create();
+                            if (!f.extend(filters[i].view().bytes()).isOk() || !fs.push(f).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                        match (this.streams[stream].store.multiLastSeqs(borrow fs, 0, 0)) {
+                            Ok(seqs) => { sseq = if (seqs.length == 0) st.lastSeq else seqs[0]; }
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        }
+                    }
+                }
+                _ => { sseq = st.lastSeq + 1; }
+            }
+        } else {
+            sseq = cfg.optStartSeq;
+        }
+        if (st.firstSeq == 0 && cfg.optStartSeq == 0) {
+            sseq = 1;
+        } else if (sseq > st.lastSeq && cfg.optStartSeq == 0) {
+            sseq = st.lastSeq + 1;
+        } else if (sseq < st.firstSeq) {
+            sseq = st.firstSeq;
+        }
+        return Ok(sseq);
+    }
+
+    /// CONSUMER.CREATE and DURABLE.CREATE (jsConsumerCreateRequest, addConsumerWithAssignment). `kind`: 0 an
+    /// ephemeral by the older subject, 1 the newer subject (with a name), 2 DURABLE.CREATE.
+    fn jsConsumerCreate(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        subjectName: Slice<u8>,
+        subjectFilter: Slice<u8>,
+        kind: u8,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let rk = "consumer_create_response";
+        var req = match (decodeConsumerRequest(body)) {
+            Ok(r) => r,
+            Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
+        };
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, rk, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        if (streamName != req.stream.view().bytes()) {
+            return this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(400, 10056, "stream name in subject does not match request"),
+                "",
+            );
+        }
+        var consumerName = Vector<u8>.create();
+        if (kind == 0) {
+            if (!consumerName.extend(req.cfg.name.view().bytes()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        } else if (!consumerName.extend(subjectName).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (i in 0..consumerName.length) {
+            if (consumerName[i] == 92u8 || consumerName[i] == 47u8) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10127, "Consumer name can not contain path separators"),
+                    "",
+                );
+            }
+        }
+        if (kind == 2) {
+            if (req.cfg.durable.view().length() == 0) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10018, "consumer expected to be durable but a durable name was not set"),
+                    "",
+                );
+            }
+            if (consumerName.view() != req.cfg.durable.view().bytes()) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10017, "consumer name in subject does not match durable name in request"),
+                    "",
+                );
+            }
+            req.cfg.name = copyText(StringView.fromUtf8(consumerName.view()) ?? "");
+        }
+        if (kind == 1) {
+            if (req.cfg.durable.view().length() > 0 && consumerName.view() != req.cfg.durable.view().bytes()) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10017, "consumer name in subject does not match durable name in request"),
+                    "",
+                );
+            }
+            req.cfg.name = copyText(StringView.fromUtf8(consumerName.view()) ?? "");
+        }
+        if (kind == 0 && req.cfg.durable.view().length() > 0) {
+            return this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(400, 10020, "consumer expected to be ephemeral but a durable name was set in request"),
+                "",
+            );
+        }
+        if (subjectFilter.length > 0 && req.cfg.filterSubjects.length != 0) {
+            return this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(400, 10137, "consumer with multiple subject filters cannot use subject based API"),
+                "",
+            );
+        }
+        if (subjectFilter.length > 0 && req.cfg.filterSubject.view().bytes() != subjectFilter) {
+            return this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(400, 10131, "Consumer create request did not match filtered subject from create subject"),
+                "",
+            );
+        }
+        if (req.cfg.replicas > 1) {
+            return this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(500, 10074, "replicas > 1 not supported in non-clustered mode"),
+                "",
+            );
+        }
+        let stream = match (this.streamIndex(account, streamName)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, rk, jsError(404, 10059, "stream not found"), ""); }
+        };
+        if (!setStaticConsumerMetadata(mut req.cfg).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var cfg = req.cfg;
+        setConsumerDefaults(mut cfg, borrow this.streams[stream].cfg);
+        match (checkConsumerCfg(borrow cfg, borrow this.streams[stream].cfg)) {
+            Ok() => {}
+            Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
+        }
+        // An existing consumer of that name: the same configuration gives it back; create refuses another, create
+        // or update (the default) updates it.
+        let cName = if (cfg.durable.view().length() > 0) cfg.durable.view() else cfg.name.view();
+        if (cName.length() > 0) {
+            match (this.consumerIndex(stream, cName.bytes())) {
+                Some(i) => {
+                    let same = sameConsumerCfg(borrow this.streams[stream].consumers[i].cfg, borrow cfg);
+                    if (req.action.view() == "create" && !same) {
+                        return this.jsFail(account, reply, rk, jsError(400, 10148, "consumer already exists"), "");
+                    }
+                    if (!same) {
+                        match (checkConsumerUpdate(borrow this.streams[stream].consumers[i].cfg, borrow cfg)) {
+                            Ok() => {}
+                            Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
+                        }
+                        jsEphemeralThreshold(mut cfg);
+                        this.streams[stream].consumers[i].cfg = cfg;
+                        this.jsArmDeletion(stream, i);
+                    }
+                    return this.jsConsumerAnswer(account, reply, rk, stream, i);
+                }
+                null => {}
+            }
+        }
+        if (req.action.view() == "update") {
+            return this.jsFail(account, reply, rk, jsError(400, 10149, "consumer does not exist"), "");
+        }
+        let maxc = this.streams[stream].cfg.maxConsumers;
+        if (maxc > 0 && truncate<i64>(this.streams[stream].consumers.length) >= maxc) {
+            return this.jsFail(account, reply, rk, jsError(400, 10026, "maximum consumers limit reached"), "");
+        }
+        let wq = match (this.streams[stream].cfg.retention) {
+            Retention.WorkQueue => true,
+            _ => false,
+        };
+        if (wq) {
+            let explicitAck = match (cfg.ackPolicy) {
+                AckPolicy.Explicit => true,
+                _ => false,
+            };
+            if (!explicitAck) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10098, "workqueue stream requires explicit ack"),
+                    "",
+                );
+            }
+            let all = match (cfg.deliverPolicy) {
+                DeliverPolicy.All => true,
+                _ => false,
+            };
+            if (!all) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10101, "consumer must be deliver all on workqueue stream"),
+                    "",
+                );
+            }
+            if (this.streams[stream].consumers.length > 0) {
+                let mine = match (consumerFilters(borrow cfg)) {
+                    Ok(f) => f,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                if (mine.length == 0) {
+                    return this.jsFail(
+                        account,
+                        reply,
+                        rk,
+                        jsError(400, 10099, "multiple non-filtered consumers not allowed on workqueue stream"),
+                        "",
+                    );
+                }
+                for (i in 0..this.streams[stream].consumers.length) {
+                    let theirs = match (consumerFilters(borrow this.streams[stream].consumers[i].cfg)) {
+                        Ok(f) => f,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                    var collide = theirs.length == 0;
+                    for (a in 0..mine.length) {
+                        for (b in 0..theirs.length) {
+                            if (subjectsCollide(mine[a].view().bytes(), theirs[b].view().bytes())) {
+                                collide = true;
+                            }
+                        }
+                    }
+                    if (collide) {
+                        return this.jsFail(
+                            account,
+                            reply,
+                            rk,
+                            jsError(400, 10100, "filtered consumer not unique on workqueue stream"),
+                            "",
+                        );
+                    }
+                }
+            }
+        }
+        // The name: the durable's, the given one, or a new one (createConsumerName).
+        var name = String.create();
+        if (cfg.durable.view().length() > 0) {
+            if (cfg.durable.view().length() > 255) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10102, "consumer name is too long, maximum allowed is 255"),
+                    "",
+                );
+            }
+            name = copyText(cfg.durable.view());
+        } else if (cfg.name.view().length() > 0) {
+            name = copyText(cfg.name.view());
+        } else {
+            loop {
+                var made = Vector<u8>.create();
+                if (!randomDigits(mut made, 0).isOk() || !jsConsumerName(mut made).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                let n = copyText(StringView.fromUtf8(made.view()) ?? "");
+                if (this.consumerIndex(stream, n.view().bytes()).isNull()) {
+                    name = n;
+                    break;
+                }
+            }
+        }
+        let sseq = this.jsStartingSeq(stream, borrow cfg)?;
+        jsEphemeralThreshold(mut cfg);
+        let consumer = JsConsumer {
+            name: name,
+            cfg: cfg,
+            created: truncate<i64>(nowNs()),
+            sseq: sseq,
+            dseq: 1,
+            adflr: 0,
+            asflr: sseq - 1,
+            npc: 0,
+            npf: 0,
+            deleteAt: 0,
+        };
+        if (!this.streams[stream].consumers.push(consumer).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let index = this.streams[stream].consumers.length - 1;
+        this.jsRecount(stream, index)?;
+        this.jsArmDeletion(stream, index);
+        return this.jsConsumerAnswer(account, reply, rk, stream, index);
+    }
+
+    fn jsConsumerAnswer(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        kind: StringView,
+        stream: usize,
+        index: usize,
+    ) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        if (!apiHead(mut out, kind).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsConsumerInfoBody(mut out, stream, index, false)?;
+        if (!out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// CONSUMER.INFO.<stream>.<name>.
+    fn jsConsumerInfo(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "consumer_info_response";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let stream = match (this.streamIndex(account, streamName)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        let index = match (this.consumerIndex(stream, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), ""); }
+        };
+        return this.jsConsumerAnswer(account, reply, kind, stream, index);
+    }
+
+    /// CONSUMER.DELETE.<stream>.<name>.
+    fn jsConsumerDelete(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "consumer_delete_response";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let stream = match (this.streamIndex(account, streamName)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        let index = match (this.consumerIndex(stream, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), ""); }
+        };
+        let _ = this.streams[stream].consumers.remove(index);
+        var out = Vector<u8>.create();
+        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// CONSUMER.NAMES.<stream> and CONSUMER.LIST.<stream> (with an offset).
+    fn jsConsumerNames(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        body: Slice<u8>,
+        list: bool,
+    ) -> Result<void, RouterError> {
+        let kind = if (list) "consumer_list_response" else "consumer_names_response";
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["offset", "subject"];
+        let opts = match (jsOptions(body, known[..], if (list) "JSApiConsumersRequest" else "JSApiConsumersRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        let stream = match (this.streamIndex(account, streamName)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), paged); }
+        };
+        var order = Vector<usize>.create();
+        for (i in 0..this.streams[stream].consumers.length) {
+            let n = this.streams[stream].consumers[i].name.view();
+            var at: usize = 0;
+            while (at < order.length && this.streams[stream].consumers[order[at]].name.view().compare(n) < 0) {
+                at += 1;
+            }
+            if (!order.insert(at, i).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let total = order.length;
+        let offset = if (given > 0) truncate<usize>(given) else 0;
+        let from = if (offset > total) total else offset;
+        let limit: usize = if (list) 256 else 1024;
+        let to = if (from + limit > total) total else from + limit;
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, total as u64).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, offset as u64).isOk() && out.extend(",\"limit\":".bytes()).isOk() &&
+            jsonNumber(mut out, limit as u64).isOk() && out.extend(",\"consumers\":[".bytes()).isOk();
+        for (k in from..to) {
+            ok = ok && (k == from || out.push(44u8).isOk());
+            if (list) {
+                var entry = Vector<u8>.create();
+                this.jsConsumerInfoBody(mut entry, stream, order[k], true)?;
+                ok = ok && out.push(123u8).isOk() && out.extend(entry.view()[1..entry.length]).isOk() &&
+                    out.push(125u8).isOk();
+            } else {
+                ok = ok && jsonText(mut out, this.streams[stream].consumers[order[k]].name.view().bytes()).isOk();
+            }
+        }
+        ok = ok && out.extend("]}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+}
+
+impl JetStream {
+    /// streamNumPending: the count again, valid through the stream's last sequence.
+    fn jsRecount(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let n = this.jsNumPending(stream, index)?;
+        let last = this.streams[stream].store.lastSeqNow();
+        this.streams[stream].consumers[index].npc = truncate<i64>(n);
+        this.streams[stream].consumers[index].npf = last;
+        return Ok();
+    }
+
+    /// checkNumPending: never more than the messages there are, or than those from the consumer's sequence on.
+    fn jsCheckNumPending(borrow mut this, stream: usize, index: usize) -> u64 {
+        let msgs = this.streams[stream].store.msgCountNow();
+        let last = this.streams[stream].store.lastSeqNow();
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.sseq > last) {
+            c.npc = 0;
+        } else if (c.npc > 0) {
+            var cap = msgs;
+            if (last - c.sseq + 1 < cap) {
+                cap = last - c.sseq + 1;
+            }
+            if (truncate<u64>(c.npc) > cap) {
+                c.npc = truncate<i64>(cap);
+            }
+        }
+        return if (c.npc < 0) 0 else truncate<u64>(c.npc);
+    }
+
+    /// storeUpdates: a message removed by itself counts down each consumer it was still to reach; removals in bulk
+    /// make each count again.
+    fn jsStoreEvents(borrow mut this, stream: usize) -> Result<void, RouterError> {
+        var bulk = false;
+        let removed = this.streams[stream].store.takeRemovals(mut bulk);
+        for (r in 0..removed.length) {
+            for (i in 0..this.streams[stream].consumers.length) {
+                let c = borrow mut this.streams[stream].consumers[i];
+                if (removed[r].seq >= c.sseq && jsConsumerMatches(borrow c.cfg, removed[r].subject.view())) {
+                    c.npc -= 1;
+                }
+            }
+        }
+        if (bulk) {
+            for (i in 0..this.streams[stream].consumers.length) {
+                this.jsRecount(stream, i)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// processStreamSignal: a new message past what a consumer counted.
+    fn jsSignal(borrow mut this, stream: usize, seq: u64, subject: Slice<u8>) {
+        for (i in 0..this.streams[stream].consumers.length) {
+            let c = borrow mut this.streams[stream].consumers[i];
+            if (seq > c.npf && jsConsumerMatches(borrow c.cfg, subject)) {
+                c.npc += 1;
+            }
+        }
+    }
+
+    /// The stream's purge for its consumers (purgeLocked, consumer.purge): those it covers move past it.
+    fn jsPurgeConsumers(
+        borrow mut this,
+        stream: usize,
+        subject: Slice<u8>,
+        withRequest: bool,
+    ) -> Result<void, RouterError> {
+        let st = match (this.streams[stream].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var fseq = st.firstSeq;
+        let lseq = st.lastSeq;
+        if (withRequest && subject.length > 0) {
+            match (this.streams[stream].store.filteredState(fseq, subject)) {
+                Ok(ss) => { fseq = ss.first; }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        for (i in 0..this.streams[stream].consumers.length) {
+            let filters = match (consumerFilters(borrow this.streams[stream].consumers[i].cfg)) {
+                Ok(f) => f,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            var start = fseq;
+            var doPurge = !withRequest || subject.length == 0 || jsEqualOrSubset(borrow filters, subject);
+            var wider = false;
+            if (!doPurge && jsConsumerMatches(borrow this.streams[stream].consumers[i].cfg, subject)) {
+                doPurge = true;
+                wider = true;
+                start = st.firstSeq;
+            } else if (doPurge && withRequest && subject.length > 0 && !jsFiltersWithin(borrow filters, subject)) {
+                wider = true;
+                start = st.firstSeq;
+            }
+            if (!doPurge) {
+                continue;
+            }
+            let c = borrow mut this.streams[stream].consumers[i];
+            var s = start;
+            if (s == 0 && !wider) {
+                s = lseq + 1;
+            }
+            if (c.sseq < s) {
+                c.sseq = s;
+            }
+            if (c.asflr < s) {
+                c.asflr = s - 1;
+            }
+            // No pending acks yet: the floors follow.
+            c.adflr = c.dseq - 1;
+            c.asflr = c.sseq - 1;
+        }
+        return Ok();
+    }
+}
+
+impl JetStream {
+    /// updateInactiveThreshold's timer: a pull consumer goes after its threshold and 100ms to 1s more at random,
+    /// unless a request waits on it; a push consumer after its threshold without interest (not yet: this task does
+    /// not see interest, so push consumers are kept).
+    fn jsArmDeletion(borrow mut this, stream: usize, index: usize) {
+        let c = borrow mut this.streams[stream].consumers[index];
+        let threshold = c.cfg.inactiveThreshold;
+        if (threshold <= 0 || c.cfg.deliverSubject.view().length() > 0) {
+            c.deleteAt = 0;
+            return;
+        }
+        let jitter: i64 = match (Random.below(900)) {
+            Ok(n) => truncate<i64>(n),
+            Err(_) => 0,
+        };
+        c.deleteAt = truncate<i64>(nowNs()) + threshold + 100000000 + jitter * 1000000;
+    }
+
+    /// The earliest deletion due, 0 for none.
+    public fn nextDeletion(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (s in 0..this.streams.length) {
+            for (i in 0..this.streams[s].consumers.length) {
+                let at = this.streams[s].consumers[i].deleteAt;
+                if (at > 0 && (next == 0 || at < next)) {
+                    next = at;
+                }
+            }
+        }
+        return next;
+    }
+
+    /// deleteNotActive: consumers past their time go.
+    public fn deleteInactive(borrow mut this, now: i64) {
+        for (s in 0..this.streams.length) {
+            var i: usize = 0;
+            while (i < this.streams[s].consumers.length) {
+                let at = this.streams[s].consumers[i].deleteAt;
+                if (at > 0 && at <= now) {
+                    let _ = this.streams[s].consumers.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// isFilteredMatch: whether a consumer takes a subject (no filters: every one).
+fn jsConsumerMatches(cfg: borrow ConsumerCfg, subject: Slice<u8>) -> bool {
+    if (cfg.filterSubject.view().length() == 0 && cfg.filterSubjects.length == 0) {
+        return true;
+    }
+    if (cfg.filterSubject.view().length() > 0 && subjectMatches(subject, cfg.filterSubject.view().bytes())) {
+        return true;
+    }
+    for (i in 0..cfg.filterSubjects.length) {
+        if (subjectMatches(subject, cfg.filterSubjects[i].view().bytes())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// isEqualOrSubsetMatch: a filter is the subject, or within it.
+fn jsEqualOrSubset(filters: borrow Vector<String>, subject: Slice<u8>) -> bool {
+    for (i in 0..filters.length) {
+        let f = filters[i].view().bytes();
+        if (f == subject || jsSubsetOf(f, subject)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// isFilterSubsetOf: no filters means the whole stream, which is not within a subject.
+fn jsFiltersWithin(filters: borrow Vector<String>, subject: Slice<u8>) -> bool {
+    if (filters.length == 0) {
+        return false;
+    }
+    for (i in 0..filters.length) {
+        if (!jsSubsetOf(filters[i].view().bytes(), subject)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// updateInactiveThreshold: an ephemeral (not durable) consumer without an inactive threshold takes 5 s (its own
+/// copy of the configuration; what a request asks is compared before this).
+fn jsEphemeralThreshold(cfg: borrow mut ConsumerCfg) {
+    if (cfg.durable.view().length() == 0 && cfg.inactiveThreshold <= 0) {
+        cfg.inactiveThreshold = 5000000000;
+    }
+}
+
+/// createConsumerName: eight characters of a nuid's alphabet.
+fn jsConsumerName(out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
+    var raw = [0u8; 8];
+    match (Random.fill(mut raw[..])) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    for (i in 0..8) {
+        out.push(digits[(raw[i] % 62u8) as usize])?;
+    }
+    return Ok();
+}
