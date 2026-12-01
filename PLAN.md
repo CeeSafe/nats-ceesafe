@@ -1455,7 +1455,7 @@ The plan:
 | 6a | The hub: `leafnodes { listen, port, host, authorization }`, accepting leafs, the handshake, LS+/LS-/LMSG/HMSG with queues, `$LDS` loops, the account binding, compression | **done** 2026-12-01: `nats_core/src/leafs.cee`, `router.cee` (`leafUp`, `leafInterest`, `linkInterest`, leaf targets), `route.cee` (leaf mode), `options.cee`; suites `leaf`, `leaf_accounts`, `leaf_cluster` |
 | 6b | The leaf: `leafnodes { remotes: [...] }` (url or urls, account, credentials or user and password), soliciting and reconnecting | **done** 2026-12-01 (user and password in the URL; credentials move to 6c): `leafs.cee` (`solicitLeaf`, `leafSolicited`, `leafRun`), `router.cee` (spokes), `options.cee` |
 | 6c | TLS on leaf connections, `deny_imports` and `deny_exports`, JWT credentials, `leafnode_urls` | **done** 2026-12-01 but `leafnode_urls` (not followed yet): `leafs.cee` (TLS, `leafIdentity`, `credsParts`, deny lists), `nkeys.cee` (`seedKey`, `signNonce`, `seedUserKey`), `secure.cee` (`leafClientTlsConfig`), `router.cee` (`leafAllows`); suite `leaf_deny` |
-| 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | |
+| 6d | Leafs with clusters on either side (origins, `lnoc`), isolated leafs | **done** 2026-12-01: `route.cee` (origins on routes, `lnoc`), `router.cee` (origins on subscriptions and interest, `isLeafEcho`, isolation), `leafs.cee` (clusters); suite `leaf_clusters` |
 
 **Step 6a, the hub** (2026-12-01):
 - **Connections** (`leafs.cee`): the leafnode port; INFO (always `auth_required`, a nonce, the compression offered,
@@ -1554,6 +1554,33 @@ What was run, 2026-12-01:
 - **Suite `leaf_deny`** (2 cases: a subject not imported, one not exported, each beside an allowed one): the same in
   all four arrangements; nats-server's own transcripts show only the allowed subjects delivered.
 - **Kept:** a hub's `leafnode_urls` are not followed (a leaf reconnects to its configured URLs only).
+- **Unit tests** (126) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,506 runs; every earlier suite is
+  unchanged.
+
+**Step 6d, clusters on both sides** (2026-12-01; addRouteSubOrUnsubProtoToBuf, msgHeaderForRouteOrLeaf,
+processRoutedOriginClusterMsgArgs, initLeafNodeSmapAndSendSubs, updateLeafNodesEx, isLeafEcho):
+- **Origins:** a leaf connection knows its remote cluster (the leaf's CONNECT `cluster`, or the hub's INFO
+  `cluster`); a leaf's subscriptions carry it as their origin, and so does a message from it. Route INFO now says
+  `lnoc` and `lnocu`: to a route that reads them, a leaf's interest goes as `LS+ <origin> <account> <subject> [queue
+  weight]` and `LS- <origin> ...`, and a message straight from a leaf as `LMSG <origin> <account> <subject> [reply or
+  queues] <header size, 0 without> <size>` (the account left out on an account's route); the same are read from
+  routes (an origin op before the operation). Interest is kept per origin.
+- **No echo:** interest is never told to a leaf of its own origin cluster, and a message is never delivered to a leaf
+  of the cluster it came from, so a leaf cluster whose servers dial different hubs gets each message once.
+- **Isolation:** `leafnodes { isolate_leafnode_interest }`, a remote's `isolate` and `request_isolation` (CONNECT
+  `isolate`): an isolated leaf connection is told no other leaf's interest.
+
+What was run, 2026-12-01:
+- **Suite `leaf_clusters`** (6 cases over a hub cluster H1, H2 and a leaf cluster L1, L2 with L1 dialing H1 and L2
+  dialing H2: each direction, within the leaf cluster, both hubs hearing a leaf, a queue group on all four, a request
+  across): the same as all nats-server with any one node nats-ceesafe, both hubs, both leafs, mixed pairs and all
+  four. First found: with a nats-ceesafe hub, a message within the leaf cluster arrived twice (the hub passed the
+  leaf's interest to its route without its origin, so the other hub told the other leaf of the cluster).
+- **The wire:** a nats-server hub's trace shows `LS+ LC $G orig.x`, `LS- LC $G orig.x` and `LMSG LC $G fromleaf 0 2`
+  from a nats-ceesafe hub.
+- **Isolation:** a hub with two leafs, with and without isolation (the hub's, a leaf's request), with every pairing:
+  the same deliveries as nats-server; in this arrangement nats-server delivers in all three too, so isolation is
+  implemented as nats-server describes it but not shown here to change a delivery.
 - **Unit tests** (126) pass; `ceesafec test --sweep alloc` gave 0 failures in 8,506 runs; every earlier suite is
   unchanged.
 

@@ -218,6 +218,8 @@ public enum RouteOp {
     Unsub(Vector<u8>, Vector<u8>, Vector<u8>?),
     /// account, subject, reply, the queue groups chosen, header size (-1: none), message (headers then payload)
     Msg(Vector<u8>, Vector<u8>, Vector<u8>?, Vector<Vector<u8>>, i64, Vector<u8>),
+    /// The leaf cluster the next Sub, Unsub or Msg came from (a route's LS+, LS- or LMSG with an origin, lnoc).
+    Origin(Vector<u8>),
 }
 
 public enum RouteParseError {
@@ -374,7 +376,33 @@ impl RouteParser {
                     break;
                 }
             };
-            let raw = b[at..lineEnd];
+            let given = b[at..lineEnd];
+            // A route's LS+, LS- and LMSG carry the leaf cluster they came from before the account: it is taken out
+            // (an Origin op goes first), and the line read as RS+, RS- or HMSG (an LMSG always has a header size).
+            var withoutOrigin = Vector<u8>.create();
+            var origin: Vector<u8>? = null;
+            if (!this.leaf && given.length > 4 && (upperIs(given[0..3], "LS+") || upperIs(given[0..3], "LS-") ||
+                (given.length > 5 && upperIs(given[0..4], "LMSG")))) {
+                let msg = upperIs(given[0..4], "LMSG");
+                var s: usize = if (msg) 4 else 3;
+                while (s < given.length && given[s] == 32u8) {
+                    s += 1;
+                }
+                var e = s;
+                while (e < given.length && given[e] != 32u8) {
+                    e += 1;
+                }
+                origin = routeBytes(given[s..e])?;
+                let verb = if (msg) "HMSG".bytes() else if (upperIs(
+                    given[0..3],
+                    "LS+",
+                )) "RS+".bytes() else "RS-".bytes();
+                if (!withoutOrigin.extend(verb).isOk() || !withoutOrigin.extend(given[e..given.length]).isOk()) {
+                    return Err(RouteParseError.NoMemory);
+                }
+            }
+            let fromOrigin = origin.isSome();
+            let raw = if (fromOrigin) withoutOrigin.view() else given;
             // An account's own route leaves the account out: put it back, after the operation.
             var withAccount = Vector<u8>.create();
             let line = match (borrow this.account) {
@@ -429,8 +457,12 @@ impl RouteParser {
                     return Err(RouteParseError.BadArguments);
                 }
                 let size = parseSize(line[spans[2 * (count - 1)]..spans[2 * (count - 1) + 1]]);
-                let hdr: i64 = if (headers) parseSize(line[spans[2 * (count - 2)]..spans[2 * (count - 2) + 1]]) else -1;
-                if (size < 0 || (headers && (hdr < 0 || hdr > size))) {
+                let stated: i64 = if (headers) parseSize(
+                    line[spans[2 * (count - 2)]..spans[2 * (count - 2) + 1]],
+                ) else -1;
+                // An LMSG without headers says 0.
+                let hdr: i64 = if (fromOrigin && stated == 0) -1 else stated;
+                if (size < 0 || (headers && (stated < 0 || stated > size))) {
                     return Err(RouteParseError.BadArguments);
                 }
                 if (size > this.maxPayload) {
@@ -463,6 +495,14 @@ impl RouteParser {
                     }
                 }
                 let message = routeBytes(b[consumed..consumed + truncate<usize>(size)])?;
+                match (origin) {
+                    Some(o) => {
+                        if (!ops.push(RouteOp.Origin(o)).isOk()) {
+                            return Err(RouteParseError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
                 match (ops.push(
                     RouteOp.Msg(
                         routeBytes(line[spans[2 * (1)]..spans[2 * (1) + 1]])?,
@@ -506,6 +546,14 @@ impl RouteParser {
                         queue,
                     )
                 };
+                match (origin) {
+                    Some(o) => {
+                        if (!ops.push(RouteOp.Origin(o)).isOk()) {
+                            return Err(RouteParseError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
                 match (ops.push(item)) {
                     Ok() => {}
                     Err(_) => { return Err(RouteParseError.NoMemory); }
@@ -610,6 +658,8 @@ public fn routeInfoJson(s: borrow RouteSelf, out: borrow mut Vector<u8>) -> Resu
         out.extend(",\"tls_required\":true,\"tls_verify\":true".bytes())?;
     }
     out.extend(",\"headers\":true".bytes())?;
+    // lnoc: leaf interest and messages travel with their origin cluster (LS+, LS-, LMSG).
+    out.extend(",\"lnoc\":true,\"lnocu\":true".bytes())?;
     jsonKey(mut out, "max_payload", false)?;
     jsonNumber(mut out, truncate<u64>(s.maxPayload))?;
     jsonKey(mut out, "cluster", false)?;
@@ -703,6 +753,8 @@ public struct RoutePeer {
     public account: String;
     /// The compression mode its INFO names (empty: none, a server before 2.10).
     public compression: String;
+    /// lnoc: it reads leaf interest and messages with their origin cluster.
+    public lnoc: bool;
 }
 
 fn peerText(v: (borrow JsonValue)?) -> String {
@@ -764,6 +816,7 @@ public fn routePeerFrom(json: Slice<u8>) -> RoutePeer? {
         },
         account: peerText(doc.get("route_account")),
         compression: peerText(doc.get("compression")),
+        lnoc: jsonFlag(borrow doc, "lnoc") || jsonFlag(borrow doc, "ln"),
     };
 }
 

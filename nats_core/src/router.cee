@@ -372,7 +372,9 @@ public enum Cmd {
     /// What CONNECT set
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
-    LeafUp(u64, u32, bool, Permissions?),
+    LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool),
+    /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
+    RouteOrigin(u64, Vector<u8>),
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
     Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
@@ -486,6 +488,11 @@ struct Conn {
     spoke: bool;
     /// A leaf's permissions: publish, what is sent over it; subscribe, what is taken from it and the interest it hears.
     leafPerms: ConnPermissions?;
+    /// A leaf's cluster (its CONNECT's, or the hub's INFO's), and whether a route's server reads origins (lnoc).
+    leafCluster: Vector<u8>;
+    lnoc: bool;
+    /// isIsolatedLeafNode: it hears no other leaf's interest.
+    isolated: bool;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
 }
@@ -521,6 +528,8 @@ struct Subscription {
     shadows: Vector<u32>;
     /// A route's queue subscription: how many members it stands for (its RS+ weight); 1 otherwise.
     weight: i64;
+    /// The leaf cluster the interest came from (a leaf's, or a route's LS+ origin): never told back to it.
+    origin: Vector<u8>;
 }
 
 /// A service reply mapping (addRespServiceImport): what a `_R_.` subject in one account goes back to.
@@ -769,6 +778,11 @@ public struct Router {
     lds: Vector<String>;
     fromLeaf: u64;
     interestSource: u64;
+    /// The origin cluster the next route operation carries, the one of the interest being noted, and the one of
+    /// the message being delivered (a leaf's cluster, or a route's LMSG's).
+    pendingOrigin: Vector<u8>;
+    interestOrigin: Vector<u8>;
+    msgOrigin: Vector<u8>;
     /// The cluster's permissions as a route's (setRoutePermissions): import as publish, export as subscribe.
     routePerms: ConnPermissions?;
     fromRoute: bool;
@@ -923,6 +937,9 @@ public struct Router {
             lds: Vector<String>.create(),
             fromLeaf: 0,
             interestSource: 0,
+            pendingOrigin: Vector<u8>.create(),
+            interestOrigin: Vector<u8>.create(),
+            msgOrigin: Vector<u8>.create(),
             routePerms: null,
             fromRoute: false,
             routedQueues: Vector<Vector<u8>>.create(),
@@ -1118,6 +1135,7 @@ public struct Router {
                 parent: 0,
                 shadows: Vector<u32>.create(),
                 weight: 1,
+                origin: Vector<u8>.create(),
             };
         }
         return Ok();
@@ -1669,8 +1687,14 @@ public struct Router {
             var line = Vector<u8>.create();
             let t = borrow targets[i];
             let named = !this.isAccountRoute(t.conn) && !this.isLeaf(t.conn);
-            let verb = if (hdr >= 0) "HMSG ".bytes() else if (this.isLeaf(t.conn)) "LMSG ".bytes() else "RMSG ".bytes();
+            // A message straight from a leaf goes to a route that reads origins as LMSG with the leaf's cluster first,
+            // and always a header size (msgHeaderForRouteOrLeaf).
+            let originated = this.fromLeaf != 0 && this.msgOrigin.length > 0 && this.isRoute(t.conn) &&
+                this.routeLnoc(t.conn);
+            let verb = if (originated) "LMSG ".bytes() else if (hdr >= 0) "HMSG ".bytes()
+                else if (this.isLeaf(t.conn)) "LMSG ".bytes() else "RMSG ".bytes();
             let ok = line.extend(verb).isOk() &&
+                (!originated || (line.extend(this.msgOrigin.view()).isOk() && line.push(32u8).isOk())) &&
                 (!named || (line.extend(
                     this.names[account as usize].view().bytes(),
                 ).isOk() && line.push(32u8).isOk())) &&
@@ -1713,6 +1737,8 @@ public struct Router {
             if (hdr >= 0) {
                 let _ = sizes.appendNumber(truncate<u64>(hdr));
                 let _ = sizes.append(" ");
+            } else if (originated) {
+                let _ = sizes.append("0 ");
             }
             let _ = sizes.appendNumber(message.length as u64);
             let _ = sizes.append("\r\n");
@@ -1763,9 +1789,17 @@ public struct Router {
         count: i64,
         add: bool,
         named: bool,
+        origin: Slice<u8>,
     ) -> Vector<u8> {
         var line = Vector<u8>.create();
-        let _ = line.extend(if (add) "RS+ ".bytes() else "RS- ".bytes());
+        // A leaf's interest to a route that reads origins: LS+ and LS- with its cluster first.
+        if (origin.length > 0) {
+            let _ = line.extend(if (add) "LS+ ".bytes() else "LS- ".bytes());
+            let _ = line.extend(origin);
+            let _ = line.push(32u8);
+        } else {
+            let _ = line.extend(if (add) "RS+ ".bytes() else "RS- ".bytes());
+        }
         if (named) {
             let _ = line.extend(this.names[account as usize].view().bytes());
             let _ = line.push(32u8);
@@ -1802,8 +1836,12 @@ public struct Router {
         if (a >= this.interest.length) {
             return;
         }
+        // A leaf cluster's interest is kept apart, with its origin: "origin\x01subject [queue]".
+        var origin = Vector<u8>.create();
+        let _ = origin.extend(this.interestOrigin.view());
         var key = Vector<u8>.create();
-        let ok = key.extend(subject).isOk() && match (queue) {
+        let ok = (origin.length == 0 || (key.extend(origin.view()).isOk() && key.push(1u8).isOk())) &&
+            key.extend(subject).isOk() && match (queue) {
             Some(q) => key.push(32u8).isOk() && key.extend(q).isOk(),
             null => true,
         };
@@ -1827,12 +1865,17 @@ public struct Router {
         if (!send || this.routes.length == 0 || !this.canImport(subject)) {
             return;
         }
-        let line = this.interestLine(account, subject, queue, after, after > 0, true);
-        let bare = this.interestLine(account, subject, queue, after, after > 0, false);
+        let line = this.interestLine(account, subject, queue, after, after > 0, true, []);
+        let bare = this.interestLine(account, subject, queue, after, after > 0, false, []);
+        let lline = this.interestLine(account, subject, queue, after, after > 0, true, origin.view());
+        let lbare = this.interestLine(account, subject, queue, after, after > 0, false, origin.view());
         for (r in 0..this.routes.length) {
             let id = this.routes[r];
             if (this.carries(id, account)) {
-                let _ = this.routeLine(id, if (this.isAccountRoute(id)) bare.view() else line.view());
+                let withOrigin = origin.length > 0 && this.routeLnoc(id);
+                let chosen = if (this.isAccountRoute(id)) (if (withOrigin) lbare.view() else bare.view())
+                    else (if (withOrigin) lline.view() else line.view());
+                let _ = this.routeLine(id, chosen);
             }
         }
     }
@@ -1850,8 +1893,22 @@ public struct Router {
                 if (!owned.extend(this.interest[a].keyAt(i).view()).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
-                let key = owned.view();
+                let full = owned.view();
                 let count = *this.interest[a].valueAt(i);
+                var cut: usize? = null;
+                for (b in 0..full.length) {
+                    if (full[b] == 1u8) {
+                        cut = b;
+                    }
+                }
+                let origin: Slice<u8> = match (cut) {
+                    Some(c) => if (this.routeLnoc(id)) full[0..c] else [],
+                    null => [],
+                };
+                let key = match (cut) {
+                    Some(c) => full[c + 1..full.length],
+                    null => full,
+                };
                 var space: usize? = null;
                 for (b in 0..key.length) {
                     if (key[b] == 32u8) {
@@ -1873,8 +1930,9 @@ public struct Router {
                         count,
                         true,
                         named,
+                        origin,
                     ),
-                    null => this.interestLine(truncate<u32>(a), key, null, count, true, named),
+                    null => this.interestLine(truncate<u32>(a), key, null, count, true, named, origin),
                 };
                 if (!out.extend(line.view()).isOk()) {
                     return Err(RouterError.NoMemory);
@@ -1924,6 +1982,7 @@ public struct Router {
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
                 c.route = true;
+                c.lnoc = peer.lnoc;
                 c.noPool = !pooled;
                 c.poolIdx = peer.poolIdx;
                 c.routeAccount.clear();
@@ -1959,11 +2018,14 @@ public struct Router {
         queue: Vector<u8>?,
         weight: i64,
     ) -> Result<void, RouterError> {
+        // The origin: a leaf's cluster, or what a route's LS+ said.
+        let given = replace(mut this.pendingOrigin, Vector<u8>.create());
+        let leaf = this.isLeaf(id);
+        let origin = if (leaf) this.leafClusterOf(id) else given;
         let account = match (this.accountNamed(accountName)) {
             Some(a) => a,
             null => { return Ok(); }
         };
-        let leaf = this.isLeaf(id);
         // A connection being closed reads no more (a leaf closed for a loop must not pass on what came after).
         match (this.conns.get(borrow id)) {
             Some(c) => {
@@ -1989,7 +2051,8 @@ public struct Router {
         }
         let unit: i64 = if (queue.isSome() && weight > 0) weight else 1;
         var key = Vector<u8>.create();
-        let ok = key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
+        let ok = (origin.length == 0 || (key.extend(origin.view()).isOk() && key.push(1u8).isOk())) &&
+            key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
             match (borrow queue) {
                 Some(q) => key.push(32u8).isOk() && key.extend(q.view()).isOk(),
                 null => true,
@@ -2014,7 +2077,7 @@ public struct Router {
                         Some(x) => x.view(),
                         null => null,
                     };
-                    this.linkInterest(id, account, subject.view(), q, weight - before);
+                    this.linkInterest(id, account, subject.view(), q, weight - before, origin.view());
                 }
                 return Ok();
             }
@@ -2058,6 +2121,7 @@ public struct Router {
             parent: 0,
             shadows: Vector<u32>.create(),
             weight: weight,
+            origin: Router.copyOf(origin.view()),
         };
         let s = borrow this.subs[slot as usize];
         var subj = Vector<u8>.create();
@@ -2066,7 +2130,7 @@ public struct Router {
         if (!subj.extend(s.subject.view()).isOk() || !qcopy.extend(s.queue.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        this.linkInterest(id, account, subj.view(), if (hasQ) qcopy.view() else null, unit);
+        this.linkInterest(id, account, subj.view(), if (hasQ) qcopy.view() else null, unit, origin.view());
         // A leaf's subscription is a client's of its account: stream imports shadow it.
         if (leaf) {
             this.addShadows(slot)?;
@@ -2076,7 +2140,17 @@ public struct Router {
 
     /// Interest a route or a leaf sent changed by `delta`: a route's goes to the leafs; a leaf's to the routes (as
     /// this server's interest) and the other leafs.
-    fn linkInterest(borrow mut this, conn: u64, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64) {
+    fn linkInterest(
+        borrow mut this,
+        conn: u64,
+        account: u32,
+        subject: Slice<u8>,
+        queue: Slice<u8>?,
+        delta: i64,
+        origin: Slice<u8>,
+    ) {
+        this.interestOrigin.clear();
+        let _ = this.interestOrigin.extend(origin);
         if (this.isLeaf(conn)) {
             this.interestSource = conn;
             this.noteInterest(account, subject, queue, delta);
@@ -2084,6 +2158,7 @@ public struct Router {
         } else {
             this.leafInterest(account, subject, queue, delta, conn);
         }
+        this.interestOrigin.clear();
     }
 
     fn isSpoke(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
@@ -2112,6 +2187,26 @@ public struct Router {
             },
             null => true,
         };
+    }
+
+    fn copyOf(bytes: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        let _ = out.extend(bytes);
+        return out;
+    }
+
+    fn routeLnoc(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.lnoc,
+        null => false,
+    };
+
+    fn leafClusterOf(borrow this, conn: u64) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        match (this.conns.get(borrow conn)) {
+            Some(c) => { let _ = out.extend(c.leafCluster.view()); }
+            null => {}
+        }
+        return out;
     }
 
     fn isLeaf(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
@@ -2180,15 +2275,24 @@ public struct Router {
             return;
         }
         let local = this.localInterest(source) || Router.isLds(subject);
+        let fromLeafs = this.isLeaf(source) || this.interestOrigin.length > 0;
         for (i in 0..this.leafs.length) {
             let id = this.leafs[i];
             if (id == source || (!local && this.isSpoke(id))) {
                 continue;
             }
+            let isolatedHere = match (this.conns.get(borrow id)) {
+                Some(c) => c.isolated,
+                null => false,
+            };
+            if (fromLeafs && isolatedHere) {
+                continue;
+            }
             var line: Vector<u8>? = null;
             match (this.conns.getMut(borrow id)) {
                 Some(c) => {
-                    if (c.account != account || c.closing) {
+                    if (c.account != account || c.closing ||
+                        (this.interestOrigin.length > 0 && c.leafCluster.view() == this.interestOrigin.view())) {
                         continue;
                     }
                     if (delta > 0) {
@@ -2233,7 +2337,15 @@ public struct Router {
     /// initLeafNodeSmapAndSendSubs: a leaf bound to `account` is told all its interest but its own: every
     /// subscription (clients', routes', other leafs'), the service imports' subjects, the reply prefix's wildcard and
     /// the loop detection subject.
-    fn leafUp(borrow mut this, id: u64, account: u32, spoke: bool, perms: Permissions?) -> Result<void, RouterError> {
+    fn leafUp(
+        borrow mut this,
+        id: u64,
+        account: u32,
+        spoke: bool,
+        perms: Permissions?,
+        cluster: Vector<u8>,
+        isolated: bool,
+    ) -> Result<void, RouterError> {
         let lds = this.ldsOf(account)?;
         var checks: ConnPermissions? = match (borrow perms) {
             Some(p) => match (ConnPermissions.create(p)) {
@@ -2251,6 +2363,13 @@ public struct Router {
             // localSubs: a spoke hears its server's own interest and that of the leafs connected to it, not the
             // routes' or other spokes'.
             if (spoke && !this.localInterest(sub.conn) && !Router.isLds(sub.subject.view())) {
+                continue;
+            }
+            // Interest from the leaf's own cluster is not told back to it, nor any leaf's to an isolated one.
+            if (cluster.length > 0 && sub.origin.view() == cluster.view()) {
+                continue;
+            }
+            if (isolated && (sub.origin.length > 0 || this.isLeaf(sub.conn))) {
                 continue;
             }
             let heard = match (borrow mut checks) {
@@ -2331,6 +2450,8 @@ public struct Router {
                 c.leaf = true;
                 c.spoke = spoke;
                 c.leafPerms = checks;
+                c.leafCluster = cluster;
+                c.isolated = isolated;
                 c.account = account;
                 c.leafMap = map;
             }
@@ -2346,8 +2467,11 @@ public struct Router {
     }
 
     fn remoteUnsub(borrow mut this, id: u64, accountName: Slice<u8>, subject: Vector<u8>, queue: Vector<u8>?) {
+        let given = replace(mut this.pendingOrigin, Vector<u8>.create());
+        let origin = if (this.isLeaf(id)) this.leafClusterOf(id) else given;
         var key = Vector<u8>.create();
-        let ok = key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
+        let ok = (origin.length == 0 || (key.extend(origin.view()).isOk() && key.push(1u8).isOk())) &&
+            key.extend(accountName).isOk() && key.push(32u8).isOk() && key.extend(subject.view()).isOk() &&
             match (borrow queue) {
                 Some(q) => key.push(32u8).isOk() && key.extend(q.view()).isOk(),
                 null => true,
@@ -3901,6 +4025,9 @@ public struct Router {
                     leafMap: HashMap<Vector<u8>, i64>.create(),
                     spoke: false,
                     leafPerms: null,
+                    leafCluster: Vector<u8>.create(),
+                    lnoc: false,
+                    isolated: false,
                     protocol: 0,
                     buf: Vector<u8>.create(),
                     live: true,
@@ -4042,7 +4169,10 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
-            Cmd.LeafUp(id, account, spoke, perms) => { this.leafUp(id, account, spoke, perms)?; }
+            Cmd.LeafUp(id, account, spoke, perms, cluster, isolated) => {
+                this.leafUp(id, account, spoke, perms, cluster, isolated)?;
+            }
+            Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
             Cmd.Shutdown(done) => {
                 this.shutdownEvent()?;
                 let _ = done.trySend(true);
@@ -4097,6 +4227,8 @@ public struct Router {
                 match (this.accountNamed(account.view())) {
                     Some(a) => {
                         let leaf = this.isLeaf(id);
+                        let given = replace(mut this.pendingOrigin, Vector<u8>.create());
+                        this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
                         // leafMsgAllowed: what a leaf may not send here is dropped.
                         if (leaf && !this.leafAllows(id, subject.view(), false)) {
                             return Ok();
@@ -4107,6 +4239,7 @@ public struct Router {
                         let done = this.publishIn(id, a, subject.view(), reply, hdr, message.view());
                         this.fromRoute = false;
                         this.fromLeaf = 0;
+                        this.msgOrigin.clear();
                         this.routedQueues.clear();
                         done?;
                     }
@@ -4167,6 +4300,7 @@ public struct Router {
             parent: 0,
             shadows: Vector<u32>.create(),
             weight: 1,
+            origin: Vector<u8>.create(),
         })) {
             Ok() => { return Ok(s); }
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -4252,6 +4386,7 @@ public struct Router {
             parent: 0,
             shadows: Vector<u32>.create(),
             weight: 1,
+            origin: Vector<u8>.create(),
         };
         this.addShadows(slot)?;
         return Ok();
@@ -4318,6 +4453,7 @@ public struct Router {
                 parent: slot,
                 shadows: Vector<u32>.create(),
                 weight: 1,
+                origin: Vector<u8>.create(),
             };
             match (this.subs[slot as usize].shadows.push(shadow)) {
                 Ok() => {}
@@ -4367,9 +4503,18 @@ public struct Router {
             let w: i64 = if (s.hasQueue && s.weight > 1) s.weight else 1;
             var subject = Vector<u8>.create();
             var queue = Vector<u8>.create();
+            var origin = Vector<u8>.create();
             let hasQueue = s.hasQueue;
-            if (subject.extend(s.subject.view()).isOk() && queue.extend(s.queue.view()).isOk()) {
-                this.linkInterest(conn, account, subject.view(), if (hasQueue) queue.view() else null, 0 - w);
+            if (subject.extend(s.subject.view()).isOk() && queue.extend(s.queue.view()).isOk() &&
+                origin.extend(s.origin.view()).isOk()) {
+                this.linkInterest(
+                    conn,
+                    account,
+                    subject.view(),
+                    if (hasQueue) queue.view() else null,
+                    0 - w,
+                    origin.view(),
+                );
             }
         } else {
             let account = s.account;
@@ -4632,9 +4777,10 @@ public struct Router {
                 // import, on the subject the import maps it to.
                 let conn = this.subs[slot as usize].conn;
                 // A route's message does not go up to a hub (a spoke connection), but for a service reply.
-                let upFromRoute = this.fromRoute && this.isSpoke(
-                    conn,
-                ) && !(subject.length > 4 && subject[0..4] == "_R_.".bytes());
+                // isLeafEcho: never back into the leaf cluster the message came from.
+                let echo = this.msgOrigin.length > 0 && this.leafClusterOf(conn).view() == this.msgOrigin.view();
+                let upFromRoute = echo || (this.fromRoute && this.isSpoke(conn) &&
+                    !(subject.length > 4 && subject[0..4] == "_R_.".bytes()));
                 if (conn != this.fromLeaf && !upFromRoute && !(imported && this.subs[slot as usize].importOf != 0) &&
                     this.shadowLive(slot)) {
                     if (this.subs[slot as usize].importOf != 0) {
@@ -4713,7 +4859,10 @@ public struct Router {
                         (viaLeaf && this.fromRoute && this.isSpoke(this.subs[m as usize].conn))) {
                         continue;
                     }
-                    if (viaLeaf && !this.leafAllows(this.subs[m as usize].conn, subject, true)) {
+                    if (viaLeaf && (!this.leafAllows(this.subs[m as usize].conn, subject, true) ||
+                        (this.msgOrigin.length > 0 && this.leafClusterOf(
+                            this.subs[m as usize].conn,
+                        ).view() == this.msgOrigin.view()))) {
                         continue;
                     }
                     // A route picked: it gets the message, with the group named.
