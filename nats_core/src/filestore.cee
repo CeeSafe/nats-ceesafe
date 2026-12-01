@@ -192,6 +192,19 @@ fn fsWriteFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
     };
 }
 
+/// A file replaced whole: written aside, renamed over it.
+fn fsReplaceFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
+    var tmp = String.create();
+    if (!tmp.append(path).isOk() || !tmp.append(".tmp").isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    fsWriteFile(tmp.view(), bytes)?;
+    return match (File.rename(tmp.view(), path)) {
+        Ok() => Ok(),
+        Err(_) => Err(DiskError.Io),
+    };
+}
+
 fn fsReadFile(path: StringView) -> Result<Vector<u8>, DiskError> {
     var file = match (File.open(path)) {
         Ok(f) => f,
@@ -227,6 +240,75 @@ fn fsMetaSum(name: StringView, bytes: Slice<u8>) -> Result<Vector<u8>, AllocErro
     }
     return Ok(out);
 }
+
+/// A compressed block (CompressionInfo's metadata): "cmp", the algorithm (1: S2), the original length.
+fn fsIsCompressed(buf: Slice<u8>) -> bool =>
+    buf.length >= 5 && buf[0] == 99u8 && buf[1] == 109u8 && buf[2] == 112u8 && buf[3] == 1u8;
+
+/// StoreCompression.Compress with its metadata: the block but its last 8 bytes (the last record's hash) as an S2
+/// stream, those 8 bytes after it as they are.
+fn fsCompressBlock(buf: Slice<u8>) -> Result<Vector<u8>, DiskError> {
+    var out = Vector<u8>.create();
+    if (buf.length < FS_HASH) {
+        if (!out.extend(buf).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        return Ok(out);
+    }
+    let body = buf.length - FS_HASH;
+    let ok = out.extend("cmp".bytes()).isOk() && out.push(1u8).isOk() && csUvarint(mut out, buf.length as u64).isOk();
+    if (!ok) {
+        return Err(DiskError.NoMemory);
+    }
+    match (s2Stream(buf[0..body], true, mut out)) {
+        Ok() => {}
+        Err(_) => { return Err(DiskError.NoMemory); }
+    }
+    if (!out.extend(buf[body..buf.length]).isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    return Ok(out);
+}
+
+/// mb.decode: a compressed block back to its records (an uncompressed one as it is).
+fn fsDecodeBlock(buf: Vector<u8>) -> Result<Vector<u8>, DiskError> {
+    if (!fsIsCompressed(buf.view())) {
+        return Ok(buf);
+    }
+    var at: usize = 4;
+    var shift: u64 = 0;
+    loop {
+        if (at >= buf.length || shift > 63) {
+            return Err(DiskError.BadMeta);
+        }
+        let b = buf[at];
+        at += 1;
+        if (b < 0x80) {
+            break;
+        }
+        shift += 7;
+    }
+    if (buf.length < at + FS_HASH) {
+        return Err(DiskError.BadMeta);
+    }
+    let body = buf.length - FS_HASH;
+    var out = Vector<u8>.create();
+    var reader = S2Reader.create();
+    match (reader.feed(buf.view()[at..body], mut out)) {
+        Ok() => {}
+        Err(_) => { return Err(DiskError.BadMeta); }
+    }
+    if (!out.extend(buf.view()[body..buf.length]).isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    return Ok(out);
+}
+
+/// A block's count of messages still there (`none` when it has none recorded).
+fn fsCount(map: borrow HashMap<u32, u64>, block: u32, none: u64) -> u64 => match (map.get(borrow block)) {
+    Some(n) => *n,
+    null => none,
+};
 
 /// <msgs>/<n><suffix>.
 fn fsBlockName(msgs: StringView, block: u32, suffix: StringView) -> Result<String, DiskError> {
@@ -287,6 +369,8 @@ public enum DiskOp {
     CreateDir(String),
     /// A file written whole (a consumer's o.dat).
     WriteFile(String, Vector<u8>),
+    /// A finished block compressed in place (written aside and renamed).
+    CompressBlock(String),
 }
 
 /// The operations, in order; the first failure ends them.
@@ -347,6 +431,21 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                 }
             }
             DiskOp.WriteAt(path, offset, bytes) => {
+                // A compressed block is decompressed, changed and compressed again (atomicOverwriteFile).
+                let current = fsReadFile(path.view())?;
+                if (fsIsCompressed(current.view())) {
+                    var plain = fsDecodeBlock(current)?;
+                    let at = truncate<usize>(*offset);
+                    if (at + bytes.length > plain.length) {
+                        return Err(DiskError.BadMeta);
+                    }
+                    for (k in 0..bytes.length) {
+                        plain[at + k] = bytes[k];
+                    }
+                    let packed = fsCompressBlock(plain.view())?;
+                    fsReplaceFile(path.view(), packed.view())?;
+                    continue;
+                }
                 var f = match (File.openReadWrite(path.view())) {
                     Ok(f) => f,
                     Err(_) => { return Err(DiskError.Io); }
@@ -358,6 +457,13 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
             }
             DiskOp.RemoveDir(dir) => { fsRemoveAll(dir.view())?; }
             DiskOp.CreateDir(dir) => { fsMakeDirs(dir.view())?; }
+            DiskOp.CompressBlock(path) => {
+                let current = fsReadFile(path.view())?;
+                if (!fsIsCompressed(current.view())) {
+                    let packed = fsCompressBlock(current.view())?;
+                    fsReplaceFile(path.view(), packed.view())?;
+                }
+            }
             DiskOp.WriteFile(path, bytes) => { fsWriteFile(path.view(), bytes.view())?; }
         }
     }
@@ -376,6 +482,10 @@ public struct StreamDisk {
     blkBytes: u64;
     locs: HashMap<u64, FsLoc>;
     tombs: u64;
+    /// S2 compression of finished blocks (the stream's compression).
+    public compress: bool;
+    /// Each block's messages still there: a finished block with none left is removed (removeMsgBlock).
+    live: HashMap<u32, u64>;
 }
 
 impl StreamDisk {
@@ -399,6 +509,8 @@ impl StreamDisk {
             blkBytes: 0,
             locs: HashMap<u64, FsLoc>.create(),
             tombs: 0,
+            compress: false,
+            live: HashMap<u32, u64>.create(),
         };
         let msgs = fsJoin(dir, "msgs")?;
         let sum = match (fsMetaSum(name, meta)) {
@@ -432,6 +544,8 @@ impl StreamDisk {
             blkBytes: rec.lastBlockBytes,
             locs: replace(mut rec.locs, HashMap<u64, FsLoc>.create()),
             tombs: rec.tombs,
+            compress: false,
+            live: replace(mut rec.live, HashMap<u32, u64>.create()),
         });
     }
 
@@ -472,6 +586,13 @@ impl StreamDisk {
         // A record that would take the block past its size starts the next one (checkLastBlock).
         let rl = fileStoreMsgSize(subject, hdr, msg);
         if (this.blkBytes > 0 && this.blkBytes + rl > this.blkSize) {
+            if (this.compress) {
+                // The block done with is compressed (recompressOnDiskIfNeeded as it closes).
+                let done = this.blockPath(this.blk)?;
+                if (!ops.push(DiskOp.CompressBlock(done)).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
+            }
             this.blk += 1;
             this.blkBytes = 0;
             this.hh = match (fsBlockHash(this.name.view(), this.blk)) {
@@ -485,6 +606,10 @@ impl StreamDisk {
         }
         if ((seq & (FS_EBIT | FS_TBIT)) == 0) {
             if (!this.locs.put(seq, FsLoc { blk: this.blk, off: this.blkBytes, len: rl }).isOk()) {
+                return Err(DiskError.NoMemory);
+            }
+            let n = fsCount(borrow this.live, this.blk, 0) + 1;
+            if (!this.live.put(this.blk, n).isOk()) {
                 return Err(DiskError.NoMemory);
             }
         }
@@ -537,7 +662,23 @@ impl StreamDisk {
         seq: u64,
         ts: i64,
     ) -> Result<void, DiskError> {
-        let _ = this.locs.remove(borrow seq);
+        match (this.locs.remove(borrow seq)) {
+            Some(loc) => {
+                let left = fsCount(borrow this.live, loc.blk, 1) - 1;
+                if (!this.live.put(loc.blk, left).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
+                if (left == 0 && loc.blk != this.blk) {
+                    // Nothing of that block is left: it goes, with the tombstone not needed for it.
+                    let _ = this.live.remove(borrow loc.blk);
+                    let path = this.blockPath(loc.blk)?;
+                    if (!ops.push(DiskOp.RemoveDir(path)).isOk()) {
+                        return Err(DiskError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
         this.tombs += 1;
         return this.appendRecord(ops, seq | FS_TBIT, "".bytes(), "".bytes(), "".bytes(), ts);
     }
@@ -596,6 +737,7 @@ impl StreamDisk {
             Err(_) => { return Err(DiskError.NoMemory); }
         };
         this.locs = HashMap<u64, FsLoc>.create();
+        this.live = HashMap<u32, u64>.create();
         var lastMsg: u64 = 0;
         let st = store.indexState();
         var seq = st.firstSeq;
@@ -623,7 +765,8 @@ impl StreamDisk {
                         m.msg.view(),
                         m.ts,
                     ).isOk() &&
-                        this.locs.put(seq, FsLoc { blk: blk, off: off, len: rl }).isOk();
+                        this.locs.put(seq, FsLoc { blk: blk, off: off, len: rl }).isOk() &&
+                        this.live.put(blk, fsCount(borrow this.live, blk, 0) + 1).isOk();
                     if (!ok) {
                         return Err(DiskError.NoMemory);
                     }
@@ -650,6 +793,13 @@ impl StreamDisk {
         this.blkBytes = out.length as u64;
         if (!blocks.push(out).isOk()) {
             return Err(DiskError.NoMemory);
+        }
+        if (this.compress) {
+            // All but the block still written to are compressed.
+            for (b in 0..blocks.length - 1) {
+                let packed = fsCompressBlock(blocks[b].view())?;
+                blocks[b] = packed;
+            }
         }
         let msgs = fsJoin(this.dir.view(), "msgs")?;
         if (!ops.push(DiskOp.Rewrite(msgs, blocks)).isOk()) {
@@ -707,6 +857,8 @@ public struct RecoveredStream {
     public lastBlockBytes: u64;
     public locs: HashMap<u64, FsLoc>;
     public tombs: u64;
+    /// Each block's messages still there (from the records less the tombstones).
+    public live: HashMap<u32, u64>;
 }
 
 /// RFC 3339 in UTC with an optional fraction ("2026-12-01T17:35:49.194264Z"), as Unix nanoseconds.
@@ -765,6 +917,7 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
         lastBlockBytes: 0,
         locs: HashMap<u64, FsLoc>.create(),
         tombs: 0,
+        live: HashMap<u32, u64>.create(),
     };
     // meta.inf: {"Created":"<time>", then the configuration.
     let prefix = "{\"Created\":\"".bytes();
@@ -826,7 +979,7 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             return Err(DiskError.NoMemory);
         }
         let path = fsJoin(msgsDir.view(), file.view())?;
-        let buf = fsReadFile(path.view())?;
+        let buf = fsDecodeBlock(fsReadFile(path.view())?)?;
         rec.lastBlockBytes = buf.length as u64;
         var hh = match (fsBlockHash(name, block)) {
             Ok(h) => h,
@@ -872,7 +1025,15 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             rec.records = true;
             if ((rawSeq & FS_TBIT) != 0) {
                 let seq = rawSeq & (FS_TBIT ^ 0xffffffffffffffff);
-                let _ = rec.locs.remove(borrow seq);
+                match (rec.locs.remove(borrow seq)) {
+                    Some(loc) => {
+                        let left = fsCount(borrow rec.live, loc.blk, 1) - 1;
+                        if (!rec.live.put(loc.blk, left).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
                 if (!rec.events.push(FsEvent { kind: FS_EVENT_TOMB, msg: fsEmptyMsg(seq, ts) }).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
@@ -893,7 +1054,8 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
                 var m = fsEmptyMsg(seq, ts);
                 let ok = m.subject.extend(subject).isOk() && m.hdr.extend(hdr).isOk() && m.msg.extend(msg).isOk() &&
                     rec.events.push(FsEvent { kind: FS_EVENT_MSG, msg: m }).isOk() &&
-                    rec.locs.put(seq, FsLoc { blk: block, off: index as u64, len: rl as u64 }).isOk();
+                    rec.locs.put(seq, FsLoc { blk: block, off: index as u64, len: rl as u64 }).isOk() &&
+                    rec.live.put(block, fsCount(borrow rec.live, block, 0) + 1).isOk();
                 if (!ok) {
                     return Err(DiskError.NoMemory);
                 }

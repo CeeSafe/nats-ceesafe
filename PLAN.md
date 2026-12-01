@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d next (compression), then 4e (encryption: XChaCha20-Poly1305 and AES-GCM) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e next (encryption: XChaCha20-Poly1305 and AES-GCM) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -2032,6 +2032,25 @@ What was run, 2026-12-01:
   info after it. nats-server on its own directory, this server on its own, and each on the other's: the same.
 - **o.dat:** a unit test decodes two files nats-server wrote, and writes them again with the same contents.
 - Suite `js` (29 cases) and the full regression with the alloc sweep (133 tests, 0 failures in 9,631 sweep runs).
+
+**Step 4d, compression** (2026-12-02; filestore.go's CompressionInfo, StoreCompression.Compress and Decompress,
+recompressOnDiskIfNeeded, atomicOverwriteFile, mb.decode):
+- A stream with "compression": "s2" has its finished blocks compressed as nats-server's: "cmp", the algorithm (1),
+  the original length as a uvarint, the block but its last 8 bytes as an S2 stream (s2.cee's writer), and those 8
+  bytes (the last record's hash) as they are. A block is compressed when writing moves on to the next, and a
+  rewrite compresses all but its last. Blocks read back are decompressed whichever server compressed them.
+- Erasing a message in a compressed block decompresses it, writes over the record, and compresses it again
+  (written aside and renamed), as atomicOverwriteFile does.
+- A finished block whose messages are all gone is removed (removeMsgBlock): the store counts each block's messages
+  still there (recovery counts them from the records and tombstones).
+
+What was run, 2026-12-02:
+- **Chained directories with compression:** the probe gained a stream with S2 compression and max_bytes 100,000
+  (blocks of 32 kB: six blocks over its life, three compressed at the end), 600 messages, and an erase in a
+  compressed block. All seven chains of the two servers give the same stream infos and message gets; the blocks
+  each server compressed are read by the other.
+- The store's tests and restart seeds with compression on and 300-byte blocks.
+- Suite `js` (29 cases) and the full regression with the alloc sweep (133 tests, 0 failures in 9,629 sweep runs).
 
 ## Later phases
 
