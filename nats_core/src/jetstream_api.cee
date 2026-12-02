@@ -205,6 +205,11 @@ public struct JetStream {
     jsRoutes: u32;
     jsSystem: u32;
     meta: RaftNode?;
+    /// The limits (setLimits; the store's is 0 until the task has looked at its volume) and when the next report
+    /// is due.
+    jsMaxMemory: i64;
+    jsMaxStore: i64;
+    reportAt: i64;
 }
 
 const OUT_STORED: u8 = 0;
@@ -293,6 +298,14 @@ public async fn jetStreamTask(
             }
         }
     }
+    // The store limit when none is configured: the store's volume's space (diskAvailable, which makes the
+    // directory first), on a worker thread.
+    if (state.storeLimitPending()) {
+        var dir = copyText(state.jsStoreRoot.view());
+        let _ = dir.append("/jetstream");
+        let available = await Async.blocking(() => storeSpace(root.view(), dir.view()));
+        state.finalizeStoreLimit(available);
+    }
     // Clustered: the meta group's directory read (on a worker thread), then its node started (setupMetaGroup).
     if (state.clustered()) {
         let metaDir = match (state.metaDir()) {
@@ -330,7 +343,8 @@ public async fn jetStreamTask(
         let metaAt = state.metaNext();
         let next0 = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
         let next1 = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
-        let next = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
+        let next2 = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
+        let next = if (next2 == 0 || state.reportAt < next2) state.reportAt else next2;
         var got: JsWork? = null;
         if (next == 0) {
             got = match (await work.recvAsync()) {
@@ -407,6 +421,19 @@ public async fn jetStreamTask(
         match (state.syncDue(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        // The report for statsz, /jsz and /raftz, every second.
+        let reportNow = truncate<i64>(nowNs());
+        if (reportNow >= state.reportAt) {
+            state.reportAt = reportNow + 1000000000;
+            match (state.report()) {
+                Ok(r) => {
+                    if (!state.out.push(Cmd.JsReport(r)).isOk()) {
+                        return Err(ServeError.NoMemory);
+                    }
+                }
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
         }
         // The meta group's timers; a campaign first asks the router how many hear the vote subject
         // (SufficientInterest).
@@ -652,6 +679,9 @@ impl JetStream {
             jsRoutes: 0,
             jsSystem: system,
             meta: null,
+            jsMaxMemory: JS_MAX_MEM_DEFAULT,
+            jsMaxStore: 0,
+            reportAt: 0,
         };
         for (a in 0..names.length) {
             var on = false;

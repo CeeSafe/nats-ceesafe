@@ -18,6 +18,7 @@
 
 import json.Json;
 import json.JsonValue;
+import json.JsonWriter;
 
 /// What a connection gives the router when it registers.
 public struct ConnHandle {
@@ -236,6 +237,8 @@ public const CLAIMS_DELETE: u8 = 24;
 const REMOTE_CONNS: u8 = 25;
 const REMOTE_STATSZ: u8 = 26;
 const REMOTE_SHUTDOWN: u8 = 27;
+/// $SYS.REQ.SERVER.<PING or id>.RAFTZ (subscribed after the others).
+const SERVER_RAFTZ: u8 = 30;
 
 /// A reply given to a client without its _GR_ prefix: what it saw, the routed subject, and until when.
 struct GwReply {
@@ -417,6 +420,11 @@ public enum Cmd {
     /// How many plain subscriptions take the subject in the account, here and routes' (a Raft group's
     /// SufficientInterest: sublist NumInterest), answered on the channel.
     JsCount(u32, Vector<u8>, Channel<i64>),
+    /// JetStream's report of itself (jsz.cee), for statsz, /jsz and /raftz.
+    JsReport(JsReport),
+    /// /jsz (false) or /raftz (true) with its account and group filters, rendered for HTTP: null when there is
+    /// nothing (/raftz without a Raft group).
+    Jsz(bool, String, String, Channel<Vector<u8>?>),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
     GatewayUp(u64, bool, Vector<u8>),
     /// A line for every route (forwardNewGatewayToLocalCluster).
@@ -888,6 +896,9 @@ public struct Router {
     jsWork: Channel<JsWork>?;
     /// The deliver subjects JetStream watches, and the interest it was last told.
     jsWatches: Vector<JsWatch>;
+    /// JetStream's last report, and the servers known by node id (nodeToInfo).
+    jsReport: JsReport?;
+    nodes: Vector<NodeName>;
     serving: bool;
     deferred: Vector<DeferredEvent>;
     counters: Vector<AccountCounters>;
@@ -1046,6 +1057,8 @@ public struct Router {
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
             jsWork: null,
+            jsReport: null,
+            nodes: Vector<NodeName>.create(),
             jsWatches: Vector<JsWatch>.create(),
             serving: false,
             deferred: Vector<DeferredEvent>.create(),
@@ -1171,10 +1184,11 @@ public struct Router {
         }
         let names = [
             "STATSZ", "VARZ", "CONNZ", "SUBSZ", "HEALTHZ", "IDZ", "ACCOUNTZ", "ROUTEZ", "GATEWAYZ", "LEAFZ", "JSZ",
+            "RAFTZ",
         ];
         let serverKinds = [
             SERVER_STATSZ, SERVER_VARZ, SERVER_CONNZ, SERVER_SUBSZ, SERVER_HEALTHZ, SERVER_IDZ, SERVER_ACCOUNTZ,
-            SERVER_ROUTEZ, SERVER_GATEWAYZ, SERVER_LEAFZ, SERVER_JSZ,
+            SERVER_ROUTEZ, SERVER_GATEWAYZ, SERVER_LEAFZ, SERVER_JSZ, SERVER_RAFTZ,
         ];
         for (i in 0..names.length) {
             for (form in 0..2) {
@@ -1495,6 +1509,16 @@ public struct Router {
             if (this.servers.get(borrow key).isSome()) {
                 this.forgetServer(sid)?;
             }
+            // remoteServerShutdown: the server's node offline.
+            match (Json.parse(req.body.view())) {
+                Ok(d) => {
+                    match (d.get("name")) {
+                        Some(v) => { this.nodeOffline((v.asStr() ?? "").bytes()); }
+                        null => {}
+                    }
+                }
+                Err(_) => {}
+            }
             return Ok();
         }
         let doc = match (Json.parse(req.body.view())) {
@@ -1528,6 +1552,23 @@ public struct Router {
             return Err(RouterError.NoMemory);
         }
         if (req.kind == REMOTE_STATSZ) {
+            // remoteServerUpdate: the server's node noted (online).
+            match (doc.get("server")) {
+                Some(sv) => {
+                    let name = copyText(match (sv.get("name")) {
+                        Some(v) => v.asStr() ?? "",
+                        null => "",
+                    });
+                    let cluster = copyText(match (sv.get("cluster")) {
+                        Some(v) => v.asStr() ?? "",
+                        null => "",
+                    });
+                    if (name.view().length() > 0) {
+                        this.noteNode(name.view(), cluster.view())?;
+                    }
+                }
+                null => {}
+            }
             return Ok();
         }
         let accName = match (doc.get("acc")) {
@@ -2082,6 +2123,7 @@ public struct Router {
 
     /// A route registered: it is told of the interest here.
     fn routeUp(borrow mut this, id: u64, peer: RoutePeer) -> Result<void, RouterError> {
+        this.noteNode(peer.name.view(), peer.cluster.view())?;
         let pooled = peer.poolSize > 0 && this.routePool > 0;
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
@@ -3704,16 +3746,68 @@ public struct Router {
             Some(info) => copyText(info.id.view()),
             null => copyText(""),
         };
-        if (kind == SERVER_ROUTEZ ||
-            kind == SERVER_GATEWAYZ || kind == SERVER_LEAFZ || kind == ACCOUNT_LEAFZ || kind == SERVER_JSZ) {
-            var data = Vector<u8>.create();
-            if (kind == SERVER_JSZ) {
-                data.extend(
-                    "{\"memory\":0,\"storage\":0,\"reserved_memory\":0,\"reserved_storage\":0,\"accounts\":0,\"ha_assets\":0,\"api\":{\"level\":0,\"total\":0,\"errors\":0},\"server_id\":".bytes(),
-                )?;
-            } else {
-                data.extend("{\"server_id\":".bytes())?;
+        if (kind == SERVER_RAFTZ) {
+            // Raftz with the request's account and group (the system account's groups when none).
+            var account = String.create();
+            var group = String.create();
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("account")) {
+                        Some(v) => { account = copyText(v.asStr() ?? ""); }
+                        null => {}
+                    }
+                    match (o.get("group")) {
+                        Some(v) => { group = copyText(v.asStr() ?? ""); }
+                        null => {}
+                    }
+                }
+                null => {}
             }
+            let body = match (borrow this.jsReport) {
+                Some(r) => match (raftzJson(
+                    r,
+                    borrow this.nodes,
+                    account.view(),
+                    group.view(),
+                    truncate<i64>(now),
+                    false,
+                )) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(AllocError.OutOfMemory); }
+                },
+                null => {
+                    var b = Vector<u8>.create();
+                    b.extend("{}".bytes())?;
+                    b
+                }
+            };
+            return Ok(this.wrapped("data", body.view())?);
+        }
+        if (kind == SERVER_JSZ) {
+            let cluster = match (borrow this.sysInfo) {
+                Some(info) => copyText(info.cluster.view()),
+                null => String.create(),
+            };
+            let body = match (jszJson(
+                id.view(),
+                match (borrow this.jsReport) {
+                    Some(r) => Some(r),
+                    null => null,
+                },
+                borrow this.nodes,
+                cluster.view(),
+                truncate<i64>(now),
+                false,
+            )) {
+                Ok(b) => b,
+                Err(_) => { return Err(AllocError.OutOfMemory); }
+            };
+            return Ok(this.wrapped("data", body.view())?);
+        }
+        if (kind == SERVER_ROUTEZ ||
+            kind == SERVER_GATEWAYZ || kind == SERVER_LEAFZ || kind == ACCOUNT_LEAFZ) {
+            var data = Vector<u8>.create();
+            data.extend("{\"server_id\":".bytes())?;
             jsonText(mut data, id.view().bytes())?;
             if (kind == SERVER_ROUTEZ) {
                 jsonKey(mut data, "server_name", false)?;
@@ -3727,8 +3821,6 @@ public struct Router {
             data.extend(
                 if (kind == SERVER_ROUTEZ) ",\"num_routes\":0,\"routes\":[]}".bytes()
                     else if (kind == SERVER_GATEWAYZ) ",\"outbound_gateways\":{},\"inbound_gateways\":{}}".bytes()
-                    else if (kind ==
-                        SERVER_JSZ) ",\"disabled\":true,\"config\":{\"max_memory\":0,\"max_storage\":0},\"streams\":0,\"consumers\":0,\"messages\":0,\"bytes\":0,\"total\":0}".bytes()
                     else ",\"leafnodes\":0,\"leafs\":[]}".bytes(),
             )?;
             return Ok(this.wrapped("data", data.view())?);
@@ -4024,7 +4116,27 @@ public struct Router {
         }
         jsonKey(mut out, "slow_consumers", false)?;
         jsonNumber(mut out, this.slowConsumers)?;
-        out.extend(",\"active_servers\":1}".bytes())?;
+        out.extend(",\"active_servers\":1".bytes())?;
+        match (borrow this.jsReport) {
+            Some(r) => {
+                let cluster = match (borrow this.sysInfo) {
+                    Some(info) => copyText(info.cluster.view()),
+                    null => String.create(),
+                };
+                var w = JsonWriter.compact();
+                if (!writeJetStreamVarz(mut w, r, borrow this.nodes, cluster.view(), truncate<i64>(nowNs())).isOk()) {
+                    return Err(AllocError.OutOfMemory);
+                }
+                let section = match (w.finish()) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(AllocError.OutOfMemory); }
+                };
+                out.extend(",\"jetstream\":".bytes())?;
+                out.extend(section.view())?;
+            }
+            null => {}
+        }
+        out.push('}')?;
         return Ok();
     }
 
@@ -4616,6 +4728,11 @@ public struct Router {
                 let n: i64 = if (matched) truncate<i64>(result.psubs().length) else 0;
                 this.result = result;
                 let _ = answer.trySend(n);
+            }
+            Cmd.JsReport(r) => { this.jsReport = Some(r); }
+            Cmd.Jsz(raft, account, group, answer) => {
+                let body = this.jszBody(raft, account.view(), group.view());
+                let _ = answer.trySend(body);
             }
             Cmd.JsUnwatch(account, subject, queue) => {
                 for (i in 0..this.jsWatches.length) {

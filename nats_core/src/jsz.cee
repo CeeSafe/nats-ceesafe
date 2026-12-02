@@ -1,0 +1,813 @@
+// JetStream's report (PLAN.md, phase 4 step 6c): what JetStream's task tells the router of itself, for statsz's
+// `jetstream` section (events.go's sendStatsz), /jsz (monitor.go's Jsz, without its options) and /raftz (Raftz).
+// The task owns the state and sends a fresh report every second; the router renders it with the names of the
+// servers it knows (nodeToInfo).
+
+import json.JsonWriter;
+import json.JsonWriteError;
+
+/// JetStreamMaxMemDefault (the memory limit when the system's memory is not known, which this server never knows)
+/// and JetStreamMaxStoreDefault (the store limit when the volume's space is not known).
+public const JS_MAX_MEM_DEFAULT: i64 = 268435456;
+public const JS_MAX_STORE_DEFAULT: i64 = 1099511627776;
+/// defaultSyncInterval, and JSDefaultMaxConsumersPerStream (the default_max_consumers limit's default).
+const JS_SYNC_INTERVAL: u64 = 120000000000;
+const JS_DEFAULT_MAX_CONSUMERS: u64 = 1000;
+
+/// A Raft peer as the node knows it: its id, when last heard from (0: never), the last index it has, and whether
+/// it is a peer known (not the one a membership change in flight is about).
+public struct PeerReport {
+    public id: Vector<u8>;
+    public ts: i64;
+    public li: u64;
+    public known: bool;
+}
+
+/// A Raft group's state (RaftzGroup and what clusterInfo reads).
+public struct GroupReport {
+    public account: String;
+    public group: String;
+    public id: Vector<u8>;
+    public state: u8;
+    public size: u32;
+    public quorum: u32;
+    public commit: u64;
+    public applied: u64;
+    public catchingUp: bool;
+    public leader: Vector<u8>;
+    public leaderSince: i64;
+    public pleader: bool;
+    public term: u64;
+    public vote: Vector<u8>;
+    public pterm: u64;
+    public pindex: u64;
+    public papplied: u64;
+    /// Its log's FastState.
+    public walMsgs: u64;
+    public walBytes: u64;
+    public walFirst: u64;
+    public walFirstTime: i64;
+    public walLast: u64;
+    public walLastTime: i64;
+    public peers: Vector<PeerReport>;
+}
+
+/// JetStream on this server: its config, usage (JetStreamStats), totals (JSInfo's) and the meta group.
+public struct JsReport {
+    public maxMemory: i64;
+    public maxStore: i64;
+    public storeDir: String;
+    public domain: String;
+    public memory: u64;
+    public store: u64;
+    public reservedMemory: u64;
+    public reservedStore: u64;
+    public accounts: u64;
+    public haAssets: u64;
+    public apiTotal: u64;
+    public apiErrors: u64;
+    public streams: u64;
+    public consumers: u64;
+    public messages: u64;
+    public bytes: u64;
+    public meta: GroupReport?;
+}
+
+/// A server this one knows of (nodeToInfo): its node id (getHash of its name), name and cluster, and whether it
+/// said it shut down.
+public struct NodeName {
+    public node: Vector<u8>;
+    public name: String;
+    public cluster: String;
+    public offline: bool;
+}
+
+fn jzDup(b: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    v.extend(b)?;
+    return Ok(v);
+}
+
+impl JetStream {
+    /// The limits: what is configured, else (dynJetStreamConfig) the default memory limit and the store's volume's
+    /// available space, three quarters of it, then (finalizeDynamicMaxStore) what the recovered streams use, three
+    /// quarters of it, added back.
+    public fn setLimits(borrow mut this, maxMemory: i64, maxStore: i64) {
+        this.jsMaxMemory = if (maxMemory > 0) maxMemory else JS_MAX_MEM_DEFAULT;
+        this.jsMaxStore = maxStore;
+    }
+
+    public fn storeLimitPending(borrow this) -> bool => this.jsMaxStore <= 0;
+
+    public fn finalizeStoreLimit(borrow mut this, available: i64?) {
+        if (this.jsMaxStore > 0) {
+            return;
+        }
+        var limit = match (available) {
+            Some(a) => a / 4 * 3,
+            null => JS_MAX_STORE_DEFAULT,
+        };
+        var used: u64 = 0;
+        for (i in 0..this.streams.length) {
+            if (this.streams[i].cfg.storage == Storage.File) {
+                used += this.streams[i].store.bytesNow();
+            }
+        }
+        let recovered = checkedTruncate<i64>(used) ?? 0;
+        if (recovered > 0) {
+            limit = limit + recovered / 4 * 3;
+        }
+        this.jsMaxStore = limit;
+    }
+
+    /// The report the router shows.
+    public fn report(borrow mut this) -> Result<JsReport, AllocError> {
+        var r = JsReport {
+            maxMemory: this.jsMaxMemory,
+            maxStore: this.jsMaxStore,
+            storeDir: copyText(this.jsStoreRoot.view()),
+            domain: String.create(),
+            memory: 0,
+            store: 0,
+            reservedMemory: 0,
+            reservedStore: 0,
+            accounts: 0,
+            haAssets: 0,
+            apiTotal: 0,
+            apiErrors: 0,
+            streams: 0,
+            consumers: 0,
+            messages: 0,
+            bytes: 0,
+            meta: null,
+        };
+        r.storeDir.append("/jetstream")?;
+        if (this.jsDomain.view() != "_") {
+            r.domain.append(this.jsDomain.view())?;
+        }
+        for (a in 0..this.jsAccounts.length) {
+            if (this.jsAccounts[a]) {
+                r.accounts += 1;
+            }
+            r.apiTotal += this.jsApiTotal[a];
+            r.apiErrors += this.jsApiErrors[a];
+        }
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            let bytes = s.store.bytesNow();
+            let file = s.cfg.storage == Storage.File;
+            if (file) {
+                r.store += bytes;
+            } else {
+                r.memory += bytes;
+            }
+            if (s.cfg.maxBytes > 0) {
+                if (file) {
+                    r.reservedStore += truncate<u64>(s.cfg.maxBytes);
+                } else {
+                    r.reservedMemory += truncate<u64>(s.cfg.maxBytes);
+                }
+            }
+            r.streams += 1;
+            r.consumers += s.consumers.length as u64;
+            r.messages += s.store.msgCountNow();
+            r.bytes += bytes;
+        }
+        let account = if ((this.jsSystem as usize) < this.jsNames.length) copyText(
+            this.jsNames[this.jsSystem as usize].view(),
+        )
+            else copyText("$SYS");
+        match (borrow mut this.meta) {
+            Some(node) => {
+                r.haAssets = 1;
+                r.meta = Some(node.report(account)?);
+            }
+            null => {}
+        }
+        return Ok(r);
+    }
+}
+
+impl RaftNode {
+    /// What /raftz and clusterInfo read of the node.
+    public fn report(borrow mut this, account: String) -> Result<GroupReport, AllocError> {
+        let st = match (this.wal.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(AllocError.OutOfMemory); }
+        };
+        var peers = Vector<PeerReport>.create();
+        for (i in 0..this.peers.length) {
+            let p = borrow this.peers[i];
+            let known = match (borrow this.membChange) {
+                Some(m) => m.peer.view() != p.id.view(),
+                null => true,
+            };
+            peers.push(PeerReport { id: jzDup(p.id.view())?, ts: p.ts, li: p.li, known: known })?;
+        }
+        return Ok(GroupReport {
+            account: account,
+            group: copyText(this.group.view()),
+            id: jzDup(this.id.view())?,
+            state: this.state,
+            size: this.csz,
+            quorum: this.qn,
+            commit: this.commit,
+            applied: this.applied,
+            catchingUp: this.catchup.isSome(),
+            leader: jzDup(this.leader.view())?,
+            leaderSince: this.leaderSince,
+            pleader: this.pleader,
+            term: this.term,
+            vote: jzDup(this.vote.view())?,
+            pterm: this.pterm,
+            pindex: this.pindex,
+            papplied: this.papplied,
+            walMsgs: st.msgs,
+            walBytes: st.bytes,
+            walFirst: st.firstSeq,
+            walFirstTime: st.firstTime,
+            walLast: st.lastSeq,
+            walLastTime: st.lastTime,
+            peers: peers,
+        });
+    }
+}
+
+// ---- Rendering, by the router (it knows the servers' names).
+
+/// serverNameForNode: the name of the server with this node id, empty when not known.
+fn jzNodeIndex(nodes: borrow Vector<NodeName>, node: Slice<u8>) -> usize? {
+    for (i in 0..nodes.length) {
+        if (nodes[i].node.view() == node) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// A time as Go marshals a time.Time: the zero time for none.
+fn jzTime(w: borrow mut JsonWriter, ns: i64) -> Result<void, JsonWriteError> {
+    if (ns <= 0) {
+        return w.string("0001-01-01T00:00:00Z");
+    }
+    return w.string(formatTime(truncate<u64>(ns)).view());
+}
+
+fn jzField(w: borrow mut JsonWriter, key: StringView, n: u64) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    return w.u64(n);
+}
+
+/// JetStreamConfig, with or without its store directory.
+fn writeJsConfig(w: borrow mut JsonWriter, r: borrow JsReport, withDir: bool) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("max_memory")?;
+    w.i64(r.maxMemory)?;
+    w.key("max_storage")?;
+    w.i64(r.maxStore)?;
+    if (withDir) {
+        w.key("store_dir")?;
+        w.string(r.storeDir.view())?;
+    }
+    jzField(mut w, "sync_interval", JS_SYNC_INTERVAL)?;
+    if (r.domain.view().length() > 0) {
+        w.key("domain")?;
+        w.string(r.domain.view())?;
+    }
+    w.key("strict")?;
+    w.bool(true)?;
+    return w.endObject();
+}
+
+/// JetStreamStats's fields (inside an object already begun).
+fn writeJsStats(w: borrow mut JsonWriter, r: borrow JsReport) -> Result<void, JsonWriteError> {
+    jzField(mut w, "memory", r.memory)?;
+    jzField(mut w, "storage", r.store)?;
+    jzField(mut w, "reserved_memory", r.reservedMemory)?;
+    jzField(mut w, "reserved_storage", r.reservedStore)?;
+    jzField(mut w, "accounts", r.accounts)?;
+    jzField(mut w, "ha_assets", r.haAssets)?;
+    w.key("api")?;
+    w.beginObject()?;
+    jzField(mut w, "level", JS_API_LEVEL)?;
+    jzField(mut w, "total", r.apiTotal)?;
+    jzField(mut w, "errors", r.apiErrors)?;
+    return w.endObject();
+}
+
+fn writeJsLimits(w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    jzField(mut w, "default_max_consumers", JS_DEFAULT_MAX_CONSUMERS)?;
+    return w.endObject();
+}
+
+/// A replica (PeerInfo) of clusterInfo.
+struct JzReplica {
+    name: String;
+    current: bool;
+    offline: bool;
+    active: u64;
+    lag: u64;
+    peer: Vector<u8>;
+}
+
+/// clusterInfo's replicas for the meta group: every peer but this server (unless there is no leader), with what
+/// Peers() says of it, by name.
+fn jzReplicas(
+    g: borrow GroupReport,
+    nodes: borrow Vector<NodeName>,
+    now: i64,
+) -> Result<Vector<JzReplica>, AllocError> {
+    var list = Vector<JzReplica>.create();
+    let skip = if (g.leader.length == 0) "".bytes() else g.id.view();
+    let leading = g.leader.length > 0 && g.leader.view() == g.id.view();
+    for (i in 0..g.peers.length) {
+        let p = borrow g.peers[i];
+        if (p.id.view() == skip) {
+            continue;
+        }
+        var current = false;
+        var lag: u64 = 0;
+        if (p.id.view() == g.id.view()) {
+            current = true;
+        } else if (leading) {
+            if (g.commit > p.li) {
+                lag = g.commit - p.li;
+            }
+            current = lag == 0;
+        } else if (p.id.view() == g.leader.view()) {
+            current = p.ts > 0 && now - p.ts <= 3 * 1000000000;
+        }
+        var last: u64 = 0;
+        if (p.ts > 0 && now > p.ts) {
+            last = truncate<u64>(now - p.ts);
+        }
+        if (current && last > 10000000000) {
+            current = false;
+        }
+        var name = String.create();
+        var offline = true;
+        match (jzNodeIndex(nodes, p.id.view())) {
+            Some(n) => {
+                name.append(nodes[n].name.view())?;
+                offline = nodes[n].offline;
+            }
+            null => {
+                name.append("Server name unknown at this time (peerID: ")?;
+                name.append(StringView.fromUtf8(p.id.view()) ?? "")?;
+                name.append(")")?;
+                lag = 0;
+            }
+        }
+        let r = JzReplica {
+            name: name,
+            current: current,
+            offline: offline,
+            active: last,
+            lag: lag,
+            peer: jzDup(p.id.view())?,
+        };
+        // Sorted by name.
+        var at = list.length;
+        for (k in 0..list.length) {
+            if (bytesLess(r.name.view().bytes(), list[k].name.view().bytes())) {
+                at = k;
+                break;
+            }
+        }
+        list.insert(at, r)?;
+    }
+    return Ok(list);
+}
+
+/// MetaClusterInfo: the full one (with the replicas) as clusterInfo gives it, or a non-leader's statsz short one.
+fn writeMeta(
+    w: borrow mut JsonWriter,
+    g: borrow GroupReport,
+    nodes: borrow Vector<NodeName>,
+    clusterName: StringView,
+    full: bool,
+    now: i64,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("name")?;
+    w.string(if (full) clusterName else g.group.view())?;
+    let leader = match (jzNodeIndex(nodes, g.leader.view())) {
+        Some(n) => copyText(nodes[n].name.view()),
+        null => String.create(),
+    };
+    if (leader.view().length() > 0) {
+        w.key("leader")?;
+        w.string(leader.view())?;
+        w.key("peer")?;
+        w.stringBytes(hashSize(leader.view().bytes(), 8).view())?;
+    }
+    if (full) {
+        let replicas = match (jzReplicas(g, nodes, now)) {
+            Ok(r) => r,
+            Err(_) => { return Err(JsonWriteError.OutOfMemory); }
+        };
+        if (replicas.length > 0) {
+            w.key("replicas")?;
+            w.beginArray()?;
+            for (i in 0..replicas.length) {
+                let r = borrow replicas[i];
+                w.beginObject()?;
+                w.key("name")?;
+                w.string(r.name.view())?;
+                w.key("current")?;
+                w.bool(r.current)?;
+                if (r.offline) {
+                    w.key("offline")?;
+                    w.bool(true)?;
+                }
+                jzField(mut w, "active", r.active)?;
+                if (r.lag > 0) {
+                    jzField(mut w, "lag", r.lag)?;
+                }
+                w.key("peer")?;
+                w.stringBytes(r.peer.view())?;
+                w.endObject()?;
+            }
+            w.endArray()?;
+        }
+    }
+    jzField(mut w, "cluster_size", g.size as u64)?;
+    jzField(mut w, "quorum_needed", g.quorum as u64)?;
+    jzField(mut w, "pending", 0)?;
+    jzField(mut w, "pending_requests", 0)?;
+    jzField(mut w, "pending_infos", 0)?;
+    w.key("snapshot")?;
+    w.beginObject()?;
+    // metaClusterSnapshotStats: the node's Size (the entries since the last snapshot, the log's bytes).
+    jzField(mut w, "pending_entries", if (g.pindex > g.papplied) g.pindex - g.papplied else 0)?;
+    jzField(mut w, "pending_size", g.walBytes)?;
+    w.key("last_time")?;
+    jzTime(mut w, 0)?;
+    w.endObject()?;
+    return w.endObject();
+}
+
+/// statsz's `jetstream` (JetStreamVarz): config without the store directory, stats, the meta group (the full view
+/// on its leader, a short one elsewhere) and the limits.
+public fn writeJetStreamVarz(
+    w: borrow mut JsonWriter,
+    r: borrow JsReport,
+    nodes: borrow Vector<NodeName>,
+    clusterName: StringView,
+    now: i64,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("config")?;
+    writeJsConfig(mut w, r, false)?;
+    w.key("stats")?;
+    w.beginObject()?;
+    writeJsStats(mut w, r)?;
+    w.endObject()?;
+    match (borrow r.meta) {
+        Some(g) => {
+            w.key("meta")?;
+            let leading = g.leader.length > 0 && g.leader.view() == g.id.view();
+            writeMeta(mut w, g, nodes, clusterName, leading, now)?;
+        }
+        null => {}
+    }
+    w.key("limits")?;
+    writeJsLimits(mut w)?;
+    return w.endObject();
+}
+
+/// Jsz with no options: disabled without JetStream, else the totals and the meta group.
+public fn jszJson(
+    serverId: StringView,
+    report: (borrow JsReport)?,
+    nodes: borrow Vector<NodeName>,
+    clusterName: StringView,
+    now: i64,
+    pretty: bool,
+) -> Result<Vector<u8>, JsonWriteError> {
+    var w = if (pretty) JsonWriter.pretty() else JsonWriter.compact();
+    w.beginObject()?;
+    match (report) {
+        null => {
+            for (k in ["memory", "storage", "reserved_memory", "reserved_storage", "accounts", "ha_assets"]) {
+                jzField(mut w, k, 0)?;
+            }
+            w.key("api")?;
+            w.beginObject()?;
+            jzField(mut w, "level", 0)?;
+            jzField(mut w, "total", 0)?;
+            jzField(mut w, "errors", 0)?;
+            w.endObject()?;
+            w.key("server_id")?;
+            w.string(serverId)?;
+            w.key("now")?;
+            jzTime(mut w, now)?;
+            w.key("disabled")?;
+            w.bool(true)?;
+            w.key("config")?;
+            w.beginObject()?;
+            jzField(mut w, "max_memory", 0)?;
+            jzField(mut w, "max_storage", 0)?;
+            w.endObject()?;
+            for (k in ["streams", "consumers", "messages", "bytes", "total"]) {
+                jzField(mut w, k, 0)?;
+            }
+        }
+        Some(r) => {
+            writeJsStats(mut w, r)?;
+            w.key("server_id")?;
+            w.string(serverId)?;
+            w.key("now")?;
+            jzTime(mut w, now)?;
+            w.key("config")?;
+            writeJsConfig(mut w, r, true)?;
+            w.key("limits")?;
+            writeJsLimits(mut w)?;
+            jzField(mut w, "streams", r.streams)?;
+            jzField(mut w, "consumers", r.consumers)?;
+            jzField(mut w, "messages", r.messages)?;
+            jzField(mut w, "bytes", r.bytes)?;
+            match (borrow r.meta) {
+                Some(g) => {
+                    w.key("meta_cluster")?;
+                    writeMeta(mut w, g, nodes, clusterName, true, now)?;
+                }
+                null => {}
+            }
+            jzField(mut w, "total", r.accounts)?;
+        }
+    }
+    w.endObject()?;
+    return w.finish();
+}
+
+/// MarshalIndent with three spaces (HandleRaftz's), from the writer's two.
+fn jzIndent3(b: Vector<u8>) -> Result<Vector<u8>, JsonWriteError> {
+    var out = Vector<u8>.create();
+    var start = true;
+    var spaces: usize = 0;
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (start && c == ' ') {
+            spaces += 1;
+            continue;
+        }
+        if (start) {
+            for (k in 0..(spaces / 2 * 3)) {
+                if (!out.push(' ').isOk()) {
+                    return Err(JsonWriteError.OutOfMemory);
+                }
+            }
+            start = false;
+        }
+        if (!out.push(c).isOk()) {
+            return Err(JsonWriteError.OutOfMemory);
+        }
+        if (c == '\n') {
+            start = true;
+            spaces = 0;
+        }
+    }
+    return Ok(out);
+}
+
+fn jzState(state: u8) -> StringView =>
+    if (state == RAFT_FOLLOWER) "FOLLOWER" else if (state == RAFT_CANDIDATE) "CANDIDATE"
+        else if (state == RAFT_LEADER) "LEADER" else "CLOSED";
+
+/// Raftz for the account and group asked (the system account's when none): account to group to its state. Null
+/// when no group of this server's is in it.
+public fn raftzJson(
+    r: borrow JsReport,
+    nodes: borrow Vector<NodeName>,
+    account: StringView,
+    group: StringView,
+    now: i64,
+    pretty: bool,
+) -> Result<Vector<u8>, JsonWriteError> {
+    var w = if (pretty) JsonWriter.pretty() else JsonWriter.compact();
+    w.beginObject()?;
+    match (borrow r.meta) {
+        Some(g) => {
+            let acc = if (account.length() == 0) g.account.view() else account;
+            if (acc == g.account.view() && (group.length() == 0 || group == g.group.view())) {
+                w.key(g.account.view())?;
+                w.beginObject()?;
+                w.key(g.group.view())?;
+                writeRaftzGroup(mut w, g, nodes, now)?;
+                w.endObject()?;
+            }
+        }
+        null => {}
+    }
+    w.endObject()?;
+    let body = w.finish()?;
+    return if (pretty) jzIndent3(body) else Ok(body);
+}
+
+fn writeRaftzGroup(
+    w: borrow mut JsonWriter,
+    g: borrow GroupReport,
+    nodes: borrow Vector<NodeName>,
+    now: i64,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("id")?;
+    w.stringBytes(g.id.view())?;
+    w.key("state")?;
+    w.string(jzState(g.state))?;
+    jzField(mut w, "size", g.size as u64)?;
+    jzField(mut w, "quorum_needed", g.quorum as u64)?;
+    jzField(mut w, "committed", g.commit)?;
+    jzField(mut w, "applied", g.applied)?;
+    if (g.catchingUp) {
+        w.key("catching_up")?;
+        w.bool(true)?;
+    }
+    if (g.leader.length > 0) {
+        w.key("leader")?;
+        w.stringBytes(g.leader.view())?;
+    }
+    if (g.leaderSince > 0) {
+        w.key("leader_since")?;
+        jzTime(mut w, g.leaderSince)?;
+    }
+    w.key("ever_had_leader")?;
+    w.bool(g.pleader)?;
+    jzField(mut w, "term", g.term)?;
+    if (g.vote.length > 0) {
+        w.key("voted_for")?;
+        w.stringBytes(g.vote.view())?;
+    }
+    jzField(mut w, "pterm", g.pterm)?;
+    jzField(mut w, "pindex", g.pindex)?;
+    w.key("system_account")?;
+    w.bool(true)?;
+    w.key("traffic_account")?;
+    w.string(g.account.view())?;
+    for (k in ["ipq_proposal_len", "ipq_entry_len", "ipq_resp_len", "ipq_apply_len"]) {
+        jzField(mut w, k, 0)?;
+    }
+    w.key("wal")?;
+    w.beginObject()?;
+    jzField(mut w, "messages", g.walMsgs)?;
+    jzField(mut w, "bytes", g.walBytes)?;
+    jzField(mut w, "first_seq", g.walFirst)?;
+    w.key("first_ts")?;
+    jzTime(mut w, g.walFirstTime)?;
+    jzField(mut w, "last_seq", g.walLast)?;
+    w.key("last_ts")?;
+    jzTime(mut w, g.walLastTime)?;
+    let span = if (g.walLast + 1 >= g.walFirst) g.walLast + 1 - g.walFirst else 0;
+    if (g.walMsgs > 0 && span > g.walMsgs) {
+        jzField(mut w, "num_deleted", span - g.walMsgs)?;
+    }
+    jzField(mut w, "consumer_count", 0)?;
+    w.endObject()?;
+    // The peers but this one, a map Go writes sorted by key.
+    w.key("peers")?;
+    w.beginObject()?;
+    var order = Vector<usize>.create();
+    for (i in 0..g.peers.length) {
+        if (g.peers[i].id.view() == g.id.view()) {
+            continue;
+        }
+        var at = order.length;
+        for (k in 0..order.length) {
+            if (bytesLess(g.peers[i].id.view(), g.peers[order[k]].id.view())) {
+                at = k;
+                break;
+            }
+        }
+        if (!order.insert(at, i).isOk()) {
+            return Err(JsonWriteError.OutOfMemory);
+        }
+    }
+    for (k in 0..order.length) {
+        let p = borrow g.peers[order[k]];
+        w.keyBytes(p.id.view())?;
+        w.beginObject()?;
+        w.key("name")?;
+        match (jzNodeIndex(nodes, p.id.view())) {
+            Some(n) => { w.string(nodes[n].name.view())?; }
+            null => { w.string("")?; }
+        }
+        w.key("known")?;
+        w.bool(p.known)?;
+        if (p.li > 0) {
+            jzField(mut w, "last_replicated_index", p.li)?;
+        }
+        if (p.ts > 0) {
+            w.key("last_seen")?;
+            let since = if (now > p.ts) truncate<u64>(now - p.ts) else 0;
+            w.string(goDuration(since).view())?;
+        }
+        w.endObject()?;
+    }
+    w.endObject()?;
+    return w.endObject();
+}
+
+impl Router {
+    /// A server known (nodeToInfo's store): its node id is its name's hash; noted online.
+    fn noteNode(borrow mut this, name: StringView, cluster: StringView) -> Result<void, RouterError> {
+        if (name.length() == 0) {
+            return Ok();
+        }
+        let node = hashSize(name.bytes(), 8);
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].node.view() == node.view()) {
+                let n = borrow mut this.nodes[i];
+                n.name = copyText(name);
+                n.cluster = copyText(cluster);
+                n.offline = false;
+                return Ok();
+            }
+        }
+        if (!this.nodes.push(
+            NodeName { node: node, name: copyText(name), cluster: copyText(cluster), offline: false },
+        ).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A server that said it shut down (remoteServerShutdown): its node offline.
+    fn nodeOffline(borrow mut this, name: Slice<u8>) {
+        let node = hashSize(name, 8);
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].node.view() == node.view()) {
+                this.nodes[i].offline = true;
+            }
+        }
+    }
+
+    /// This server among the nodes (nats-server stores its own at its start).
+    fn noteSelf(borrow mut this) -> Result<void, RouterError> {
+        var name = String.create();
+        var cluster = String.create();
+        match (borrow this.sysInfo) {
+            Some(info) => {
+                name = copyText(info.name.view());
+                cluster = copyText(info.cluster.view());
+            }
+            null => { return Ok(); }
+        }
+        let node = hashSize(name.view().bytes(), 8);
+        for (i in 0..this.nodes.length) {
+            if (this.nodes[i].node.view() == node.view()) {
+                return Ok();
+            }
+        }
+        return this.noteNode(name.view(), cluster.view());
+    }
+
+    /// /jsz or /raftz for HTTP (indented); null for /raftz with no Raft group here (404).
+    fn jszBody(borrow mut this, raft: bool, account: StringView, group: StringView) -> Vector<u8>? {
+        let _ = this.noteSelf();
+        let now = truncate<i64>(nowNs());
+        var id = String.create();
+        var cluster = String.create();
+        match (borrow this.sysInfo) {
+            Some(info) => {
+                id = copyText(info.id.view());
+                cluster = copyText(info.cluster.view());
+            }
+            null => {}
+        }
+        if (raft) {
+            return match (borrow this.jsReport) {
+                Some(r) => {
+                    if (r.meta.isNull()) {
+                        return null;
+                    }
+                    match (raftzJson(r, borrow this.nodes, account, group, now, true)) {
+                        Ok(b) => Some(b),
+                        Err(_) => null,
+                    }
+                }
+                null => null,
+            };
+        }
+        let report: (borrow JsReport)? = match (borrow this.jsReport) {
+            Some(r) => Some(r),
+            null => null,
+        };
+        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, true)) {
+            Ok(b) => Some(b),
+            Err(_) => null,
+        };
+    }
+}
+
+/// diskAvailable's volume space: the directory made, then what this process may still write there (null when the
+/// volume cannot be asked).
+fn storeSpace(root: StringView, dir: StringView) -> i64? {
+    let _ = Directory.create(root);
+    let _ = Directory.create(dir);
+    return match (Directory.space(dir)) {
+        Ok(v) => checkedTruncate<i64>(v.available),
+        Err(_) => null,
+    };
+}

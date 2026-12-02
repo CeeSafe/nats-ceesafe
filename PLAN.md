@@ -1721,7 +1721,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
-| 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c next (snapshots of our own, leadership transfer on shutdown, the meta group in /jsz and /raftz) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee` |
+| 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
@@ -2303,6 +2303,40 @@ What was run, 2026-12-02:
   - snapshot: this server is down while the others create streams and compact (their shutdown snapshots); it comes
     back behind the leader's first entry, installs the leader's snapshot (a valid one to nats-server's reader),
     restarts from it and follows.
+
+**Step 6c, JetStream's monitoring** (2026-12-02; events.go's sendStatsz and remoteServerUpdate, monitor.go's Jsz,
+Raftz and HandleRaftz, jetstream_cluster.go's clusterInfo, raft.go's Peers and Size):
+- **The report** (`jsz.cee`): JetStream's task sends the router a report every second (its config, usage, totals and
+  the meta node's state); the router renders it with the servers it knows by node id (nodeToInfo: noted from route
+  INFOs and other servers' statsz, offline after their shutdown or lame duck event, and this server itself).
+- **statsz** carries `jetstream` (JetStreamVarz: config without the store directory, stats, the meta group, limits),
+  the meta group as clusterInfo on its leader (the cluster's name, replicas sorted by name with current, active and
+  lag) and the short form elsewhere (the group's name), which is what nats-server's leader reads into nodeToInfo
+  (cfg and stats) and what step 7's placement needs.
+- **/jsz** (no options yet: no account details) and **$SYS.REQ.SERVER.*.JSZ**, disabled as before without JetStream;
+  **/raftz** (`acc` and `group`, three-space indentation as HandleRaftz, 404 without a Raft group) and
+  **$SYS.REQ.SERVER.*.RAFTZ** (answered `{}` without one).
+- **Limits:** max_memory is the configured one, else nats-server's fallback when it cannot read the system's memory
+  (256 MB; CeeSafe's library has no call for the system's memory, so nats-server's 75% of it is not reproduced);
+  max_storage the configured one, else 75% of the store volume's available space plus 75% of what the recovered file
+  streams hold (diskAvailable, finalizeDynamicMaxStore). Usage splits memory and file streams; reservations are the
+  streams' max_bytes.
+- **The wire, checked again:** a $SYS ping's local answer is framed `MSG r 1  size` (two spaces; nats-server's
+  internal reply is `[]byte("")`, not nil, and msgHeader writes any non-nil reply) and the routed answers
+  `MSG r 1 size`, from both servers alike (raft/wire.py, a cs ns ns cluster). Treating an empty reply as none, tried
+  first, broke 12 of the 14 updates cases and was taken out.
+- **Not done, and why:** the meta layer's own snapshots need the state they carry (stream and consumer assignments),
+  which step 7 holds; snapshotting now would drop the streams nats-server created. Leadership transfer happens only
+  in lame duck mode in nats-server (transferRaftLeaders from runLameDuckMode; a plain shutdown stops the node as this
+  server does), and lame duck mode is not implemented.
+
+What was run, 2026-12-02:
+- `jsz_tests.cee`: nats-server's /jsz and /raftz bytes from the leader of a three-server cluster, rendered the same
+  from a report of the same state; /raftz's filters.
+- Mixed clusters (`zcheck.py`, scratchpad): with nats-server leading and with this server leading, every server's
+  /jsz meta_cluster, /raftz and statsz `jetstream` section have nats-server's shape and agree on leader, peers,
+  current and lag; $SYS.REQ.SERVER.PING.RAFTZ is answered by all three. The scenarios (follow, lead, rolling,
+  snapshot) agree as before (the scenario script now starts only nodes that are not running).
 
 ## Later phases
 
