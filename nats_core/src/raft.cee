@@ -1,0 +1,476 @@
+// Raft's wire and file encodings (PLAN.md, phase 4 step 6; raft.go): append entries and their responses, vote
+// requests and responses, the peer state (peers.idx and snapshots), snapshots, the commit file and the term and vote
+// file. Everything is little endian; peers and leaders are 8-byte ids (a server name's getHash). The checksums are
+// highwayhash 64 keyed by the SHA-256 of the group's name.
+
+/// The entry types (EntryType); EntryCatchup is internal and never sent.
+public const ENTRY_NORMAL: u8 = 0;
+public const ENTRY_OLD_SNAPSHOT: u8 = 1;
+public const ENTRY_PEER_STATE: u8 = 2;
+public const ENTRY_ADD_PEER: u8 = 3;
+public const ENTRY_REMOVE_PEER: u8 = 4;
+public const ENTRY_LEADER_TRANSFER: u8 = 5;
+public const ENTRY_SNAPSHOT: u8 = 6;
+
+/// idLen: a peer's or leader's id.
+public const RAFT_ID_LEN: usize = 8;
+/// appendEntryBaseLen: the leader, four u64s and the entry count.
+const AE_BASE_LEN: usize = 42;
+/// appendEntryResponseLen; a snapshot request leaves out the success flag.
+const AER_LEN: usize = 25;
+const SNAPSHOT_REQUEST_LEN: usize = 24;
+const VOTE_REQUEST_LEN: usize = 32;
+const VOTE_RESPONSE_LEN: usize = 17;
+/// minSnapshotLen: the terms, the peer state's length and the checksum.
+const MIN_SNAPSHOT_LEN: usize = 28;
+
+public enum RaftError {
+    /// errBadAppendEntry
+    BadAppendEntry,
+    /// errLeaderLen
+    LeaderLen,
+    /// errTooManyEntries
+    TooManyEntries,
+    /// errCorruptPeers
+    CorruptPeers,
+    /// errSnapshotCorrupt (a snapshot's checksum or length)
+    SnapshotCorrupt,
+    NoMemory,
+}
+
+/// An entry: its type and data (Entry).
+public struct RaftEntry {
+    public kind: u8;
+    public data: Vector<u8>;
+}
+
+/// appendEntry: the leader (8 bytes, or none), its term and commit, the previous term and index, the entries, and the
+/// highest term for a catch-up (lterm, 0 for none).
+public struct AppendEntry {
+    public leader: Vector<u8>;
+    public term: u64;
+    public commit: u64;
+    public pterm: u64;
+    public pindex: u64;
+    public entries: Vector<RaftEntry>;
+    public lterm: u64;
+}
+
+/// appendEntryResponse: the term and index, the peer, success, and whether it asks for a snapshot.
+public struct AppendEntryResponse {
+    public term: u64;
+    public index: u64;
+    public peer: Vector<u8>;
+    public success: bool;
+    public snapshot: bool;
+}
+
+/// voteRequest
+public struct VoteRequest {
+    public term: u64;
+    public lastTerm: u64;
+    public lastIndex: u64;
+    public candidate: Vector<u8>;
+}
+
+/// voteResponse: `empty` says the peer's log is empty.
+public struct VoteResponse {
+    public term: u64;
+    public peer: Vector<u8>;
+    public granted: bool;
+    public empty: bool;
+}
+
+/// peerState: the known peers, the cluster size and the domain extension state.
+public struct PeerState {
+    public knownPeers: Vector<Vector<u8>>;
+    public clusterSize: u32;
+    public domainExt: u16;
+}
+
+/// snapshot: the last term and index, the encoded peer state and the upper layer's data.
+public struct RaftSnapshot {
+    public lastTerm: u64;
+    public lastIndex: u64;
+    public peerState: Vector<u8>;
+    public data: Vector<u8>;
+}
+
+fn rfPut(out: borrow mut Vector<u8>, v: u64, n: usize) -> Result<void, RaftError> {
+    for (i in 0..n) {
+        if (!out.push(truncate<u8>(v >> (truncate<u64>(i) * 8))).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+    }
+    return Ok();
+}
+
+/// A little-endian number of n bytes at `at` (the caller checks the length).
+public fn rfGet(b: Slice<u8>, at: usize, n: usize) -> u64 {
+    var v: u64 = 0;
+    for (i in 0..n) {
+        v = v | ((b[at + i] as u64) << (truncate<u64>(i) * 8));
+    }
+    return v;
+}
+
+fn rfExtend(out: borrow mut Vector<u8>, b: Slice<u8>) -> Result<void, RaftError> {
+    if (!out.extend(b).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok();
+}
+
+/// An id's 8 bytes: copied, or zeros past its end (Go's copy into a zeroed buffer).
+fn rfPutId(out: borrow mut Vector<u8>, id: Slice<u8>) -> Result<void, RaftError> {
+    for (i in 0..RAFT_ID_LEN) {
+        if (!out.push(if (i < id.length) id[i] else 0u8).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+    }
+    return Ok();
+}
+
+fn rfCopy(b: Slice<u8>) -> Result<Vector<u8>, RaftError> {
+    var v = Vector<u8>.create();
+    rfExtend(mut v, b)?;
+    return Ok(v);
+}
+
+/// binary.PutUvarint
+fn rfPutUvarint(out: borrow mut Vector<u8>, value: u64) -> Result<void, RaftError> {
+    var v = value;
+    while (v >= 128) {
+        if (!out.push(truncate<u8>(v) | 128u8).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        v = v >> 7;
+    }
+    if (!out.push(truncate<u8>(v)).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok();
+}
+
+/// binary.Uvarint: the value and the bytes read, null when the buffer ends early or the value overflows.
+fn rfUvarint(b: Slice<u8>) -> u64? {
+    var x: u64 = 0;
+    var s: u64 = 0;
+    for (i in 0..b.length) {
+        if (i == 10) {
+            return null;
+        }
+        let c = b[i];
+        if (c < 128u8) {
+            if (i == 9 && c > 1u8) {
+                return null;
+            }
+            return Some(x | ((c as u64) << s));
+        }
+        x = x | (((c & 127u8) as u64) << s);
+        s += 7;
+    }
+    return null;
+}
+
+/// appendEntry.encode
+public fn encodeAppendEntry(ae: borrow AppendEntry) -> Result<Vector<u8>, RaftError> {
+    let ll = ae.leader.length;
+    if (ll != RAFT_ID_LEN && ll != 0) {
+        return Err(RaftError.LeaderLen);
+    }
+    if (ae.entries.length > 65535) {
+        return Err(RaftError.TooManyEntries);
+    }
+    var buf = Vector<u8>.create();
+    rfPutId(mut buf, ae.leader.view())?;
+    rfPut(mut buf, ae.term, 8)?;
+    rfPut(mut buf, ae.commit, 8)?;
+    rfPut(mut buf, ae.pterm, 8)?;
+    rfPut(mut buf, ae.pindex, 8)?;
+    rfPut(mut buf, truncate<u64>(ae.entries.length), 2)?;
+    for (e in ae.entries.iter()) {
+        if (e.data.length > 2147483647) {
+            return Err(RaftError.BadAppendEntry);
+        }
+        rfPut(mut buf, truncate<u64>(e.data.length) + 1, 4)?;
+        if (!buf.push(e.kind).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        rfExtend(mut buf, e.data.view())?;
+    }
+    rfPutUvarint(mut buf, ae.lterm)?;
+    return Ok(buf);
+}
+
+/// decodeAppendEntry: null for a message too short or an entry that runs past its end; bytes after the entries are
+/// the catch-up term when they read as one.
+public fn decodeAppendEntry(msg: Slice<u8>) -> Result<AppendEntry?, RaftError> {
+    if (msg.length < AE_BASE_LEN) {
+        return Ok(null);
+    }
+    var ae = AppendEntry {
+        leader: rfCopy(msg[0..RAFT_ID_LEN])?,
+        term: rfGet(msg, 8, 8),
+        commit: rfGet(msg, 16, 8),
+        pterm: rfGet(msg, 24, 8),
+        pindex: rfGet(msg, 32, 8),
+        entries: Vector<RaftEntry>.create(),
+        lterm: 0,
+    };
+    let ne = rfGet(msg, 40, 2);
+    var ri = AE_BASE_LEN;
+    let max = msg.length;
+    var i: u64 = 0;
+    while (i < ne) {
+        if (max - ri < 4) {
+            return Ok(null);
+        }
+        let ml = truncate<usize>(rfGet(msg, ri, 4));
+        ri += 4;
+        if (ml == 0 || ri + ml > max) {
+            return Ok(null);
+        }
+        let entry = RaftEntry { kind: msg[ri], data: rfCopy(msg[ri + 1..ri + ml])? };
+        if (!ae.entries.push(entry).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        ri += ml;
+        i += 1;
+    }
+    if (ri < max) {
+        match (rfUvarint(msg[ri..max])) {
+            Some(v) => { ae.lterm = v; }
+            null => {}
+        }
+    }
+    return Ok(Some(ae));
+}
+
+/// appendEntryResponse.encode
+public fn encodeAppendEntryResponse(ar: borrow AppendEntryResponse) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, ar.term, 8)?;
+    rfPut(mut buf, ar.index, 8)?;
+    rfPutId(mut buf, ar.peer.view())?;
+    if (!ar.snapshot && !buf.push(if (ar.success) 1u8 else 0u8).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(buf);
+}
+
+/// decodeAppendEntryResponse: null for any other length.
+public fn decodeAppendEntryResponse(msg: Slice<u8>) -> Result<AppendEntryResponse?, RaftError> {
+    if (msg.length != AER_LEN && msg.length != SNAPSHOT_REQUEST_LEN) {
+        return Ok(null);
+    }
+    let snapshot = msg.length == SNAPSHOT_REQUEST_LEN;
+    return Ok(
+        Some(
+            AppendEntryResponse {
+                term: rfGet(msg, 0, 8),
+                index: rfGet(msg, 8, 8),
+                peer: rfCopy(msg[16..24])?,
+                success: !snapshot && msg[24] == 1u8,
+                snapshot: snapshot,
+            },
+        ),
+    );
+}
+
+/// voteRequest.encode
+public fn encodeVoteRequest(vr: borrow VoteRequest) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, vr.term, 8)?;
+    rfPut(mut buf, vr.lastTerm, 8)?;
+    rfPut(mut buf, vr.lastIndex, 8)?;
+    rfPutId(mut buf, vr.candidate.view())?;
+    return Ok(buf);
+}
+
+/// decodeVoteRequest: null for any other length.
+public fn decodeVoteRequest(msg: Slice<u8>) -> Result<VoteRequest?, RaftError> {
+    if (msg.length != VOTE_REQUEST_LEN) {
+        return Ok(null);
+    }
+    return Ok(
+        Some(
+            VoteRequest {
+                term: rfGet(msg, 0, 8),
+                lastTerm: rfGet(msg, 8, 8),
+                lastIndex: rfGet(msg, 16, 8),
+                candidate: rfCopy(msg[24..32])?,
+            },
+        ),
+    );
+}
+
+/// voteResponse.encode
+public fn encodeVoteResponse(vr: borrow VoteResponse) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, vr.term, 8)?;
+    rfPutId(mut buf, vr.peer.view())?;
+    var flags: u8 = 0;
+    if (vr.granted) {
+        flags = flags | 1u8;
+    }
+    if (vr.empty) {
+        flags = flags | 2u8;
+    }
+    if (!buf.push(flags).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(buf);
+}
+
+/// decodeVoteResponse: null for any other length.
+public fn decodeVoteResponse(msg: Slice<u8>) -> Result<VoteResponse?, RaftError> {
+    if (msg.length != VOTE_RESPONSE_LEN) {
+        return Ok(null);
+    }
+    return Ok(
+        Some(
+            VoteResponse {
+                term: rfGet(msg, 0, 8),
+                peer: rfCopy(msg[8..16])?,
+                granted: (msg[16] & 1u8) != 0u8,
+                empty: (msg[16] & 2u8) != 0u8,
+            },
+        ),
+    );
+}
+
+/// encodePeerState
+public fn encodePeerState(ps: borrow PeerState) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, ps.clusterSize as u64, 4)?;
+    rfPut(mut buf, truncate<u64>(ps.knownPeers.length), 4)?;
+    for (p in ps.knownPeers.iter()) {
+        rfPutId(mut buf, p.view())?;
+    }
+    rfPut(mut buf, ps.domainExt as u64, 2)?;
+    return Ok(buf);
+}
+
+/// decodePeerState: CorruptPeers when shorter than its counts say.
+public fn decodePeerState(buf: Slice<u8>) -> Result<PeerState, RaftError> {
+    if (buf.length < 8) {
+        return Err(RaftError.CorruptPeers);
+    }
+    var ps = PeerState {
+        knownPeers: Vector<Vector<u8>>.create(),
+        clusterSize: truncate<u32>(rfGet(buf, 0, 4)),
+        domainExt: 0,
+    };
+    let expected = rfGet(buf, 4, 4);
+    var ri: usize = 8;
+    var i: u64 = 0;
+    while (i < expected && ri + RAFT_ID_LEN <= buf.length) {
+        if (!ps.knownPeers.push(rfCopy(buf[ri..ri + RAFT_ID_LEN])?).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        ri += RAFT_ID_LEN;
+        i += 1;
+    }
+    if (truncate<u64>(ps.knownPeers.length) != expected) {
+        return Err(RaftError.CorruptPeers);
+    }
+    if (buf.length - ri >= 2) {
+        ps.domainExt = truncate<u16>(rfGet(buf, ri, 2));
+    }
+    return Ok(ps);
+}
+
+/// The group's checksum (n.hh): highwayhash 64 keyed by the SHA-256 of its name.
+fn rfGroupHash(group: StringView) -> HighwayHash => HighwayHash.create(Sha256.of(group.bytes())[..]);
+
+/// encodeSnapshot: the terms, the peer state's length and bytes, the data and the checksum of all of them.
+public fn encodeSnapshot(group: StringView, snap: borrow RaftSnapshot) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, snap.lastTerm, 8)?;
+    rfPut(mut buf, snap.lastIndex, 8)?;
+    rfPut(mut buf, truncate<u64>(snap.peerState.length), 4)?;
+    rfExtend(mut buf, snap.peerState.view())?;
+    rfExtend(mut buf, snap.data.view())?;
+    var hh = rfGroupHash(group);
+    hh.write(buf.view());
+    if (!hh.sum(mut buf).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(buf);
+}
+
+/// loadLastSnapshot's checks: the length, the peer state's length and the checksum.
+public fn decodeSnapshot(group: StringView, buf: Slice<u8>) -> Result<RaftSnapshot, RaftError> {
+    if (buf.length < MIN_SNAPSHOT_LEN) {
+        return Err(RaftError.SnapshotCorrupt);
+    }
+    let end = buf.length - 8;
+    var hh = rfGroupHash(group);
+    hh.write(buf[0..end]);
+    var sum = Vector<u8>.create();
+    if (!hh.sum(mut sum).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    if (sum.view() != buf[end..buf.length]) {
+        return Err(RaftError.SnapshotCorrupt);
+    }
+    let pl = truncate<usize>(rfGet(buf, 16, 4));
+    if (20 + pl > end) {
+        return Err(RaftError.SnapshotCorrupt);
+    }
+    return Ok(
+        RaftSnapshot {
+            lastTerm: rfGet(buf, 0, 8),
+            lastIndex: rfGet(buf, 8, 8),
+            peerState: rfCopy(buf[20..20 + pl])?,
+            data: rfCopy(buf[20 + pl..end])?,
+        },
+    );
+}
+
+/// The commit file (commit.idx): the index and its checksum.
+public fn encodeCommit(group: StringView, index: u64) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, index, 8)?;
+    var hh = rfGroupHash(group);
+    hh.write(buf.view());
+    if (!hh.sum(mut buf).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(buf);
+}
+
+/// openCommitFile: the index, or null when the file is short or its checksum does not match.
+public fn decodeCommit(group: StringView, buf: Slice<u8>) -> u64? {
+    if (buf.length != 16) {
+        return null;
+    }
+    var hh = rfGroupHash(group);
+    hh.write(buf[0..8]);
+    var sum = Vector<u8>.create();
+    if (!hh.sum(mut sum).isOk() || sum.view() != buf[8..16]) {
+        return null;
+    }
+    return Some(rfGet(buf, 0, 8));
+}
+
+/// The term and vote file (tav.idx): the term, then the vote when there is one.
+public fn encodeTermVote(term: u64, vote: Slice<u8>) -> Result<Vector<u8>, RaftError> {
+    var buf = Vector<u8>.create();
+    rfPut(mut buf, term, 8)?;
+    rfExtend(mut buf, vote)?;
+    return Ok(buf);
+}
+
+/// readTermVote: the term (0 when short) and the vote (empty when there is none).
+public fn decodeTermVote(buf: Slice<u8>) -> Result<(u64, Vector<u8>), RaftError> {
+    if (buf.length < 8) {
+        return Ok((0, Vector<u8>.create()));
+    }
+    let term = rfGet(buf, 0, 8);
+    if (buf.length < 8 + RAFT_ID_LEN) {
+        return Ok((term, Vector<u8>.create()));
+    }
+    return Ok((term, rfCopy(buf[8..buf.length])?));
+}

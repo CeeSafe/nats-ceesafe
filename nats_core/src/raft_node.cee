@@ -1,0 +1,345 @@
+// A Raft node (PLAN.md, phase 4 step 6; raft.go): follower, candidate and leader, with nats-server's log (a file
+// store with the encoded append entries as messages), its state files (peers.idx, tav.idx, commit.idx), snapshots
+// (snapshots/snap.<term>.<index>) and its subjects ($NRG.V, AE, P and RP of the group, and inboxes under $NRG.R, CR
+// and CP). It runs inside JetStream's task: messages and timers go in, commands to the router, disk operations and
+// committed entries come out. The disk operations are run before the commands are sent, which keeps raft.go's order
+// of a durable term and vote before any answer.
+
+public const RAFT_FOLLOWER: u8 = 0;
+public const RAFT_CANDIDATE: u8 = 1;
+public const RAFT_LEADER: u8 = 2;
+public const RAFT_CLOSED: u8 = 3;
+
+/// The election timeout's range (minElectionTimeout, maxElectionTimeout), the campaign timeout's
+/// (minCampaignTimeout, maxCampaignTimeout), the heartbeat (hbInterval), the lost quorum interval and check
+/// (lostQuorumInterval, lostQuorumCheck), how long a removed peer stays out (peerRemoveTimeout), and a catch-up's
+/// stall times (catchupStalled, runCatchup's activityInterval).
+const ELECT_MIN: i64 = 4000000000;
+const ELECT_MAX: i64 = 9000000000;
+const CAMPAIGN_MIN: i64 = 100000000;
+const CAMPAIGN_MAX: i64 = 800000000;
+const HB_INTERVAL: i64 = 1000000000;
+const LOST_QUORUM: i64 = 10000000000;
+const PEER_REMOVE_TIMEOUT: i64 = 300000000000;
+const CATCHUP_STALL: i64 = 2000000000;
+const CATCHUP_ACTIVITY: i64 = 2000000000;
+/// runCatchup's maxOutstanding: bytes in flight to a follower being caught up.
+const CATCHUP_MAX_OUTSTANDING: u64 = 2097152;
+
+/// A peer: its id, when we last heard from it (0: never), and the last index it has (lps).
+struct RaftPeer {
+    id: Vector<u8>;
+    ts: i64;
+    li: u64;
+}
+
+/// A peer removed, and when (n.removed).
+struct RaftRemoved {
+    id: Vector<u8>;
+    at: i64;
+}
+
+/// The responses for an index not yet committed (n.acks).
+struct RaftAck {
+    index: u64;
+    peers: Vector<Vector<u8>>;
+}
+
+/// A membership change not yet committed: its index, the peer, and for a removal the peer's state before.
+struct RaftMembChange {
+    index: u64;
+    peer: Vector<u8>;
+    removal: bool;
+    prev: RaftPeer?;
+}
+
+/// A follower's catch-up (catchupState): the inbox the leader streams to, the leader's term and index it catches
+/// up to, where we started, and when it last moved.
+struct RaftCatchup {
+    inbox: Vector<u8>;
+    cterm: u64;
+    cindex: u64;
+    pterm: u64;
+    pindex: u64;
+    active: i64;
+}
+
+/// An entry in flight to a follower being caught up: its index and size.
+struct RaftOutstanding {
+    index: u64;
+    size: u64;
+}
+
+/// A leader's catch-up of a follower (runCatchup): the peer, its inbox, our progress inbox, the next index sent,
+/// the last to send, our term, what is in flight and when it stalls.
+struct RaftProgress {
+    peer: Vector<u8>;
+    subject: Vector<u8>;
+    reply: Vector<u8>;
+    next: u64;
+    last: u64;
+    term: u64;
+    outstanding: Vector<RaftOutstanding>;
+    total: u64;
+    deadline: i64;
+}
+
+/// Entries committed, for the layer above: the index and the entries it passes up (CommittedEntry).
+public struct RaftCommitted {
+    public index: u64;
+    public entries: Vector<RaftEntry>;
+}
+
+/// What the node did that the server shows or logs: a state or leader change.
+public struct RaftNode {
+    public group: String;
+    public id: Vector<u8>;
+    /// The group's directory and the account whose subjects it uses (the system account).
+    public dir: String;
+    public account: u32;
+    wal: MemStore;
+    disk: StreamDisk;
+    public state: u8;
+    public term: u64;
+    pterm: u64;
+    public pindex: u64;
+    public commit: u64;
+    public applied: u64;
+    papplied: u64;
+    public leader: Vector<u8>;
+    vote: Vector<u8>;
+    public csz: u32;
+    qn: u32;
+    peers: Vector<RaftPeer>;
+    removed: Vector<RaftRemoved>;
+    acks: Vector<RaftAck>;
+    membChange: RaftMembChange?;
+    catchup: RaftCatchup?;
+    progress: Vector<RaftProgress>;
+    /// A new group (no log and not recovering): empty log checks are relaxed (initializing).
+    initializing: bool;
+    lxfer: bool;
+    /// The timers: the election (or campaign) deadline, the leader's next heartbeat check and lost quorum check,
+    /// and when it last sent entries (active).
+    electAt: i64;
+    hbAt: i64;
+    lqAt: i64;
+    active: i64;
+    /// Its subjects: votes, vote replies, append entries, their replies, proposals and remove peer proposals.
+    vsubj: Vector<u8>;
+    vreply: Vector<u8>;
+    asubj: Vector<u8>;
+    areply: Vector<u8>;
+    psubj: Vector<u8>;
+    rpsubj: Vector<u8>;
+    /// A candidate's votes, with the empty logs' apart.
+    votes: Vector<Vector<u8>>;
+    emptyVotes: Vector<Vector<u8>>;
+    selfEmpty: bool;
+    /// The term and vote and the peer state last written (wtv, wps), the commit file's (wcommit) and what the log
+    /// and snapshot alone recover (scommit).
+    wtv: Vector<u8>;
+    wps: Vector<u8>;
+    wcommit: u64;
+    scommit: u64;
+    /// The last snapshot: its term and index (0 for none), and the snapshot itself, kept rather than read again
+    /// from its file (loadLastSnapshot) so that the task never waits on the disk.
+    snapTerm: u64;
+    snapIndex: u64;
+    snap: RaftSnapshot?;
+    /// Entries committed for the layer above.
+    public committed: Vector<RaftCommitted>;
+    /// Commands for the router and the disk's operations, taken by the task after each call.
+    public out: Vector<Cmd>;
+    public ops: Vector<DiskOp>;
+    /// The interest on the vote subject (subscriptions here and routes with interest), asked of the router before
+    /// a campaign; -1 when not known.
+    public voteInterest: i64;
+    /// A campaign is due and waits for voteInterest.
+    public needInterest: bool;
+}
+
+fn rnDup(b: Slice<u8>) -> Result<Vector<u8>, RaftError> {
+    var v = Vector<u8>.create();
+    if (!v.extend(b).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(v);
+}
+
+fn rnSubject(pattern: StringView, group: StringView) -> Result<Vector<u8>, RaftError> {
+    var v = Vector<u8>.create();
+    if (!v.extend(pattern.bytes()).isOk() || !v.extend(group.bytes()).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(v);
+}
+
+/// An inbox: the prefix and 8 random base 62 digits (newInbox, newCatchupInbox, newCatchupProgressInbox).
+fn rnInbox(prefix: StringView) -> Result<Vector<u8>, RaftError> {
+    var v = Vector<u8>.create();
+    if (!v.extend(prefix.bytes()).isOk() || !randomDigits(mut v, 8).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(v);
+}
+
+fn rnRandom(lo: i64, hi: i64) -> i64 {
+    let n: i64 = match (Random.below(truncate<u64>(hi - lo))) {
+        Ok(v) => truncate<i64>(v),
+        Err(_) => 0,
+    };
+    return lo + n;
+}
+
+fn rnPath(dir: StringView, name: StringView) -> Result<String, RaftError> {
+    var p = copyText(dir);
+    if (!p.append("/").isOk() || !p.append(name).isOk()) {
+        return Err(RaftError.NoMemory);
+    }
+    return Ok(p);
+}
+
+fn rnDisk(e: DiskError) -> RaftError => match (e) {
+    DiskError.NoMemory => RaftError.NoMemory,
+    _ => RaftError.BadAppendEntry,
+};
+
+fn rnStore(e: StoreError) -> RaftError => match (e) {
+    StoreError.NoMemory => RaftError.NoMemory,
+    _ => RaftError.BadAppendEntry,
+};
+
+/// The meta group's log's meta.inf: nats-server's StreamConfig for it, as Go writes it (setupMetaGroup).
+public fn raftWalMeta(name: StringView, created: i64) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend("{\"Created\":".bytes())?;
+    jsonText(mut out, formatTime(truncate<u64>(created)).view().bytes())?;
+    out.extend(",\"name\":".bytes())?;
+    jsonText(mut out, name.bytes())?;
+    out.extend(
+        ",\"retention\":\"limits\",\"max_consumers\":0,\"max_msgs\":0,\"max_bytes\":0,\"max_age\":0,\"max_msgs_per_subject\":0,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":0,\"compression\":\"none\",\"allow_direct\":false,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{},\"allow_msg_ttl\":false}".bytes(),
+    )?;
+    return Ok(out);
+}
+
+/// The meta group's log's block size (defaultMetaFSBlkSize).
+public const RAFT_META_BLOCK: u64 = 1048576;
+
+/// What a group's directory held at start (read on a worker thread): the log, the peer state, the term and vote,
+/// the commit file and the last snapshot.
+public struct RaftDiskState {
+    public rec: RecoveredStream?;
+    public peers: Vector<u8>?;
+    public termVote: Vector<u8>?;
+    public commit: Vector<u8>?;
+    /// The snapshots directory's files: the last one's name and bytes, and the others' paths.
+    public snapName: String;
+    public snap: Vector<u8>?;
+    public oldSnaps: Vector<String>;
+}
+
+/// snap.<term>.<index>: the term and index, or null for another name (termAndIndexFromSnapFile).
+fn rnSnapName(name: StringView) -> (u64, u64)? {
+    let b = name.bytes();
+    if (b.length < 8 || b[0..5] != "snap.".bytes()) {
+        return null;
+    }
+    var term: u64 = 0;
+    var index: u64 = 0;
+    var i: usize = 5;
+    var digits = 0;
+    while (i < b.length && b[i] >= 48u8 && b[i] <= 57u8) {
+        term = term * 10 + ((b[i] - 48u8) as u64);
+        i += 1;
+        digits += 1;
+    }
+    if (digits == 0 || i >= b.length || b[i] != 46u8 || (b[5] == 48u8 && digits > 1)) {
+        return null;
+    }
+    i += 1;
+    let start = i;
+    while (i < b.length && b[i] >= 48u8 && b[i] <= 57u8) {
+        index = index * 10 + ((b[i] - 48u8) as u64);
+        i += 1;
+    }
+    if (i == start || i != b.length || (b[start] == 48u8 && i - start > 1)) {
+        return null;
+    }
+    return Some((term, index));
+}
+
+fn rnReadOptional(path: StringView) -> Vector<u8>? {
+    return match (fsReadFile(path)) {
+        Ok(v) => Some(v),
+        Err(_) => null,
+    };
+}
+
+/// Reads a group's directory (on a worker thread): what initRaftNode reads before it starts.
+public fn readRaftDir(dir: StringView, name: StringView, account: StringView) -> Result<RaftDiskState, DiskError> {
+    var st = RaftDiskState {
+        rec: null,
+        peers: null,
+        termVote: null,
+        commit: null,
+        snapName: String.create(),
+        snap: null,
+        oldSnaps: Vector<String>.create(),
+    };
+    let inf = fsJoin(dir, "meta.inf")?;
+    let noCrypt: StoreCrypt? = null;
+    match (fsReadFile(inf.view())) {
+        Ok(_) => {
+            st.rec = match (recoverStreamDir(dir, name, account, borrow noCrypt)) {
+                Ok(r) => Some(r),
+                Err(_) => null,
+            };
+        }
+        Err(_) => {}
+    }
+    let ps = fsJoin(dir, "peers.idx")?;
+    st.peers = rnReadOptional(ps.view());
+    let tv = fsJoin(dir, "tav.idx")?;
+    st.termVote = rnReadOptional(tv.view());
+    let cf = fsJoin(dir, "commit.idx")?;
+    st.commit = rnReadOptional(cf.view());
+    let snaps = fsJoin(dir, "snapshots")?;
+    var lterm: u64 = 0;
+    var lindex: u64 = 0;
+    var latest = String.create();
+    match (Directory.list(snaps.view())) {
+        Ok(names) => {
+            for (n in names.iter()) {
+                let path = fsJoin(snaps.view(), n.view())?;
+                match (rnSnapName(n.view())) {
+                    Some((term, index)) => {
+                        if (term > lterm || (term == lterm && index > lindex)) {
+                            if (latest.view().length() > 0) {
+                                if (!st.oldSnaps.push(latest).isOk()) {
+                                    return Err(DiskError.NoMemory);
+                                }
+                            }
+                            lterm = term;
+                            lindex = index;
+                            latest = path;
+                        } else if (!st.oldSnaps.push(path).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
+                    null => {
+                        if (!st.oldSnaps.push(path).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    if (latest.view().length() > 0) {
+        st.snap = rnReadOptional(latest.view());
+        st.snapName = latest;
+    }
+    return Ok(st);
+}

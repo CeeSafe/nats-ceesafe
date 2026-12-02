@@ -1,0 +1,1781 @@
+// A Raft node's work (raft.go): start-up and replay (initRaftNode), the follower's append entries
+// (processAppendEntry), votes (processVoteRequest, runAsCandidate), the leader's heartbeats, responses, commits and
+// catch-ups (runAsLeader, processAppendEntryResponse, tryCommit, catchupFollower, runCatchup), and the timers.
+
+/// How an append entry came: on the group's subject (new), on our catch-up inbox, or from our own log at start.
+const AE_NEW: u8 = 0;
+const AE_CATCHUP: u8 = 1;
+const AE_REPLAY: u8 = 2;
+
+fn rnEmptyPeer(id: Vector<u8>) -> RaftPeer => RaftPeer { id: id, ts: 0, li: 0 };
+
+impl RaftNode {
+    /// initRaftNode: the log (recovered or created), the term and vote, the last snapshot, the peers, the commit
+    /// file, then the log replayed. `bootstrap` is the peer state to start with when the directory has none.
+    public fn open(
+        group: StringView,
+        id: Slice<u8>,
+        dir: StringView,
+        account: u32,
+        given: RaftDiskState,
+        bootstrap: PeerState?,
+        now: i64,
+    ) -> Result<RaftNode, RaftError> {
+        var st = given;
+        var ops = Vector<DiskOp>.create();
+        let noCrypt: StoreCrypt? = null;
+        var wal = MemStore.create(StoreConfig.unlimited());
+        wal.fileSized = true;
+        let disk = match (replace(mut st.rec, null)) {
+            Some(r) => {
+                var rec = r;
+                if (!replayInto(mut wal, mut rec).isOk()) {
+                    return Err(RaftError.BadAppendEntry);
+                }
+                match (StreamDisk.open(dir, group, "", mut rec, RAFT_META_BLOCK, borrow noCrypt)) {
+                    Ok(d) => d,
+                    Err(e) => { return Err(rnDisk(e)); }
+                }
+            }
+            null => {
+                let meta = match (raftWalMeta(group, now)) {
+                    Ok(m) => m,
+                    Err(_) => { return Err(RaftError.NoMemory); }
+                };
+                match (StreamDisk.create(mut ops, dir, group, "", meta.view(), RAFT_META_BLOCK, borrow noCrypt)) {
+                    Ok(d) => d,
+                    Err(e) => { return Err(rnDisk(e)); }
+                }
+            }
+        };
+        var n = RaftNode {
+            group: copyText(group),
+            id: rnDup(id)?,
+            dir: copyText(dir),
+            account: account,
+            wal: wal,
+            disk: disk,
+            state: RAFT_FOLLOWER,
+            term: 0,
+            pterm: 0,
+            pindex: 0,
+            commit: 0,
+            applied: 0,
+            papplied: 0,
+            leader: Vector<u8>.create(),
+            vote: Vector<u8>.create(),
+            csz: 0,
+            qn: 0,
+            peers: Vector<RaftPeer>.create(),
+            removed: Vector<RaftRemoved>.create(),
+            acks: Vector<RaftAck>.create(),
+            membChange: null,
+            catchup: null,
+            progress: Vector<RaftProgress>.create(),
+            initializing: false,
+            lxfer: false,
+            electAt: 0,
+            hbAt: 0,
+            lqAt: 0,
+            active: 0,
+            vsubj: rnSubject("$NRG.V.", group)?,
+            vreply: rnInbox("$NRG.R.")?,
+            asubj: rnSubject("$NRG.AE.", group)?,
+            areply: rnInbox("$NRG.R.")?,
+            psubj: rnSubject("$NRG.P.", group)?,
+            rpsubj: rnSubject("$NRG.RP.", group)?,
+            votes: Vector<Vector<u8>>.create(),
+            emptyVotes: Vector<Vector<u8>>.create(),
+            selfEmpty: false,
+            wtv: Vector<u8>.create(),
+            wps: Vector<u8>.create(),
+            wcommit: 0,
+            scommit: 0,
+            snapTerm: 0,
+            snapIndex: 0,
+            snap: null,
+            committed: Vector<RaftCommitted>.create(),
+            out: Vector<Cmd>.create(),
+            ops: ops,
+            voteInterest: -1,
+            needInterest: false,
+        };
+        // The term and vote (tav.idx).
+        match (borrow st.termVote) {
+            Some(b) => {
+                let (term, vote) = decodeTermVote(b.view())?;
+                if (term > 0) {
+                    n.term = term;
+                    n.vote = vote;
+                    n.wtv = rnDup(b.view())?;
+                }
+            }
+            null => {}
+        }
+        // The last snapshot (setupLastSnapshot).
+        match (borrow st.snap) {
+            Some(b) => {
+                match (decodeSnapshot(group, b.view())) {
+                    Ok(snap) => {
+                        if (snap.lastIndex > 0) {
+                            n.pindex = snap.lastIndex;
+                            n.pterm = snap.lastTerm;
+                            n.papplied = snap.lastIndex;
+                            n.snapTerm = snap.lastTerm;
+                            n.snapIndex = snap.lastIndex;
+                            n.snap = Some(RaftSnapshot {
+                                lastTerm: snap.lastTerm,
+                                lastIndex: snap.lastIndex,
+                                peerState: rnDup(snap.peerState.view())?,
+                                data: rnDup(snap.data.view())?,
+                            });
+                            let ps = decodePeerState(snap.peerState.view())?;
+                            n.processPeerState(borrow ps)?;
+                            n.commit = snap.lastIndex;
+                            var entries = Vector<RaftEntry>.create();
+                            if (!entries.push(
+                                RaftEntry { kind: ENTRY_SNAPSHOT, data: rnDup(snap.data.view())? },
+                            ).isOk() ||
+                                !n.committed.push(RaftCommitted { index: n.commit, entries: entries }).isOk()) {
+                                return Err(RaftError.NoMemory);
+                            }
+                            n.walCompact(snap.lastIndex + 1)?;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        for (old in st.oldSnaps.iter()) {
+            if (!n.ops.push(DiskOp.RemoveDir(copyText(old.view()))).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        // The peers, from the peer state file (or the bootstrap's, written now).
+        if (n.peers.length == 0) {
+            match (borrow st.peers) {
+                Some(b) => {
+                    let ps = decodePeerState(b.view())?;
+                    n.processPeerState(borrow ps)?;
+                }
+                null => {
+                    match (borrow bootstrap) {
+                        Some(ps) => { n.processPeerState(ps)?; }
+                        null => { return Err(RaftError.CorruptPeers); }
+                    }
+                }
+            }
+        }
+        let snaps = rnPath(dir, "snapshots")?;
+        if (!n.ops.push(DiskOp.CreateDir(snaps)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        // The commit file: only a floor for the replay.
+        match (borrow st.commit) {
+            Some(b) => {
+                match (decodeCommit(group, b.view())) {
+                    Some(c) => { n.wcommit = c; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        // The log replayed.
+        let first = n.wal.indexState().firstSeq;
+        let last = n.wal.indexState().lastSeq;
+        if (n.wal.msgCountNow() > 0) {
+            var index = first;
+            while (index <= last) {
+                let loaded = n.loadEntry(index)?;
+                if (index == first) {
+                    var aligned = false;
+                    match (borrow loaded) {
+                        Some(ae) => { aligned = ae.pindex == index - 1 && n.pindex == ae.pindex; }
+                        null => {}
+                    }
+                    if (!aligned) {
+                        let p = n.pindex;
+                        n.walTruncate(p, now)?;
+                        break;
+                    }
+                    match (borrow loaded) {
+                        Some(ae) => {
+                            n.pterm = ae.pterm;
+                            n.pindex = ae.pindex;
+                            if (ae.commit > 0 && ae.commit > n.commit) {
+                                n.commit = ae.commit;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                match (loaded) {
+                    Some(ae) => {
+                        if (ae.pindex != index - 1) {
+                            n.walTruncate(index - 1, now)?;
+                            break;
+                        }
+                        let raw = n.rawEntry(index)?;
+                        n.processAppendEntry(ae, raw, AE_REPLAY, "".bytes(), now)?;
+                    }
+                    null => {
+                        n.walTruncate(index - 1, now)?;
+                        break;
+                    }
+                }
+                index += 1;
+            }
+        }
+        // A commit learned after the last entry was stored is only in the commit file.
+        n.scommit = if (n.commit > n.scommit) n.commit else n.scommit;
+        let upto = if (n.wcommit < n.pindex) n.wcommit else n.pindex;
+        var i = n.commit + 1;
+        while (i <= upto) {
+            if (!n.applyCommit(i)?) {
+                break;
+            }
+            i += 1;
+        }
+        if (n.commit < n.wcommit) {
+            let c = n.commit;
+            n.writeCommit(c)?;
+        }
+        n.resetElect(now, rnRandom(ELECT_MIN, ELECT_MAX));
+        // The group's subscriptions (createInternalSubs).
+        let subs = [
+            copyBytes(n.vreply.view()),
+            copyBytes(n.vsubj.view()),
+            copyBytes(n.areply.view()),
+            copyBytes(n.asubj.view()),
+        ];
+        for (s in subs.iter()) {
+            match (s) {
+                Ok(v) => { n.subscribe(v.view())?; }
+                Err(_) => { return Err(RaftError.NoMemory); }
+            }
+        }
+        return Ok(n);
+    }
+
+    /// Campaign: the first election sooner (100 to 800 ms), as a new group does.
+    public fn campaign(borrow mut this, now: i64) {
+        this.resetElect(now, rnRandom(CAMPAIGN_MIN, CAMPAIGN_MAX));
+    }
+
+    // ---- Sending, subscribing and the disk.
+
+    fn send(borrow mut this, subject: Slice<u8>, reply: Slice<u8>, body: Vector<u8>) -> Result<void, RaftError> {
+        let s = rnDup(subject)?;
+        let r = rnDup(reply)?;
+        if (!this.out.push(Cmd.JsSend(this.account, s, r, body)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn subscribe(borrow mut this, subject: Slice<u8>) -> Result<void, RaftError> {
+        let s = rnDup(subject)?;
+        if (!this.out.push(Cmd.JsSub(this.account, s)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn unsubscribe(borrow mut this, subject: Slice<u8>) -> Result<void, RaftError> {
+        let s = rnDup(subject)?;
+        if (!this.out.push(Cmd.JsUnsub(this.account, s)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn writeFile(borrow mut this, name: StringView, bytes: Vector<u8>) -> Result<void, RaftError> {
+        let path = rnPath(this.dir.view(), name)?;
+        if (!this.ops.push(DiskOp.WriteFile(path, bytes)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// writeTermVote: only when it changed.
+    fn writeTermVote(borrow mut this) -> Result<void, RaftError> {
+        let b = encodeTermVote(this.term, this.vote.view())?;
+        if (b.view() == this.wtv.view()) {
+            return Ok();
+        }
+        this.wtv = rnDup(b.view())?;
+        return this.writeFile("tav.idx", b);
+    }
+
+    /// writePeerState: only when it changed.
+    fn writePeerState(borrow mut this) -> Result<void, RaftError> {
+        let ps = this.currentPeerState()?;
+        let b = encodePeerState(borrow ps)?;
+        if (b.view() == this.wps.view()) {
+            return Ok();
+        }
+        this.wps = rnDup(b.view())?;
+        return this.writeFile("peers.idx", b);
+    }
+
+    fn writeCommit(borrow mut this, index: u64) -> Result<void, RaftError> {
+        if (index == this.wcommit) {
+            return Ok();
+        }
+        let b = encodeCommit(this.group.view(), index)?;
+        this.writeFile("commit.idx", b)?;
+        this.wcommit = index;
+        return Ok();
+    }
+
+    /// persistCommitLocked: only past what the commit file, the log and the snapshot already cover.
+    fn persistCommit(borrow mut this, given: u64) -> Result<void, RaftError> {
+        let index = if (given < this.pindex) given else this.pindex;
+        let covered = if (this.wcommit > this.scommit) this.wcommit else this.scommit;
+        if (index <= covered) {
+            return Ok();
+        }
+        return this.writeCommit(index);
+    }
+
+    fn currentPeerState(borrow this) -> Result<PeerState, RaftError> {
+        var names = Vector<Vector<u8>>.create();
+        for (p in this.peers.iter()) {
+            if (!names.push(rnDup(p.id.view())?).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        return Ok(PeerState { knownPeers: names, clusterSize: this.csz, domainExt: 0 });
+    }
+
+    fn loadEntry(borrow this, index: u64) -> Result<AppendEntry?, RaftError> {
+        return match (this.wal.loadMsg(index)) {
+            Ok(m) => decodeAppendEntry(m.msg.view()),
+            Err(_) => Ok(null),
+        };
+    }
+
+    fn rawEntry(borrow this, index: u64) -> Result<Vector<u8>, RaftError> {
+        return match (this.wal.loadMsg(index)) {
+            Ok(m) => Ok(m.msg),
+            Err(_) => Ok(Vector<u8>.create()),
+        };
+    }
+
+    fn walCompact(borrow mut this, seq: u64) -> Result<void, RaftError> {
+        match (this.wal.compact(seq)) {
+            Ok(_) => {}
+            Err(e) => { return Err(rnStore(e)); }
+        }
+        var bulk = false;
+        let removed = this.wal.takeRemovals(mut bulk);
+        if (bulk || removed.length > 0) {
+            match (this.disk.rewrite(mut this.ops, borrow this.wal)) {
+                Ok() => {}
+                Err(e) => { return Err(rnDisk(e)); }
+            }
+        }
+        return Ok();
+    }
+
+    /// truncateWAL: everything after index goes; the commit, the snapshot and membership follow.
+    fn walTruncate(borrow mut this, index: u64, now: i64) -> Result<void, RaftError> {
+        // The term of the entry truncated to (or the snapshot's).
+        var term: u64 = 0;
+        if (index > 0) {
+            match (this.loadEntry(index)?) {
+                Some(ae) => { term = ae.term; }
+                null => { term = if (index == this.snapIndex) this.snapTerm else 0; }
+            }
+        }
+        return this.truncateTo(term, index, now);
+    }
+
+    fn truncateTo(borrow mut this, term: u64, index: u64, now: i64) -> Result<void, RaftError> {
+        match (this.wal.truncate(index, now)) {
+            Ok() => {}
+            Err(e) => { return Err(rnStore(e)); }
+        }
+        var bulk = false;
+        let _ = this.wal.takeRemovals(mut bulk);
+        match (this.disk.rewrite(mut this.ops, borrow this.wal)) {
+            Ok() => {}
+            Err(e) => { return Err(rnDisk(e)); }
+        }
+        this.pterm = term;
+        this.pindex = index;
+        let mc = match (borrow this.membChange) {
+            Some(m) => m.index > index,
+            null => false,
+        };
+        if (mc) {
+            this.revertMembershipChange()?;
+        }
+        // A snapshot past the index no longer backs the log.
+        if (this.snapIndex > index) {
+            this.removeSnapshot()?;
+        }
+        if (this.papplied > index) {
+            this.papplied = 0;
+        }
+        if (this.commit > this.pindex) {
+            this.commit = this.pindex;
+        }
+        this.scommit = 0;
+        if (this.commit < this.wcommit) {
+            let c = this.commit;
+            this.writeCommit(c)?;
+        }
+        if (this.applied > this.commit) {
+            this.applied = this.commit;
+        }
+        return Ok();
+    }
+
+    fn removeSnapshot(borrow mut this) -> Result<void, RaftError> {
+        if (this.snapIndex == 0) {
+            return Ok();
+        }
+        let path = this.snapPath(this.snapTerm, this.snapIndex)?;
+        if (!this.ops.push(DiskOp.RemoveDir(path)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        this.snapTerm = 0;
+        this.snapIndex = 0;
+        this.snap = null;
+        return Ok();
+    }
+
+    fn snapPath(borrow this, term: u64, index: u64) -> Result<String, RaftError> {
+        var name = String.create();
+        let ok = name.append("snapshots/snap.").isOk() && name.appendNumber(term).isOk() && name.append(".").isOk() &&
+            name.appendNumber(index).isOk();
+        if (!ok) {
+            return Err(RaftError.NoMemory);
+        }
+        return rnPath(this.dir.view(), name.view());
+    }
+
+    /// installSnapshot: written, the previous one removed, the log compacted past it.
+    fn installSnapshot(borrow mut this, snap: borrow RaftSnapshot) -> Result<void, RaftError> {
+        let bytes = encodeSnapshot(this.group.view(), snap)?;
+        let path = this.snapPath(snap.lastTerm, snap.lastIndex)?;
+        if (!this.ops.push(DiskOp.WriteFile(path, bytes)).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        if (this.snapIndex != 0 && (this.snapTerm != snap.lastTerm || this.snapIndex != snap.lastIndex)) {
+            let old = this.snapPath(this.snapTerm, this.snapIndex)?;
+            if (!this.ops.push(DiskOp.RemoveDir(old)).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        this.scommit = if (snap.lastIndex > this.scommit) snap.lastIndex else this.scommit;
+        this.snapTerm = snap.lastTerm;
+        this.snapIndex = snap.lastIndex;
+        this.snap = Some(RaftSnapshot {
+            lastTerm: snap.lastTerm,
+            lastIndex: snap.lastIndex,
+            peerState: rnDup(snap.peerState.view())?,
+            data: rnDup(snap.data.view())?,
+        });
+        this.walCompact(snap.lastIndex + 1)?;
+        this.papplied = snap.lastIndex;
+        return Ok();
+    }
+
+    fn loadLastSnapshot(borrow this) -> RaftSnapshot? {
+        return match (borrow this.snap) {
+            Some(s) => match (rnDup(s.peerState.view())) {
+                Ok(ps) => match (rnDup(s.data.view())) {
+                    Ok(d) => Some(
+                        RaftSnapshot { lastTerm: s.lastTerm, lastIndex: s.lastIndex, peerState: ps, data: d },
+                    ),
+                    Err(_) => null,
+                },
+                Err(_) => null,
+            },
+            null => null,
+        };
+    }
+
+    // ---- Peers.
+
+    fn peerAt(borrow this, id: Slice<u8>) -> usize? {
+        for (i in 0..this.peers.length) {
+            if (this.peers[i].id.view() == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn isPeer(borrow this, id: Slice<u8>) -> bool => this.peerAt(id).isSome();
+
+    fn recalcQuorum(borrow mut this) {
+        this.qn = this.csz / 2 + 1;
+    }
+
+    /// processPeerState: the leader's peers and cluster size; the others are marked removed.
+    fn processPeerState(borrow mut this, ps: borrow PeerState) -> Result<void, RaftError> {
+        this.csz = ps.clusterSize;
+        this.recalcQuorum();
+        var old = replace(mut this.peers, Vector<RaftPeer>.create());
+        for (p in ps.knownPeers.iter()) {
+            var found: RaftPeer? = null;
+            for (i in 0..old.length) {
+                if (old[i].id.view() == p.view()) {
+                    found = Some(old.remove(i));
+                    break;
+                }
+            }
+            let peer = found ?? rnEmptyPeer(rnDup(p.view())?);
+            if (!this.peers.push(peer).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            this.unremove(p.view());
+        }
+        let now = truncate<i64>(nowNs());
+        for (o in old.iter()) {
+            if (!this.removed.push(RaftRemoved { id: rnDup(o.id.view())?, at: now }).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        let b = encodePeerState(ps)?;
+        if (b.view() != this.wps.view()) {
+            this.wps = rnDup(b.view())?;
+            this.writeFile("peers.idx", b)?;
+        }
+        return Ok();
+    }
+
+    fn unremove(borrow mut this, id: Slice<u8>) {
+        var i: usize = 0;
+        while (i < this.removed.length) {
+            if (this.removed[i].id.view() == id) {
+                let _ = this.removed.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn adjustClusterSize(borrow mut this) {
+        this.csz = truncate<u32>(this.peers.length);
+        this.recalcQuorum();
+    }
+
+    fn addPeer(borrow mut this, id: Slice<u8>) -> Result<void, RaftError> {
+        this.unremove(id);
+        if (!this.isPeer(id)) {
+            if (!this.peers.push(rnEmptyPeer(rnDup(id)?)).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        this.adjustClusterSize();
+        return this.writePeerState();
+    }
+
+    fn removePeer(borrow mut this, id: Slice<u8>, now: i64) -> Result<void, RaftError> {
+        if (!this.removed.push(RaftRemoved { id: rnDup(id)?, at: now }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        match (this.peerAt(id)) {
+            Some(i) => { let _ = this.peers.remove(i); }
+            null => {}
+        }
+        this.adjustClusterSize();
+        return this.writePeerState();
+    }
+
+    fn revertMembershipChange(borrow mut this) -> Result<void, RaftError> {
+        let mc = replace(mut this.membChange, null) ?? { return Ok(); };
+        if (mc.removal) {
+            let peer = mc.prev ?? rnEmptyPeer(rnDup(mc.peer.view())?);
+            if (!this.isPeer(mc.peer.view()) && !this.peers.push(peer).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            this.unremove(mc.peer.view());
+        } else {
+            match (this.peerAt(mc.peer.view())) {
+                Some(i) => { let _ = this.peers.remove(i); }
+                null => {}
+            }
+        }
+        this.adjustClusterSize();
+        return this.writePeerState();
+    }
+
+    /// updateLeader: a follower forgets what it knew of the others (their indexes, and when it heard from them
+    /// unless it is the leader).
+    fn updateLeader(borrow mut this, leader: Slice<u8>) -> Result<void, RaftError> {
+        let wasLeader = this.leader.view() == this.id.view() && this.leader.length > 0;
+        this.leader = rnDup(leader)?;
+        if (leader != this.id.view() && !wasLeader) {
+            for (i in 0..this.peers.length) {
+                this.peers[i].li = 0;
+                if (this.peers[i].id.view() != leader) {
+                    this.peers[i].ts = 0;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    // ---- Timers.
+
+    fn resetElect(borrow mut this, now: i64, et: i64) {
+        this.electAt = now + et;
+    }
+
+    fn resetElection(borrow mut this, now: i64) {
+        this.resetElect(now, rnRandom(ELECT_MIN, ELECT_MAX));
+    }
+
+    /// The next time tick has something to do.
+    public fn nextDeadline(borrow this) -> i64 {
+        var next = this.electAt;
+        if (this.state == RAFT_LEADER) {
+            next = if (this.hbAt < this.lqAt) this.hbAt else this.lqAt;
+        }
+        for (p in this.progress.iter()) {
+            if (p.deadline < next) {
+                next = p.deadline;
+            }
+        }
+        return next;
+    }
+
+    /// The timers: the election (a campaign waits for the vote subject's interest, asked of the router), the
+    /// leader's heartbeat and lost quorum checks, and stalled catch-ups.
+    public fn tick(borrow mut this, now: i64) -> Result<void, RaftError> {
+        var i: usize = 0;
+        while (i < this.progress.length) {
+            if (now >= this.progress[i].deadline) {
+                let p = this.progress.remove(i);
+                this.unsubscribe(p.reply.view())?;
+            } else {
+                i += 1;
+            }
+        }
+        if (this.state == RAFT_LEADER) {
+            if (now >= this.hbAt) {
+                this.hbAt = now + HB_INTERVAL;
+                if (now - this.active > HB_INTERVAL) {
+                    this.sendAppendEntry(Vector<RaftEntry>.create(), now)?;
+                }
+            }
+            if (now >= this.lqAt) {
+                this.lqAt = now + LOST_QUORUM;
+                if (this.lostQuorum(now)) {
+                    this.stepdown("".bytes(), now)?;
+                }
+            }
+            return Ok();
+        }
+        if (now < this.electAt || this.state == RAFT_CLOSED) {
+            return Ok();
+        }
+        let catching = this.catchup.isSome();
+        if (this.state == RAFT_FOLLOWER && catching) {
+            if (this.catchupStalled(now)) {
+                this.cancelCatchup()?;
+            }
+            this.resetElection(now);
+            return Ok();
+        }
+        this.needInterest = true;
+        return Ok();
+    }
+
+    /// The vote subject's interest is known: switchToCandidate.
+    public fn interestKnown(borrow mut this, count: i64, now: i64) -> Result<void, RaftError> {
+        this.needInterest = false;
+        if (this.state == RAFT_LEADER || this.state == RAFT_CLOSED) {
+            return Ok();
+        }
+        return this.switchToCandidate(count, now);
+    }
+
+    fn lostQuorum(borrow this, now: i64) -> bool {
+        var nc: u32 = 0;
+        for (p in this.peers.iter()) {
+            if (p.id.view() == this.id.view() || (p.ts != 0 && now - p.ts < LOST_QUORUM)) {
+                nc += 1;
+                if (nc >= this.qn) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // ---- State changes.
+
+    fn switchToFollower(borrow mut this, leader: Slice<u8>, now: i64) -> Result<void, RaftError> {
+        if (this.state == RAFT_CLOSED) {
+            return Ok();
+        }
+        let wasLeader = this.state == RAFT_LEADER;
+        this.lxfer = false;
+        this.acks = Vector<RaftAck>.create();
+        this.updateLeader(leader)?;
+        if (wasLeader) {
+            let p = rnDup(this.psubj.view())?;
+            let rp = rnDup(this.rpsubj.view())?;
+            this.unsubscribe(p.view())?;
+            this.unsubscribe(rp.view())?;
+            while (this.progress.length > 0) {
+                let pr = this.progress.remove(0);
+                this.unsubscribe(pr.reply.view())?;
+            }
+        }
+        this.state = RAFT_FOLLOWER;
+        this.resetElection(now);
+        return this.writeTermVote();
+    }
+
+    fn stepdown(borrow mut this, leader: Slice<u8>, now: i64) -> Result<void, RaftError> =>
+        this.switchToFollower(leader, now);
+
+    /// switchToCandidate, then runAsCandidate's start: the term up, our vote persisted and asked of the others.
+    fn switchToCandidate(borrow mut this, interest: i64, now: i64) -> Result<void, RaftError> {
+        if (this.applied < this.commit) {
+            this.resetElect(now, ELECT_MIN / 4);
+            return Ok();
+        }
+        let selfChange = match (borrow this.membChange) {
+            Some(m) => m.peer.view() == this.id.view(),
+            null => false,
+        };
+        if (selfChange) {
+            this.updateLeader("".bytes())?;
+            this.resetElect(now, ELECT_MIN);
+            return Ok();
+        }
+        if (!this.isPeer(this.id.view()) && this.peers.length >= (this.csz as usize)) {
+            this.updateLeader("".bytes())?;
+            this.resetElect(now, ELECT_MIN);
+            return Ok();
+        }
+        if (this.qn > 1 && interest < (this.qn as i64)) {
+            if (this.state == RAFT_CANDIDATE) {
+                this.switchToFollower("".bytes(), now)?;
+            } else {
+                this.updateLeader("".bytes())?;
+            }
+            this.resetElect(now, ELECT_MIN);
+            return Ok();
+        }
+        this.term += 1;
+        this.vote = Vector<u8>.create();
+        this.updateLeader("".bytes())?;
+        this.state = RAFT_CANDIDATE;
+        this.resetElection(now);
+        // runAsCandidate: our vote first (persisted before the request goes), then the request.
+        this.votes = Vector<Vector<u8>>.create();
+        this.emptyVotes = Vector<Vector<u8>>.create();
+        this.selfEmpty = this.pindex == 0 && !this.initializing;
+        this.vote = rnDup(this.id.view())?;
+        this.writeTermVote()?;
+        let vr = VoteRequest {
+            term: this.term,
+            lastTerm: this.pterm,
+            lastIndex: this.pindex,
+            candidate: rnDup(this.id.view())?,
+        };
+        let body = encodeVoteRequest(borrow vr)?;
+        let subj = rnDup(this.vsubj.view())?;
+        let reply = rnDup(this.vreply.view())?;
+        this.send(subj.view(), reply.view(), body)?;
+        let me = VoteResponse { term: this.term, peer: rnDup(this.id.view())?, granted: true, empty: this.selfEmpty };
+        return this.processVoteResponse(me, now);
+    }
+
+    fn switchToLeader(borrow mut this, now: i64) -> Result<void, RaftError> {
+        if (this.state == RAFT_CLOSED) {
+            return Ok();
+        }
+        this.lxfer = false;
+        let me = rnDup(this.id.view())?;
+        this.updateLeader(me.view())?;
+        this.state = RAFT_LEADER;
+        this.resetElection(now);
+        this.writeTermVote()?;
+        if (!this.isPeer(me.view())) {
+            this.addPeer(me.view())?;
+        }
+        let p = rnDup(this.psubj.view())?;
+        let rp = rnDup(this.rpsubj.view())?;
+        this.subscribe(p.view())?;
+        this.subscribe(rp.view())?;
+        this.hbAt = now + HB_INTERVAL;
+        this.lqAt = now + LOST_QUORUM;
+        // The peer state as the first entry (sendPeerState), the leader's no-op.
+        let ps = this.currentPeerState()?;
+        var entries = Vector<RaftEntry>.create();
+        if (!entries.push(RaftEntry { kind: ENTRY_PEER_STATE, data: encodePeerState(borrow ps)? }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return this.sendAppendEntry(entries, now);
+    }
+
+    // ---- Votes.
+
+    /// processVoteRequest
+    fn processVoteRequest(borrow mut this, vr: VoteRequest, reply: Slice<u8>, now: i64) -> Result<void, RaftError> {
+        var resp = VoteResponse {
+            term: this.term,
+            peer: rnDup(this.id.view())?,
+            granted: false,
+            empty: this.pindex == 0,
+        };
+        if (vr.term < this.term) {
+            let body = encodeVoteResponse(borrow resp)?;
+            return this.send(reply, "".bytes(), body);
+        }
+        let newTerm = vr.term > this.term;
+        if (newTerm) {
+            if (this.state != RAFT_FOLLOWER) {
+                this.stepdown("".bytes(), now)?;
+            }
+            this.cancelCatchup()?;
+            this.term = vr.term;
+            this.vote = Vector<u8>.create();
+            this.updateLeader("".bytes())?;
+        }
+        let voteOk = this.vote.length == 0 || this.vote.view() == vr.candidate.view();
+        if (voteOk && resp.empty && this.initializing) {
+            resp.empty = false;
+        }
+        if (voteOk && (vr.lastTerm > this.pterm || (vr.lastTerm == this.pterm && vr.lastIndex >= this.pindex))) {
+            this.term = vr.term;
+            this.vote = rnDup(vr.candidate.view())?;
+            this.writeTermVote()?;
+            resp.granted = true;
+            this.resetElection(now);
+        } else if (newTerm) {
+            this.writeTermVote()?;
+            if (this.vote.length == 0 && this.state != RAFT_CANDIDATE) {
+                this.resetElect(now, rnRandom(CAMPAIGN_MIN, CAMPAIGN_MAX));
+            }
+        }
+        resp.term = this.term;
+        let body = encodeVoteResponse(borrow resp)?;
+        return this.send(reply, "".bytes(), body);
+    }
+
+    fn shouldCountVoteFromPeer(borrow this, peer: Slice<u8>) -> bool =>
+        this.isPeer(peer) || this.peers.length < (this.csz as usize);
+
+    fn hasVote(list: borrow Vector<Vector<u8>>, peer: Slice<u8>) -> bool {
+        for (v in list.iter()) {
+            if (v.view() == peer) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// runAsCandidate's vote responses, and a leader's (a newer term steps it down).
+    fn processVoteResponse(borrow mut this, vr: VoteResponse, now: i64) -> Result<void, RaftError> {
+        if (this.state == RAFT_LEADER) {
+            if (vr.term > this.term) {
+                return this.stepdown("".bytes(), now);
+            }
+            return Ok();
+        }
+        if (this.state != RAFT_CANDIDATE) {
+            return Ok();
+        }
+        if (vr.granted && vr.term == this.term) {
+            this.trackPeer(vr.peer.view(), now)?;
+            if (this.shouldCountVoteFromPeer(vr.peer.view())) {
+                if (!vr.empty) {
+                    if (!RaftNode.hasVote(
+                        borrow this.votes,
+                        vr.peer.view(),
+                    ) && !this.votes.push(rnDup(vr.peer.view())?).isOk()) {
+                        return Err(RaftError.NoMemory);
+                    }
+                } else if (!RaftNode.hasVote(borrow this.emptyVotes, vr.peer.view()) &&
+                    !this.emptyVotes.push(rnDup(vr.peer.view())?).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+            }
+            if (truncate<u32>(this.votes.length) >= this.qn ||
+                truncate<u32>(this.votes.length + this.emptyVotes.length) == this.csz) {
+                return this.switchToLeader(now);
+            }
+        } else if (vr.term > this.term) {
+            this.term = vr.term;
+            this.vote = Vector<u8>.create();
+            this.writeTermVote()?;
+            this.lxfer = false;
+            return this.stepdown("".bytes(), now);
+        }
+        return Ok();
+    }
+
+    // ---- Tracking peers (the leader).
+
+    /// trackPeer: a peer heard from; one not in the group is proposed (an unmanaged group grows by itself), unless
+    /// it was removed less than peerRemoveTimeout ago.
+    fn trackPeer(borrow mut this, peer: Slice<u8>, now: i64) -> Result<void, RaftError> {
+        var isRemoved = false;
+        for (r in this.removed.iter()) {
+            if (r.id.view() == peer && now - r.at < PEER_REMOVE_TIMEOUT) {
+                isRemoved = true;
+            }
+        }
+        match (this.peerAt(peer)) {
+            Some(i) => {
+                this.peers[i].ts = now;
+                return Ok();
+            }
+            null => {}
+        }
+        if (this.state == RAFT_LEADER && !isRemoved && this.membChange.isNull()) {
+            var entries = Vector<RaftEntry>.create();
+            if (!entries.push(RaftEntry { kind: ENTRY_ADD_PEER, data: rnDup(peer)? }).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            return this.sendMembershipChange(entries, now);
+        }
+        return Ok();
+    }
+
+    /// sendMembershipChange: the change takes effect when stored, so the entry commits under the new quorum.
+    fn sendMembershipChange(borrow mut this, entries: Vector<RaftEntry>, now: i64) -> Result<void, RaftError> {
+        if (this.membChange.isSome()) {
+            return Ok();
+        }
+        let kind = entries[0].kind;
+        let peer = rnDup(entries[0].data.view())?;
+        let at = this.peerAt(peer.view());
+        if ((kind == ENTRY_ADD_PEER && at.isSome()) || (kind == ENTRY_REMOVE_PEER && at.isNull())) {
+            return Ok();
+        }
+        var prev: RaftPeer? = null;
+        match (at) {
+            Some(i) => {
+                prev = Some(
+                    RaftPeer { id: rnDup(this.peers[i].id.view())?, ts: this.peers[i].ts, li: this.peers[i].li },
+                );
+            }
+            null => {}
+        }
+        this.membChange = Some(RaftMembChange {
+            index: this.pindex + 1,
+            peer: rnDup(peer.view())?,
+            removal: kind == ENTRY_REMOVE_PEER,
+            prev: prev,
+        });
+        if (kind == ENTRY_ADD_PEER) {
+            this.addPeer(peer.view())?;
+        } else {
+            this.removePeer(peer.view(), now)?;
+        }
+        return this.sendAppendEntry(entries, now);
+    }
+
+    // ---- The leader's append entries and responses.
+
+    /// sendAppendEntryLocked: built from our state, stored when it has entries, sent to the group.
+    fn sendAppendEntry(borrow mut this, entries: Vector<RaftEntry>, now: i64) -> Result<void, RaftError> {
+        if (this.state != RAFT_LEADER) {
+            return Ok();
+        }
+        let store = entries.length > 0;
+        let ae = AppendEntry {
+            leader: rnDup(this.id.view())?,
+            term: this.term,
+            commit: this.commit,
+            pterm: this.pterm,
+            pindex: this.pindex,
+            entries: entries,
+            lterm: 0,
+        };
+        let buf = encodeAppendEntry(borrow ae)?;
+        if (store) {
+            this.storeToWal(borrow ae, buf.view(), now)?;
+            this.active = now;
+        }
+        let subj = rnDup(this.asubj.view())?;
+        let reply = rnDup(this.areply.view())?;
+        this.send(subj.view(), reply.view(), buf)?;
+        if (this.qn <= 1) {
+            let p = this.pindex;
+            let _ = this.tryCommit(p)?;
+        }
+        return Ok();
+    }
+
+    /// storeToWAL: the encoded append entry as a message with no subject, at pindex + 1.
+    fn storeToWal(borrow mut this, ae: borrow AppendEntry, buf: Slice<u8>, now: i64) -> Result<void, RaftError> {
+        let seq = match (this.wal.storeMsg("".bytes(), "".bytes(), buf, now)) {
+            Ok(s) => s,
+            Err(e) => { return Err(rnStore(e)); }
+        };
+        if (seq != ae.pindex + 1) {
+            // Out of step: start again (resetWAL).
+            if (this.state == RAFT_LEADER) {
+                this.stepdown("".bytes(), now)?;
+            }
+            this.truncateTo(0, 0, now)?;
+            this.cancelCatchup()?;
+            return Err(RaftError.BadAppendEntry);
+        }
+        match (this.disk.appendMsg(mut this.ops, seq, "".bytes(), "".bytes(), buf, now)) {
+            Ok() => {}
+            Err(e) => { return Err(rnDisk(e)); }
+        }
+        this.pterm = ae.term;
+        this.pindex = seq;
+        this.scommit = if (ae.commit > this.scommit) ae.commit else this.scommit;
+        return Ok();
+    }
+
+    /// trackResponse
+    fn trackResponse(borrow mut this, ar: borrow AppendEntryResponse) -> Result<bool, RaftError> {
+        if (this.state != RAFT_LEADER) {
+            return Ok(false);
+        }
+        let at = this.peerAt(ar.peer.view());
+        match (at) {
+            Some(i) => {
+                if (ar.index > this.peers[i].li) {
+                    this.peers[i].li = ar.index;
+                }
+            }
+            null => {}
+        }
+        if (ar.index <= this.commit || ar.term != this.term || at.isNull()) {
+            return Ok(false);
+        }
+        for (i in 0..this.acks.length) {
+            if (this.acks[i].index == ar.index) {
+                if (!RaftNode.hasVote(borrow this.acks[i].peers, ar.peer.view()) &&
+                    !this.acks[i].peers.push(rnDup(ar.peer.view())?).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+                return Ok(true);
+            }
+        }
+        var peers = Vector<Vector<u8>>.create();
+        if (!peers.push(rnDup(ar.peer.view())?).isOk() || !this.acks.push(
+            RaftAck { index: ar.index, peers: peers },
+        ).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok(true);
+    }
+
+    /// tryCommit: a quorum of responses (and the leader, when a member) commits up to the index.
+    fn tryCommit(borrow mut this, index: u64) -> Result<bool, RaftError> {
+        var acks: u32 = 0;
+        for (a in this.acks.iter()) {
+            if (a.index == index) {
+                acks = truncate<u32>(a.peers.length);
+            }
+        }
+        if (this.isPeer(this.id.view())) {
+            acks += 1;
+        }
+        if (acks < this.qn) {
+            return Ok(false);
+        }
+        this.persistCommit(index)?;
+        var i = this.commit + 1;
+        while (i <= index) {
+            if (!this.applyCommit(i)?) {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        return Ok(true);
+    }
+
+    /// processAppendEntryResponse
+    fn processAppendEntryResponse(
+        borrow mut this,
+        ar: AppendEntryResponse,
+        reply: Slice<u8>,
+        now: i64,
+    ) -> Result<void, RaftError> {
+        this.trackPeer(ar.peer.view(), now)?;
+        if (ar.snapshot) {
+            // A paused follower asks for a newer snapshot (processSnapshotRequest).
+            if (this.state == RAFT_LEADER && ar.term == this.term && reply.length > 0 && this.papplied > ar.index) {
+                match (this.loadLastSnapshot()) {
+                    Some(snap) => { this.sendSnapshotTo(snap, reply, now)?; }
+                    null => {}
+                }
+            }
+            return Ok();
+        }
+        if (ar.success) {
+            if (this.trackResponse(borrow ar)?) {
+                if (this.tryCommit(ar.index)?) {
+                    // Followers apply sooner with a heartbeat.
+                    this.sendAppendEntry(Vector<RaftEntry>.create(), now)?;
+                }
+            }
+        } else if (reply.length > 0) {
+            return this.catchupFollower(ar, reply, now);
+        } else if (ar.term > this.term) {
+            this.term = ar.term;
+            this.vote = Vector<u8>.create();
+            this.writeTermVote()?;
+            return this.stepdown("".bytes(), now);
+        }
+        return Ok();
+    }
+
+    /// The snapshot and the peer state as one append entry, at the snapshot's term and index.
+    fn sendSnapshotTo(borrow mut this, snap: RaftSnapshot, subject: Slice<u8>, now: i64) -> Result<u64, RaftError> {
+        var entries = Vector<RaftEntry>.create();
+        let ok = entries.push(RaftEntry { kind: ENTRY_SNAPSHOT, data: snap.data }).isOk() &&
+            entries.push(RaftEntry { kind: ENTRY_PEER_STATE, data: snap.peerState }).isOk();
+        if (!ok) {
+            return Err(RaftError.NoMemory);
+        }
+        var lastIndex = snap.lastIndex;
+        let first = this.wal.indexState().firstSeq;
+        if (first != 0 && lastIndex < first - 1) {
+            lastIndex = first - 1;
+        }
+        let ae = AppendEntry {
+            leader: rnDup(this.id.view())?,
+            term: this.term,
+            commit: this.commit,
+            pterm: snap.lastTerm,
+            pindex: lastIndex,
+            entries: entries,
+            lterm: 0,
+        };
+        let buf = encodeAppendEntry(borrow ae)?;
+        let reply = rnDup(this.areply.view())?;
+        this.send(subject, reply.view(), buf)?;
+        let _ = now;
+        return Ok(lastIndex);
+    }
+
+    /// catchupFollower: a snapshot first when the log no longer has what it needs, then the entries streamed with
+    /// flow control (runCatchup).
+    fn catchupFollower(
+        borrow mut this,
+        ar: AppendEntryResponse,
+        reply: Slice<u8>,
+        now: i64,
+    ) -> Result<void, RaftError> {
+        if (this.state != RAFT_LEADER) {
+            return Ok();
+        }
+        var i: usize = 0;
+        while (i < this.progress.length) {
+            if (this.progress[i].peer.view() == ar.peer.view()) {
+                let p = this.progress.remove(i);
+                this.unsubscribe(p.reply.view())?;
+            } else {
+                i += 1;
+            }
+        }
+        match (this.peerAt(ar.peer.view())) {
+            Some(k) => { this.peers[k].li = ar.index; }
+            null => {}
+        }
+        var start = ar.index + 1;
+        let first = this.wal.indexState().firstSeq;
+        let last = this.wal.indexState().lastSeq;
+        let msgs = this.wal.msgCountNow();
+        if (start < first || (msgs == 0 && start <= last)) {
+            let snap = this.loadLastSnapshot() ?? { return this.stepdown("".bytes(), now); };
+            let lastIndex = this.sendSnapshotTo(snap, reply, now)?;
+            start = lastIndex + 1;
+            if (msgs == 0 || start > last) {
+                return Ok();
+            }
+        }
+        var startEntry = this.loadEntry(start)?;
+        if (startEntry.isNull()) {
+            if (start > last) {
+                return this.stepdown("".bytes(), now);
+            }
+            startEntry = this.loadEntry(first)?;
+        }
+        let ae = startEntry ?? { return this.stepdown("".bytes(), now); };
+        let inbox = rnInbox("$NRG.CP.")?;
+        this.subscribe(inbox.view())?;
+        let p = RaftProgress {
+            peer: rnDup(ar.peer.view())?,
+            subject: rnDup(reply)?,
+            reply: inbox,
+            next: 0,
+            last: this.pindex,
+            term: this.term,
+            outstanding: Vector<RaftOutstanding>.create(),
+            total: 0,
+            deadline: now + CATCHUP_ACTIVITY,
+        };
+        if (!this.progress.push(p).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        let k = this.progress.length - 1;
+        return this.catchupProgress(k, ae.pindex, now);
+    }
+
+    /// runCatchup's index updates: what the follower has, then more sent while under maxOutstanding.
+    fn catchupProgress(borrow mut this, k: usize, index: u64, now: i64) -> Result<void, RaftError> {
+        this.progress[k].deadline = now + CATCHUP_ACTIVITY;
+        var o: usize = 0;
+        while (o < this.progress[k].outstanding.length) {
+            if (this.progress[k].outstanding[o].index == index) {
+                let gone = this.progress[k].outstanding.remove(o);
+                this.progress[k].total -= gone.size;
+            } else {
+                o += 1;
+            }
+        }
+        if (this.progress[k].next == 0) {
+            this.progress[k].next = index;
+        }
+        var done = index > this.progress[k].last;
+        if (!done) {
+            done = this.catchupSend(k)?;
+        }
+        if (done) {
+            let p = this.progress.remove(k);
+            this.unsubscribe(p.reply.view())?;
+        }
+        return Ok();
+    }
+
+    /// sendNext: entries re-encoded with our term as lterm, while the bytes in flight allow.
+    fn catchupSend(borrow mut this, k: usize) -> Result<bool, RaftError> {
+        while (this.progress[k].total <= CATCHUP_MAX_OUTSTANDING) {
+            this.progress[k].next += 1;
+            let next = this.progress[k].next;
+            if (next > this.progress[k].last) {
+                return Ok(true);
+            }
+            var ae = this.loadEntry(next)? ?? { return Ok(true); };
+            let term = this.progress[k].term;
+            ae.lterm = term;
+            let buf = encodeAppendEntry(borrow ae)?;
+            let size = truncate<u64>(buf.length);
+            if (!this.progress[k].outstanding.push(RaftOutstanding { index: next, size: size }).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            this.progress[k].total += size;
+            let subj = rnDup(this.progress[k].subject.view())?;
+            let reply = rnDup(this.progress[k].reply.view())?;
+            this.send(subj.view(), reply.view(), buf)?;
+        }
+        return Ok(false);
+    }
+
+    // ---- Committing.
+
+    /// applyCommit: the commit moves, and the entries the layer above takes go to it. False when the entry cannot be
+    /// loaded (the log is then reset).
+    fn applyCommit(borrow mut this, index: u64) -> Result<bool, RaftError> {
+        if (index <= this.commit) {
+            return Ok(true);
+        }
+        if (this.state == RAFT_LEADER) {
+            var i: usize = 0;
+            while (i < this.acks.length) {
+                if (this.acks[i].index <= index) {
+                    let _ = this.acks.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if (index <= this.papplied) {
+            return Ok(true);
+        }
+        let ae = match (this.loadEntry(index)?) {
+            Some(a) => a,
+            null => {
+                if (this.state == RAFT_LEADER) {
+                    this.stepdown("".bytes(), truncate<i64>(nowNs()))?;
+                }
+                this.truncateTo(0, 0, truncate<i64>(nowNs()))?;
+                this.cancelCatchup()?;
+                return Ok(false);
+            }
+        };
+        this.commit = index;
+        this.persistCommit(index)?;
+        var committed = Vector<RaftEntry>.create();
+        let single = ae.entries.length == 1;
+        for (e in ae.entries.iter()) {
+            if (e.kind == ENTRY_NORMAL || e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
+                if (!committed.push(RaftEntry { kind: e.kind, data: rnDup(e.data.view())? }).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+            } else if (e.kind == ENTRY_OLD_SNAPSHOT || e.kind == ENTRY_SNAPSHOT) {
+                if (!committed.push(RaftEntry { kind: ENTRY_SNAPSHOT, data: rnDup(e.data.view())? }).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+                if (e.kind == ENTRY_SNAPSHOT && single && this.snapIndex == 0 && ae.commit > 0) {
+                    let ps = this.currentPeerState()?;
+                    let snap = RaftSnapshot {
+                        lastTerm: ae.pterm,
+                        lastIndex: ae.commit,
+                        peerState: encodePeerState(borrow ps)?,
+                        data: rnDup(e.data.view())?,
+                    };
+                    this.installSnapshot(borrow snap)?;
+                }
+            }
+            if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
+                let done = match (borrow this.membChange) {
+                    Some(m) => m.index == index,
+                    null => false,
+                };
+                if (done) {
+                    this.membChange = null;
+                }
+            }
+        }
+        if (!this.committed.push(RaftCommitted { index: index, entries: committed }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok(true);
+    }
+
+    /// Applied: the layer above is done with the entries up to index.
+    public fn appliedTo(borrow mut this, index: u64) {
+        if (index > this.applied) {
+            this.applied = index;
+        }
+    }
+
+    // ---- Catch-ups (the follower).
+
+    fn catchupStalled(borrow mut this, now: i64) -> bool {
+        let pindex = this.pindex;
+        match (borrow mut this.catchup) {
+            Some(c) => {
+                if (c.pindex == pindex) {
+                    return now - c.active > CATCHUP_STALL;
+                }
+                c.pindex = pindex;
+                c.active = now;
+                return false;
+            }
+            null => { return false; }
+        }
+    }
+
+    fn cancelCatchup(borrow mut this) -> Result<void, RaftError> {
+        match (replace(mut this.catchup, null)) {
+            Some(c) => { this.unsubscribe(c.inbox.view())?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// createCatchup: our catch-up inbox, subscribed.
+    fn createCatchup(borrow mut this, ae: borrow AppendEntry, now: i64) -> Result<Vector<u8>, RaftError> {
+        this.cancelCatchup()?;
+        let inbox = rnInbox("$NRG.CR.")?;
+        this.subscribe(inbox.view())?;
+        this.catchup = Some(RaftCatchup {
+            inbox: rnDup(inbox.view())?,
+            cterm: ae.pterm,
+            cindex: ae.pindex,
+            pterm: this.pterm,
+            pindex: this.pindex,
+            active: now,
+        });
+        return Ok(inbox);
+    }
+
+    fn respond(
+        borrow mut this,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        term: u64,
+        index: u64,
+        success: bool,
+    ) -> Result<void, RaftError> {
+        let ar = AppendEntryResponse {
+            term: term,
+            index: index,
+            peer: rnDup(this.id.view())?,
+            success: success,
+            snapshot: false,
+        };
+        let body = encodeAppendEntryResponse(borrow ar)?;
+        return this.send(subject, reply, body);
+    }
+
+    // ---- Append entries (the follower).
+
+    /// processAppendEntry. `buf` is the entry as it came (what the log stores).
+    fn processAppendEntry(
+        borrow mut this,
+        given: AppendEntry,
+        buf: Vector<u8>,
+        how: u8,
+        reply: Slice<u8>,
+        now: i64,
+    ) -> Result<void, RaftError> {
+        var ae = given;
+        if (!this.lxfer) {
+            this.resetElection(now);
+        }
+        if (this.state == RAFT_CLOSED) {
+            return Ok();
+        }
+        let lterm = if (ae.lterm != 0) ae.lterm else ae.term;
+        if (this.state == RAFT_LEADER) {
+            if (lterm >= this.term) {
+                if (lterm > this.term) {
+                    this.term = lterm;
+                    this.vote = Vector<u8>.create();
+                    this.writeTermVote()?;
+                }
+                this.stepdown(ae.leader.view(), now)?;
+            } else {
+                let t = this.term;
+                let p = this.pindex;
+                return this.respond(reply, "".bytes(), t, p, false);
+            }
+        }
+        if (this.state == RAFT_CANDIDATE && lterm >= this.term) {
+            if (lterm > this.term) {
+                this.term = lterm;
+                this.vote = Vector<u8>.create();
+                this.writeTermVote()?;
+            }
+            this.stepdown(ae.leader.view(), now)?;
+        }
+        var catchingUp = this.catchup.isSome();
+        let isNew = how == AE_NEW;
+        let isCatchup = how == AE_CATCHUP;
+        // An old catch-up's entries (only the current inbox is subscribed, so these are from an older server's).
+        if (isCatchup && (ae.lterm == 0 || ae.pindex < this.pindex) && !catchingUp) {
+            return Ok();
+        }
+        if (lterm > this.term) {
+            this.term = lterm;
+            this.vote = Vector<u8>.create();
+            if (isNew) {
+                this.writeTermVote()?;
+            }
+            if (this.state != RAFT_FOLLOWER) {
+                this.stepdown(ae.leader.view(), now)?;
+            }
+        } else if (lterm < this.term && how != AE_REPLAY && (isNew || ae.lterm != 0)) {
+            if (!isNew) {
+                return Ok();
+            }
+            let t = this.term;
+            let p = this.pindex;
+            return this.respond(reply, "".bytes(), t, p, false);
+        }
+        if (catchingUp) {
+            var caughtUp = false;
+            match (borrow this.catchup) {
+                Some(cs) => { caughtUp = this.pterm >= cs.cterm && this.pindex >= cs.cindex; }
+                null => {}
+            }
+            if (caughtUp) {
+                this.cancelCatchup()?;
+                catchingUp = false;
+            } else if (isNew) {
+                if (this.catchupStalled(now)) {
+                    let inbox = this.createCatchup(borrow ae, now)?;
+                    let t = this.pterm;
+                    let p = this.pindex;
+                    return this.respond(reply, inbox.view(), t, p, false);
+                }
+                return Ok();
+            }
+        }
+        if (isNew && this.leader.view() != ae.leader.view() && this.state == RAFT_FOLLOWER) {
+            this.lxfer = false;
+            this.updateLeader(ae.leader.view())?;
+            this.writeTermVote()?;
+            this.resetElection(now);
+        }
+        if (isNew && ae.leader.length > 0 && ae.leader.view() == this.leader.view()) {
+            match (this.peerAt(ae.leader.view())) {
+                Some(i) => { this.peers[i].ts = now; }
+                null => {}
+            }
+        }
+        if (how != AE_REPLAY && (ae.pterm != this.pterm || ae.pindex != this.pindex)) {
+            if (ae.pindex <= this.pindex) {
+                var success = false;
+                var cont = false;
+                if (ae.pindex < this.commit) {
+                    success = true;
+                } else {
+                    match (this.loadEntry(ae.pindex)?) {
+                        null => {
+                            if (ae.pterm == this.pterm && isNew) {
+                                success = true;
+                            } else if (ae.pindex == this.pindex) {
+                                this.truncateTo(ae.pterm, ae.pindex, now)?;
+                            } else if (this.snapIndex == ae.pindex && this.snapTerm == ae.pterm) {
+                                let (t, i) = (this.snapTerm, this.snapIndex);
+                                this.truncateTo(t, i, now)?;
+                                cont = ae.pterm == this.pterm && ae.pindex == this.pindex;
+                            } else {
+                                this.truncateTo(0, 0, now)?;
+                            }
+                        }
+                        Some(eae) => {
+                            if (eae.term == ae.pterm) {
+                                this.truncateTo(ae.pterm, ae.pindex, now)?;
+                                cont = ae.pterm == this.pterm && ae.pindex == this.pindex;
+                            } else if (eae.pindex < this.commit) {
+                                success = true;
+                            } else {
+                                this.truncateTo(eae.pterm, eae.pindex, now)?;
+                            }
+                        }
+                    }
+                }
+                if (!cont) {
+                    if (!success) {
+                        this.cancelCatchup()?;
+                    }
+                    return Ok();
+                }
+            } else if (catchingUp) {
+                // The leader's snapshot and peer state, the first catch-up entry when it no longer has our next.
+                if (ae.entries.length != 2 ||
+                    ae.entries[0].kind != ENTRY_SNAPSHOT || ae.entries[1].kind != ENTRY_PEER_STATE) {
+                    return this.cancelCatchup();
+                }
+                match (decodePeerState(ae.entries[1].data.view())) {
+                    Ok(ps) => { this.processPeerState(borrow ps)?; }
+                    Err(_) => { return this.cancelCatchup(); }
+                }
+                let ps = this.currentPeerState()?;
+                let snap = RaftSnapshot {
+                    lastTerm: ae.pterm,
+                    lastIndex: ae.pindex,
+                    peerState: encodePeerState(borrow ps)?,
+                    data: replace(mut ae.entries[0].data, Vector<u8>.create()),
+                };
+                this.installSnapshot(borrow snap)?;
+                this.pindex = ae.pindex;
+                this.pterm = ae.pterm;
+                this.initializing = false;
+                let mc = match (borrow this.membChange) {
+                    Some(m) => m.index <= ae.pindex,
+                    null => false,
+                };
+                if (mc) {
+                    this.membChange = null;
+                }
+                this.commit = ae.pindex;
+                var entries = Vector<RaftEntry>.create();
+                if (!entries.push(RaftEntry { kind: ENTRY_SNAPSHOT, data: snap.data }).isOk() ||
+                    !this.committed.push(RaftCommitted { index: this.commit, entries: entries }).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+                return Ok();
+            } else {
+                let inbox = this.createCatchup(borrow ae, now)?;
+                let t = this.pterm;
+                let p = this.pindex;
+                return this.respond(reply, inbox.view(), t, p, false);
+            }
+        }
+        // CONTINUE: stored when it has entries.
+        if (ae.entries.length > 0) {
+            if (how != AE_REPLAY) {
+                match (this.storeToWal(borrow ae, buf.view(), now)) {
+                    Ok() => {}
+                    Err(RaftError.NoMemory) => { return Err(RaftError.NoMemory); }
+                    Err(_) => { return Ok(); }
+                }
+                this.initializing = false;
+            } else {
+                this.pterm = ae.term;
+                this.pindex = ae.pindex + 1;
+            }
+        }
+        for (k in 0..ae.entries.length) {
+            let kind = ae.entries[k].kind;
+            if (kind == ENTRY_LEADER_TRANSFER && isNew) {
+                if (ae.entries[k].data.view() == this.id.view()) {
+                    this.lxfer = true;
+                    this.resetElect(now, 0);
+                } else {
+                    this.resetElect(now, ELECT_MIN / 4 + rnRandom(CAMPAIGN_MIN, CAMPAIGN_MAX));
+                }
+            } else if (kind == ENTRY_PEER_STATE) {
+                match (decodePeerState(ae.entries[k].data.view())) {
+                    Ok(ps) => { this.processPeerState(borrow ps)?; }
+                    Err(_) => {}
+                }
+            } else if (kind == ENTRY_ADD_PEER) {
+                if (ae.entries[k].data.length == RAFT_ID_LEN) {
+                    let peer = rnDup(ae.entries[k].data.view())?;
+                    this.membChange = Some(
+                        RaftMembChange { index: this.pindex, peer: rnDup(peer.view())?, removal: false, prev: null },
+                    );
+                    this.addPeer(peer.view())?;
+                }
+            } else if (kind == ENTRY_REMOVE_PEER) {
+                if (ae.entries[k].data.length == RAFT_ID_LEN) {
+                    let peer = rnDup(ae.entries[k].data.view())?;
+                    var prev: RaftPeer? = null;
+                    match (this.peerAt(peer.view())) {
+                        Some(i) => {
+                            prev = Some(
+                                RaftPeer {
+                                    id: rnDup(this.peers[i].id.view())?,
+                                    ts: this.peers[i].ts,
+                                    li: this.peers[i].li,
+                                },
+                            );
+                        }
+                        null => {}
+                    }
+                    this.membChange = Some(
+                        RaftMembChange { index: this.pindex, peer: rnDup(peer.view())?, removal: true, prev: prev },
+                    );
+                    this.removePeer(peer.view(), now)?;
+                }
+            }
+        }
+        if (how == AE_REPLAY) {
+            this.scommit = if (ae.commit > this.scommit) ae.commit else this.scommit;
+        }
+        if (ae.commit > this.commit) {
+            this.persistCommit(ae.commit)?;
+            var i = this.commit + 1;
+            while (i <= ae.commit) {
+                if (!this.applyCommit(i)?) {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        // Only new entries give quorum; catch-up entries are answered on the leader's progress inbox.
+        if (isNew || (isCatchup && reply.length > 8 && reply[0..8] == "$NRG.CP.".bytes())) {
+            let t = this.pterm;
+            let p = this.pindex;
+            return this.respond(reply, "".bytes(), t, p, true);
+        }
+        return Ok();
+    }
+
+    // ---- Messages.
+
+    /// A message on one of the node's subscriptions (`via`); false when it is not one of them.
+    public fn handleMsg(
+        borrow mut this,
+        via: Slice<u8>,
+        reply: Slice<u8>,
+        msg: Slice<u8>,
+        now: i64,
+    ) -> Result<bool, RaftError> {
+        if (via == this.asubj.view()) {
+            match (decodeAppendEntry(msg)?) {
+                Some(ae) => { this.processAppendEntry(ae, rnDup(msg)?, AE_NEW, reply, now)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        let catchupInbox = match (borrow this.catchup) {
+            Some(c) => c.inbox.view() == via,
+            null => false,
+        };
+        if (catchupInbox) {
+            match (decodeAppendEntry(msg)?) {
+                Some(ae) => { this.processAppendEntry(ae, rnDup(msg)?, AE_CATCHUP, reply, now)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (via == this.vsubj.view()) {
+            match (decodeVoteRequest(msg)?) {
+                Some(vr) => { this.processVoteRequest(vr, reply, now)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (via == this.vreply.view()) {
+            match (decodeVoteResponse(msg)?) {
+                Some(vr) => { this.processVoteResponse(vr, now)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (via == this.areply.view()) {
+            if (this.state == RAFT_LEADER) {
+                match (decodeAppendEntryResponse(msg)?) {
+                    Some(ar) => { this.processAppendEntryResponse(ar, reply, now)?; }
+                    null => {}
+                }
+            }
+            return Ok(true);
+        }
+        for (k in 0..this.progress.length) {
+            if (this.progress[k].reply.view() == via) {
+                match (decodeAppendEntryResponse(msg)?) {
+                    Some(pr) => {
+                        this.trackPeer(pr.peer.view(), now)?;
+                        if (pr.success && pr.peer.view() == this.progress[k].peer.view()) {
+                            this.catchupProgress(k, pr.index, now)?;
+                        }
+                    }
+                    null => {}
+                }
+                return Ok(true);
+            }
+        }
+        if (via == this.psubj.view()) {
+            // A forwarded proposal (handleForwardedProposal).
+            if (this.state == RAFT_LEADER) {
+                var entries = Vector<RaftEntry>.create();
+                if (!entries.push(RaftEntry { kind: ENTRY_NORMAL, data: rnDup(msg)? }).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+                this.sendAppendEntry(entries, now)?;
+                if (reply.length > 0) {
+                    this.send(reply, "".bytes(), Vector<u8>.create())?;
+                }
+            }
+            return Ok(true);
+        }
+        if (via == this.rpsubj.view()) {
+            // A forwarded peer removal (handleForwardedRemovePeerProposal).
+            if (this.state == RAFT_LEADER && msg.length == RAFT_ID_LEN && this.membChange.isNull() && this.isPeer(
+                msg,
+            ) &&
+                this.peers.length > 1) {
+                var entries = Vector<RaftEntry>.create();
+                if (!entries.push(RaftEntry { kind: ENTRY_REMOVE_PEER, data: rnDup(msg)? }).isOk()) {
+                    return Err(RaftError.NoMemory);
+                }
+                this.sendMembershipChange(entries, now)?;
+                if (reply.length > 0) {
+                    this.send(reply, "".bytes(), Vector<u8>.create())?;
+                }
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    /// The group's state for monitoring: the peers with when they were last heard from and their last index.
+    public fn peerCount(borrow this) -> usize => this.peers.length;
+    public fn peerId(borrow this, i: usize) -> Slice<u8> => this.peers[i].id.view();
+    public fn peerSeen(borrow this, i: usize) -> i64 => this.peers[i].ts;
+    public fn peerIndex(borrow this, i: usize) -> u64 => this.peers[i].li;
+    public fn quorum(borrow this) -> u32 => this.qn;
+    public fn voteSubject(borrow this) -> Slice<u8> => this.vsubj.view();
+}

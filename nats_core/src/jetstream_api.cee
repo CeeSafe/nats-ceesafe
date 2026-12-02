@@ -198,6 +198,13 @@ public struct JetStream {
     out: Vector<Cmd>;
     /// How the last message processed went (OUT_*), for a mirror's or a source's sync.
     jsOutcome: u8;
+    /// Clustered JetStream (a cluster port and routes): the server's name, the routes configured (the meta group's
+    /// expected size at its bootstrap), the system account, and the meta group's node once started.
+    jsClustered: bool;
+    jsServerName: String;
+    jsRoutes: u32;
+    jsSystem: u32;
+    meta: RaftNode?;
 }
 
 const OUT_STORED: u8 = 0;
@@ -286,6 +293,28 @@ public async fn jetStreamTask(
             }
         }
     }
+    // Clustered: the meta group's directory read (on a worker thread), then its node started (setupMetaGroup).
+    if (state.clustered()) {
+        let metaDir = match (state.metaDir()) {
+            Ok(d) => d,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let read = await Async.blocking(() => readRaftDir(metaDir.view(), META_GROUP, ""));
+        match (read) {
+            Ok(st) => {
+                match (state.metaStart(st)) {
+                    Ok() => {}
+                    Err(RaftError.NoMemory) => { return Err(ServeError.NoMemory); }
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+        let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+        if (ops.length > 0) {
+            let _ = await Async.blocking(() => runDiskOps(borrow ops));
+        }
+    }
     let first = replace(mut state.out, Vector<Cmd>.create());
     if (first.length > 0) {
         match (await commands.sendAsync(Batch { from: 0, cmds: first })) {
@@ -298,8 +327,10 @@ public async fn jetStreamTask(
         let deletion = state.nextDeletion();
         let expiry = state.jsNextExpiryAll();
         let syncs = state.jsNextSyncAll();
+        let metaAt = state.metaNext();
         let next0 = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
-        let next = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
+        let next1 = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
+        let next = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
         var got: JsWork? = null;
         if (next == 0) {
             got = match (await work.recvAsync()) {
@@ -376,6 +407,38 @@ public async fn jetStreamTask(
         match (state.syncDue(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        // The meta group's timers; a campaign first asks the router how many hear the vote subject
+        // (SufficientInterest).
+        let campaign = match (state.metaTick(truncate<i64>(nowNs()))) {
+            Ok(c) => c,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        if (campaign) {
+            let answer = match (Channel<i64>.create(1)) {
+                Ok(ch) => ch,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            var cmds = replace(mut state.out, Vector<Cmd>.create());
+            if (!cmds.push(Cmd.JsCount(state.metaAccount(), state.metaVoteSubject(), answer.clone())).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+            if (ops.length > 0) {
+                let _ = await Async.blocking(() => runDiskOps(borrow ops));
+            }
+            match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+                Ok() => {}
+                Err(_) => { return Ok(); }
+            }
+            let count = match (await answer.recvAsync()) {
+                Ok(Some(n)) => n,
+                _ => 0,
+            };
+            match (state.metaInterest(count)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
         }
         match (got) {
             Some(w) => {
@@ -584,6 +647,11 @@ impl JetStream {
             diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
             jsOutcome: 0,
+            jsClustered: false,
+            jsServerName: String.create(),
+            jsRoutes: 0,
+            jsSystem: system,
+            meta: null,
         };
         for (a in 0..names.length) {
             var on = false;
@@ -612,6 +680,15 @@ impl JetStream {
     public fn handle(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
         if ((w.account as usize) >= this.jsAccounts.length) {
             return Ok();
+        }
+        if (this.jsClustered) {
+            // The meta group's messages; the API is the meta leader's for now (step 7 answers it here).
+            if (w.account == this.jsSystem && w.interest < 0 && this.metaHandle(w)?) {
+                return Ok();
+            }
+            if (w.api) {
+                return Ok();
+            }
         }
         if (w.interest >= 0) {
             return this.jsDeliveryInterest(w.account, w.subject.view(), w.reply.view(), w.interest == 1);

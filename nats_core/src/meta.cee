@@ -1,0 +1,169 @@
+// Clustered JetStream's meta group (PLAN.md, phase 4 step 6; jetstream_cluster.go's setupMetaGroup): its Raft node
+// in the system account, its log in <store>/jetstream/$SYS/_js_/_meta_. Step 6 runs the node only: what it commits
+// is applied as nothing (step 7 applies the assignments).
+
+/// defaultMetaGroupName
+public const META_GROUP: StringView = "_meta_";
+
+impl JetStream {
+    /// Clustered JetStream: the server's name and the routes configured.
+    public fn setCluster(borrow mut this, serverName: StringView, routes: u32) -> Result<void, AllocError> {
+        this.jsClustered = true;
+        this.jsServerName = jsDup(serverName)?;
+        this.jsRoutes = routes;
+        return Ok();
+    }
+
+    public fn clustered(borrow this) -> bool => this.jsClustered;
+
+    /// The account the meta group's subjects are in (the system account).
+    public fn metaAccount(borrow this) -> u32 => this.jsSystem;
+
+    /// The meta group's directory: <store>/jetstream/$SYS/_js_/_meta_.
+    public fn metaDir(borrow this) -> Result<String, AllocError> {
+        var d = copyText(this.jsStoreRoot.view());
+        let sys =
+            if ((this.jsSystem as usize) < this.jsNames.length) this.jsNames[this.jsSystem as usize].view() else "$SYS";
+        let ok = d.append("/jetstream/").isOk() && d.append(sys).isOk() && d.append("/_js_/").isOk() &&
+            d.append(META_GROUP).isOk();
+        if (!ok) {
+            return Err(AllocError.OutOfMemory);
+        }
+        return Ok(d);
+    }
+
+    /// setupMetaGroup with the directory read: bootstrapped when it has no peer state (this server alone known, the
+    /// expected size the routes configured and at least 2, bootstrapRaftNode), then started; a bootstrapped group
+    /// campaigns early.
+    public fn metaStart(borrow mut this, st: RaftDiskState) -> Result<void, RaftError> {
+        let dir = match (this.metaDir()) {
+            Ok(d) => d,
+            Err(_) => { return Err(RaftError.NoMemory); }
+        };
+        let id = hashSize(this.jsServerName.view().bytes(), 8);
+        let fresh = st.peers.isNull();
+        var bootstrap: PeerState? = null;
+        if (fresh) {
+            var known = Vector<Vector<u8>>.create();
+            if (!known.push(rnDup(id.view())?).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            var expected: u32 = 2;
+            if (this.jsRoutes > expected) {
+                expected = this.jsRoutes;
+            }
+            bootstrap = Some(PeerState { knownPeers: known, clusterSize: expected, domainExt: 0 });
+        }
+        let now = truncate<i64>(nowNs());
+        var node = RaftNode.open(META_GROUP, id.view(), dir.view(), this.jsSystem, st, bootstrap, now)?;
+        if (fresh) {
+            node.campaign(now);
+        }
+        this.meta = Some(node);
+        return this.metaDrain();
+    }
+
+    /// What the node did, moved to the task's queues; what it committed counts as applied.
+    fn metaDrain(borrow mut this) -> Result<void, RaftError> {
+        var ops = Vector<DiskOp>.create();
+        var cmds = Vector<Cmd>.create();
+        match (borrow mut this.meta) {
+            Some(node) => {
+                while (node.committed.length > 0) {
+                    let c = node.committed.remove(0);
+                    node.appliedTo(c.index);
+                }
+                ops = replace(mut node.ops, Vector<DiskOp>.create());
+                cmds = replace(mut node.out, Vector<Cmd>.create());
+            }
+            null => {}
+        }
+        while (ops.length > 0) {
+            if (!this.diskOps.push(ops.remove(0)).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        while (cmds.length > 0) {
+            if (!this.out.push(cmds.remove(0)).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// A message on one of the meta group's subscriptions; false when it is not one.
+    fn metaHandle(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let handled = match (borrow mut this.meta) {
+            Some(node) => match (node.handleMsg(w.via.view(), w.reply.view(), w.body.view(), now)) {
+                Ok(h) => h,
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => true,
+            },
+            null => false,
+        };
+        if (handled) {
+            match (this.metaDrain()) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return Ok(handled);
+    }
+
+    /// The meta group's next timer (0 for none).
+    public fn metaNext(borrow this) -> i64 => match (borrow this.meta) {
+        Some(node) => node.nextDeadline(),
+        null => 0,
+    };
+
+    /// The meta group's timers; true when a campaign waits for the vote subject's interest.
+    public fn metaTick(borrow mut this, now: i64) -> Result<bool, RouterError> {
+        var wants = false;
+        match (borrow mut this.meta) {
+            Some(node) => {
+                match (node.tick(now)) {
+                    Ok() => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                wants = node.needInterest;
+            }
+            null => {}
+        }
+        match (this.metaDrain()) {
+            Ok() => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        return Ok(wants);
+    }
+
+    /// The vote subject's subject, for the router's interest count.
+    public fn metaVoteSubject(borrow this) -> Vector<u8> {
+        var v = Vector<u8>.create();
+        match (borrow this.meta) {
+            Some(node) => { let _ = v.extend(node.voteSubject()); }
+            null => {}
+        }
+        return v;
+    }
+
+    /// The vote subject's interest is known: the campaign goes on (or not).
+    public fn metaInterest(borrow mut this, count: i64) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        match (borrow mut this.meta) {
+            Some(node) => {
+                match (node.interestKnown(count, now)) {
+                    Ok() => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        return match (this.metaDrain()) {
+            Ok() => Ok(),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+    }
+}

@@ -1721,7 +1721,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
-| 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
+| 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c next (snapshots of our own, leadership transfer on shutdown, the meta group in /jsz and /raftz) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee` |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
@@ -2253,6 +2253,56 @@ What was run, 2026-12-02 (a Go checker in the scratchpad, the same program again
 - **File stores across a restart:** a bucket (history, a delete, a purge) and an object store (a two-chunk object,
   a deleted one) written by one server and read by the same or the other, which then writes more: all four pairings
   give the same reads.
+
+**Step 6a and 6b, Raft and the meta group** (2026-12-02; raft.go, raft_transport.go, jetstream_cluster.go's
+setupMetaGroup and enableJetStreamClustering, events.go's server flags):
+- **Encodings** (`raft.cee`): append entries (with the catch-up term after the entries), their responses (and the
+  shorter snapshot request), vote requests and responses, the peer state, snapshots and the commit file (highwayhash
+  64 keyed by the SHA-256 of the group's name), the term and vote file; decoding refuses what nats-server refuses.
+- **Clustered JetStream's groundwork:** JetStream with a cluster port and routes configured is clustered, and needs
+  `server_name` and `cluster.name` (nats-server's errors). Its route INFO says `jetstream`, and its events' server
+  object `"jetstream":true,"flags":3` (JetStreamEnabled and BinaryStreamSnapshot; AccountNRG is not claimed, so
+  groups with this server keep their traffic in the system account). JetStream is now told the system account's
+  index (it had the router's, which is set later).
+- **The node** (`raft_node.cee`, `raft_run.cee`) runs in JetStream's task: messages and timers in, commands, disk
+  operations and committed entries out. Its log is a file store (the encoded append entries as messages with no
+  subject) in nats-server's layout, with meta.inf as nats-server writes it for `_meta_`, peers.idx, tav.idx,
+  commit.idx and snapshots/snap.<term>.<index>. Followers: processAppendEntry's checks, truncation, catch-ups
+  (an inbox under $NRG.CR, a leader's snapshot installed as our own), commits. Votes: the term and vote written
+  before the answer (the task runs the disk first). Candidates: the vote subject's interest asked of the router
+  first (SufficientInterest). Leaders: the peer state as the first entry, heartbeats, responses and commits, peers
+  added when they answer (an unmanaged group), lost quorum, forwarded proposals, and catch-ups of followers (entries
+  re-encoded with our term, at most 2 MB in flight, answered on a progress inbox under $NRG.CP; the last snapshot
+  first when the log no longer has what they need). The last snapshot is kept in memory, so the task never reads
+  the disk.
+- **The router:** a Raft group's messages go out as from nats-server's send queue, whose client has noIcb: to clients
+  and other servers, never to this server's own internal subscriptions (a leader hearing its own append entry
+  stepped down to itself). A new command counts a subject's plain subscriptions (NumInterest).
+- **The meta group** (`meta.cee`): <store>/jetstream/<system account>/_js_/_meta_, bootstrapped like nats-server's
+  (this server alone known, the expected size the configured routes and at least 2), campaigning early when new.
+  What it commits is applied as nothing yet: step 7 applies the assignments.
+- **Not yet:** snapshots of our own (the log is never compacted except by a leader's snapshot), leadership transfer
+  when this server stops (it answers a transfer to it), observers, lame duck, quorum rescue, paused applies, managed
+  groups (streams' and consumers' groups, step 7), the meta group in /jsz and /raftz, statsz's `jetstream` section
+  (without it nats-server never places an asset on this server, which step 7 needs), server tags. In clustered mode
+  the API is left to the meta leader: with this server leading, it goes unanswered until step 7.
+
+What was run, 2026-12-02:
+- `raft_tests.cee`: 3,000 lines of nats-server's own encodings (a scratchpad copy of its server package with an
+  oracle file added; random inputs, seed 20261202), each encoded and decoded the same, damaged input decoded alike.
+- **Three-server clusters, two nats-server and this one** (scratchpad scripts): streams created through a
+  nats-server, placed on nats-server's nodes by tag, so that the meta group has entries; servers stopped and started;
+  then every node's `_meta_` directory read with nats-server's own file store and decoders. Checked: an index two
+  nodes both hold, up to the lower commit, is the same entry (log matching); the commits, terms and peer sets
+  agree; checksums of commit files and snapshots are good. Scenarios, all agreeing:
+  - follow: nats-server leads; this server joins later (added as a peer when it answers), follows, restarts and
+    catches up;
+  - lead: the nats-server leaders stop in turn; when they come back this server leads (term 4), and they follow and
+    catch up from its log;
+  - rolling: all three bootstrap together, then each stops and comes back; this server ends as leader;
+  - snapshot: this server is down while the others create streams and compact (their shutdown snapshots); it comes
+    back behind the leader's first entry, installs the leader's snapshot (a valid one to nats-server's reader),
+    restarts from it and follows.
 
 ## Later phases
 
