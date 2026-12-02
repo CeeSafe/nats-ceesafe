@@ -1,0 +1,1672 @@
+// Mirrors and sources (PLAN.md, phase 4 step 5d): a stream that mirrors or sources others keeps each one in sync
+// as nats-server does (stream.go's setupMirrorConsumer, trySetupSourceConsumer, processInboundMirrorMsg,
+// processInboundSourceMsg): it asks the origin's JetStream, through the account, for a direct push consumer with
+// flow control and heartbeats, and stores what that consumer delivers, a mirror at the origin's sequences, a source
+// with a Nats-Stream-Source header.
+
+import json.Json;
+import json.JsonValue;
+
+/// sourceHealthCheckInterval, sourceConsumerRetryThreshold, retryBackOff, retryMaximum, srcConsumerWaitTime.
+const SYNC_CHECK: i64 = 10000000000;
+const SYNC_RETRY_THRESHOLD: i64 = 2000000000;
+const SYNC_BACKOFF: i64 = 5000000000;
+const SYNC_BACKOFF_MAX: i64 = 120000000000;
+const SYNC_WAIT: i64 = 30000000000;
+
+/// A source's last sequence stored, and its stream's identity (StreamSourceState), by index name.
+struct SourceState {
+    iname: String;
+    seq: u64;
+    ident: Vector<u8>;
+}
+
+/// A mirror's or a source's sync (sourceInfo).
+struct JsSync {
+    mirror: bool;
+    /// The origin stream, the index name (composeIName), the filter (sf) and the transforms' sources (sfs),
+    /// destinations and transforms (trs).
+    name: String;
+    iname: String;
+    sf: String;
+    sfs: Vector<String>;
+    dests: Vector<String>;
+    trs: Vector<SubjectTransform?>;
+    /// The external stream's prefixes, when it has one.
+    external: bool;
+    apiPrefix: String;
+    deliverPrefix: String;
+    /// The origin's last sequence taken (sseq), the consumer's delivery sequence (dseq) and the last stream
+    /// sequence counted (cseq); the lag; when it was last heard from (0 never); its error.
+    sseq: u64;
+    dseq: u64;
+    cseq: u64;
+    lag: u64;
+    last: i64;
+    err: JsError?;
+    /// The consumer's name, its deliver subject (subscribed while not empty), and the create's reply subject
+    /// (subscribed while the create is in progress, sip) with the time it gives up.
+    cname: Vector<u8>;
+    sub: Vector<u8>;
+    reply: Vector<u8>;
+    replyAt: i64;
+    /// The last request's time (lreq), the failures (fails), a setup scheduled (0 none) and the sequence it starts
+    /// at (a source's).
+    lreq: i64;
+    fails: i64;
+    setupAt: i64;
+    setupSeq: u64;
+    /// The origin's identity (ident), and whether it was recreated (rc); the consumer's heartbeat (hb); flow
+    /// control's stalled reply and its count (fcid, fcsc).
+    ident: Vector<u8>;
+    rc: bool;
+    hb: i64;
+    fcid: Vector<u8>;
+    fcsc: u32;
+}
+
+/// A sync for a mirror or a source's configuration.
+fn newJsSync(s: borrow StreamSource, mirror: bool) -> Result<JsSync, AllocError> {
+    var sfs = Vector<String>.create();
+    var dests = Vector<String>.create();
+    var trs = Vector<SubjectTransform?>.create();
+    for (i in 0..s.transforms.length) {
+        sfs.push(jsDup(s.transforms[i].src.view())?)?;
+        dests.push(jsDup(s.transforms[i].dest.view())?)?;
+        let tr: SubjectTransform? = match (newSubjectTransform(
+            s.transforms[i].src.view().bytes(),
+            s.transforms[i].dest.view().bytes(),
+            false,
+        )) {
+            Ok(t) => t,
+            Err(_) => null,
+        };
+        trs.push(tr)?;
+    }
+    // A source's filter is known from the start; a mirror's once its consumer is asked for.
+    let sf = if (!mirror && s.transforms.length == 0) jsDup(s.filterSubject.view())? else String.create();
+    return Ok(JsSync {
+        mirror: mirror,
+        name: jsDup(s.name.view())?,
+        iname: if (mirror) String.create() else sourceIName(s)?,
+        sf: sf,
+        sfs: sfs,
+        dests: dests,
+        trs: trs,
+        external: s.hasExternal,
+        apiPrefix: jsDup(s.apiPrefix.view())?,
+        deliverPrefix: jsDup(s.deliverPrefix.view())?,
+        sseq: 0,
+        dseq: 0,
+        cseq: 0,
+        lag: 0,
+        last: 0,
+        err: null,
+        cname: Vector<u8>.create(),
+        sub: Vector<u8>.create(),
+        reply: Vector<u8>.create(),
+        replyAt: 0,
+        lreq: 0,
+        fails: 0,
+        setupAt: 0,
+        setupSeq: 0,
+        ident: Vector<u8>.create(),
+        rc: false,
+        hb: 0,
+        fcid: Vector<u8>.create(),
+        fcsc: 0,
+    });
+}
+
+/// calculateRetryBackoff.
+fn syncBackoff(fails: i64) -> i64 {
+    let b = SYNC_BACKOFF * fails * 2;
+    return if (b > SYNC_BACKOFF_MAX) SYNC_BACKOFF_MAX else b;
+}
+
+/// The 100ms to 200ms of jitter added to every scheduled setup.
+fn syncJitter() -> i64 {
+    let n: i64 = match (Random.below(100000000)) {
+        Ok(v) => truncate<i64>(v),
+        Err(_) => 0,
+    };
+    return n + 100000000;
+}
+
+/// syncSubject: `prefix`, a dot and 8 random characters.
+fn syncSubject(prefix: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var s = Vector<u8>.create();
+    s.extend(prefix)?;
+    s.push(46u8)?;
+    randomDigits(mut s, 8)?;
+    return Ok(s);
+}
+
+/// strings.ReplaceAll(s, "..", ".").
+fn syncDots(s: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < s.length) {
+        if (i + 1 < s.length && s[i] == 46u8 && s[i + 1] == 46u8) {
+            out.push(46u8)?;
+            i += 2;
+        } else {
+            out.push(s[i])?;
+            i += 1;
+        }
+    }
+    return Ok(out);
+}
+
+/// The stream's identity: the hash of its creation time (RFC3339Nano, UTC).
+fn jsStreamIdentity(created: i64) -> Result<Vector<u8>, RouterError> {
+    var t = Vector<u8>.create();
+    if (!jsonTime(mut t, created).isOk() || t.length < 2) {
+        return Err(RouterError.NoMemory);
+    }
+    return Ok(hashSize(t.view()[1..t.length - 1], 8));
+}
+
+/// The 1-based token `n` of a subject (tokenAt), empty when it has fewer.
+fn syncToken(s: Slice<u8>, n: usize) -> Slice<u8> {
+    var at: usize = 1;
+    var start: usize = 0;
+    for (i in 0..s.length + 1) {
+        if (i == s.length || s[i] == 46u8) {
+            if (at == n) {
+                return s[start..i];
+            }
+            at += 1;
+            start = i + 1;
+        }
+    }
+    return "".bytes();
+}
+
+/// An ack reply's fields (ackReplyInfo, consumerFromAckReply): the consumer, delivery count, stream and delivery
+/// sequences, time and pending; null when it is not one.
+struct AckInfo {
+    cname: Vector<u8>;
+    seqText: Vector<u8>;
+    dc: u64;
+    sseq: u64;
+    dseq: u64;
+    ts: i64;
+    pending: u64;
+}
+
+fn syncAckInfo(reply: Slice<u8>) -> AckInfo? {
+    var tokens = Vector<Slice<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..reply.length + 1) {
+        if (i == reply.length || reply[i] == 46u8) {
+            if (!tokens.push(reply[start..i]).isOk()) {
+                return null;
+            }
+            start = i + 1;
+        }
+    }
+    let n = tokens.length;
+    if ((n != 9 && n < 11) || tokens[0] != "$JS".bytes() || tokens[1] != "ACK".bytes()) {
+        return null;
+    }
+    let o: usize = if (n == 9) 3 else 5;
+    var cname = Vector<u8>.create();
+    var seqText = Vector<u8>.create();
+    if (!cname.extend(tokens[o]).isOk() || !seqText.extend(tokens[o + 2]).isOk()) {
+        return null;
+    }
+    return AckInfo {
+        cname: cname,
+        seqText: seqText,
+        dc: jsDecimal(tokens[o + 1]) ?? 0,
+        sseq: jsDecimal(tokens[o + 2]) ?? 0,
+        dseq: jsDecimal(tokens[o + 3]) ?? 0,
+        ts: truncate<i64>(jsDecimal(tokens[o + 4]) ?? 0),
+        pending: jsDecimal(tokens[o + 5]) ?? 0,
+    };
+}
+
+/// removeHeaderIfPresent (`prefix` false: the key and its colon) or removeHeaderIfPrefixPresent: the header without
+/// the lines that start so (none left: no header).
+fn syncDropHeader(hdr: Slice<u8>, key: Slice<u8>, prefix: bool) -> Result<Vector<u8>, AllocError> {
+    var h = Vector<u8>.create();
+    h.extend(hdr)?;
+    var index: usize = 0;
+    loop {
+        if (index >= h.length) {
+            break;
+        }
+        var found: usize? = null;
+        var k = index;
+        while (k + key.length <= h.length) {
+            if (h.view()[k..k + key.length] == key) {
+                found = k;
+                break;
+            }
+            k += 1;
+        }
+        let start = found ?? { break; };
+        if (start < 1 || h[start - 1] != 10u8 ||
+            (!prefix && (start + key.length >= h.length || h[start + key.length] != 58u8))) {
+            index = start + key.length;
+            continue;
+        }
+        var end: usize? = null;
+        var e = start + key.length;
+        while (e + 1 < h.length) {
+            if (h[e] == 13u8 && h[e + 1] == 10u8) {
+                end = e;
+                break;
+            }
+            e += 1;
+        }
+        let stop = end ?? { break; };
+        var rest = Vector<u8>.create();
+        rest.extend(h.view()[0..start])?;
+        rest.extend(h.view()[stop + 2..h.length])?;
+        h = rest;
+        if (h.length <= 12) {
+            return Ok(Vector<u8>.create());
+        }
+        index = start;
+    }
+    return Ok(h);
+}
+
+/// genHeader: `hdr` (or a new one) with `key: value` added.
+fn syncGenHeader(hdr: Slice<u8>, key: Slice<u8>, value: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    if (hdr.length > 2) {
+        out.extend(hdr[0..hdr.length - 2])?;
+    } else {
+        out.extend("NATS/1.0\r\n".bytes())?;
+    }
+    out.extend(key)?;
+    out.extend(": ".bytes())?;
+    out.extend(value)?;
+    out.extend("\r\n\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// streamAndSeq for a Nats-Stream-Source header: the index name, the sequence and the identity.
+fn syncSourceOf(shdr: Slice<u8>) -> (Vector<u8>, u64, Vector<u8>) {
+    var fields = Vector<Slice<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..shdr.length + 1) {
+        if (i == shdr.length || shdr[i] == 32u8) {
+            let _ = fields.push(shdr[start..i]);
+            start = i + 1;
+        }
+    }
+    var iname = Vector<u8>.create();
+    var ident = Vector<u8>.create();
+    if (fields.length < 4) {
+        return (iname, 0, ident);
+    }
+    let ok = iname.extend(fields[0]).isOk() && iname.push(32u8).isOk() && iname.extend(fields[2]).isOk() &&
+        iname.push(32u8).isOk() && iname.extend(fields[3]).isOk();
+    if (!ok) {
+        return (Vector<u8>.create(), 0, ident);
+    }
+    if (fields.length >= 6) {
+        let _ = ident.extend(fields[5]);
+    }
+    return (iname, jsDecimal(fields[1]) ?? 0, ident);
+}
+
+impl JetStream {
+    /// subscribeToStream's part: a mirror's sync, scheduled (scheduleSetupMirrorConsumerRetry), or the sources'
+    /// (resetSourceInfo, setupSourceConsumers), each from the sequence the stream has of it.
+    fn jsSyncStart(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        if (this.streams[index].cfg.hasMirror) {
+            var m = match (newJsSync(borrow this.streams[index].cfg.mirror, true)) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            m.setupAt = now + syncJitter();
+            if (!this.streams[index].syncs.push(m).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok();
+        }
+        for (i in 0..this.streams[index].cfg.sources.length) {
+            this.jsAddSource(index, i, now)?;
+        }
+        return Ok();
+    }
+
+    /// A source's sync (the configuration's `i`th): from the sequence the stream has of it, its setup scheduled.
+    fn jsAddSource(borrow mut this, index: usize, i: usize, now: i64) -> Result<void, RouterError> {
+        var s = match (newJsSync(borrow this.streams[index].cfg.sources[i], false)) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.jsSourceState(index, s.iname.view())) {
+            Some(k) => {
+                s.sseq = this.streams[index].srcState[k].seq;
+                if (!s.ident.extend(this.streams[index].srcState[k].ident.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        let seq = s.sseq + 1;
+        if (!this.streams[index].syncs.push(s).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsScheduleSource(index, this.streams[index].syncs.length - 1, seq, now);
+        return Ok();
+    }
+
+    fn jsSourceState(borrow this, index: usize, iname: StringView) -> usize? {
+        for (k in 0..this.streams[index].srcState.length) {
+            if (this.streams[index].srcState[k].iname.view() == iname) {
+                return k;
+            }
+        }
+        return null;
+    }
+
+    /// The store's sources state: each configured source's entry (zero until seen), the others dropped.
+    fn jsSeedSourceState(borrow mut this, index: usize) -> Result<void, RouterError> {
+        var kept = Vector<SourceState>.create();
+        for (i in 0..this.streams[index].cfg.sources.length) {
+            let iname = match (sourceIName(borrow this.streams[index].cfg.sources[i])) {
+                Ok(n) => n,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            var entry = SourceState { iname: iname, seq: 0, ident: Vector<u8>.create() };
+            match (this.jsSourceState(index, entry.iname.view())) {
+                Some(k) => {
+                    entry.seq = this.streams[index].srcState[k].seq;
+                    if (!entry.ident.extend(this.streams[index].srcState[k].ident.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+            if (!kept.push(entry).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.streams[index].srcState = kept;
+        return Ok();
+    }
+
+    /// recoverSourcesBackwardScan: each source's last message stored, from the newest back.
+    fn jsRecoverSourceState(borrow mut this, index: usize) -> Result<void, RouterError> {
+        this.jsSeedSourceState(index)?;
+        var unseen = this.streams[index].srcState.length;
+        var seq = this.streams[index].store.lastSeqNow();
+        while (unseen > 0 && seq > 0) {
+            match (this.streams[index].store.loadMsg(seq)) {
+                Ok(sm) => {
+                    match (sliceHeader("Nats-Stream-Source".bytes(), sm.hdr.view())) {
+                        Some(v) => {
+                            let (iname, sseq, ident) = syncSourceOf(v);
+                            match (this.jsSourceState(index, StringView.fromUtf8(iname.view()) ?? "")) {
+                                Some(k) => {
+                                    let st = borrow mut this.streams[index].srcState[k];
+                                    if (st.seq == 0 && st.ident.length == 0) {
+                                        st.seq = sseq;
+                                        st.ident = ident;
+                                        unseen -= 1;
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            seq -= 1;
+        }
+        return Ok();
+    }
+
+    /// The store's tracking of sources (storeRawMsg): a stored message's Nats-Stream-Source.
+    fn jsTrackSource(borrow mut this, index: usize, hdr: Slice<u8>) {
+        if (this.streams[index].cfg.sources.length == 0) {
+            return;
+        }
+        match (sliceHeader("Nats-Stream-Source".bytes(), hdr)) {
+            Some(v) => {
+                let (iname, sseq, ident) = syncSourceOf(v);
+                match (this.jsSourceState(index, StringView.fromUtf8(iname.view()) ?? "")) {
+                    Some(k) => {
+                        this.streams[index].srcState[k].seq = sseq;
+                        this.streams[index].srcState[k].ident = ident;
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+
+    /// A deleted stream's sourcing consumers are asked to go (stop's tryDeleteMirrorConsumer and
+    /// tryDeleteSourceConsumer), then its syncs end.
+    fn jsSyncDelete(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let cfg = match (copyStreamCfg(borrow this.streams[index].cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (cfg.hasMirror) {
+            let id = this.jsMirrorHash(index);
+            this.jsDeleteSyncConsumer(account, borrow cfg.mirror, "JS_MIRROR_", id.view())?;
+        }
+        for (i in 0..cfg.sources.length) {
+            let id = this.jsSourceHashIn(index, borrow cfg.sources[i], borrow cfg.sources);
+            this.jsDeleteSyncConsumer(account, borrow cfg.sources[i], "JS_SRC_", id.view())?;
+        }
+        return this.jsSyncStop(index);
+    }
+
+    /// A stream's syncs end (unsubscribeToStream): their subscriptions go.
+    fn jsSyncStop(borrow mut this, index: usize) -> Result<void, RouterError> {
+        while (this.streams[index].syncs.length > 0) {
+            this.jsSyncCancel(index, 0, true)?;
+            let _ = this.streams[index].syncs.remove(0);
+        }
+        return Ok();
+    }
+
+    /// cancelSourceInfo: the deliver subject's subscription goes and the consumer is forgotten; with `reply`, the
+    /// create's reply subscription too.
+    fn jsSyncCancel(borrow mut this, index: usize, k: usize, reply: bool) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let sub = replace(mut this.streams[index].syncs[k].sub, Vector<u8>.create());
+        if (sub.length > 0 && !this.out.push(Cmd.JsUnsub(account, sub)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.streams[index].syncs[k].cname = Vector<u8>.create();
+        this.streams[index].syncs[k].setupAt = 0;
+        if (reply) {
+            let r = replace(mut this.streams[index].syncs[k].reply, Vector<u8>.create());
+            if (r.length > 0 && !this.out.push(Cmd.JsUnsub(account, r)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// scheduleSetupMirrorConsumerRetry: soonest past the retry threshold, after the failures' backoff, with jitter.
+    fn jsScheduleMirror(borrow mut this, index: usize, k: usize, now: i64) {
+        let s = borrow mut this.streams[index].syncs[k];
+        var next = SYNC_RETRY_THRESHOLD - (now - s.lreq);
+        if (next < 0 || s.lreq == 0) {
+            next = 0;
+        }
+        next += syncBackoff(s.fails) + syncJitter();
+        s.setupAt = now + next;
+    }
+
+    /// setupSourceConsumer: a source's setup scheduled (unless one is, or a create is in progress), past the retry
+    /// threshold and the failures' backoff, with jitter.
+    fn jsScheduleSource(borrow mut this, index: usize, k: usize, seq: u64, now: i64) {
+        let s = borrow mut this.streams[index].syncs[k];
+        if (s.setupAt > 0 || s.reply.length > 0) {
+            return;
+        }
+        var delay: i64 = 0;
+        if (s.lreq != 0) {
+            let since = now - s.lreq;
+            if (since < SYNC_RETRY_THRESHOLD) {
+                delay = SYNC_RETRY_THRESHOLD - since;
+            }
+            if (s.fails > 0) {
+                delay += syncBackoff(s.fails);
+            }
+        }
+        s.setupAt = now + delay + syncJitter();
+        s.setupSeq = seq;
+    }
+
+    /// retryMirrorConsumer / retrySourceConsumerAtSeq.
+    fn jsSyncRetry(borrow mut this, index: usize, k: usize, seq: u64, now: i64) -> Result<void, RouterError> {
+        if (this.streams[index].syncs[k].mirror) {
+            this.jsSyncCancel(index, k, false)?;
+            return this.jsMirrorSetup(index, k, now);
+        }
+        this.jsScheduleSource(index, k, seq, now);
+        return Ok();
+    }
+
+    /// The earliest time a sync needs: a setup, a create's timeout or the health check (0 for none).
+    public fn jsNextSyncAll(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (i in 0..this.streams.length) {
+            let st = borrow this.streams[i];
+            if (st.syncCheckAt > 0 && (next == 0 || st.syncCheckAt < next)) {
+                next = st.syncCheckAt;
+            }
+            for (k in 0..st.syncs.length) {
+                let s = borrow st.syncs[k];
+                if (s.setupAt > 0 && (next == 0 || s.setupAt < next)) {
+                    next = s.setupAt;
+                }
+                if (s.reply.length > 0 && (next == 0 || s.replyAt < next)) {
+                    next = s.replyAt;
+                }
+            }
+        }
+        return next;
+    }
+
+    /// The syncs' timers due by `now`: setups, creates that got no answer, and the health check of each ten
+    /// seconds (a consumer not heard from for long is asked for again).
+    public fn syncDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        for (i in 0..this.streams.length) {
+            var k: usize = 0;
+            while (k < this.streams[i].syncs.length) {
+                let at = this.streams[i].syncs[k].setupAt;
+                if (at > 0 && at <= now) {
+                    this.streams[i].syncs[k].setupAt = 0;
+                    if (this.streams[i].syncs[k].mirror) {
+                        this.jsMirrorSetup(i, k, now)?;
+                    } else {
+                        this.jsSourceSetup(i, k, now)?;
+                    }
+                }
+                if (this.streams[i].syncs[k].reply.length > 0 && this.streams[i].syncs[k].replyAt <= now) {
+                    // No answer in time: try again.
+                    this.jsSyncFailed(i, k, false, now)?;
+                }
+                k += 1;
+            }
+            let check = this.streams[i].syncCheckAt;
+            if (check > 0 && check <= now) {
+                this.streams[i].syncCheckAt = now + SYNC_CHECK;
+                for (s in 0..this.streams[i].syncs.length) {
+                    let sy = borrow this.streams[i].syncs[s];
+                    let limit = if (3 * sy.hb > SYNC_CHECK) 3 * sy.hb else SYNC_CHECK;
+                    if (sy.reply.length == 0 && sy.sub.length > 0 && now - sy.last > limit) {
+                        let seq = sy.sseq + 1;
+                        this.jsSyncRetry(i, s, seq, now)?;
+                    }
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// A create that failed or got no answer: the reply's subscription goes, the failure counts (not for a
+    /// recreated origin) and the setup is scheduled again.
+    fn jsSyncFailed(borrow mut this, index: usize, k: usize, recreate: bool, now: i64) -> Result<void, RouterError> {
+        this.jsSyncCancel(index, k, true)?;
+        if (!recreate) {
+            this.streams[index].syncs[k].fails += 1;
+        }
+        if (this.streams[index].syncs[k].mirror) {
+            this.jsScheduleMirror(index, k, now);
+        } else {
+            let seq = this.streams[index].syncs[k].setupSeq;
+            this.jsScheduleSource(index, k, seq, now);
+        }
+        return Ok();
+    }
+
+    /// setupMirrorConsumer: the consumer asked for, from the mirror's next sequence (or where the configuration
+    /// starts, for an empty mirror).
+    fn jsMirrorSetup(borrow mut this, index: usize, k: usize, now: i64) -> Result<void, RouterError> {
+        this.jsSyncCancel(index, k, false)?;
+        this.streams[index].syncs[k].sseq = this.streams[index].store.lastSeqNow();
+        let s = borrow this.streams[index].syncs[k];
+        if (now - s.lreq < SYNC_RETRY_THRESHOLD || s.reply.length > 0) {
+            this.jsScheduleMirror(index, k, now);
+            return Ok();
+        }
+        this.streams[index].syncs[k].lreq = now;
+        let st = match (this.streams[index].store.state()) {
+            Ok(x) => x,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var cfg = emptyConsumerCfg();
+        cfg.deliverPolicy = DeliverPolicy.ByStartSequence;
+        cfg.optStartSeq = st.lastSeq + 1;
+        let m = borrow this.streams[index].cfg.mirror;
+        if (st.msgs == 0 && st.firstSeq == 0) {
+            cfg.optStartSeq = m.optStartSeq;
+        }
+        if (cfg.optStartSeq == 0) {
+            cfg.deliverPolicy = DeliverPolicy.All;
+        }
+        var filter = String.create();
+        if (m.filterSubject.view().length() > 0) {
+            filter = copyText(m.filterSubject.view());
+            this.streams[index].syncs[k].sf = copyText(m.filterSubject.view());
+        }
+        let m2 = borrow this.streams[index].cfg.mirror;
+        if (m2.transforms.length > 0) {
+            if (filter.view().length() == 0 && m2.transforms.length == 1) {
+                filter = copyText(m2.transforms[0].src.view());
+            } else {
+                for (t in 0..m2.transforms.length) {
+                    if (!cfg.filterSubjects.push(copyText(m2.transforms[t].src.view())).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+        }
+        cfg.filterSubject = filter;
+        return this.jsSyncAsk(index, k, cfg, "JS_MIRROR_", "M", now);
+    }
+
+    /// trySetupSourceConsumer: the consumer asked for, from the sequence after the last one the stream has of the
+    /// source (or where the configuration starts).
+    fn jsSourceSetup(borrow mut this, index: usize, k: usize, now: i64) -> Result<void, RouterError> {
+        this.jsSyncCancel(index, k, false)?;
+        this.streams[index].syncs[k].lreq = now;
+        let seq = this.streams[index].syncs[k].setupSeq;
+        var cfg = emptyConsumerCfg();
+        cfg.deliverPolicy = DeliverPolicy.All;
+        let pos = this.jsSourceConfig(index, k) ?? { return Ok(); };
+        let src = borrow this.streams[index].cfg.sources[pos];
+        if (seq <= 1) {
+            if (src.optStartSeq > 0) {
+                cfg.optStartSeq = src.optStartSeq;
+                cfg.deliverPolicy = DeliverPolicy.ByStartSequence;
+            }
+        } else {
+            cfg.optStartSeq = seq;
+            cfg.deliverPolicy = DeliverPolicy.ByStartSequence;
+        }
+        cfg.filterSubject = copyText(src.filterSubject.view());
+        for (t in 0..src.transforms.length) {
+            if (!cfg.filterSubjects.push(copyText(src.transforms[t].src.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // The extended create's subject takes a single filter.
+        if (cfg.filterSubject.view().length() == 0 && cfg.filterSubjects.length == 1) {
+            cfg.filterSubject = cfg.filterSubjects.remove(0);
+        }
+        return this.jsSyncAsk(index, k, cfg, "JS_SRC_", "S", now);
+    }
+
+    /// The configuration's index of a source's sync.
+    fn jsSourceConfig(borrow this, index: usize, k: usize) -> usize? {
+        for (i in 0..this.streams[index].cfg.sources.length) {
+            match (sourceIName(borrow this.streams[index].cfg.sources[i])) {
+                Ok(n) => {
+                    if (n.view() == this.streams[index].syncs[k].iname.view()) {
+                        return i;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        return null;
+    }
+
+    /// createStableConsumerHash (and createSourcingConsumerHash for a source whose stream is sourced twice).
+    fn jsSyncHash(borrow this, index: usize, k: usize) -> Vector<u8> {
+        var id = Vector<u8>.create();
+        let st = borrow this.streams[index];
+        let _ = id.extend(st.cfg.name.view().bytes());
+        let _ = id.push(32u8);
+        let _ = id.extend(this.jsNames[st.account as usize].view().bytes());
+        let stable = hashSize(id.view(), 8);
+        if (st.syncs[k].mirror) {
+            return stable;
+        }
+        var count = 0;
+        for (i in 0..st.cfg.sources.length) {
+            if (st.cfg.sources[i].name.view() == st.syncs[k].name.view()) {
+                count += 1;
+            }
+        }
+        // The stable hash hashed again (with the index name for a stream sourced twice).
+        var again = Vector<u8>.create();
+        let _ = again.extend(stable.view());
+        if (count >= 2) {
+            let _ = again.push(32u8);
+            let _ = again.extend(st.syncs[k].iname.view().bytes());
+        }
+        return hashSize(again.view(), 8);
+    }
+
+    /// The create request (CreateConsumerRequest) for a sync: a direct, sourcing push consumer with flow control
+    /// and heartbeats on a deliver subject of its own, sent through the account with the reply subscribed.
+    fn jsSyncAsk(
+        borrow mut this,
+        index: usize,
+        k: usize,
+        given: ConsumerCfg,
+        namePrefix: StringView,
+        kind: StringView,
+        now: i64,
+    ) -> Result<void, RouterError> {
+        var cfg = given;
+        let account = this.streams[index].account;
+        let id = this.jsSyncHash(index, k);
+        var name = copyText(namePrefix);
+        if (!name.append(StringView.fromUtf8(id.view()) ?? "").isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let s = borrow this.streams[index].syncs[k];
+        // The deliver subject: under the external deliver prefix, or $JS.M / $JS.S.
+        var dpre = Vector<u8>.create();
+        var ok = true;
+        if (s.external && s.deliverPrefix.view().length() > 0) {
+            ok = dpre.extend(s.deliverPrefix.view().bytes()).isOk() && dpre.extend(".".bytes()).isOk() &&
+                dpre.extend(kind.bytes()).isOk();
+        } else {
+            ok = dpre.extend("$JS.".bytes()).isOk() && dpre.extend(kind.bytes()).isOk();
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let deliver = match (syncSubject(dpre.view())) {
+            Ok(d) => match (syncDots(d.view())) {
+                Ok(x) => x,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        cfg.name = name;
+        cfg.deliverSubject = copyText(StringView.fromUtf8(deliver.view()) ?? "");
+        cfg.ackPolicy = AckPolicy.None;
+        cfg.ackWait = 79200000000000;
+        cfg.maxDeliver = 1;
+        cfg.heartbeat = 1000000000;
+        cfg.flowControl = true;
+        cfg.direct = true;
+        cfg.sourcing = true;
+        cfg.inactiveThreshold = SYNC_CHECK;
+        let prefix = if (s.mirror) "_nats.mirror." else "_nats.src.";
+        let accName = copyText(this.jsNames[account as usize].view());
+        var accKey = copyText(prefix);
+        var streamKey = copyText(prefix);
+        if (!accKey.append("acc").isOk() || !streamKey.append("stream").isOk() ||
+            !ccSetMeta(mut cfg, accKey.view(), accName.view()).isOk() ||
+            !ccSetMeta(mut cfg, streamKey.view(), this.streams[index].cfg.name.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        // The reply: $JSC.R.<domain>.<account hash>.<stream>.<consumer>.<random> (infoReplySubject).
+        let s2 = borrow this.streams[index].syncs[k];
+        var rpre = Vector<u8>.create();
+        let domain = if (s2.external) syncToken(s2.apiPrefix.view().bytes(), 2) else "".bytes();
+        ok = rpre.extend("$JSC.R.".bytes()).isOk() &&
+            rpre.extend(if (domain.length == 0) "_".bytes() else domain).isOk() && rpre.push(46u8).isOk() &&
+            rpre.extend(this.jsAccountHash[account as usize].view()).isOk() && rpre.push(46u8).isOk() &&
+            rpre.extend(s2.name.view().bytes()).isOk() && rpre.push(46u8).isOk() &&
+            rpre.extend(cfg.name.view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let reply = match (syncSubject(rpre.view())) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // The subject: CONSUMER.CREATE.<stream>[.<name>.<filter>], under the external API prefix.
+        var subject = Vector<u8>.create();
+        ok = subject.extend("$JS.API.CONSUMER.CREATE.".bytes()).isOk() && subject.extend(s2.name.view().bytes()).isOk();
+        if (cfg.filterSubject.view().length() > 0) {
+            ok = ok && subject.push(46u8).isOk() && subject.extend(cfg.name.view().bytes()).isOk() &&
+                subject.push(46u8).isOk() && subject.extend(cfg.filterSubject.view().bytes()).isOk();
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (s2.external) {
+            var swapped = Vector<u8>.create();
+            ok = swapped.extend(s2.apiPrefix.view().bytes()).isOk() &&
+                swapped.extend(subject.view()[7..subject.length]).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            subject = match (syncDots(swapped.view())) {
+                Ok(x) => x,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+        }
+        // The request, with its header: API level 4 for a mirror; 5 and the expected identity for a source.
+        var message = Vector<u8>.create();
+        if (s2.mirror) {
+            ok = message.extend("NATS/1.0\r\nNats-Required-Api-Level: 4\r\n\r\n".bytes()).isOk();
+        } else {
+            ok = message.extend("NATS/1.0\r\nNats-Required-Api-Level: 5\r\nNats-Stream-Identity: ".bytes()).isOk() &&
+                message.extend(s2.ident.view()).isOk() && message.extend("\r\n\r\n".bytes()).isOk();
+        }
+        let hl = truncate<i64>(message.length);
+        ok = ok && message.extend("{\"stream_name\":".bytes()).isOk() &&
+            jsonText(mut message, s2.name.view().bytes()).isOk() && message.extend(",\"config\":".bytes()).isOk() &&
+            writeConsumerCfg(mut message, borrow cfg, "", 0).isOk() &&
+            message.extend(",\"action\":\"\"}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        var r1 = Vector<u8>.create();
+        var r2 = Vector<u8>.create();
+        if (!r1.extend(reply.view()).isOk() || !r2.extend(reply.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let s3 = borrow mut this.streams[index].syncs[k];
+        s3.err = null;
+        s3.reply = reply;
+        s3.replyAt = now + SYNC_WAIT;
+        if (!this.out.push(Cmd.JsSub(account, r1)).isOk() ||
+            !this.out.push(Cmd.JsMsg(account, subject, r2, hl, message, Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The sync a message for `via` (a create's reply or a deliver subject) is for.
+    fn jsSyncFor(borrow this, account: u32, via: Slice<u8>) -> (usize, usize, bool)? {
+        if (via.length == 0) {
+            return null;
+        }
+        for (i in 0..this.streams.length) {
+            if (this.streams[i].account != account) {
+                continue;
+            }
+            for (k in 0..this.streams[i].syncs.length) {
+                let s = borrow this.streams[i].syncs[k];
+                if (s.reply.length > 0 && s.reply.view() == via) {
+                    return (i, k, true);
+                }
+                if (s.sub.length > 0 && s.sub.view() == via) {
+                    return (i, k, false);
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Work for a sync, if it is one's.
+    fn jsSyncWork(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let found = this.jsSyncFor(w.account, w.via.view()) ?? { return Ok(false); };
+        let (index, k, isReply) = found;
+        let now = truncate<i64>(nowNs());
+        if (isReply) {
+            this.jsSyncAnswer(index, k, w.hdr.view(), w.body.view(), now)?;
+        } else {
+            this.streams[index].syncs[k].last = now;
+            if (this.streams[index].syncs[k].mirror) {
+                this.jsMirrorMsg(index, k, w, now)?;
+            } else {
+                this.jsSourceMsg(index, k, w, now)?;
+            }
+        }
+        return Ok(true);
+    }
+
+    /// The create's answer: an error is kept and the setup scheduled again; a consumer has its deliver subject
+    /// subscribed and the sync starts from what it delivered.
+    fn jsSyncAnswer(
+        borrow mut this,
+        index: usize,
+        k: usize,
+        hdr: Slice<u8>,
+        body: Slice<u8>,
+        now: i64,
+    ) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let r = replace(mut this.streams[index].syncs[k].reply, Vector<u8>.create());
+        if (r.length > 0 && !this.out.push(Cmd.JsUnsub(account, r)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let doc = match (Json.parse(body)) {
+            Ok(d) => d,
+            Err(_) => {
+                return this.jsSyncFailed(index, k, false, now);
+            }
+        };
+        let top: JsonValue? = doc;
+        let mirror = this.streams[index].syncs[k].mirror;
+        match (jsOpt(borrow top, "error")) {
+            Some(e) => {
+                let ev: JsonValue? = match (e.clone()) {
+                    Ok(v) => v,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                let code = jsOptU64(borrow ev, "code");
+                let errCode = jsOptU64(borrow ev, "err_code");
+                let text = match (jsOptText(borrow ev, "description")) {
+                    Ok(t) => t,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                if (!mirror && errCode == 10225) {
+                    // The origin was recreated: start over from its beginning.
+                    let s = borrow mut this.streams[index].syncs[k];
+                    s.setupSeq = 0;
+                    s.sseq = 0;
+                    s.dseq = 0;
+                    s.ident = Vector<u8>.create();
+                    s.rc = true;
+                    return this.jsSyncFailed(index, k, true, now);
+                }
+                this.streams[index].syncs[k].err = jsError(code, errCode, StringView.fromUtf8(text.view()) ?? "");
+                return this.jsSyncFailed(index, k, false, now);
+            }
+            null => {}
+        }
+        let config: JsonValue? = match (jsOpt(borrow top, "config")) {
+            Some(c) => match (c.clone()) {
+                Ok(v) => v,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            null => null,
+        };
+        let deliver = match (jsOptText(borrow config, "deliver_subject")) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let cname = match (jsOptText(borrow top, "name")) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (config.isNull() || cname.length == 0) {
+            this.streams[index].syncs[k].err = jsError(
+                500,
+                if (mirror) 10029 else 10045,
+                "invalid consumer create response",
+            );
+            return this.jsSyncFailed(index, k, false, now);
+        }
+        let hb = jsOptI64(borrow config, "idle_heartbeat");
+        let deliveredDoc: JsonValue? = match (jsOpt(borrow top, "delivered")) {
+            Some(d) => match (d.clone()) {
+                Ok(v) => v,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            null => null,
+        };
+        let delivered = jsOptU64(borrow deliveredDoc, "stream_seq");
+        var sub = Vector<u8>.create();
+        if (!sub.extend(deliver.view()).isOk() || !this.out.push(Cmd.JsSub(account, sub)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (this.streams[index].syncCheckAt == 0) {
+            this.streams[index].syncCheckAt = now + SYNC_CHECK;
+        }
+        let s = borrow mut this.streams[index].syncs[k];
+        s.err = null;
+        s.hb = hb;
+        s.sub = deliver;
+        s.fails = 0;
+        s.last = now;
+        s.fcid = Vector<u8>.create();
+        s.fcsc = 0;
+        if (mirror) {
+            // An origin ahead of the mirror: the sequences between are skipped (or, empty, the mirror starts there).
+            let st = match (this.streams[index].store.state()) {
+                Ok(x) => x,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (st.lastSeq < delivered) {
+                if (st.msgs == 0) {
+                    this.jsSkipTo(index, delivered, now)?;
+                } else {
+                    this.jsSkipRange(index, st.lastSeq + 1, delivered, now)?;
+                }
+            }
+            let m = borrow mut this.streams[index].syncs[k];
+            m.cname = cname;
+            m.dseq = 0;
+            m.cseq = delivered;
+            m.sseq = if (delivered > st.lastSeq) delivered else st.lastSeq;
+            return Ok();
+        }
+        // A source: its origin's identity, which shows a recreated one.
+        let ident = sliceHeader("Nats-Stream-Identity".bytes(), hdr) ?? "".bytes();
+        let src = borrow mut this.streams[index].syncs[k];
+        let recreated = src.rc || (ident.length > 0 && src.ident.length > 0 && src.ident.view() != ident);
+        if (recreated) {
+            src.sseq = 0;
+        }
+        src.ident = Vector<u8>.create();
+        if (!src.ident.extend(ident).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        src.rc = false;
+        if (src.sseq < delivered) {
+            src.sseq = delivered;
+        }
+        src.cname = cname;
+        src.dseq = 0;
+        src.cseq = delivered;
+        return Ok();
+    }
+
+    /// A mirror's empty store starts after `lseq` (Compact).
+    fn jsSkipTo(borrow mut this, index: usize, lseq: u64, now: i64) -> Result<void, RouterError> {
+        match (this.streams[index].store.compact(lseq + 1)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+        let wrote = match (borrow mut this.streams[index].disk) {
+            Some(d) => d.appendSkip(mut ops, lseq, now),
+            null => Ok(),
+        };
+        this.diskOps = ops;
+        if (wrote.isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsStoreEvents(index)?;
+        return Ok();
+    }
+
+    /// skipMsgs: the sequences `start` to `end` taken by nothing.
+    fn jsSkipRange(borrow mut this, index: usize, start: u64, end: u64, now: i64) -> Result<void, RouterError> {
+        if (end < start) {
+            return Ok();
+        }
+        match (this.streams[index].store.skipMsgs(start, end - start + 1)) {
+            Ok() => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+        let wrote = match (borrow mut this.streams[index].disk) {
+            Some(d) => d.appendSkip(mut ops, end, now),
+            null => Ok(),
+        };
+        this.diskOps = ops;
+        if (wrote.isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A control message (a flow control request or a heartbeat): true when it was one. A heartbeat that shows a
+    /// delivery missed asks for the consumer again.
+    fn jsSyncControl(borrow mut this, index: usize, k: usize, w: borrow JsWork, now: i64) -> Result<bool, RouterError> {
+        let hdr = w.hdr.view();
+        let control = w.body.length == 0 && hdr.length > 13 && hdr[0..13] == "NATS/1.0 100 ".bytes();
+        if (!control) {
+            return Ok(false);
+        }
+        let account = this.streams[index].account;
+        if (w.reply.length > 0) {
+            // handleFlowControl: the reply, with the last delivery and stream sequences.
+            if (w.reply.length > 7 && w.reply.view()[0..7] == "$JS.FC.".bytes()) {
+                let s = borrow this.streams[index].syncs[k];
+                var h = Vector<u8>.create();
+                var to = Vector<u8>.create();
+                var d = String.create();
+                let ok = d.append("NATS/1.0\r\nNats-Last-Consumer: ").isOk() && d.appendNumber(s.dseq).isOk() &&
+                    d.append("\r\nNats-Last-Stream: ").isOk() && d.appendNumber(s.sseq).isOk() &&
+                    d.append("\r\n\r\n").isOk() && h.extend(d.view().bytes()).isOk() &&
+                    to.extend(w.reply.view()).isOk();
+                let hl = truncate<i64>(h.length);
+                if (!ok || !this.out.push(
+                    Cmd.JsMsg(account, to, Vector<u8>.create(), hl, h, Vector<u8>.create()),
+                ).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            return Ok(true);
+        }
+        let last = jsDecimal(sliceHeader("Nats-Last-Consumer".bytes(), hdr) ?? "".bytes()) ?? 0;
+        if (last > 0 && last != this.streams[index].syncs[k].dseq) {
+            let seq = this.streams[index].syncs[k].sseq + 1;
+            this.jsSyncRetry(index, k, seq, now)?;
+            return Ok(true);
+        }
+        match (sliceHeader("Nats-Consumer-Stalled".bytes(), hdr)) {
+            Some(fc) if (fc.length > 0) => {
+                // processStalledFlowControl: the other side waits for our reply; the third time is an error.
+                if (fc.length > 7 && fc[0..7] == "$JS.FC.".bytes()) {
+                    let s = borrow mut this.streams[index].syncs[k];
+                    if (s.fcid.view() != fc) {
+                        s.fcid = Vector<u8>.create();
+                        if (!s.fcid.extend(fc).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        s.fcsc = 0;
+                    }
+                    s.fcsc += 1;
+                    if (s.fcsc == 3) {
+                        s.err = jsError(500, 10228, "stream source consumer stalled on flow control");
+                    }
+                    var to = Vector<u8>.create();
+                    if (!to.extend(fc).isOk() ||
+                        !this.out.push(
+                            Cmd.JsMsg(account, to, Vector<u8>.create(), -1, Vector<u8>.create(), Vector<u8>.create()),
+                        ).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            _ => { this.jsClearStalled(index, k); }
+        }
+        return Ok(true);
+    }
+
+    /// clearStalledFlowControl.
+    fn jsClearStalled(borrow mut this, index: usize, k: usize) {
+        let s = borrow mut this.streams[index].syncs[k];
+        if (s.fcid.length == 0) {
+            return;
+        }
+        s.fcid = Vector<u8>.create();
+        s.fcsc = 0;
+        let stalled = match (borrow s.err) {
+            Some(e) => e.errCode == 10228,
+            null => false,
+        };
+        if (stalled) {
+            s.err = null;
+        }
+    }
+
+    /// The subject a sync's transforms map `subject` to (the first that matches), or itself.
+    fn jsSyncSubject(borrow this, index: usize, k: usize, subject: Slice<u8>) -> Result<Vector<u8>, RouterError> {
+        let s = borrow this.streams[index].syncs[k];
+        for (t in 0..s.trs.length) {
+            match (borrow s.trs[t]) {
+                Some(tr) => {
+                    match (tr.matchSubject(subject)) {
+                        Ok(Some(m)) => { return Ok(m); }
+                        Ok(null) => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+                null => {}
+            }
+        }
+        var same = Vector<u8>.create();
+        if (!same.extend(subject).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(same);
+    }
+
+    /// processInboundMirrorMsg: a delivery stored at the origin's sequence (the gaps the origin has skipped), with
+    /// its time; out of order, the consumer is asked for again.
+    fn jsMirrorMsg(borrow mut this, index: usize, k: usize, w: borrow JsWork, now: i64) -> Result<void, RouterError> {
+        let info = syncAckInfo(w.reply.view());
+        let control = w.body.length == 0 && w.hdr.length > 13 && w.hdr.view()[0..13] == "NATS/1.0 100 ".bytes();
+        let current = match (borrow info) {
+            Some(a) =>
+                this.streams[index].syncs[k].cname.length > 0 &&
+                    a.cname.view() == this.streams[index].syncs[k].cname.view(),
+            null => false,
+        };
+        if (!current && !control) {
+            return Ok();
+        }
+        if (this.jsSyncControl(index, k, w, now)?) {
+            return Ok();
+        }
+        let a = info ?? { return Ok(); };
+        if (a.dc > 1) {
+            return Ok();
+        }
+        let s = borrow mut this.streams[index].syncs[k];
+        let (olag, osseq, odseq, ocseq) = (s.lag, s.sseq, s.dseq, s.cseq);
+        if (a.sseq <= s.sseq) {
+            if (a.dseq == s.dseq + 1 && a.sseq > s.cseq) {
+                s.dseq += 1;
+                s.cseq = a.sseq;
+            }
+            return Ok();
+        } else if (a.sseq == s.sseq + 1) {
+            s.dseq = a.dseq;
+            s.sseq += 1;
+            s.cseq = a.sseq;
+        } else if (s.cname.length == 0) {
+            s.cname = a.cname;
+            s.dseq = a.dseq;
+            s.sseq = a.sseq;
+            s.cseq = a.sseq;
+        } else if (a.dseq == s.dseq + 1) {
+            // The origin expired or removed the messages between.
+            let from = s.sseq + 1;
+            this.jsSkipRange(index, from, a.sseq - 1, now)?;
+            let s2 = borrow mut this.streams[index].syncs[k];
+            s2.dseq += 1;
+            s2.sseq = a.sseq;
+            s2.cseq = a.sseq;
+        } else {
+            return this.jsSyncRetry(index, k, 0, now);
+        }
+        let s3 = borrow mut this.streams[index].syncs[k];
+        s3.lag = if (a.pending == 0) 0 else a.pending - 1;
+        this.jsClearStalled(index, k);
+        let subject = this.jsSyncSubject(index, k, w.subject.view())?;
+        // Headers the origin checked: not again.
+        var hdr = match (syncDropHeader(w.hdr.view(), "Nats-Expected-".bytes(), true)) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        hdr = match (syncDropHeader(hdr.view(), "Nats-Batch-".bytes(), true)) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let account = this.streams[index].account;
+        this.jsProcess(
+            index,
+            account,
+            subject.view(),
+            "".bytes(),
+            hdr.view(),
+            w.body.view(),
+            a.sseq - 1,
+            a.ts,
+            true,
+            false,
+        )?;
+        if (this.jsOutcome == OUT_MISMATCH) {
+            // Messages missed: start again from what the mirror has.
+            let lseq = this.streams[index].store.lastSeqNow();
+            let s4 = borrow mut this.streams[index].syncs[k];
+            s4.lag = olag;
+            s4.dseq = odseq;
+            s4.sseq = if (a.sseq <= lseq) lseq else osseq;
+            s4.cseq = ocseq;
+            return this.jsSyncRetry(index, k, 0, now);
+        }
+        return Ok();
+    }
+
+    /// processInboundSourceMsg: a delivery stored with the Nats-Stream-Source header (and its transform's subject);
+    /// out of order, or refused by the stream, the consumer is asked for again.
+    fn jsSourceMsg(borrow mut this, index: usize, k: usize, w: borrow JsWork, now: i64) -> Result<void, RouterError> {
+        let info = syncAckInfo(w.reply.view());
+        let control = w.body.length == 0 && w.hdr.length > 13 && w.hdr.view()[0..13] == "NATS/1.0 100 ".bytes();
+        let current = match (borrow info) {
+            Some(a) =>
+                this.streams[index].syncs[k].cname.length > 0 &&
+                    a.cname.view() == this.streams[index].syncs[k].cname.view(),
+            null => false,
+        };
+        if (!current && !control) {
+            return Ok();
+        }
+        if (this.jsSyncControl(index, k, w, now)?) {
+            return Ok();
+        }
+        let a = info ?? { return Ok(); };
+        if (a.dc > 1) {
+            return Ok();
+        }
+        let s = borrow mut this.streams[index].syncs[k];
+        let (osseq, odseq, ocseq) = (s.sseq, s.dseq, s.cseq);
+        if (a.sseq <= s.sseq) {
+            if (a.dseq == s.dseq + 1 && a.sseq > s.cseq) {
+                s.dseq += 1;
+                s.cseq = a.sseq;
+            }
+            return Ok();
+        } else if (a.dseq == s.dseq + 1) {
+            s.dseq += 1;
+            s.sseq = a.sseq;
+            s.cseq = a.sseq;
+        } else if (a.dseq > s.dseq && s.cname.length == 0) {
+            s.cname = Vector<u8>.create();
+            if (!s.cname.extend(a.cname.view()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            s.dseq = a.dseq;
+            s.sseq = a.sseq;
+            s.cseq = a.sseq;
+        } else {
+            let seq = s.sseq + 1;
+            return this.jsSyncRetry(index, k, seq, now);
+        }
+        let s2 = borrow mut this.streams[index].syncs[k];
+        s2.lag = if (a.pending == 0) 0 else a.pending - 1;
+        this.jsClearStalled(index, k);
+        // The header: the origin's own source header and checked headers out, this source's in.
+        var hdr = Vector<u8>.create();
+        if (w.hdr.length > 0) {
+            hdr = match (syncDropHeader(w.hdr.view(), "Nats-Stream-Source".bytes(), false)) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            hdr = match (syncDropHeader(hdr.view(), "Nats-Expected-".bytes(), true)) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            hdr = match (syncDropHeader(hdr.view(), "Nats-Batch-".bytes(), true)) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+        }
+        let value = this.jsSourceHeader(index, k, w.subject.view(), borrow a)?;
+        hdr = match (syncGenHeader(hdr.view(), "Nats-Stream-Source".bytes(), value.view())) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let subject = this.jsSyncSubject(index, k, w.subject.view())?;
+        let account = this.streams[index].account;
+        this.jsProcess(index, account, subject.view(), "".bytes(), hdr.view(), w.body.view(), 0, 0, true, false)?;
+        if (this.jsOutcome == OUT_FAILED || this.jsOutcome == OUT_MISMATCH) {
+            let s3 = borrow mut this.streams[index].syncs[k];
+            s3.dseq = odseq;
+            s3.sseq = osseq;
+            s3.cseq = ocseq;
+            return this.jsSyncRetry(index, k, a.sseq, now);
+        }
+        return Ok();
+    }
+
+    /// genSourceHeader: the index name's stream, the origin's sequence, its filters and destinations, the subject
+    /// and the origin's identity.
+    fn jsSourceHeader(
+        borrow this,
+        index: usize,
+        k: usize,
+        subject: Slice<u8>,
+        a: borrow AckInfo,
+    ) -> Result<Vector<u8>, RouterError> {
+        let s = borrow this.streams[index].syncs[k];
+        var parts = Vector<Slice<u8>>.create();
+        let iname = s.iname.view().bytes();
+        var start: usize = 0;
+        for (i in 0..iname.length + 1) {
+            if (i == iname.length || iname[i] == 32u8) {
+                if (!parts.push(iname[start..i]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                start = i + 1;
+            }
+        }
+        if (parts.length < 3) {
+            return Err(RouterError.NoMemory);
+        }
+        var out = Vector<u8>.create();
+        let ok = out.extend(parts[0]).isOk() && out.push(32u8).isOk() && out.extend(a.seqText.view()).isOk() &&
+            out.push(32u8).isOk() && out.extend(parts[1]).isOk() && out.push(32u8).isOk() &&
+            out.extend(parts[2]).isOk() && out.push(32u8).isOk() && out.extend(subject).isOk() &&
+            (s.ident.length == 0 || (out.push(32u8).isOk() && out.extend(s.ident.view()).isOk()));
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(out);
+    }
+
+    /// StreamSourceInfo for each sync, after what `out` has: "mirror" or "sources".
+    fn jsSyncInfo(borrow this, out: borrow mut Vector<u8>, index: usize) -> Result<void, AllocError> {
+        let st = borrow this.streams[index];
+        if (st.syncs.length == 0) {
+            if (st.cfg.sources.length > 0) {
+                // Sources configured but not (yet) synced show nothing.
+            }
+            return Ok();
+        }
+        let now = truncate<i64>(nowNs());
+        if (st.syncs[0].mirror) {
+            out.extend(",\"mirror\":".bytes())?;
+            this.jsOneSyncInfo(mut out, index, 0, now)?;
+            return Ok();
+        }
+        out.extend(",\"sources\":[".bytes())?;
+        for (k in 0..st.syncs.length) {
+            if (k > 0) {
+                out.push(44u8)?;
+            }
+            this.jsOneSyncInfo(mut out, index, k, now)?;
+        }
+        out.push(93u8)?;
+        return Ok();
+    }
+
+    fn jsOneSyncInfo(
+        borrow this,
+        out: borrow mut Vector<u8>,
+        index: usize,
+        k: usize,
+        now: i64,
+    ) -> Result<void, AllocError> {
+        let st = borrow this.streams[index];
+        let s = borrow st.syncs[k];
+        out.extend("{\"name\":".bytes())?;
+        jsonText(mut out, s.name.view().bytes())?;
+        if (s.external) {
+            out.extend(",\"external\":{\"api\":".bytes())?;
+            jsonText(mut out, s.apiPrefix.view().bytes())?;
+            out.extend(",\"deliver\":".bytes())?;
+            jsonText(mut out, s.deliverPrefix.view().bytes())?;
+            out.push(125u8)?;
+        }
+        out.extend(",\"lag\":".bytes())?;
+        jsonNumber(mut out, s.lag)?;
+        // The persisted sequence, when it belongs to the same origin.
+        if (!s.mirror) {
+            for (i in 0..st.srcState.length) {
+                let ss = borrow st.srcState[i];
+                if (ss.iname.view() == s.iname.view() && !s.rc &&
+                    (ss.ident.length == 0 || ss.ident.view() == s.ident.view()) &&
+                    ss.seq > 0) {
+                    out.extend(",\"seq\":".bytes())?;
+                    jsonNumber(mut out, ss.seq)?;
+                }
+            }
+        }
+        out.extend(",\"active\":".bytes())?;
+        jsInt(mut out, if (s.last == 0) -1 else now - s.last)?;
+        match (borrow s.err) {
+            Some(e) => {
+                out.extend(",\"error\":{\"code\":".bytes())?;
+                jsonNumber(mut out, e.code)?;
+                out.extend(",\"err_code\":".bytes())?;
+                jsonNumber(mut out, e.errCode)?;
+                out.extend(",\"description\":".bytes())?;
+                jsonText(mut out, e.description.view().bytes())?;
+                out.push(125u8)?;
+            }
+            null => {}
+        }
+        if (s.sf.view().length() > 0) {
+            out.extend(",\"filter_subject\":".bytes())?;
+            jsonText(mut out, s.sf.view().bytes())?;
+        }
+        if (s.sfs.length > 0) {
+            out.extend(",\"subject_transforms\":[".bytes())?;
+            for (t in 0..s.sfs.length) {
+                if (t > 0) {
+                    out.push(44u8)?;
+                }
+                out.extend("{\"src\":".bytes())?;
+                jsonText(mut out, s.sfs[t].view().bytes())?;
+                out.extend(",\"dest\":".bytes())?;
+                jsonText(mut out, if (s.trs[t].isSome()) s.dests[t].view().bytes() else "".bytes())?;
+                out.push(125u8)?;
+            }
+            out.push(93u8)?;
+        }
+        out.push(125u8)?;
+        return Ok();
+    }
+
+    /// A stream update's sources and mirror: a promoted mirror's sync ends; sources that came get syncs, those that
+    /// went have theirs end; the consumers of those no longer used are asked to go (tryDeleteSourceConsumer).
+    fn jsSyncUpdate(borrow mut this, index: usize, old: borrow StreamCfg) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let account = this.streams[index].account;
+        if (old.hasMirror && !this.streams[index].cfg.hasMirror) {
+            let id = this.jsMirrorHash(index);
+            this.jsDeleteSyncConsumer(account, borrow old.mirror, "JS_MIRROR_", id.view())?;
+            this.jsSyncStop(index)?;
+        }
+        if (old.sources.length == 0 && this.streams[index].cfg.sources.length == 0) {
+            return Ok();
+        }
+        // The consumers of the old sources, unless a new source uses the same one.
+        var oldKeys = Vector<Vector<u8>>.create();
+        for (i in 0..old.sources.length) {
+            let key = this.jsSourceConsumerKey(index, borrow old.sources[i], borrow old.sources)?;
+            if (!oldKeys.push(key).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var used = Vector<bool>.create();
+        for (i in 0..oldKeys.length) {
+            if (!used.push(false).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let n = this.streams[index].cfg.sources.length;
+        for (i in 0..n) {
+            let cfgSources = match (copyStreamCfg(borrow this.streams[index].cfg)) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let key = this.jsSourceConsumerKey(index, borrow cfgSources.sources[i], borrow cfgSources.sources)?;
+            for (j in 0..oldKeys.length) {
+                if (oldKeys[j].view() == key.view()) {
+                    used[j] = true;
+                }
+            }
+        }
+        for (j in 0..oldKeys.length) {
+            if (!used[j]) {
+                let id = this.jsSourceHashIn(index, borrow old.sources[j], borrow old.sources);
+                this.jsDeleteSyncConsumer(account, borrow old.sources[j], "JS_SRC_", id.view())?;
+            }
+        }
+        // Syncs of sources that went end; those of sources that came start.
+        this.jsSeedSourceState(index)?;
+        var k: usize = 0;
+        while (k < this.streams[index].syncs.length) {
+            var kept = false;
+            for (i in 0..this.streams[index].cfg.sources.length) {
+                match (sourceIName(borrow this.streams[index].cfg.sources[i])) {
+                    Ok(nm) => {
+                        if (nm.view() == this.streams[index].syncs[k].iname.view()) {
+                            kept = true;
+                        }
+                    }
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            if (kept) {
+                k += 1;
+            } else {
+                this.jsSyncCancel(index, k, true)?;
+                let _ = this.streams[index].syncs.remove(k);
+            }
+        }
+        for (i in 0..this.streams[index].cfg.sources.length) {
+            let nm = match (sourceIName(borrow this.streams[index].cfg.sources[i])) {
+                Ok(x) => x,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            var have = false;
+            for (s in 0..this.streams[index].syncs.length) {
+                if (this.streams[index].syncs[s].iname.view() == nm.view()) {
+                    have = true;
+                }
+            }
+            if (!have) {
+                this.jsAddSource(index, i, now)?;
+            }
+        }
+        return Ok();
+    }
+
+    fn jsMirrorHash(borrow this, index: usize) -> Vector<u8> {
+        var id = Vector<u8>.create();
+        let st = borrow this.streams[index];
+        let _ = id.extend(st.cfg.name.view().bytes());
+        let _ = id.push(32u8);
+        let _ = id.extend(this.jsNames[st.account as usize].view().bytes());
+        return hashSize(id.view(), 8);
+    }
+
+    /// createSourcingConsumerHash for a source within a list of sources.
+    fn jsSourceHashIn(
+        borrow this,
+        index: usize,
+        src: borrow StreamSource,
+        list: borrow Vector<StreamSource>,
+    ) -> Vector<u8> {
+        let stable = this.jsMirrorHash(index);
+        var count = 0;
+        for (i in 0..list.length) {
+            if (list[i].name.view() == src.name.view()) {
+                count += 1;
+            }
+        }
+        var again = Vector<u8>.create();
+        let _ = again.extend(stable.view());
+        if (count >= 2) {
+            let _ = again.push(32u8);
+            match (sourceIName(src)) {
+                Ok(n) => { let _ = again.extend(n.view().bytes()); }
+                Err(_) => {}
+            }
+        }
+        return hashSize(again.view(), 8);
+    }
+
+    /// getSourcingConsumerIName: the source's name (with the API prefix's hash) and its consumer's hash.
+    fn jsSourceConsumerKey(
+        borrow this,
+        index: usize,
+        src: borrow StreamSource,
+        list: borrow Vector<StreamSource>,
+    ) -> Result<Vector<u8>, RouterError> {
+        var key = Vector<u8>.create();
+        var ok = key.extend(src.name.view().bytes()).isOk();
+        if (src.hasExternal) {
+            ok = ok && key.push(58u8).isOk() && key.extend(hashSize(src.apiPrefix.view().bytes(), 8).view()).isOk();
+        }
+        ok = ok && key.push(32u8).isOk() && key.extend(this.jsSourceHashIn(index, src, list).view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(key);
+    }
+
+    /// tryDeleteSourcingConsumer: a delete of the stable-named consumer, with a reply nobody waits on here.
+    fn jsDeleteSyncConsumer(
+        borrow mut this,
+        account: u32,
+        src: borrow StreamSource,
+        prefix: StringView,
+        id: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var subject = Vector<u8>.create();
+        var ok = true;
+        if (src.hasExternal) {
+            ok = subject.extend(src.apiPrefix.view().bytes()).isOk();
+        } else {
+            ok = subject.extend("$JS.API".bytes()).isOk();
+        }
+        ok = ok && subject.extend(".CONSUMER.DELETE.".bytes()).isOk() && subject.extend(
+            src.name.view().bytes(),
+        ).isOk() &&
+            subject.push(46u8).isOk() && subject.extend(prefix.bytes()).isOk() && subject.extend(id).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let swapped = match (syncDots(subject.view())) {
+            Ok(x) => x,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var rpre = Vector<u8>.create();
+        let domain = if (src.hasExternal) syncToken(src.apiPrefix.view().bytes(), 2) else "".bytes();
+        ok = rpre.extend("$JSC.R.".bytes()).isOk() &&
+            rpre.extend(if (domain.length == 0) "_".bytes() else domain).isOk() && rpre.push(46u8).isOk() &&
+            rpre.extend(this.jsAccountHash[account as usize].view()).isOk() && rpre.push(46u8).isOk() &&
+            rpre.extend(
+                src.name.view().bytes(),
+            ).isOk() && rpre.push(46u8).isOk() && rpre.extend(prefix.bytes()).isOk() &&
+            rpre.extend(id).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let reply = match (syncSubject(rpre.view())) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (!this.out.push(Cmd.JsMsg(account, swapped, reply, -1, Vector<u8>.create(), Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+}

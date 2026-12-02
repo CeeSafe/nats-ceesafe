@@ -1720,7 +1720,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
-| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d next (mirrors and sources), then 5e KV and object store through nats.go | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee` |
+| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e next (KV and object store through nats.go) | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
@@ -2176,6 +2176,57 @@ What was run, 2026-12-02:
 - **File stores across a restart** (a scratchpad probe): four streams (TTLs, max_age with "never", markers,
   a long TTL) and a consumer written by one server, read 2.5 s after it stopped and 2.5 s later by the same or the
   other: all four pairings give the same.
+
+**Step 5d, mirrors and sources** (2026-12-02; stream.go's checkStreamCfg mirror and source rules, configUpdateCheck,
+setupMirrorConsumer, trySetupSourceConsumer, processInboundMirrorMsg, processInboundSourceMsg, genSourceHeader,
+sourcesInfo and mirrorInfo, the stream update's and stop's sourcing parts; jetstream_api.go's consumer create for
+direct and sourcing consumers; memstore.go's and filestore.go's sources state):
+- **Configuration:** `mirror` and `sources` decoded strictly (name, opt_start_seq, filter_subject,
+  subject_transforms, external), written back in StreamSource's order, and checked as checkStreamCfg does: a
+  mirror's subjects, sources, first sequence, counters, batches, schedules, delete markers, filter with transforms,
+  overlapping filters, name; sources' names, duplicates (by composeIName), filters and transforms; the origins'
+  message sizes; external prefixes; the cycle check across the account's streams. A mirror inherits mirror_direct
+  from its origin's allow_direct; its configuration can not change (removing it promotes the stream). Not yet: a
+  source's or mirror's `opt_start_time` and durable `consumer` (refused as not supported yet).
+- **Sync**, as nats-server does it, through the account: the stream asks the origin's JetStream
+  (`$JS.API.CONSUMER.CREATE.<origin>[.<name>.<filter>]`, under an external API prefix, with
+  `Nats-Required-Api-Level` and, for a source, the expected `Nats-Stream-Identity`) for a direct, sourcing push
+  consumer named JS_MIRROR_/JS_SRC_ and the stream's hash, with flow control, 1 s heartbeats and a 10 s inactive
+  threshold, and subscribes its `$JS.M`/`$JS.S` deliver subject once the answer comes (on `$JSC.R...`). A mirror
+  stores at the origin's sequences and times (skipping the gaps the origin has, starting an empty mirror where the
+  origin is); a source stores with `Nats-Stream-Source: <name> <seq> <filters> <destinations> <subject>
+  <identity>`, the transforms' subjects, and the origin's own source and expected headers removed. Flow control
+  is answered, a heartbeat that shows a missed delivery or a consumer silent for long (checked each 10 s) asks
+  again, failures back off (2 s, then 10 s per failure up to 2 min, with 100 to 200 ms of jitter), errors show in
+  the info. Updates start and stop sources; a removed source's, a promoted mirror's and a deleted stream's stable
+  consumer names are asked to be deleted, as nats-server does (that request finds no consumer and counts as an
+  API error there too).
+- **The origin's side:** a consumer that is direct and sourcing takes its name with a random suffix, checks and
+  answers the stream's identity (the hash of its creation time) in a header, is not in names or lists, the stream's
+  consumer count or its directory, does not count against max_consumers or work-queue rules, and goes 10 s after its
+  deliver subject loses interest. Not yet: an interest or work-queue origin (nats-server turns the consumer into a
+  durable with flow-control acks there), and a mirror's direct gets for its origin (mirror_direct is kept in the
+  configuration but the mirror does not answer).
+- **Sources state:** each source's last sequence and identity, from the stored messages' headers (the store's
+  SourcesState), shown as `seq` in the info and used to resume; a file stream finds it again by scanning back
+  (nats-server's scan when it has no sources state file; that file is not written).
+- **The router:** JetStream's own subscriptions now learn which of them took a message (a consumer's delivery shows
+  its original subject).
+
+What was run, 2026-12-02:
+- Suite `js` gained two cases: 18 refused configurations, a cycle and a refused mirror update; and mirrors (whole,
+  filtered, of a missing stream), sources (filtered, transformed, from a sequence, two origins), the sourced
+  messages read through a pull consumer, duplicates, the refused source header, source changes, mirror promotion,
+  and the API counts (internal requests included). The conformance tool sets aside a sync's `active` time and the
+  origin identity in `Nats-Stream-Source`, and sorts stream info's `sources` (nats-server lists them from a map).
+  38 cases, all the same. The order of messages from several sources depends on which setup runs first (random
+  jitter in nats-server), so the case gives each subject one source.
+- **File stores across a restart** (a scratchpad probe): two origins, a mirror and a stream with two sources
+  written by one server and read by the same or the other, which then syncs more: all four pairings give the same
+  messages, headers, states and source sequences (compared as sets, for the reason above).
+- The full regression with the alloc sweep (137 tests, 0 failures in 10,405 sweep runs): every suite the same but
+  two older `js` cases, which a router change had broken (it silenced "no responders" for pull requests and direct
+  gets that nothing takes, which nats-server does answer); with it undone, suite `js` again: 38 cases, all the same.
 
 ## Later phases
 

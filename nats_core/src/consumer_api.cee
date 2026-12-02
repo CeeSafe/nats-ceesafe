@@ -10,6 +10,7 @@ impl JetStream {
         reply: Slice<u8>,
         tokens: borrow Vector<Slice<u8>>,
         body: Slice<u8>,
+        hdr: Slice<u8>,
     ) -> Result<void, RouterError> {
         let op = tokens[1];
         if (op == "CREATE".bytes()) {
@@ -26,7 +27,7 @@ impl JetStream {
                 }
             }
             let kind: u8 = if (tokens.length == 3) 0 else 1;
-            return this.jsConsumerCreate(account, reply, stream, name.view(), filter.view(), kind, body);
+            return this.jsConsumerCreate(account, reply, stream, name.view(), filter.view(), kind, body, hdr);
         }
         if (op == "DURABLE".bytes() && tokens.length >= 3 && tokens[2] == "CREATE".bytes()) {
             if (tokens.length != 5) {
@@ -38,7 +39,7 @@ impl JetStream {
                     "",
                 );
             }
-            return this.jsConsumerCreate(account, reply, tokens[3], tokens[4], "".bytes(), 2, body);
+            return this.jsConsumerCreate(account, reply, tokens[3], tokens[4], "".bytes(), 2, body, hdr);
         }
         if (tokens.length == 3 && op == "NAMES".bytes()) {
             return this.jsConsumerNames(account, reply, tokens[2], body, false);
@@ -235,6 +236,7 @@ impl JetStream {
         subjectFilter: Slice<u8>,
         kind: u8,
         body: Slice<u8>,
+        hdr: Slice<u8>,
     ) -> Result<void, RouterError> {
         let rk = "consumer_create_response";
         var req = match (decodeConsumerRequest(body)) {
@@ -345,6 +347,34 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, rk, jsError(404, 10059, "stream not found"), ""); }
         };
+        // A mirror's or a source's consumer takes a name of its own (the stable one with a random suffix).
+        if (req.cfg.direct && req.cfg.sourcing && req.cfg.name.view().length() > 0) {
+            var made = Vector<u8>.create();
+            if (!randomDigits(mut made, 0).isOk() || !jsConsumerName(mut made).isOk() ||
+                !req.cfg.name.append("-").isOk() ||
+                !req.cfg.name.append(StringView.fromUtf8(made.view()) ?? "").isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // The stream's identity, which such a request may expect and its answer carries.
+        var identity = Vector<u8>.create();
+        if (req.cfg.direct || req.cfg.sourcing) {
+            identity = jsStreamIdentity(this.streams[stream].created)?;
+            match (sliceHeader("Nats-Stream-Identity".bytes(), hdr)) {
+                Some(want) => {
+                    if (want.length > 0 && want != identity.view()) {
+                        var d = String.create();
+                        let ok = d.append("consumer's stream identity does not match: ").isOk() &&
+                            d.append(StringView.fromUtf8(identity.view()) ?? "").isOk();
+                        if (!ok) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        return this.jsFail(account, reply, rk, jsError(400, 10225, d.view()), "");
+                    }
+                }
+                null => {}
+            }
+        }
         if (!setStaticConsumerMetadata(mut req.cfg).isOk()) {
             return Err(RouterError.NoMemory);
         }
@@ -392,7 +422,7 @@ impl JetStream {
                         }
                         this.jsArmDeletion(stream, i);
                     }
-                    return this.jsConsumerAnswer(account, reply, rk, stream, i);
+                    return this.jsConsumerAnswerWith(account, reply, rk, stream, i, identity.view());
                 }
                 null => {}
             }
@@ -400,11 +430,20 @@ impl JetStream {
         if (req.action.view() == "update") {
             return this.jsFail(account, reply, rk, jsError(400, 10149, "consumer does not exist"), "");
         }
+        // numLimitableConsumers: the mirrors' and sources' consumers do not count.
+        var limitable: i64 = 0;
+        for (i in 0..this.streams[stream].consumers.length) {
+            let other = borrow this.streams[stream].consumers[i].cfg;
+            if (!other.direct && !other.sourcing) {
+                limitable += 1;
+            }
+        }
+        let sourcingOne = cfg.direct || cfg.sourcing;
         let maxc = this.streams[stream].cfg.maxConsumers;
-        if (maxc > 0 && truncate<i64>(this.streams[stream].consumers.length) >= maxc) {
+        if (!sourcingOne && maxc > 0 && limitable >= maxc) {
             return this.jsFail(account, reply, rk, jsError(400, 10026, "maximum consumers limit reached"), "");
         }
-        let wq = match (this.streams[stream].cfg.retention) {
+        let wq = !sourcingOne && match (this.streams[stream].cfg.retention) {
             Retention.WorkQueue => true,
             _ => false,
         };
@@ -435,7 +474,7 @@ impl JetStream {
                     "",
                 );
             }
-            if (this.streams[stream].consumers.length > 0) {
+            if (limitable > 0) {
                 let mine = match (consumerFilters(borrow cfg)) {
                     Ok(f) => f,
                     Err(_) => { return Err(RouterError.NoMemory); }
@@ -518,8 +557,46 @@ impl JetStream {
         this.jsConsumerStarts(stream, index)?;
         // The answer is the consumer as made (initialInfo); then its loop starts, and a push consumer with interest
         // delivers what is there.
-        this.jsConsumerAnswer(account, reply, rk, stream, index)?;
+        this.jsConsumerAnswerWith(account, reply, rk, stream, index, identity.view())?;
         return this.jsGather(account, stream, index);
+    }
+
+    /// The answer with the stream's identity in a header, when there is one (sendAPIHdrResponse).
+    fn jsConsumerAnswerWith(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        kind: StringView,
+        stream: usize,
+        index: usize,
+        identity: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (identity.length == 0) {
+            return this.jsConsumerAnswer(account, reply, kind, stream, index);
+        }
+        var out = Vector<u8>.create();
+        if (!out.extend("NATS/1.0\r\nNats-Stream-Identity: ".bytes()).isOk() || !out.extend(identity).isOk() ||
+            !out.extend("\r\n\r\n".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let hl = truncate<i64>(out.length);
+        if (!apiHead(mut out, kind).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsConsumerInfoBody(mut out, stream, index, false)?;
+        if (!out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsApiTotal[account as usize] += 1;
+        if (reply.length == 0) {
+            return Ok();
+        }
+        var to = Vector<u8>.create();
+        if (!to.extend(reply).isOk() ||
+            !this.out.push(Cmd.JsMsg(account, to, Vector<u8>.create(), hl, out, Vector<u8>.create())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
     }
 
     fn jsConsumerAnswer(
@@ -620,8 +697,12 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), paged); }
         };
+        // getPublicConsumers: not the direct ones (mirrors' and sources').
         var order = Vector<usize>.create();
         for (i in 0..this.streams[stream].consumers.length) {
+            if (this.streams[stream].consumers[i].cfg.direct) {
+                continue;
+            }
             let n = this.streams[stream].consumers[i].name.view();
             var at: usize = 0;
             while (at < order.length && this.streams[stream].consumers[order[at]].name.view().compare(n) < 0) {

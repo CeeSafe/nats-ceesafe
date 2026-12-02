@@ -95,7 +95,11 @@ public struct StreamCfg {
     /// The metadata, sorted by key (Go marshals a map's keys in order), and whether there was any.
     public meta: Vector<MetaEntry>;
     public hasMeta: bool;
-    /// A field this server does not implement yet (mirror, sources, placement, subject_transform, republish).
+    /// The mirror (when hasMirror) and the sources.
+    public hasMirror: bool;
+    public mirror: StreamSource;
+    public sources: Vector<StreamSource>;
+    /// A field this server does not implement yet (placement, a source's start time or durable consumer).
     public unsupported: String;
 }
 
@@ -149,6 +153,9 @@ public fn emptyStreamCfg() -> StreamCfg => StreamCfg {
     allowBatched: false,
     meta: Vector<MetaEntry>.create(),
     hasMeta: false,
+    hasMirror: false,
+    mirror: emptyStreamSource(),
+    sources: Vector<StreamSource>.create(),
     unsupported: String.create(),
 };
 
@@ -175,6 +182,10 @@ public fn copyStreamCfg(c: borrow StreamCfg) -> Result<StreamCfg, AllocError> {
     var meta = Vector<MetaEntry>.create();
     for (i in 0..c.meta.length) {
         meta.push(MetaEntry { key: jsDup(c.meta[i].key.view())?, value: jsDup(c.meta[i].value.view())? })?;
+    }
+    var sources = Vector<StreamSource>.create();
+    for (i in 0..c.sources.length) {
+        sources.push(copyStreamSource(borrow c.sources[i])?)?;
     }
     return Ok(StreamCfg {
         name: jsDup(c.name.view())?,
@@ -220,6 +231,9 @@ public fn copyStreamCfg(c: borrow StreamCfg) -> Result<StreamCfg, AllocError> {
         allowBatched: c.allowBatched,
         meta: meta,
         hasMeta: c.hasMeta,
+        hasMirror: c.hasMirror,
+        mirror: copyStreamSource(borrow c.mirror)?,
+        sources: sources,
         unsupported: jsDup(c.unsupported.view())?,
     });
 }
@@ -543,8 +557,29 @@ public fn decodeStreamCfg(body: Slice<u8>) -> Result<StreamCfg, JsError> {
                 }
                 null => {}
             }
-        } else if (jsLowerEq(k, "mirror") || jsLowerEq(k, "sources") || jsLowerEq(k, "placement")) {
-            if (!v.isNull() && !(v.isArray() && v.length() == 0)) {
+        } else if (jsLowerEq(k, "mirror")) {
+            cfg.hasMirror = !v.isNull();
+            cfg.mirror = decodeStreamSource(v, "mirror", mut cfg.unsupported)?;
+        } else if (jsLowerEq(k, "sources")) {
+            cfg.sources.clear();
+            if (!v.isNull()) {
+                if (!v.isArray()) {
+                    return Err(jsSourceKind(v, "sources", "[]*server.StreamSource"));
+                }
+                for (j in 0..v.length()) {
+                    match (v.at(j)) {
+                        Some(s) => {
+                            let src = decodeStreamSource(s, "sources", mut cfg.unsupported)?;
+                            if (!cfg.sources.push(src).isOk()) {
+                                return Err(jsNoMemory());
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+        } else if (jsLowerEq(k, "placement")) {
+            if (!v.isNull()) {
                 cfg.unsupported = jsCopy(k);
             }
         } else if (jsLowerEq(k, "pedantic")) {
@@ -990,6 +1025,12 @@ public fn subjectsCollide(a: Slice<u8>, b: Slice<u8>) -> bool {
 
 /// checkStreamCfg (the parts this server implements): the defaults filled in, or the first error.
 public fn checkStreamCfg(given: borrow StreamCfg) -> Result<StreamCfg, JsError> {
+    let none = Vector<StreamCfg>.create();
+    return checkStreamCfgIn(given, borrow none);
+}
+
+/// checkStreamCfg with the account's streams' configurations (`others`), which mirrors and sources look at.
+public fn checkStreamCfgIn(given: borrow StreamCfg, others: borrow Vector<StreamCfg>) -> Result<StreamCfg, JsError> {
     if (!jsValidName(given.name.view())) {
         return Err(jsInvalidConfig("stream name is required and can not contain '.', '*', '>', '\\', '/'"));
     }
@@ -1047,7 +1088,7 @@ public fn checkStreamCfg(given: borrow StreamCfg) -> Result<StreamCfg, JsError> 
     if (cfg.maxAge != 0 && cfg.maxAge < 100000000) {
         return Err(jsInvalidConfig("max age needs to be >= 100ms"));
     }
-    if (cfg.duplicates == 0) {
+    if (cfg.duplicates == 0 && !cfg.hasMirror && cfg.sources.length == 0) {
         let maxWindow: i64 = 120000000000;
         cfg.duplicates = if (cfg.maxAge != 0 && cfg.maxAge < maxWindow) cfg.maxAge else maxWindow;
     }
@@ -1117,7 +1158,8 @@ public fn checkStreamCfg(given: borrow StreamCfg) -> Result<StreamCfg, JsError> 
             return Err(jsInvalidConfig("async persist mode is not supported with atomic batch publish"));
         }
     }
-    if (cfg.subjects.length == 0) {
+    checkSourcing(mut cfg, others)?;
+    if (cfg.subjects.length == 0 && !cfg.hasMirror && cfg.sources.length == 0) {
         let name = match (jsDup(cfg.name.view())) {
             Ok(n) => n,
             Err(_) => { return Err(jsNoMemory()); }
@@ -1125,7 +1167,7 @@ public fn checkStreamCfg(given: borrow StreamCfg) -> Result<StreamCfg, JsError> 
         if (!cfg.subjects.push(name).isOk()) {
             return Err(jsNoMemory());
         }
-    } else {
+    } else if (cfg.subjects.length > 0) {
         for (i in 0..cfg.subjects.length) {
             let subj = cfg.subjects[i].view().bytes();
             if (!isValidSubject(subj)) {
@@ -1351,6 +1393,21 @@ public fn writeStreamCfg(
     if (c.duplicates != 0) {
         jsonKey(mut out, "duplicate_window", false)?;
         jsInt(mut out, c.duplicates)?;
+    }
+    if (c.hasMirror) {
+        jsonKey(mut out, "mirror", false)?;
+        writeStreamSource(mut out, borrow c.mirror)?;
+    }
+    if (c.sources.length > 0) {
+        jsonKey(mut out, "sources", false)?;
+        out.push(91u8)?;
+        for (i in 0..c.sources.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            writeStreamSource(mut out, borrow c.sources[i])?;
+        }
+        out.push(93u8)?;
     }
     jsonKey(mut out, "compression", false)?;
     jsonText(mut out, if (c.compressionS2) "s2".bytes() else "none".bytes())?;
