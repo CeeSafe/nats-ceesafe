@@ -1719,7 +1719,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 1. The store interface and the memory store: store, load (by sequence, next, last, previous, with filters), remove, erase, purge (and by subject, keep, sequence), compact, truncate, skip; the limits (messages, bytes, per subject), discard old and new (and per subject, with rollups); config updates; state, filtered state, subjects state and totals, pending counts, last sequences (all and by filters), sequence from time | **done** 2026-12-01 | `nats_core/src/store.cee`; test `store_tests` on `tests/fixtures/store_mem.txt` |
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
-| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e next (encryption: XChaCha20-Poly1305 and AES-GCM) | `highwayhash.cee`, `store.cee` (file mode), `filestore.cee` |
+| 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
@@ -2051,6 +2051,48 @@ What was run, 2026-12-02:
   each server compressed are read by the other.
 - The store's tests and restart seeds with compression on and 300-byte blocks.
 - Suite `js` (29 cases) and the full regression with the alloc sweep (133 tests, 0 failures in 9,629 sweep runs).
+
+**Step 4e, encryption at rest** (2026-12-02; filestore.go's genEncryptionKey, genEncryptionKeys,
+genBlockEncryptionKey, recoverAEK, loadEncryptionForMsgBlock, convertCipher, convertToEncrypted, writeStreamMeta,
+writeConsumerMeta, encryptState; jetstream.go's jsKeyGen and decryptMeta; opts.go's key, prev_key and cipher):
+- `crypt.cee`: ChaCha20, HChaCha20 and Poly1305 (XChaCha20-Poly1305 and the XChaCha20 keystream), and AES-256 with
+  GCM for any nonce length (nats-server uses 16 bytes) and CTR over the full 128-bit counter, all in CeeSafe: the
+  library has AES-GCM with 12-byte nonces only, and neither ChaCha20 nor a bare AES block. ChaCha20 and Poly1305 run
+  in constant time; this AES indexes its S-box with secret bytes (ChaCha is nats-server's default cipher).
+- Keys as nats-server makes them: HMAC-SHA-256 under the `key` option over the account's name and a context (the
+  stream's name, "<stream>:<block>", "<stream>.<consumer>") seals a random 32-byte seed. The seed is the AEAD key for
+  meta.inf and a consumer's meta.inf and o.dat (a random nonce before each), and with the sealing nonce it gives the
+  keystream that a block's bytes are XORed with at their offsets. Key files: meta.key, msgs/<n>.key, obs/<c>/meta.key.
+  meta.sum is the hash of the sealed meta.inf.
+- Blocks are compressed and then encrypted; erasing in a compressed or encrypted block decrypts, changes and encrypts
+  it again. Encrypted streams' blocks are at most 2 MB (dynBlkSize).
+- Opening a key tries the key with the cipher, then the other cipher, then prev_key with either; a consumer's key
+  never tries prev_key (consumerFileStore.convertCipher), and a consumer that does not open is left out, as
+  nats-server leaves it. A store without a key file under a key (plaintext), or opened with the other cipher or the
+  previous key, is written again at start: a new stream key, meta.inf sealed, all blocks rewritten under new keys,
+  consumers' metadata and state written under new keys. An encrypted store with no key configured is left out.
+- Options: `key` (`ek`, `encryption_key`), `prev_key` (`prev_ek`, `prev_encryption_key`), `cipher` (chacha,
+  chachapoly or aes; `Unknown cipher type: "x"` otherwise, without the file position nats-server adds, as with every
+  option error here so far).
+- **Not matched, on purpose:** after nats-server converts a directory it wrote itself (another cipher, a new key, or
+  plaintext to encrypted), it cannot read its own index.db under the new key and rebuilds from the blocks. A message
+  that max_bytes had already removed (and recorded only in index.db) then comes back: 301 messages instead of 300 in
+  the probe. This server keeps the state as it was. Directories it writes or converts read the same in both servers.
+
+What was run, 2026-12-02:
+- **Ciphers against Go:** `tests/fixtures/store_ciphers.txt`, from golang.org/x/crypto v0.58.0 and Go 1.26's
+  crypto/aes and crypto/cipher: sealed texts of 0 to 300 bytes for both AEADs (36), and 2,000 bytes of each keystream
+  (6), checked whole and at offsets; changed bytes are refused.
+- **The store's scripts encrypted:** seed 5's script with 89 restarts, run with ChaCha and with AES (compression on,
+  300-byte blocks): every restart decrypts what was written.
+- **Chained directories:** the stream probe (five streams, limits, an erase, S2 compression) under a key, with
+  ChaCha and AES: all 12 cross chains of the two servers give the same answers as nats-server's chain.
+- **Conversions:** plaintext to ChaCha, ChaCha to AES with one key, AES with a new key and prev_key, ChaCha to AES with
+  a new key. In all 20 chains with this server as writer, converter or reader, both servers give the same answers
+  (except for the nats-server conversion above). After a conversion, nats-server reads the directory under the new
+  settings alone.
+- **Consumers:** the consumer probe under each cipher, plaintext to encrypted, and the three conversions (12 chains):
+  the same consumers, states and deliveries as nats-server's.
 
 ## Later phases
 

@@ -100,6 +100,8 @@ struct JsConsumer {
     defaultThreshold: bool;
     /// Whether its store's state changed since o.dat was last written (a file stream's consumer).
     dirty: bool;
+    /// Its key when the store is encrypted (obs/<name>/meta.key).
+    diskKey: StoreKey?;
 }
 
 /// A push consumer create's deliver subject and queue group, with the interest the router gave for it.
@@ -126,6 +128,8 @@ public struct JetStream {
     /// The store directory's root (the store_dir option, or $TMPDIR/nats) and the account names, for file streams.
     jsStoreRoot: String;
     jsNames: Vector<String>;
+    /// The store's encryption (jetstream's key and cipher), when it has a key.
+    jsCrypt: StoreCrypt?;
     /// File changes the work so far made, for the task to run on a worker thread.
     diskOps: Vector<DiskOp>;
     out: Vector<Cmd>;
@@ -156,7 +160,14 @@ public async fn jetStreamTask(
         }
     }
     let root = copyText(state.jsStoreRoot.view());
-    let found = await Async.blocking(() => findStreams(root.view(), borrow accounts));
+    let crypt: StoreCrypt? = match (borrow state.jsCrypt) {
+        Some(c) => match (c.copy()) {
+            Ok(k) => k,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        null => null,
+    };
+    let found = await Async.blocking(() => findStreams(root.view(), borrow accounts, borrow crypt));
     match (found) {
         Ok(list) => {
             var streams = list;
@@ -473,6 +484,7 @@ impl JetStream {
         serverId: StringView,
         domain: StringView,
         storeRoot: StringView,
+        crypt: StoreCrypt?,
     ) -> Result<JetStream, AllocError> {
         var js = JetStream {
             jsAccounts: Vector<bool>.create(),
@@ -485,6 +497,7 @@ impl JetStream {
             pushHint: null,
             jsStoreRoot: jsDup(storeRoot)?,
             jsNames: Vector<String>.create(),
+            jsCrypt: crypt,
             diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
         };
@@ -1820,8 +1833,10 @@ impl JetStream {
             mut this.diskOps,
             dir.view(),
             cfg.name.view(),
+            this.jsNames[account as usize].view(),
             meta.view(),
-            fsBlockSize(cfg.maxBytes, limits),
+            fsBlockSize(cfg.maxBytes, limits, this.jsCrypt.isSome()),
+            borrow this.jsCrypt,
         )?;
         disk.compress = cfg.compressionS2;
         return Ok(disk);
@@ -1834,7 +1849,7 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
-        match (borrow this.streams[index].disk) {
+        match (borrow mut this.streams[index].disk) {
             Some(d) => { let _ = d.writeMeta(mut ops, meta.view()); }
             null => {}
         }
@@ -1874,11 +1889,33 @@ impl JetStream {
             Retention.Limits => true,
             _ => false,
         };
-        var disk = match (StreamDisk.open(dir, name, mut rec, fsBlockSize(cfg.maxBytes, limits))) {
+        let encrypted = this.jsCrypt.isSome();
+        var disk = match (StreamDisk.open(
+            dir,
+            name,
+            this.jsNames[account as usize].view(),
+            mut rec,
+            fsBlockSize(cfg.maxBytes, limits, encrypted),
+            borrow this.jsCrypt,
+        )) {
             Ok(d) => d,
             Err(_) => { return Ok(); }
         };
         disk.compress = cfg.compressionS2;
+        if (disk.needsConversion()) {
+            // A plaintext store encrypted, or one under the other cipher or the previous key written again
+            // (convertToEncrypted, convertCipher).
+            let meta = match (jsStreamMeta(borrow cfg, rec.created)) {
+                Ok(m) => m,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+            let converted = disk.convert(mut ops, meta.view(), borrow store);
+            this.diskOps = ops;
+            if (converted.isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
         this.jsSubscribe(account, borrow cfg.subjects, true)?;
         let stream = JsStream {
             account: account,
@@ -1951,10 +1988,20 @@ impl JetStream {
             c.ptmrAt = truncate<i64>(nowNs()) + c.ackWaitFor(0);
         }
         c.st = st;
+        // Encrypted now but not on disk, or under the other cipher or the previous key: written again with a new
+        // key (meta.inf now, o.dat with the next flush).
+        let convert = match (borrow fc.key) {
+            Some(k) => k.converted,
+            null => this.jsCrypt.isSome(),
+        };
+        c.diskKey = if (convert) null else fc.key;
         if (!this.streams[stream].consumers.push(c).isOk()) {
             return Err(RouterError.NoMemory);
         }
         let index = this.streams[stream].consumers.length - 1;
+        if (convert) {
+            this.jsConsumerDiskMeta(stream, index, false)?;
+        }
         this.jsRecount(stream, index)?;
         this.jsPushStarts(stream, index);
         this.jsArmDeletion(stream, index);

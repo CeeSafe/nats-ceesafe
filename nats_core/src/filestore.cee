@@ -330,8 +330,13 @@ public struct FsLoc {
 }
 
 /// dynBlkSize: a stream's block size (32 kB to 8 MB from max_bytes, which nats-server rounds to 4 MB between the
-/// two; else 8 MB for limits retention, 4 MB for the others).
-public fn fsBlockSize(maxBytes: i64, limits: bool) -> u64 {
+/// two; else 8 MB for limits retention, 4 MB for the others), at most 2 MB when encrypted.
+public fn fsBlockSize(maxBytes: i64, limits: bool, encrypted: bool) -> u64 {
+    let size = fsPlainBlockSize(maxBytes, limits);
+    return if (encrypted && size > 2 * 1024 * 1024) 2 * 1024 * 1024 else size;
+}
+
+fn fsPlainBlockSize(maxBytes: i64, limits: bool) -> u64 {
     if (maxBytes > 0) {
         var blk = maxBytes / 4 + 1;
         let m = blk % 100;
@@ -359,18 +364,19 @@ public enum DiskOp {
     WriteMeta(String, Vector<u8>, Vector<u8>),
     /// Bytes appended to a block file.
     Append(String, Vector<u8>),
-    /// The blocks replaced: the msgs directory, the new blocks' bytes (1.blk, 2.blk, ...).
-    Rewrite(String, Vector<Vector<u8>>),
-    /// Bytes written over a file's at an offset (an erased record).
-    WriteAt(String, u64, Vector<u8>),
+    /// The blocks replaced: the msgs directory, the new blocks' bytes (1.blk, 2.blk, ...) and their key files (1.key,
+    /// ...; none when not encrypted).
+    Rewrite(String, Vector<Vector<u8>>, Vector<Vector<u8>>),
+    /// Bytes written over a block's at an offset (an erased record), its key when encrypted.
+    WriteAt(String, u64, Vector<u8>, StoreKey?),
     /// A directory removed with what it holds.
     RemoveDir(String),
     /// A directory made, with its parents.
     CreateDir(String),
     /// A file written whole (a consumer's o.dat).
     WriteFile(String, Vector<u8>),
-    /// A finished block compressed in place (written aside and renamed).
-    CompressBlock(String),
+    /// A finished block compressed in place (written aside and renamed), its key when encrypted.
+    CompressBlock(String, StoreKey?),
 }
 
 /// The operations, in order; the first failure ends them.
@@ -405,20 +411,32 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     Err(_) => { return Err(DiskError.Io); }
                 }
             }
-            DiskOp.Rewrite(msgs, blocks) => {
-                // Written aside, the old blocks removed, the new ones renamed into place.
+            DiskOp.Rewrite(msgs, blocks, keys) => {
+                // Written aside, the old blocks and keys removed, the new ones renamed into place.
                 for (b in 0..blocks.length) {
                     let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
                     fsWriteFile(tmp.view(), blocks[b].view())?;
+                }
+                for (b in 0..keys.length) {
+                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key.tmp")?;
+                    fsWriteFile(tmp.view(), keys[b].view())?;
                 }
                 let names = match (Directory.list(msgs.view())) {
                     Ok(n) => n,
                     Err(_) => { return Err(DiskError.Io); }
                 };
                 for (k in 0..names.length) {
-                    if (names[k].view().endsWith(".blk")) {
+                    if (names[k].view().endsWith(".blk") || names[k].view().endsWith(".key")) {
                         let old = fsJoin(msgs.view(), names[k].view())?;
                         let _ = File.remove(old.view());
+                    }
+                }
+                for (b in 0..keys.length) {
+                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key.tmp")?;
+                    let path = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key")?;
+                    match (File.rename(tmp.view(), path.view())) {
+                        Ok() => {}
+                        Err(_) => { return Err(DiskError.Io); }
                     }
                 }
                 for (b in 0..blocks.length) {
@@ -430,9 +448,18 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     }
                 }
             }
-            DiskOp.WriteAt(path, offset, bytes) => {
-                // A compressed block is decompressed, changed and compressed again (atomicOverwriteFile).
-                let current = fsReadFile(path.view())?;
+            DiskOp.WriteAt(path, offset, bytes0, key) => {
+                // A compressed block is decompressed, changed and compressed again (atomicOverwriteFile); an
+                // encrypted one decrypted first and encrypted again after.
+                var current = fsReadFile(path.view())?;
+                match (key) {
+                    Some(k) => { k.xor(0, current.viewMut()); }
+                    null => {}
+                }
+                var bytes = Vector<u8>.create();
+                if (!bytes.extend(bytes0.view()).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
                 if (fsIsCompressed(current.view())) {
                     var plain = fsDecodeBlock(current)?;
                     let at = truncate<usize>(*offset);
@@ -442,9 +469,17 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     for (k in 0..bytes.length) {
                         plain[at + k] = bytes[k];
                     }
-                    let packed = fsCompressBlock(plain.view())?;
+                    var packed = fsCompressBlock(plain.view())?;
+                    match (key) {
+                        Some(k) => { k.xor(0, packed.viewMut()); }
+                        null => {}
+                    }
                     fsReplaceFile(path.view(), packed.view())?;
                     continue;
+                }
+                match (key) {
+                    Some(k) => { k.xor(*offset, bytes.viewMut()); }
+                    null => {}
                 }
                 var f = match (File.openReadWrite(path.view())) {
                     Ok(f) => f,
@@ -457,10 +492,19 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
             }
             DiskOp.RemoveDir(dir) => { fsRemoveAll(dir.view())?; }
             DiskOp.CreateDir(dir) => { fsMakeDirs(dir.view())?; }
-            DiskOp.CompressBlock(path) => {
-                let current = fsReadFile(path.view())?;
+            DiskOp.CompressBlock(path, key) => {
+                // Compressed, then encrypted (the encryption covers the compression's metadata).
+                var current = fsReadFile(path.view())?;
+                match (key) {
+                    Some(k) => { k.xor(0, current.viewMut()); }
+                    null => {}
+                }
                 if (!fsIsCompressed(current.view())) {
-                    let packed = fsCompressBlock(current.view())?;
+                    var packed = fsCompressBlock(current.view())?;
+                    match (key) {
+                        Some(k) => { k.xor(0, packed.viewMut()); }
+                        null => {}
+                    }
                     fsReplaceFile(path.view(), packed.view())?;
                 }
             }
@@ -486,6 +530,43 @@ public struct StreamDisk {
     public compress: bool;
     /// Each block's messages still there: a finished block with none left is removed (removeMsgBlock).
     live: HashMap<u32, u64>;
+    /// Encryption: the account's name (the PRF's info), the keys' source, the stream's key (meta.key: meta.inf is
+    /// sealed with it), each block's key (<n>.key: its bytes are XORed with its keystream).
+    account: String;
+    crypt: StoreCrypt?;
+    metaKey: StoreKey?;
+    keys: HashMap<u32, StoreKey>;
+    convertBlocks: bool;
+}
+
+/// "<stream>:<block>", a block key's context.
+fn fsBlockContext(name: StringView, block: u32) -> Result<Vector<u8>, DiskError> {
+    var out = Vector<u8>.create();
+    let ok = out.extend(name.bytes()).isOk() && out.push(58u8).isOk() && appendDecimal(mut out, block as u64).isOk();
+    if (!ok) {
+        return Err(DiskError.NoMemory);
+    }
+    return Ok(out);
+}
+
+fn fsCopyCrypt(crypt: borrow StoreCrypt?) -> Result<StoreCrypt?, DiskError> {
+    return match (crypt) {
+        Some(c) => match (c.copy()) {
+            Ok(k) => Ok(k),
+            Err(_) => Err(DiskError.NoMemory),
+        },
+        null => Ok(null),
+    };
+}
+
+fn fsCopyKey(key: borrow StoreKey?) -> Result<StoreKey?, DiskError> {
+    return match (key) {
+        Some(k) => match (k.copy()) {
+            Ok(c) => Ok(c),
+            Err(_) => Err(DiskError.NoMemory),
+        },
+        null => Ok(null),
+    };
 }
 
 impl StreamDisk {
@@ -494,10 +575,12 @@ impl StreamDisk {
         ops: borrow mut Vector<DiskOp>,
         dir: StringView,
         name: StringView,
+        account: StringView,
         meta: Slice<u8>,
         blkSize: u64,
+        crypt: borrow StoreCrypt?,
     ) -> Result<StreamDisk, DiskError> {
-        let disk = StreamDisk {
+        var disk = StreamDisk {
             dir: copyText(dir),
             name: copyText(name),
             blk: 1,
@@ -511,25 +594,135 @@ impl StreamDisk {
             tombs: 0,
             compress: false,
             live: HashMap<u32, u64>.create(),
+            account: copyText(account),
+            crypt: fsCopyCrypt(crypt)?,
+            metaKey: null,
+            keys: HashMap<u32, StoreKey>.create(),
+            convertBlocks: false,
         };
         let msgs = fsJoin(dir, "msgs")?;
-        let sum = match (fsMetaSum(name, meta)) {
+        let keyFile = disk.newMetaKey()?;
+        let m = disk.sealMeta(meta)?;
+        let sum = match (fsMetaSum(name, m.view())) {
             Ok(s) => s,
             Err(_) => { return Err(DiskError.NoMemory); }
         };
-        var m = Vector<u8>.create();
-        if (!m.extend(meta).isOk() || !ops.push(DiskOp.CreateStream(copyText(dir), msgs, m, sum)).isOk()) {
+        if (!ops.push(DiskOp.CreateStream(copyText(dir), msgs, m, sum)).isOk()) {
             return Err(DiskError.NoMemory);
         }
+        match (keyFile) {
+            Some(k) => {
+                let path = fsJoin(dir, "meta.key")?;
+                if (!ops.push(DiskOp.WriteFile(path, k)).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        disk.newBlockKey(ops, 1)?;
         return Ok(disk);
+    }
+
+    /// A new stream key (genEncryptionKeys for the stream's name) when encrypted: its key file's bytes.
+    fn newMetaKey(borrow mut this) -> Result<Vector<u8>?, DiskError> {
+        let key = match (borrow this.crypt) {
+            Some(c) => match (c.newKey(this.account.view(), this.name.view().bytes())) {
+                Ok(k) => k,
+                Err(_) => { return Err(DiskError.NoMemory); }
+            },
+            null => { return Ok(null); }
+        };
+        var file = Vector<u8>.create();
+        if (!file.extend(key.file.view()).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+        this.metaKey = key;
+        return Ok(file);
+    }
+
+    /// meta.inf's bytes: sealed with the stream's key when encrypted.
+    fn sealMeta(borrow this, meta: Slice<u8>) -> Result<Vector<u8>, DiskError> {
+        return match (borrow this.metaKey) {
+            Some(k) => match (k.seal(meta)) {
+                Ok(m) => Ok(m),
+                Err(_) => Err(DiskError.NoMemory),
+            },
+            null => {
+                var m = Vector<u8>.create();
+                if (!m.extend(meta).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
+                Ok(m)
+            }
+        };
+    }
+
+    /// A new block's key (genEncryptionKeysForBlock) when encrypted: its key file queued.
+    fn newBlockKey(borrow mut this, ops: borrow mut Vector<DiskOp>, block: u32) -> Result<void, DiskError> {
+        let context = fsBlockContext(this.name.view(), block)?;
+        let key = match (borrow this.crypt) {
+            Some(c) => match (c.newKey(this.account.view(), context.view())) {
+                Ok(k) => k,
+                Err(_) => { return Err(DiskError.NoMemory); }
+            },
+            null => { return Ok(); }
+        };
+        let msgs = fsJoin(this.dir.view(), "msgs")?;
+        let path = fsBlockName(msgs.view(), block, ".key")?;
+        var file = Vector<u8>.create();
+        let ok = file.extend(key.file.view()).isOk() && ops.push(DiskOp.WriteFile(path, file)).isOk() &&
+            this.keys.put(block, key).isOk();
+        if (!ok) {
+            return Err(DiskError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A block's key, copied for an operation (null when not encrypted).
+    fn blockKey(borrow this, block: u32) -> Result<StoreKey?, DiskError> {
+        return match (this.keys.get(borrow block)) {
+            Some(k) => match (k.copy()) {
+                Ok(c) => Ok(c),
+                Err(_) => Err(DiskError.NoMemory),
+            },
+            null => Ok(null),
+        };
+    }
+
+    /// Whether the directory must be written again with the current keys: encrypted now but not on disk (a
+    /// plaintext store), or opened with the other cipher or the previous key.
+    public fn needsConversion(borrow this) -> bool {
+        if (this.crypt.isNull()) {
+            return false;
+        }
+        return this.convertBlocks || match (borrow this.metaKey) {
+            Some(k) => k.converted,
+            null => true,
+        };
+    }
+
+    /// convertCipher and convertToEncrypted, as one: a new stream key and meta.inf sealed with it, then every block
+    /// written again with new keys.
+    public fn convert(
+        borrow mut this,
+        ops: borrow mut Vector<DiskOp>,
+        meta: Slice<u8>,
+        store: borrow MemStore,
+    ) -> Result<void, DiskError> {
+        this.metaKey = null;
+        this.convertBlocks = false;
+        this.writeMeta(ops, meta)?;
+        return this.rewrite(ops, store);
     }
 
     /// An existing directory, written on from its last block (what recovery found).
     public fn open(
         dir: StringView,
         name: StringView,
+        account: StringView,
         rec: borrow mut RecoveredStream,
         blkSize: u64,
+        crypt: borrow StoreCrypt?,
     ) -> Result<StreamDisk, DiskError> {
         let block = if (rec.lastBlock == 0) 1 else rec.lastBlock;
         return Ok(StreamDisk {
@@ -546,6 +739,11 @@ impl StreamDisk {
             tombs: rec.tombs,
             compress: false,
             live: replace(mut rec.live, HashMap<u32, u64>.create()),
+            account: copyText(account),
+            crypt: fsCopyCrypt(crypt)?,
+            metaKey: replace(mut rec.metaKey, null),
+            keys: replace(mut rec.keys, HashMap<u32, StoreKey>.create()),
+            convertBlocks: rec.convertBlocks,
         });
     }
 
@@ -561,14 +759,26 @@ impl StreamDisk {
         return fsJoin(msgs.view(), file.view());
     }
 
-    /// writeStreamMeta: meta.inf (the configuration with its creation time) and meta.sum, queued.
-    public fn writeMeta(borrow this, ops: borrow mut Vector<DiskOp>, meta: Slice<u8>) -> Result<void, DiskError> {
-        let sum = match (fsMetaSum(this.name.view(), meta)) {
+    /// writeStreamMeta: meta.inf (the configuration with its creation time) and meta.sum, queued; sealed when
+    /// encrypted, a stream key made first when there is none (meta.key).
+    public fn writeMeta(borrow mut this, ops: borrow mut Vector<DiskOp>, meta: Slice<u8>) -> Result<void, DiskError> {
+        if (this.metaKey.isNull()) {
+            match (this.newMetaKey()?) {
+                Some(k) => {
+                    let path = fsJoin(this.dir.view(), "meta.key")?;
+                    if (!ops.push(DiskOp.WriteFile(path, k)).isOk()) {
+                        return Err(DiskError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        }
+        let m = this.sealMeta(meta)?;
+        let sum = match (fsMetaSum(this.name.view(), m.view())) {
             Ok(s) => s,
             Err(_) => { return Err(DiskError.NoMemory); }
         };
-        var m = Vector<u8>.create();
-        if (!m.extend(meta).isOk() || !ops.push(DiskOp.WriteMeta(copyText(this.dir.view()), m, sum)).isOk()) {
+        if (!ops.push(DiskOp.WriteMeta(copyText(this.dir.view()), m, sum)).isOk()) {
             return Err(DiskError.NoMemory);
         }
         return Ok();
@@ -589,7 +799,7 @@ impl StreamDisk {
             if (this.compress) {
                 // The block done with is compressed (recompressOnDiskIfNeeded as it closes).
                 let done = this.blockPath(this.blk)?;
-                if (!ops.push(DiskOp.CompressBlock(done)).isOk()) {
+                if (!ops.push(DiskOp.CompressBlock(done, this.blockKey(this.blk)?)).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
             }
@@ -599,10 +809,15 @@ impl StreamDisk {
                 Ok(h) => h,
                 Err(_) => { return Err(DiskError.NoMemory); }
             };
+            this.newBlockKey(ops, this.blk)?;
         }
         var rec = Vector<u8>.create();
         if (!fsRecord(mut rec, mut this.hh, seq, subject, hdr, msg, ts).isOk()) {
             return Err(DiskError.NoMemory);
+        }
+        match (this.keys.get(borrow this.blk)) {
+            Some(k) => { k.xor(this.blkBytes, rec.viewMut()); }
+            null => {}
         }
         if ((seq & (FS_EBIT | FS_TBIT)) == 0) {
             if (!this.locs.put(seq, FsLoc { blk: this.blk, off: this.blkBytes, len: rl }).isOk()) {
@@ -675,6 +890,13 @@ impl StreamDisk {
                     if (!ops.push(DiskOp.RemoveDir(path)).isOk()) {
                         return Err(DiskError.NoMemory);
                     }
+                    if (this.keys.remove(borrow loc.blk).isSome()) {
+                        let msgs = fsJoin(this.dir.view(), "msgs")?;
+                        let keyPath = fsBlockName(msgs.view(), loc.blk, ".key")?;
+                        if (!ops.push(DiskOp.RemoveDir(keyPath)).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
                 }
             }
             null => {}
@@ -715,7 +937,7 @@ impl StreamDisk {
             return Err(DiskError.NoMemory);
         }
         let path = this.blockPath(loc.blk)?;
-        if (!ops.push(DiskOp.WriteAt(path, loc.off, rec)).isOk()) {
+        if (!ops.push(DiskOp.WriteAt(path, loc.off, rec, this.blockKey(loc.blk)?)).isOk()) {
             return Err(DiskError.NoMemory);
         }
         return Ok();
@@ -801,8 +1023,28 @@ impl StreamDisk {
                 blocks[b] = packed;
             }
         }
+        // Encrypted: each block under a new key, its key file beside it.
+        var keyFiles = Vector<Vector<u8>>.create();
+        this.keys = HashMap<u32, StoreKey>.create();
+        if (this.crypt.isSome()) {
+            var scratch = Vector<DiskOp>.create();
+            for (b in 0..blocks.length) {
+                let block = truncate<u32>(b + 1);
+                this.newBlockKey(mut scratch, block)?;
+                match (this.keys.get(borrow block)) {
+                    Some(k) => {
+                        k.xor(0, blocks[b].viewMut());
+                        var file = Vector<u8>.create();
+                        if (!file.extend(k.file.view()).isOk() || !keyFiles.push(file).isOk()) {
+                            return Err(DiskError.NoMemory);
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
         let msgs = fsJoin(this.dir.view(), "msgs")?;
-        if (!ops.push(DiskOp.Rewrite(msgs, blocks)).isOk()) {
+        if (!ops.push(DiskOp.Rewrite(msgs, blocks, keyFiles)).isOk()) {
             return Err(DiskError.NoMemory);
         }
         this.blk = blk;
@@ -859,6 +1101,35 @@ public struct RecoveredStream {
     public tombs: u64;
     /// Each block's messages still there (from the records less the tombstones).
     public live: HashMap<u32, u64>;
+    /// Encrypted: the stream's key and each block's.
+    metaKey: StoreKey?;
+    keys: HashMap<u32, StoreKey>;
+    /// A block read without a key, or with the other cipher or the previous key.
+    convertBlocks: bool;
+}
+
+/// A key file read and opened: null when there is none; an error when it is there but cannot be opened (no key
+/// configured, or not this key).
+fn fsOpenKeyFile(
+    path: StringView,
+    account: StringView,
+    context: Slice<u8>,
+    crypt: borrow StoreCrypt?,
+    withPrev: bool,
+) -> Result<StoreKey?, DiskError> {
+    let file = match (fsReadFile(path)) {
+        Ok(f) => f,
+        Err(DiskError.NoMemory) => { return Err(DiskError.NoMemory); }
+        Err(_) => { return Ok(null); }
+    };
+    return match (crypt) {
+        Some(c) => match (c.openKey(account, context, file.view(), withPrev)) {
+            Some(k) => Ok(k),
+            null => Err(DiskError.BadMeta),
+        },
+        // errNoMainKey: an encrypted store without the key.
+        null => Err(DiskError.BadMeta),
+    };
 }
 
 /// RFC 3339 in UTC with an optional fraction ("2026-12-01T17:35:49.194264Z"), as Unix nanoseconds.
@@ -902,10 +1173,24 @@ public fn parseGoTime(text: Slice<u8>) -> i64? {
     return secs * 1000000000 + frac;
 }
 
-/// recoverMsgs: a stream's blocks read back (rebuildStateFromBufLocked for each, then the tombstones).
-public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<RecoveredStream, DiskError> {
+/// recoverMsgs: a stream's blocks read back (rebuildStateFromBufLocked for each, then the tombstones), decrypted
+/// with their keys when encrypted.
+public fn recoverStreamDir(
+    dir: StringView,
+    name: StringView,
+    account: StringView,
+    crypt: borrow StoreCrypt?,
+) -> Result<RecoveredStream, DiskError> {
     let inf = fsJoin(dir, "meta.inf")?;
-    let raw = fsReadFile(inf.view())?;
+    var raw = fsReadFile(inf.view())?;
+    let keyPath = fsJoin(dir, "meta.key")?;
+    let metaKey = fsOpenKeyFile(keyPath.view(), account, name.bytes(), crypt, true)?;
+    match (borrow metaKey) {
+        Some(k) => {
+            raw = k.open(raw.view()) ?? { return Err(DiskError.BadMeta); };
+        }
+        null => {}
+    }
     var rec = RecoveredStream {
         meta: Vector<u8>.create(),
         created: 0,
@@ -918,6 +1203,9 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
         locs: HashMap<u64, FsLoc>.create(),
         tombs: 0,
         live: HashMap<u32, u64>.create(),
+        metaKey: metaKey,
+        keys: HashMap<u32, StoreKey>.create(),
+        convertBlocks: false,
     };
     // meta.inf: {"Created":"<time>", then the configuration.
     let prefix = "{\"Created\":\"".bytes();
@@ -979,7 +1267,20 @@ public fn recoverStreamDir(dir: StringView, name: StringView) -> Result<Recovere
             return Err(DiskError.NoMemory);
         }
         let path = fsJoin(msgsDir.view(), file.view())?;
-        let buf = fsDecodeBlock(fsReadFile(path.view())?)?;
+        var blockRaw = fsReadFile(path.view())?;
+        let blockKeyPath = fsBlockName(msgsDir.view(), block, ".key")?;
+        let context = fsBlockContext(name, block)?;
+        match (fsOpenKeyFile(blockKeyPath.view(), account, context.view(), crypt, true)?) {
+            Some(k) => {
+                k.xor(0, blockRaw.viewMut());
+                rec.convertBlocks = rec.convertBlocks || k.converted;
+                if (!rec.keys.put(block, k).isOk()) {
+                    return Err(DiskError.NoMemory);
+                }
+            }
+            null => { rec.convertBlocks = rec.convertBlocks || crypt.isSome(); }
+        }
+        let buf = fsDecodeBlock(blockRaw)?;
         rec.lastBlockBytes = buf.length as u64;
         var hh = match (fsBlockHash(name, block)) {
             Ok(h) => h,
@@ -1187,7 +1488,11 @@ public struct FoundStream {
 
 /// recoverStreams' reading: every stream directory under <root>/jetstream/<account>/streams, for the accounts
 /// given (by index; null for one without JetStream). A directory that cannot be read is left out.
-public fn findStreams(root: StringView, accounts: borrow Vector<String?>) -> Result<Vector<FoundStream>, DiskError> {
+public fn findStreams(
+    root: StringView,
+    accounts: borrow Vector<String?>,
+    crypt: borrow StoreCrypt?,
+) -> Result<Vector<FoundStream>, DiskError> {
     var out = Vector<FoundStream>.create();
     if (root.length() == 0) {
         return Ok(out);
@@ -1209,9 +1514,9 @@ public fn findStreams(root: StringView, accounts: borrow Vector<String?>) -> Res
         };
         for (i in 0..names.length) {
             let sdir = fsJoin(dir.view(), names[i].view())?;
-            match (recoverStreamDir(sdir.view(), names[i].view())) {
+            match (recoverStreamDir(sdir.view(), names[i].view(), name, crypt)) {
                 Ok(rec) => {
-                    let consumers = findConsumers(sdir.view())?;
+                    let consumers = findConsumers(sdir.view(), names[i].view(), name, crypt)?;
                     let found = FoundStream {
                         account: truncate<u32>(a),
                         dir: sdir,

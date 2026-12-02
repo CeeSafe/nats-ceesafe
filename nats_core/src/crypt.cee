@@ -1,0 +1,789 @@
+// The ciphers of nats-server's encrypted file store (PLAN.md, phase 4 step 4e): XChaCha20-Poly1305 and AES-256-GCM
+// with a 16-byte nonce as the AEADs that seal key files, metadata and consumer state (genEncryptionKey), and
+// XChaCha20 and AES-256-CTR as the keystreams that blocks are XORed with (genBlockEncryptionKey), as
+// golang.org/x/crypto and Go's crypto/aes and crypto/cipher compute them. CeeSafe's library has AES-256-GCM with
+// 12-byte nonces only, and neither ChaCha20 nor a bare AES block, so they are here.
+//
+// ChaCha20 and Poly1305 run in constant time. The AES below indexes its S-box with secret bytes, which a local
+// attacker sharing the CPU's caches could time; nats-server's default cipher is ChaCha.
+
+/// StoreCipher: nats-server's ChaCha (0, the default) and AES (1).
+public const STORE_CHACHA: u8 = 0;
+public const STORE_AES: u8 = 1;
+
+fn le32(b: Slice<u8>, at: usize) -> u32 {
+    return (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+}
+
+fn putLe32(out: SliceMut<u8>, at: usize, v: u32) {
+    for (i in 0..4) {
+        out[at + i] = truncate<u8>(v >> (truncate<u32>(i) * 8));
+    }
+}
+
+// ---- ChaCha20 (RFC 8439) and HChaCha20 ----
+
+fn chQuarter(s: borrow mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrappingAdd(s[b]);
+    s[d] = (s[d] ^ s[a]).rotateLeft(16);
+    s[c] = s[c].wrappingAdd(s[d]);
+    s[b] = (s[b] ^ s[c]).rotateLeft(12);
+    s[a] = s[a].wrappingAdd(s[b]);
+    s[d] = (s[d] ^ s[a]).rotateLeft(8);
+    s[c] = s[c].wrappingAdd(s[d]);
+    s[b] = (s[b] ^ s[c]).rotateLeft(7);
+}
+
+fn chRounds(s: borrow mut [u32; 16]) {
+    for (r in 0..10) {
+        chQuarter(s, 0, 4, 8, 12);
+        chQuarter(s, 1, 5, 9, 13);
+        chQuarter(s, 2, 6, 10, 14);
+        chQuarter(s, 3, 7, 11, 15);
+        chQuarter(s, 0, 5, 10, 15);
+        chQuarter(s, 1, 6, 11, 12);
+        chQuarter(s, 2, 7, 8, 13);
+        chQuarter(s, 3, 4, 9, 14);
+    }
+}
+
+fn chInit(key: Slice<u8>, counter: u32, nonce12: Slice<u8>) -> [u32; 16] {
+    var s = [0u32; 16];
+    s[0] = 0x61707865;
+    s[1] = 0x3320646e;
+    s[2] = 0x79622d32;
+    s[3] = 0x6b206574;
+    for (i in 0..8) {
+        s[4 + i] = le32(key, i * 4);
+    }
+    s[12] = counter;
+    for (i in 0..3) {
+        s[13 + i] = le32(nonce12, i * 4);
+    }
+    return s;
+}
+
+/// One 64-byte block of ChaCha20's keystream.
+fn chachaBlock(key: Slice<u8>, counter: u32, nonce12: Slice<u8>, out: borrow mut [u8; 64]) {
+    let init = chInit(key, counter, nonce12);
+    var s = init;
+    chRounds(mut s);
+    for (i in 0..16) {
+        putLe32(mut out[..], i * 4, s[i].wrappingAdd(init[i]));
+    }
+}
+
+/// HChaCha20: XChaCha20's subkey from the key and the nonce's first 16 bytes.
+fn hchacha(key: Slice<u8>, nonce16: Slice<u8>) -> [u8; 32] {
+    var s = [0u32; 16];
+    s[0] = 0x61707865;
+    s[1] = 0x3320646e;
+    s[2] = 0x79622d32;
+    s[3] = 0x6b206574;
+    for (i in 0..8) {
+        s[4 + i] = le32(key, i * 4);
+    }
+    for (i in 0..4) {
+        s[12 + i] = le32(nonce16, i * 4);
+    }
+    chRounds(mut s);
+    var out = [0u8; 32];
+    for (i in 0..4) {
+        putLe32(mut out[..], i * 4, s[i]);
+        putLe32(mut out[..], 16 + i * 4, s[12 + i]);
+    }
+    return out;
+}
+
+/// XChaCha20's subkey and 12-byte nonce for a 24-byte nonce.
+fn xchachaSetup(key: Slice<u8>, nonce24: Slice<u8>, nonce12: borrow mut [u8; 12]) -> [u8; 32] {
+    for (i in 0..4) {
+        nonce12[i] = 0;
+    }
+    for (i in 0..8) {
+        nonce12[4 + i] = nonce24[16 + i];
+    }
+    return hchacha(key, nonce24[0..16]);
+}
+
+/// XORs `buf` with ChaCha20's keystream from byte `offset` of the stream that begins at block `first`.
+fn chachaXor(key: Slice<u8>, nonce12: Slice<u8>, first: u32, offset: u64, buf: SliceMut<u8>) {
+    var block = [0u8; 64];
+    var counter = first.wrappingAdd(truncate<u32>(offset / 64));
+    var skip = truncate<usize>(offset % 64);
+    var at: usize = 0;
+    while (at < buf.length) {
+        chachaBlock(key, counter, nonce12, mut block);
+        var i = skip;
+        while (i < 64 && at < buf.length) {
+            buf[at] ^= block[i];
+            i += 1;
+            at += 1;
+        }
+        skip = 0;
+        counter = counter.wrappingAdd(1);
+    }
+    Secret.wipe(mut block);
+}
+
+// ---- Poly1305 (26-bit limbs) ----
+
+struct Poly1305 {
+    r: [u32; 5];
+    h: [u32; 5];
+    pad: [u32; 4];
+
+    drop {
+        Secret.wipe(mut this.r);
+        Secret.wipe(mut this.h);
+        Secret.wipe(mut this.pad);
+    }
+}
+
+impl Poly1305 {
+    fn create(key: Slice<u8>) -> Poly1305 {
+        var p = Poly1305 { r: [0u32; 5], h: [0u32; 5], pad: [0u32; 4] };
+        p.r[0] = le32(key, 0) & 0x3ffffff;
+        p.r[1] = (le32(key, 3) >> 2) & 0x3ffff03;
+        p.r[2] = (le32(key, 6) >> 4) & 0x3ffc0ff;
+        p.r[3] = (le32(key, 9) >> 6) & 0x3f03fff;
+        p.r[4] = (le32(key, 12) >> 8) & 0x00fffff;
+        for (i in 0..4) {
+            p.pad[i] = le32(key, 16 + i * 4);
+        }
+        return p;
+    }
+
+    /// One full 16-byte block.
+    fn block(borrow mut this, m: Slice<u8>, at: usize) {
+        let mask: u32 = 0x3ffffff;
+        let r0 = this.r[0] as u64;
+        let r1 = this.r[1] as u64;
+        let r2 = this.r[2] as u64;
+        let r3 = this.r[3] as u64;
+        let r4 = this.r[4] as u64;
+        let s1 = r1 * 5;
+        let s2 = r2 * 5;
+        let s3 = r3 * 5;
+        let s4 = r4 * 5;
+        let h0 = (this.h[0] + (le32(m, at) & mask)) as u64;
+        let h1 = (this.h[1] + ((le32(m, at + 3) >> 2) & mask)) as u64;
+        let h2 = (this.h[2] + ((le32(m, at + 6) >> 4) & mask)) as u64;
+        let h3 = (this.h[3] + ((le32(m, at + 9) >> 6) & mask)) as u64;
+        let h4 = (this.h[4] + ((le32(m, at + 12) >> 8) | (1u32 << 24))) as u64;
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        let m64 = mask as u64;
+        var c = d0 >> 26;
+        this.h[0] = truncate<u32>(d0 & m64);
+        d1 += c;
+        c = d1 >> 26;
+        this.h[1] = truncate<u32>(d1 & m64);
+        d2 += c;
+        c = d2 >> 26;
+        this.h[2] = truncate<u32>(d2 & m64);
+        d3 += c;
+        c = d3 >> 26;
+        this.h[3] = truncate<u32>(d3 & m64);
+        d4 += c;
+        c = d4 >> 26;
+        this.h[4] = truncate<u32>(d4 & m64);
+        let h0n = (this.h[0] as u64) + c * 5;
+        this.h[0] = truncate<u32>(h0n & m64);
+        this.h[1] += truncate<u32>(h0n >> 26);
+    }
+
+    fn finish(borrow mut this) -> [u8; 16] {
+        let mask: u32 = 0x3ffffff;
+        var h0 = this.h[0];
+        var h1 = this.h[1];
+        var h2 = this.h[2];
+        var h3 = this.h[3];
+        var h4 = this.h[4];
+        var c = h1 >> 26;
+        h1 &= mask;
+        h2 += c;
+        c = h2 >> 26;
+        h2 &= mask;
+        h3 += c;
+        c = h3 >> 26;
+        h3 &= mask;
+        h4 += c;
+        c = h4 >> 26;
+        h4 &= mask;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= mask;
+        h1 += c;
+        var g0 = h0 + 5;
+        c = g0 >> 26;
+        g0 &= mask;
+        var g1 = h1 + c;
+        c = g1 >> 26;
+        g1 &= mask;
+        var g2 = h2 + c;
+        c = g2 >> 26;
+        g2 &= mask;
+        var g3 = h3 + c;
+        c = g3 >> 26;
+        g3 &= mask;
+        let g4 = (h4 + c).wrappingSub(1u32 << 26);
+        // All ones when h + 5 - 2^130 did not go below zero: then g is h mod 2^130 - 5.
+        let sel = (g4 >> 31).wrappingSub(1);
+        let keep = ~sel;
+        h0 = (h0 & keep) | (g0 & sel);
+        h1 = (h1 & keep) | (g1 & sel);
+        h2 = (h2 & keep) | (g2 & sel);
+        h3 = (h3 & keep) | (g3 & sel);
+        h4 = (h4 & keep) | (g4 & sel);
+        let w0 = h0 | (h1 << 26);
+        let w1 = (h1 >> 6) | (h2 << 20);
+        let w2 = (h2 >> 12) | (h3 << 14);
+        let w3 = (h3 >> 18) | (h4 << 8);
+        var out = [0u8; 16];
+        var f = (w0 as u64) + (this.pad[0] as u64);
+        putLe32(mut out[..], 0, truncate<u32>(f));
+        f = (w1 as u64) + (this.pad[1] as u64) + (f >> 32);
+        putLe32(mut out[..], 4, truncate<u32>(f));
+        f = (w2 as u64) + (this.pad[2] as u64) + (f >> 32);
+        putLe32(mut out[..], 8, truncate<u32>(f));
+        f = (w3 as u64) + (this.pad[3] as u64) + (f >> 32);
+        putLe32(mut out[..], 12, truncate<u32>(f));
+        return out;
+    }
+}
+
+/// The ChaCha20-Poly1305 tag of a ciphertext with no associated data.
+fn chachaPolyTag(key: Slice<u8>, nonce12: Slice<u8>, ct: Slice<u8>) -> [u8; 16] {
+    var block = [0u8; 64];
+    chachaBlock(key, 0, nonce12, mut block);
+    var p = Poly1305.create(block[0..32]);
+    Secret.wipe(mut block);
+    var at: usize = 0;
+    while (at + 16 <= ct.length) {
+        p.block(ct, at);
+        at += 16;
+    }
+    if (at < ct.length) {
+        var last = [0u8; 16];
+        for (i in at..ct.length) {
+            last[i - at] = ct[i];
+        }
+        p.block(last[..], 0);
+    }
+    var lens = [0u8; 16];
+    let n = ct.length as u64;
+    for (i in 0..8) {
+        lens[8 + i] = truncate<u8>(n >> ((i as u64) * 8));
+    }
+    p.block(lens[..], 0);
+    return p.finish();
+}
+
+// ---- AES-256 ----
+
+fn xtime(b: u8) -> u8 => (b << 1) ^ (if ((b & 0x80) != 0) 0x1bu8 else 0u8);
+
+struct Aes256 {
+    sbox: [u8; 256];
+    rk: [u8; 240];
+
+    drop {
+        Secret.wipe(mut this.rk);
+    }
+}
+
+impl Aes256 {
+    fn create(key: Slice<u8>) -> Aes256 {
+        var a = Aes256 { sbox: [0u8; 256], rk: [0u8; 240] };
+        // The S-box from the multiplicative inverse: p runs over the powers of 3, q over those of its inverse.
+        var p: u8 = 1;
+        var q: u8 = 1;
+        loop {
+            p = p ^ (p << 1) ^ (if ((p & 0x80) != 0) 0x1bu8 else 0u8);
+            q ^= q << 1;
+            q ^= q << 2;
+            q ^= q << 4;
+            if ((q & 0x80) != 0) {
+                q ^= 0x09;
+            }
+            let x = q ^ q.rotateLeft(1) ^ q.rotateLeft(2) ^ q.rotateLeft(3) ^ q.rotateLeft(4);
+            a.sbox[p as usize] = x ^ 0x63;
+            if (p == 1) {
+                break;
+            }
+        }
+        a.sbox[0] = 0x63;
+        for (i in 0..32) {
+            a.rk[i] = key[i];
+        }
+        var rcon: u8 = 1;
+        var i: usize = 8;
+        while (i < 60) {
+            var t = [a.rk[(i - 1) * 4], a.rk[(i - 1) * 4 + 1], a.rk[(i - 1) * 4 + 2], a.rk[(i - 1) * 4 + 3]];
+            if (i % 8 == 0) {
+                t = [a.sbox[t[1] as usize] ^ rcon, a.sbox[t[2] as usize], a.sbox[t[3] as usize], a.sbox[t[0] as usize]];
+                rcon = xtime(rcon);
+            } else if (i % 8 == 4) {
+                t = [a.sbox[t[0] as usize], a.sbox[t[1] as usize], a.sbox[t[2] as usize], a.sbox[t[3] as usize]];
+            }
+            for (k in 0..4) {
+                a.rk[i * 4 + k] = a.rk[(i - 8) * 4 + k] ^ t[k];
+            }
+            i += 1;
+        }
+        return a;
+    }
+
+    fn encrypt(borrow this, block: borrow mut [u8; 16]) {
+        for (i in 0..16) {
+            block[i] ^= this.rk[i];
+        }
+        for (round in 1..15) {
+            var s = [0u8; 16];
+            // SubBytes and ShiftRows: row r of column c comes from column c + r.
+            for (c in 0..4) {
+                for (r in 0..4) {
+                    s[r + 4 * c] = this.sbox[block[r + 4 * ((c + r) % 4)] as usize];
+                }
+            }
+            if (round < 14) {
+                for (c in 0..4) {
+                    let a0 = s[4 * c];
+                    let a1 = s[4 * c + 1];
+                    let a2 = s[4 * c + 2];
+                    let a3 = s[4 * c + 3];
+                    let all = a0 ^ a1 ^ a2 ^ a3;
+                    s[4 * c] = a0 ^ all ^ xtime(a0 ^ a1);
+                    s[4 * c + 1] = a1 ^ all ^ xtime(a1 ^ a2);
+                    s[4 * c + 2] = a2 ^ all ^ xtime(a2 ^ a3);
+                    s[4 * c + 3] = a3 ^ all ^ xtime(a3 ^ a0);
+                }
+            }
+            for (i in 0..16) {
+                block[i] = s[i] ^ this.rk[round * 16 + i];
+            }
+        }
+    }
+}
+
+/// Adds n to a 16-byte big-endian counter in its bytes from `top` on (0 for CTR's 128 bits, 12 for GCM's inc32).
+fn ctrAdd(ctr: borrow mut [u8; 16], n: u64, top: usize) {
+    var carry = n;
+    var i: usize = 16;
+    while (i > top && carry != 0) {
+        i -= 1;
+        let sum = (ctr[i] as u64) + (carry & 0xff);
+        ctr[i] = truncate<u8>(sum);
+        carry = (carry >> 8) + (sum >> 8);
+    }
+}
+
+/// XORs `buf` with AES-CTR's keystream from byte `offset`, the counter starting at `iv` (`top` as ctrAdd).
+fn aesCtrXor(aes: borrow Aes256, iv: Slice<u8>, top: usize, offset: u64, buf: SliceMut<u8>) {
+    var ctr = [0u8; 16];
+    for (i in 0..16) {
+        ctr[i] = iv[i];
+    }
+    ctrAdd(mut ctr, offset / 16, top);
+    var skip = truncate<usize>(offset % 16);
+    var at: usize = 0;
+    while (at < buf.length) {
+        var ks = ctr;
+        aes.encrypt(mut ks);
+        var i = skip;
+        while (i < 16 && at < buf.length) {
+            buf[at] ^= ks[i];
+            i += 1;
+            at += 1;
+        }
+        skip = 0;
+        ctrAdd(mut ctr, 1, top);
+    }
+}
+
+fn be64(b: Slice<u8>, at: usize) -> u64 {
+    var v: u64 = 0;
+    for (i in 0..8) {
+        v = (v << 8) | (b[at + i] as u64);
+    }
+    return v;
+}
+
+/// GHASH's state and key, as two 64-bit halves.
+struct Ghash {
+    hHi: u64;
+    hLo: u64;
+    yHi: u64;
+    yLo: u64;
+}
+
+impl Ghash {
+    /// Y = (Y ^ X) * H in GCM's bit-reflected GF(2^128), with masks in place of branches.
+    fn blockOf(borrow mut this, xHi: u64, xLo: u64) {
+        let aHi = this.yHi ^ xHi;
+        let aLo = this.yLo ^ xLo;
+        var zHi: u64 = 0;
+        var zLo: u64 = 0;
+        var vHi = this.hHi;
+        var vLo = this.hLo;
+        for (i in 0..128) {
+            let iu = truncate<u64>(i);
+            let bit = if (iu < 64) (aHi >> (63 - iu)) & 1 else (aLo >> (127 - iu)) & 1;
+            let m = 0u64.wrappingSub(bit);
+            zHi ^= vHi & m;
+            zLo ^= vLo & m;
+            let lsb = 0u64.wrappingSub(vLo & 1);
+            vLo = (vLo >> 1) | (vHi << 63);
+            vHi = (vHi >> 1) ^ (0xe100000000000000u64 & lsb);
+        }
+        this.yHi = zHi;
+        this.yLo = zLo;
+    }
+
+    /// Bytes, the last block padded with zeros.
+    fn write(borrow mut this, b: Slice<u8>) {
+        var at: usize = 0;
+        while (at < b.length) {
+            var blk = [0u8; 16];
+            var i: usize = 0;
+            while (i < 16 && at + i < b.length) {
+                blk[i] = b[at + i];
+                i += 1;
+            }
+            this.blockOf(be64(blk[..], 0), be64(blk[..], 8));
+            at += 16;
+        }
+    }
+}
+
+fn gcmSetup(aes: borrow Aes256, nonce: Slice<u8>, j0: borrow mut [u8; 16]) -> Ghash {
+    var h = [0u8; 16];
+    aes.encrypt(mut h);
+    var g = Ghash { hHi: be64(h[..], 0), hLo: be64(h[..], 8), yHi: 0, yLo: 0 };
+    if (nonce.length == 12) {
+        for (i in 0..12) {
+            j0[i] = nonce[i];
+        }
+        j0[15] = 1;
+    } else {
+        g.write(nonce);
+        g.blockOf(0, (nonce.length as u64) * 8);
+        for (i in 0..8) {
+            j0[i] = truncate<u8>(g.yHi >> (56 - (i as u64) * 8));
+            j0[8 + i] = truncate<u8>(g.yLo >> (56 - (i as u64) * 8));
+        }
+        g.yHi = 0;
+        g.yLo = 0;
+    }
+    return g;
+}
+
+fn gcmTag(aes: borrow Aes256, g: borrow mut Ghash, j0: borrow [u8; 16], ct: Slice<u8>) -> [u8; 16] {
+    g.write(ct);
+    g.blockOf(0, (ct.length as u64) * 8);
+    var t = *j0;
+    aes.encrypt(mut t);
+    for (i in 0..8) {
+        t[i] ^= truncate<u8>(g.yHi >> (56 - (i as u64) * 8));
+        t[8 + i] ^= truncate<u8>(g.yLo >> (56 - (i as u64) * 8));
+    }
+    return t;
+}
+
+// ---- What the file store uses ----
+
+/// An AEAD of nats-server's store (genEncryptionKey): XChaCha20-Poly1305, or AES-256-GCM with a 16-byte nonce.
+public struct StoreAead {
+    cipher: u8;
+    key: [u8; 32];
+
+    drop {
+        Secret.wipe(mut this.key);
+    }
+}
+
+impl StoreAead {
+    /// For a 32-byte key (a seed, or a PRF's output); null for another length or cipher.
+    public fn create(cipher: u8, key: Slice<u8>) -> StoreAead? {
+        if (key.length != 32 || cipher > STORE_AES) {
+            return null;
+        }
+        var a = StoreAead { cipher: cipher, key: [0u8; 32] };
+        for (i in 0..32) {
+            a.key[i] = key[i];
+        }
+        return a;
+    }
+
+    public fn nonceSize(borrow this) -> usize => if (this.cipher == STORE_CHACHA) 24 else 16;
+
+    /// Seal(dst, nonce, plain, nil) with dst the nonce: the nonce, the ciphertext and the 16-byte tag, appended.
+    public fn seal(
+        borrow this,
+        nonce: Slice<u8>,
+        plain: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, AllocError> {
+        out.extend(nonce)?;
+        let start = out.length;
+        out.extend(plain)?;
+        let end = out.length;
+        let tag = this.sealInPlace(nonce, mut out.viewMut()[start..end]);
+        return out.extend(tag[..]);
+    }
+
+    fn sealInPlace(borrow this, nonce: Slice<u8>, data: SliceMut<u8>) -> [u8; 16] {
+        if (this.cipher == STORE_CHACHA) {
+            var n12 = [0u8; 12];
+            var sub = xchachaSetup(this.key[..], nonce, mut n12);
+            chachaXor(sub[..], n12[..], 1, 0, data);
+            let tag = chachaPolyTag(sub[..], n12[..], data);
+            Secret.wipe(mut sub);
+            return tag;
+        }
+        let aes = Aes256.create(this.key[..]);
+        var j0 = [0u8; 16];
+        var g = gcmSetup(borrow aes, nonce, mut j0);
+        aesCtrXor(borrow aes, j0[..], 12, 16, data);
+        return gcmTag(borrow aes, mut g, borrow j0, data);
+    }
+
+    /// Open: the plain text of a nonce's ciphertext and tag, or null when the tag is not theirs.
+    public fn open(borrow this, nonce: Slice<u8>, sealed: Slice<u8>) -> Vector<u8>? {
+        if (sealed.length < 16) {
+            return null;
+        }
+        let n = sealed.length - 16;
+        let ct = sealed[0..n];
+        var expected = [0u8; 16];
+        if (this.cipher == STORE_CHACHA) {
+            var n12 = [0u8; 12];
+            var sub = xchachaSetup(this.key[..], nonce, mut n12);
+            expected = chachaPolyTag(sub[..], n12[..], ct);
+            Secret.wipe(mut sub);
+        } else {
+            let aes = Aes256.create(this.key[..]);
+            var j0 = [0u8; 16];
+            var g = gcmSetup(borrow aes, nonce, mut j0);
+            expected = gcmTag(borrow aes, mut g, borrow j0, ct);
+        }
+        if (!ConstantTime.equal(expected[..], sealed[n..sealed.length])) {
+            return null;
+        }
+        var out = Vector<u8>.create();
+        if (!out.extend(ct).isOk()) {
+            return null;
+        }
+        if (this.cipher == STORE_CHACHA) {
+            var n12 = [0u8; 12];
+            var sub = xchachaSetup(this.key[..], nonce, mut n12);
+            chachaXor(sub[..], n12[..], 1, 0, out.viewMut());
+            Secret.wipe(mut sub);
+        } else {
+            let aes = Aes256.create(this.key[..]);
+            var j0 = [0u8; 16];
+            let _ = gcmSetup(borrow aes, nonce, mut j0);
+            aesCtrXor(borrow aes, j0[..], 12, 16, out.viewMut());
+        }
+        return out;
+    }
+}
+
+/// A block's keystream (genBlockEncryptionKey: XChaCha20 with a 24-byte nonce, AES-256-CTR with a 16-byte one),
+/// XORed into `buf` as the bytes at `offset` of the block file.
+public fn storeXor(cipher: u8, seed: Slice<u8>, nonce: Slice<u8>, offset: u64, buf: SliceMut<u8>) {
+    if (buf.length == 0) {
+        return;
+    }
+    if (cipher == STORE_CHACHA) {
+        var n12 = [0u8; 12];
+        var sub = xchachaSetup(seed, nonce, mut n12);
+        chachaXor(sub[..], n12[..], 0, offset, buf);
+        Secret.wipe(mut sub);
+        return;
+    }
+    let aes = Aes256.create(seed);
+    aesCtrXor(borrow aes, nonce, 0, offset, buf);
+}
+
+/// A key file's least length (minBlkKeySize): an AES nonce, the sealed 32-byte seed, its tag.
+const STORE_MIN_KEY_FILE: usize = 64;
+
+/// jsKeyGen: HMAC-SHA-256 under the JetStream key of the account's name, then the context.
+fn storePrf(key: Slice<u8>, account: StringView, context: Slice<u8>) -> [u8; 32] {
+    var h = HmacSha256.create(key);
+    h.update(account.bytes());
+    h.update(context);
+    return h.finish();
+}
+
+/// An asset's key (genEncryptionKeys): a random seed, sealed under a key the PRF makes from the asset's context. The
+/// seed is the AEAD key of the asset's metadata (and a consumer's state); with the sealing nonce, a block's
+/// keystream. `file` is what the key file holds: the nonce, the sealed seed, its tag. `converted` when it was opened
+/// with the other cipher or the previous key (written again with the current ones).
+public struct StoreKey {
+    public cipher: u8;
+    seed: [u8; 32];
+    nonce: Vector<u8>;
+    public file: Vector<u8>;
+    public converted: bool;
+
+    drop {
+        Secret.wipe(mut this.seed);
+    }
+}
+
+impl StoreKey {
+    public fn copy(borrow this) -> Result<StoreKey, AllocError> {
+        var k = StoreKey {
+            cipher: this.cipher,
+            seed: this.seed,
+            nonce: Vector<u8>.create(),
+            file: Vector<u8>.create(),
+            converted: this.converted,
+        };
+        k.nonce.extend(this.nonce.view())?;
+        k.file.extend(this.file.view())?;
+        return Ok(k);
+    }
+
+    fn aead(borrow this) -> StoreAead => StoreAead { cipher: this.cipher, key: this.seed };
+
+    /// aek.Seal(nonce, nonce, plain, nil) with a random nonce: metadata and a consumer's state as written.
+    public fn seal(borrow this, plain: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+        let a = this.aead();
+        var nonce = [0u8; 24];
+        let ns = a.nonceSize();
+        let _ = Random.fill(mut nonce[0..ns]);
+        var out = Vector<u8>.create();
+        a.seal(nonce[0..ns], plain, mut out)?;
+        return Ok(out);
+    }
+
+    /// The plain text of what `seal` wrote; null when it is not.
+    public fn open(borrow this, sealed: Slice<u8>) -> Vector<u8>? {
+        let a = this.aead();
+        let ns = a.nonceSize();
+        if (sealed.length < ns + 16) {
+            return null;
+        }
+        return a.open(sealed[0..ns], sealed[ns..sealed.length]);
+    }
+
+    /// A block's bytes at `offset` encrypted or decrypted (encryptOrDecryptIfNeeded and the writes' XORKeyStream).
+    public fn xor(borrow this, offset: u64, buf: SliceMut<u8>) {
+        storeXor(this.cipher, this.seed[..], this.nonce.view(), offset, buf);
+    }
+}
+
+/// The store's encryption (jetstream's key, prev_key and cipher): the key's text, the previous key's (empty when
+/// none) and the cipher of what is written.
+public struct StoreCrypt {
+    public cipher: u8;
+    key: Vector<u8>;
+    prev: Vector<u8>;
+
+    drop {
+        let n = this.key.length;
+        Secret.wipe(mut this.key[0..n]);
+        let p = this.prev.length;
+        Secret.wipe(mut this.prev[0..p]);
+    }
+}
+
+impl StoreCrypt {
+    public fn create(cipher: u8, key: StringView, prev: StringView) -> Result<StoreCrypt, AllocError> {
+        var c = StoreCrypt { cipher: cipher, key: Vector<u8>.create(), prev: Vector<u8>.create() };
+        c.key.extend(key.bytes())?;
+        c.prev.extend(prev.bytes())?;
+        return Ok(c);
+    }
+
+    public fn copy(borrow this) -> Result<StoreCrypt, AllocError> {
+        var c = StoreCrypt { cipher: this.cipher, key: Vector<u8>.create(), prev: Vector<u8>.create() };
+        c.key.extend(this.key.view())?;
+        c.prev.extend(this.prev.view())?;
+        return Ok(c);
+    }
+
+    /// genEncryptionKeys for an asset's context (a stream's name, "<stream>:<block>", "<stream>.<consumer>").
+    public fn newKey(borrow this, account: StringView, context: Slice<u8>) -> Result<StoreKey, AllocError> {
+        var rb = storePrf(this.key.view(), account, context);
+        let kek = StoreAead { cipher: this.cipher, key: rb };
+        Secret.wipe(mut rb);
+        var k = StoreKey {
+            cipher: this.cipher,
+            seed: [0u8; 32],
+            nonce: Vector<u8>.create(),
+            file: Vector<u8>.create(),
+            converted: false,
+        };
+        let _ = Random.fill(mut k.seed[..]);
+        var nonce = [0u8; 24];
+        let ns = kek.nonceSize();
+        let _ = Random.fill(mut nonce[0..ns]);
+        k.nonce.extend(nonce[0..ns])?;
+        kek.seal(nonce[0..ns], k.seed[..], mut k.file)?;
+        return Ok(k);
+    }
+
+    /// A key file opened (recoverAEK, loadEncryptionForMsgBlock, decryptMeta): with the key and the cipher, else the
+    /// other cipher, else (`withPrev`) the previous key with either; a consumer's key never tries the previous key
+    /// (consumerFileStore.convertCipher). Null when none opens it.
+    public fn openKey(
+        borrow this,
+        account: StringView,
+        context: Slice<u8>,
+        file: Slice<u8>,
+        withPrev: bool,
+    ) -> StoreKey? {
+        if (file.length < STORE_MIN_KEY_FILE) {
+            return null;
+        }
+        let other = if (this.cipher == STORE_CHACHA) STORE_AES else STORE_CHACHA;
+        for (attempt in 0..4) {
+            let key = if (attempt < 2) this.key.view() else this.prev.view();
+            if (key.length == 0 || (attempt >= 2 && !withPrev)) {
+                continue;
+            }
+            let cipher = if (attempt % 2 == 0) this.cipher else other;
+            var rb = storePrf(key, account, context);
+            let kek = StoreAead { cipher: cipher, key: rb };
+            Secret.wipe(mut rb);
+            let ns = kek.nonceSize();
+            if (file.length < ns + 16) {
+                continue;
+            }
+            match (kek.open(file[0..ns], file[ns..file.length])) {
+                Some(seed) => {
+                    if (seed.length != 32) {
+                        continue;
+                    }
+                    var k = StoreKey {
+                        cipher: cipher,
+                        seed: [0u8; 32],
+                        nonce: Vector<u8>.create(),
+                        file: Vector<u8>.create(),
+                        converted: attempt > 0,
+                    };
+                    for (i in 0..32) {
+                        k.seed[i] = seed[i];
+                    }
+                    var s = seed;
+                    let n = s.length;
+                    Secret.wipe(mut s[0..n]);
+                    if (!k.nonce.extend(file[0..ns]).isOk() || !k.file.extend(file).isOk()) {
+                        return null;
+                    }
+                    return k;
+                }
+                null => {}
+            }
+        }
+        return null;
+    }
+}
