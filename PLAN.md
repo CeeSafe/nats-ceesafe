@@ -1720,7 +1720,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
-| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e next (KV and object store through nats.go) | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
+| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
@@ -2227,6 +2227,32 @@ What was run, 2026-12-02:
 - The full regression with the alloc sweep (137 tests, 0 failures in 10,405 sweep runs): every suite the same but
   two older `js` cases, which a router change had broken (it silenced "no responders" for pull requests and direct
   gets that nothing takes, which nats-server does answer); with it undone, suite `js` again: 38 cases, all the same.
+
+**Step 5e, the KV and object stores through nats.go** (2026-12-02; nats.go v1.55.0's `jetstream` package, kv.go and
+object.go): no server changes were needed. Both stores are streams with conventions the client keeps (`KV_<bucket>`
+with `$KV.<bucket>.>`, per-subject history, rollups for purges and object metadata, direct gets; `OBJ_<bucket>` with
+chunk and metadata subjects), so steps 1 to 5d already answer them. Not checked here: a KV mirror's reads through
+`mirror_direct` (a plain mirror bucket reads its own prefix in nats.go, so both servers find nothing for it, and an
+external mirror is not set up), and anything clustered (step 7).
+
+What was run, 2026-12-02 (a Go checker in the scratchpad, the same program against each server, its lines compared):
+- **The KV store** on memory and file: create (twice, a bad name), put, get, get by revision, create and update
+  with the right and wrong revisions, delete, purge, history, keys and filtered keys, watch (all, a key with history,
+  updates only), purge deletes, status with the stream's configuration and state, a bucket update and a value over
+  its maximum; key TTLs, purge TTLs and limit markers (and one under 1 s refused); compression, the history limit,
+  mirror and sourcing buckets, bucket names and statuses, deletes.
+- **The object store** on memory and file: a 300 KB object in three chunks (read back intact, same digest), a
+  small one in 5-byte chunks with headers and metadata, an empty one, replace, metadata update (rename), links to
+  an object and to a bucket, delete and show deleted, list, watch, status, seal and a put refused after it, names,
+  deletes.
+- **Publishing and consuming:** message ids and duplicates, expected last sequence and stream, no stream, async
+  publishing; a pull consumer's fetch, metadata, info, consume and next; an ordered consumer; a push consumer
+  through the older JetStream context.
+- 277 lines, the same in three runs in a row. One race in nats-server itself was taken out of the checker: a watch
+  delta (pending count) for a put followed at once by another write was 1 or 0 on nats-server alone.
+- **File stores across a restart:** a bucket (history, a delete, a purge) and an object store (a two-chunk object,
+  a deleted one) written by one server and read by the same or the other, which then writes more: all four pairings
+  give the same reads.
 
 ## Later phases
 
