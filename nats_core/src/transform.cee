@@ -1,0 +1,783 @@
+// Subject transforms (PLAN.md, phase 4 step 5b): nats-server's subject_transform.go, for a stream's
+// subject_transform and republish (and the sources' transforms later): a destination's tokens are literal, or a
+// mapping function of the source's wildcard tokens: $n and {{wildcard(n)}}, {{partition(n, ...)}},
+// {{splitFromLeft}}, {{splitFromRight}}, {{sliceFromLeft}}, {{sliceFromRight}}, {{left}}, {{right}}, {{split}},
+// {{random}}.
+
+const TR_NONE: u8 = 0;
+const TR_BAD: u8 = 1;
+const TR_PARTITION: u8 = 2;
+const TR_WILDCARD: u8 = 3;
+const TR_SPLIT_FROM_LEFT: u8 = 4;
+const TR_SPLIT_FROM_RIGHT: u8 = 5;
+const TR_SLICE_FROM_LEFT: u8 = 6;
+const TR_SLICE_FROM_RIGHT: u8 = 7;
+const TR_SPLIT: u8 = 8;
+const TR_LEFT: u8 = 9;
+const TR_RIGHT: u8 = 10;
+const TR_RANDOM: u8 = 11;
+
+/// Why a transform could not be made or applied: its text as nats-server's error gives it.
+public struct TransformError {
+    public text: String;
+}
+
+fn trNoMem() -> TransformError => trError("no memory", "".bytes());
+
+fn trError(what: StringView, token: Slice<u8>) -> TransformError {
+    var s = String.create();
+    let _ = s.append(what);
+    if (token.length > 0) {
+        let _ = s.append(" in ");
+        let _ = s.append(StringView.fromUtf8(token) ?? "");
+    }
+    return TransformError { text: s };
+}
+
+const TR_NOT_ENOUGH: StringView = "invalid mapping destination: not enough arguments passed to the function";
+const TR_TOO_MANY: StringView = "invalid mapping destination: too many arguments passed to the function";
+const TR_INVALID_ARG: StringView = "invalid mapping destination: function argument is invalid or in the wrong format";
+const TR_OUT_OF_RANGE: StringView = "invalid mapping destination: wildcard index out of range";
+const TR_UNKNOWN: StringView = "invalid mapping destination: unknown function";
+const TR_NOT_AVAILABLE: StringView = "invalid mapping destination: function is not available in this context";
+const TR_IMPORT_ONLY: StringView =
+    "invalid mapping destination: the only mapping function allowed for import transforms is {{Wildcard()}}";
+const TR_NOT_ALL: StringView = "invalid mapping destination: not using all of the token wildcard(s)";
+
+/// A destination token's function: its kind, the source tokens it reads, an integer and a text argument.
+struct TrFunc {
+    kind: u8;
+    indexes: Vector<i64>;
+    intArg: i32;
+    textArg: Vector<u8>;
+}
+
+/// A transform from a source pattern to a destination.
+public struct SubjectTransform {
+    src: Vector<u8>;
+    dest: Vector<u8>;
+    stoks: Vector<Vector<u8>>;
+    dtoks: Vector<Vector<u8>>;
+    funcs: Vector<TrFunc>;
+}
+
+fn trTokens(subject: Slice<u8>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..subject.length + 1) {
+        if (i == subject.length || subject[i] == 46u8) {
+            var t = Vector<u8>.create();
+            t.extend(subject[start..i])?;
+            out.push(t)?;
+            start = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+fn trIsSpace(b: u8) -> bool => b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8;
+
+/// strconv.Atoi: an optional sign and decimal digits, within 64 bits.
+fn trAtoi(text: Slice<u8>) -> i64? {
+    if (text.length == 0) {
+        return null;
+    }
+    var at: usize = 0;
+    var negative = false;
+    if (text[0] == 43u8 || text[0] == 45u8) {
+        negative = text[0] == 45u8;
+        at = 1;
+        if (text.length == 1) {
+            return null;
+        }
+    }
+    var v: i64 = 0;
+    while (at < text.length) {
+        let c = text[at];
+        if (c < 48u8 || c > 57u8) {
+            return null;
+        }
+        v = v.checkedMul(10) ?? { return null; };
+        v = v.checkedAdd((c - 48u8) as i64) ?? { return null; };
+        at += 1;
+    }
+    return if (negative) 0 - v else v;
+}
+
+/// strings.Trim(s, " ").
+fn trTrim(s: Slice<u8>) -> Slice<u8> {
+    var a: usize = 0;
+    var b = s.length;
+    while (a < b && s[a] == 32u8) {
+        a += 1;
+    }
+    while (b > a && s[b - 1] == 32u8) {
+        b -= 1;
+    }
+    return s[a..b];
+}
+
+/// The mapping function regex {{\s*<name>\s*\((.*)\)\s*}} (the name's first letter in either case) found in
+/// `token`, and its arguments split at `,\s*`; null when it is not there.
+fn trFunctionArgs(token: Slice<u8>, name: StringView) -> Vector<Vector<u8>>? {
+    let n = name.bytes();
+    var p: usize = 0;
+    while (p + 2 <= token.length) {
+        if (token[p] == 123u8 && token[p + 1] == 123u8) {
+            var i = p + 2;
+            while (i < token.length && trIsSpace(token[i])) {
+                i += 1;
+            }
+            var ok = i + n.length <= token.length;
+            if (ok) {
+                for (k in 0..n.length) {
+                    let c = token[i + k];
+                    let want = n[k];
+                    let same = c == want || (k == 0 && (c | 32u8) == (want | 32u8));
+                    if (!same) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                i += n.length;
+                while (i < token.length && trIsSpace(token[i])) {
+                    i += 1;
+                }
+                if (i < token.length && token[i] == 40u8) {
+                    let argStart = i + 1;
+                    // (.*) is greedy: the last ')' that has \s*}} after it.
+                    var end: usize? = null;
+                    var q = token.length;
+                    while (q > argStart) {
+                        q -= 1;
+                        if (token[q] == 41u8) {
+                            var r = q + 1;
+                            while (r < token.length && trIsSpace(token[r])) {
+                                r += 1;
+                            }
+                            if (r + 2 <= token.length && token[r] == 125u8 && token[r + 1] == 125u8) {
+                                end = q;
+                                break;
+                            }
+                        }
+                    }
+                    match (end) {
+                        Some(e) => {
+                            var args = Vector<Vector<u8>>.create();
+                            let inner = token[argStart..e];
+                            var s: usize = 0;
+                            var j: usize = 0;
+                            while (j <= inner.length) {
+                                if (j == inner.length || inner[j] == 44u8) {
+                                    var a = Vector<u8>.create();
+                                    if (!a.extend(inner[s..j]).isOk() || !args.push(a).isOk()) {
+                                        return null;
+                                    }
+                                    j += 1;
+                                    while (j < inner.length && trIsSpace(inner[j])) {
+                                        j += 1;
+                                    }
+                                    s = j;
+                                    if (j == inner.length + 1) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                j += 1;
+                            }
+                            return args;
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+    return null;
+}
+
+fn trFunc(kind: u8, indexes: Vector<i64>, intArg: i32, textArg: Vector<u8>) -> TrFunc => TrFunc {
+    kind: kind,
+    indexes: indexes,
+    intArg: intArg,
+    textArg: textArg,
+};
+
+fn trOne(i: i64) -> Vector<i64> {
+    var v = Vector<i64>.create();
+    let _ = v.push(i);
+    return v;
+}
+
+/// transformIndexIntArgsHelper.
+fn trIndexInt(token: Slice<u8>, args: borrow Vector<Vector<u8>>, kind: u8) -> Result<TrFunc, TransformError> {
+    if (args.length < 2) {
+        return Err(trError(TR_NOT_ENOUGH, token));
+    }
+    if (args.length > 2) {
+        return Err(trError(TR_TOO_MANY, token));
+    }
+    let i = trAtoi(trTrim(args[0].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+    let n = trAtoi(trTrim(args[1].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+    let n32 = checkedTruncate<i32>(n) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+    return Ok(trFunc(kind, trOne(i), n32, Vector<u8>.create()));
+}
+
+/// indexPlaceHolders: a destination token's function.
+fn trPlaceholder(token: Slice<u8>) -> Result<TrFunc, TransformError> {
+    let none = trFunc(TR_NONE, trOne(-1), -1, Vector<u8>.create());
+    if (token.length <= 1) {
+        return Ok(none);
+    }
+    if (token[0] == 36u8) {
+        // $n, kept from the first mapping format; another $ token is literal.
+        return match (trAtoi(token[1..token.length])) {
+            Some(n) => Ok(trFunc(TR_WILDCARD, trOne(n), -1, Vector<u8>.create())),
+            null => Ok(none),
+        };
+    }
+    let l = token.length;
+    let isFunction = l > 4 && token[0] == 123u8 && token[1] == 123u8 && token[l - 2] == 125u8 && token[l - 1] == 125u8;
+    if (!isFunction) {
+        return Ok(none);
+    }
+    // The account functions are resolved where a subject is installed, never in a transform.
+    let accountFns = ["account-hash-import", "account-hash-leaf-remote", "account-hash"];
+    for (k in 0..accountFns.length) {
+        if (trFunctionArgsAnyCase(token, accountFns[k])) {
+            return Err(trError(TR_NOT_AVAILABLE, token));
+        }
+    }
+    match (trFunctionArgs(token, "wildcard")) {
+        Some(args) => {
+            if (args.length == 1 && args[0].length == 0) {
+                return Err(trError(TR_NOT_ENOUGH, token));
+            }
+            if (args.length != 1) {
+                return Err(trError(TR_TOO_MANY, token));
+            }
+            let i = trAtoi(trTrim(args[0].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+            return Ok(trFunc(TR_WILDCARD, trOne(i), -1, Vector<u8>.create()));
+        }
+        null => {}
+    }
+    match (trFunctionArgs(token, "partition")) {
+        Some(args) => {
+            let n = trAtoi(trTrim(args[0].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+            if (n > 2147483647) {
+                return Err(trError(TR_INVALID_ARG, token));
+            }
+            var indexes = Vector<i64>.create();
+            for (k in 1..args.length) {
+                let i = trAtoi(trTrim(args[k].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+                if (!indexes.push(i).isOk()) {
+                    return Err(trError("no memory", "".bytes()));
+                }
+            }
+            return Ok(trFunc(TR_PARTITION, indexes, truncate<i32>(n), Vector<u8>.create()));
+        }
+        null => {}
+    }
+    let pairs = ["splitFromLeft", "splitFromRight", "sliceFromLeft", "sliceFromRight", "right", "left"];
+    let kinds = [TR_SPLIT_FROM_LEFT, TR_SPLIT_FROM_RIGHT, TR_SLICE_FROM_LEFT, TR_SLICE_FROM_RIGHT, TR_RIGHT, TR_LEFT];
+    for (k in 0..pairs.length) {
+        match (trFunctionArgsCamel(token, pairs[k])) {
+            Some(args) => { return trIndexInt(token, borrow args, kinds[k]); }
+            null => {}
+        }
+    }
+    match (trFunctionArgs(token, "split")) {
+        Some(args) => {
+            if (args.length < 2) {
+                return Err(trError(TR_NOT_ENOUGH, token));
+            }
+            if (args.length > 2) {
+                return Err(trError(TR_TOO_MANY, token));
+            }
+            let i = trAtoi(trTrim(args[0].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+            let delim = args[1].view();
+            for (k in 0..delim.length) {
+                if (delim[k] == 32u8 || delim[k] == 46u8) {
+                    return Err(trError(TR_INVALID_ARG, token));
+                }
+            }
+            var d = Vector<u8>.create();
+            let _ = d.extend(delim);
+            return Ok(trFunc(TR_SPLIT, trOne(i), -1, d));
+        }
+        null => {}
+    }
+    match (trFunctionArgs(token, "random")) {
+        Some(args) => {
+            if (args.length != 1) {
+                return Err(trError(TR_NOT_ENOUGH, token));
+            }
+            let n = trAtoi(trTrim(args[0].view())) ?? { return Err(trError(TR_INVALID_ARG, token)); };
+            if (n > 2147483647) {
+                return Err(trError(TR_INVALID_ARG, token));
+            }
+            return Ok(trFunc(TR_RANDOM, Vector<i64>.create(), truncate<i32>(n), Vector<u8>.create()));
+        }
+        null => {}
+    }
+    return Err(trError(TR_UNKNOWN, token));
+}
+
+/// A camel-case function name as nats-server's regexes take it: each capital letter, and the first, in either case
+/// ([sS]plit[fF]rom[lL]eft).
+fn trFunctionArgsCamel(token: Slice<u8>, name: StringView) -> Vector<Vector<u8>>? {
+    // Try every variant of the letters that may change case: at most 3 here, so 8 spellings.
+    let n = name.bytes();
+    var positions = Vector<usize>.create();
+    for (k in 0..n.length) {
+        if (k == 0 || (n[k] >= 65u8 && n[k] <= 90u8)) {
+            if (!positions.push(k).isOk()) {
+                return null;
+            }
+        }
+    }
+    let variants = 1usize << positions.length;
+    for (v in 0..variants) {
+        var spelled = Vector<u8>.create();
+        if (!spelled.extend(n).isOk()) {
+            return null;
+        }
+        for (k in 0..positions.length) {
+            let at = positions[k];
+            let upper = ((v >> k) & 1) == 1;
+            spelled[at] = if (upper) spelled[at] & 0xdf else spelled[at] | 32u8;
+        }
+        match (trFunctionArgsExact(token, spelled.view())) {
+            Some(a) => { return a; }
+            null => {}
+        }
+    }
+    return null;
+}
+
+/// The function with this exact name (no case changed).
+fn trFunctionArgsExact(token: Slice<u8>, name: Slice<u8>) -> Vector<Vector<u8>>? {
+    // trFunctionArgs folds the first letter only; with the first letter fixed here it is exact.
+    let text = StringView.fromUtf8(name) ?? { return null; };
+    return trFunctionArgs(token, text);
+}
+
+/// The account functions' regexes ([aA]ccount-[hH]ash...): whether the token has one.
+fn trFunctionArgsAnyCase(token: Slice<u8>, name: StringView) -> bool => trFunctionArgsCamelDash(token, name);
+
+/// [aA]ccount-[hH]ash-[iI]mport: each letter after a dash in either case.
+fn trFunctionArgsCamelDash(token: Slice<u8>, name: StringView) -> bool {
+    let n = name.bytes();
+    var positions = Vector<usize>.create();
+    for (k in 0..n.length) {
+        if (k == 0 || n[k - 1] == 45u8) {
+            if (!positions.push(k).isOk()) {
+                return false;
+            }
+        }
+    }
+    let variants = 1usize << positions.length;
+    for (v in 0..variants) {
+        var spelled = Vector<u8>.create();
+        if (!spelled.extend(n).isOk()) {
+            return false;
+        }
+        for (k in 0..positions.length) {
+            let at = positions[k];
+            let upper = ((v >> k) & 1) == 1;
+            spelled[at] = if (upper) spelled[at] & 0xdf else spelled[at] | 32u8;
+        }
+        if (trFunctionArgsExact(token, spelled.view()).isSome()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// subjectInfo: valid, the tokens, the partial wildcards, whether it ends with '>'.
+fn trSubjectInfo(subject: Slice<u8>, npwcs: borrow mut i64, fwc: borrow mut bool) -> bool {
+    *npwcs = 0;
+    *fwc = false;
+    if (subject.length == 0) {
+        return false;
+    }
+    var start: usize = 0;
+    for (i in 0..subject.length + 1) {
+        if (i == subject.length || subject[i] == 46u8) {
+            let t = subject[start..i];
+            if (t.length == 0 || *fwc) {
+                return false;
+            }
+            if (t.length == 1) {
+                if (t[0] == 62u8) {
+                    *fwc = true;
+                } else if (t[0] == 42u8) {
+                    *npwcs += 1;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+/// NewSubjectTransformWithStrict: null when the destination is empty (no transform).
+public fn newSubjectTransform(
+    src0: Slice<u8>,
+    dest: Slice<u8>,
+    strict: bool,
+) -> Result<SubjectTransform?, TransformError> {
+    if (dest.length == 0) {
+        return Ok(null);
+    }
+    let src = if (src0.length == 0) ">".bytes() else src0;
+    var npwcs: i64 = 0;
+    var hasFwc = false;
+    var dnpwcs: i64 = 0;
+    var dHasFwc = false;
+    let sv = trSubjectInfo(src, mut npwcs, mut hasFwc);
+    let dv = trSubjectInfo(dest, mut dnpwcs, mut dHasFwc);
+    if (!sv || !dv || dnpwcs > 0 || hasFwc != dHasFwc) {
+        return Err(trError("invalid subject", "".bytes()));
+    }
+    let stoks = match (trTokens(src)) {
+        Ok(t) => t,
+        Err(_) => { return Err(trNoMem()); }
+    };
+    let dtoks = match (trTokens(dest)) {
+        Ok(t) => t,
+        Err(_) => { return Err(trNoMem()); }
+    };
+    var funcs = Vector<TrFunc>.create();
+    if (npwcs > 0 || hasFwc) {
+        // The source's partial wildcards by number (1, 2, ...): their token positions.
+        var sti = Vector<i64>.create();
+        for (i in 0..stoks.length) {
+            if (stoks[i].length == 1 && stoks[i][0] == 42u8 && !sti.push(truncate<i64>(i)).isOk()) {
+                return Err(trNoMem());
+            }
+        }
+        var nphs: i64 = 0;
+        for (d in 0..dtoks.length) {
+            let f = trPlaceholder(dtoks[d].view())?;
+            if (strict && f.kind != TR_NONE && f.kind != TR_WILDCARD) {
+                return Err(trError(TR_IMPORT_ONLY, dtoks[d].view()));
+            }
+            if (f.kind == TR_NONE || f.kind == TR_RANDOM) {
+                if (!funcs.push(f).isOk()) {
+                    return Err(trNoMem());
+                }
+                continue;
+            }
+            nphs += truncate<i64>(f.indexes.length);
+            var stis = Vector<i64>.create();
+            for (k in 0..f.indexes.length) {
+                let w = f.indexes[k];
+                if (w > npwcs) {
+                    var at = String.create();
+                    let ok = at.append(StringView.fromUtf8(dtoks[d].view()) ?? "").isOk() && at.append(": [").isOk() &&
+                        at.appendNumber(w).isOk() && at.append("]").isOk();
+                    if (!ok) {
+                        return Err(trNoMem());
+                    }
+                    return Err(trError(TR_OUT_OF_RANGE, at.view().bytes()));
+                }
+                // A map lookup: an index with no wildcard (0, or below) reads token 0.
+                let pos = if (w >= 1) sti[truncate<usize>(w - 1)] else 0;
+                if (!stis.push(pos).isOk()) {
+                    return Err(trNoMem());
+                }
+            }
+            if (!funcs.push(trFunc(f.kind, stis, f.intArg, f.textArg)).isOk()) {
+                return Err(trNoMem());
+            }
+        }
+        if (strict && nphs < npwcs) {
+            return Err(trError(TR_NOT_ALL, dest));
+        }
+    } else {
+        for (d in 0..dtoks.length) {
+            let f = trPlaceholder(dtoks[d].view())?;
+            if (f.kind == TR_NONE) {
+                if (!funcs.push(f).isOk()) {
+                    return Err(trNoMem());
+                }
+            } else if (f.kind == TR_RANDOM || f.kind == TR_PARTITION) {
+                if (!funcs.push(trFunc(f.kind, Vector<i64>.create(), f.intArg, Vector<u8>.create())).isOk()) {
+                    return Err(trNoMem());
+                }
+            } else {
+                return Err(trError(TR_OUT_OF_RANGE, dtoks[d].view()));
+            }
+        }
+    }
+    var s = Vector<u8>.create();
+    var t = Vector<u8>.create();
+    if (!s.extend(src).isOk() || !t.extend(dest).isOk()) {
+        return Err(trNoMem());
+    }
+    return Ok(SubjectTransform { src: s, dest: t, stoks: stoks, dtoks: dtoks, funcs: funcs });
+}
+
+/// FNV-1a, 32 bits.
+fn trFnv32a(key: Slice<u8>) -> u32 {
+    var h: u32 = 2166136261;
+    for (i in 0..key.length) {
+        h ^= key[i] as u32;
+        h = h.wrappingMul(16777619);
+    }
+    return h;
+}
+
+fn trToken(tokens: borrow Vector<Vector<u8>>, i: i64) -> Slice<u8> {
+    if (i < 0 || truncate<usize>(i) >= tokens.length) {
+        return "".bytes();
+    }
+    return tokens[truncate<usize>(i)].view();
+}
+
+impl SubjectTransform {
+    public fn source(borrow this) -> Slice<u8> => this.src.view();
+
+    public fn destination(borrow this) -> Slice<u8> => this.dest.view();
+
+    /// Match: the subject mapped when it matches the source; null when it does not (ErrNoTransforms) or is not a
+    /// literal subject.
+    public fn matchSubject(borrow this, subject: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+        let srcAll = this.src.view() == ">".bytes();
+        if (srcAll && this.dest.view() == ">".bytes()) {
+            var same = Vector<u8>.create();
+            same.extend(subject)?;
+            return Ok(same);
+        }
+        if (!isValidLiteralSubject(subject)) {
+            return Ok(null);
+        }
+        if (srcAll || isSubsetMatch(subject, this.src.view())) {
+            return Ok(this.transformSubject(subject)?);
+        }
+        return Ok(null);
+    }
+
+    /// TransformTokenizedSubject.
+    public fn transformSubject(borrow this, subject: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+        var b = Vector<u8>.create();
+        if (this.funcs.length == 0) {
+            b.extend(this.dest.view())?;
+            return Ok(b);
+        }
+        let tokens = trTokens(subject)?;
+        let li = this.funcs.length - 1;
+        for (i in 0..this.funcs.length) {
+            let f = borrow this.funcs[i];
+            if (f.kind == TR_NONE) {
+                if (this.dtoks[i].view() == ">".bytes()) {
+                    break;
+                }
+                b.extend(this.dtoks[i].view())?;
+            } else if (f.kind == TR_PARTITION) {
+                var key = Vector<u8>.create();
+                if (f.indexes.length > 0) {
+                    for (k in 0..f.indexes.length) {
+                        key.extend(trToken(borrow tokens, f.indexes[k]))?;
+                    }
+                } else {
+                    key.extend(subject)?;
+                }
+                let n = f.intArg;
+                if (n == 0) {
+                    b.push(48u8)?;
+                } else {
+                    appendDecimal(mut b, (trFnv32a(key.view()) % truncate<u32>(n)) as u64)?;
+                }
+            } else if (f.kind == TR_RANDOM) {
+                let n = f.intArg;
+                if (n <= 0) {
+                    b.push(48u8)?;
+                } else {
+                    let r = match (Random.below(truncate<u64>(n))) {
+                        Ok(x) => x,
+                        Err(_) => 0,
+                    };
+                    appendDecimal(mut b, r)?;
+                }
+            } else {
+                let token = if (f.indexes.length > 0) trToken(borrow tokens, f.indexes[0]) else "".bytes();
+                let len = token.length;
+                let n = f.intArg as i64;
+                if (f.kind == TR_WILDCARD) {
+                    b.extend(token)?;
+                } else if (f.kind == TR_SPLIT_FROM_LEFT || f.kind == TR_SPLIT_FROM_RIGHT) {
+                    if (n > 0 && n < truncate<i64>(len)) {
+                        let p = truncate<usize>(n);
+                        let at = if (f.kind == TR_SPLIT_FROM_LEFT) p else len - p;
+                        b.extend(token[0..at])?;
+                        b.push(46u8)?;
+                        b.extend(token[at..len])?;
+                    } else {
+                        b.extend(token)?;
+                    }
+                } else if (f.kind == TR_SLICE_FROM_LEFT) {
+                    if (n > 0 && n < truncate<i64>(len)) {
+                        let size = truncate<usize>(n);
+                        var k: usize = 0;
+                        while (k + size <= len) {
+                            if (k != 0) {
+                                b.push(46u8)?;
+                            }
+                            b.extend(token[k..k + size])?;
+                            if (k + size != len && k + size + size > len) {
+                                b.push(46u8)?;
+                                b.extend(token[k + size..len])?;
+                                break;
+                            }
+                            k += size;
+                        }
+                    } else {
+                        b.extend(token)?;
+                    }
+                } else if (f.kind == TR_SLICE_FROM_RIGHT) {
+                    if (n > 0 && n < truncate<i64>(len)) {
+                        let size = truncate<usize>(n);
+                        let remainder = len % size;
+                        if (remainder > 0) {
+                            b.extend(token[0..remainder])?;
+                            b.push(46u8)?;
+                        }
+                        var k = remainder;
+                        while (k + size <= len) {
+                            b.extend(token[k..k + size])?;
+                            if (k + size < len) {
+                                b.push(46u8)?;
+                            }
+                            k += size;
+                        }
+                    } else {
+                        b.extend(token)?;
+                    }
+                } else if (f.kind == TR_SPLIT) {
+                    // strings.Split(token, delimiter), empty parts left out with their separators.
+                    var parts = Vector<Slice<u8>>.create();
+                    let d = f.textArg.view();
+                    var s: usize = 0;
+                    var k: usize = 0;
+                    if (d.length == 0) {
+                        // Split at each byte (UTF-8 sequence in Go; subjects here are taken as bytes).
+                        for (c in 0..len) {
+                            parts.push(token[c..c + 1])?;
+                        }
+                    } else {
+                        while (k + d.length <= len) {
+                            if (token[k..k + d.length] == d) {
+                                parts.push(token[s..k])?;
+                                k += d.length;
+                                s = k;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        parts.push(token[s..len])?;
+                    }
+                    for (j in 0..parts.length) {
+                        if (parts[j].length > 0) {
+                            b.extend(parts[j])?;
+                        }
+                        if (j + 1 < parts.length && parts[j + 1].length > 0 && !(j == 0 && parts[j].length == 0)) {
+                            b.push(46u8)?;
+                        }
+                    }
+                } else if (f.kind == TR_LEFT) {
+                    if (n > 0 && n < truncate<i64>(len)) {
+                        b.extend(token[0..truncate<usize>(n)])?;
+                    } else {
+                        b.extend(token)?;
+                    }
+                } else if (f.kind == TR_RIGHT) {
+                    if (n > 0 && n < truncate<i64>(len)) {
+                        b.extend(token[len - truncate<usize>(n)..len])?;
+                    } else {
+                        b.extend(token)?;
+                    }
+                }
+            }
+            if (i < li) {
+                b.push(46u8)?;
+            }
+        }
+        // The source's tokens past its last, for '>'.
+        if (this.dtoks[this.dtoks.length - 1].view() == ">".bytes()) {
+            let sli = truncate<i64>(tokens.length) - 1;
+            var k = truncate<i64>(this.stoks.length) - 1;
+            while (k < truncate<i64>(tokens.length)) {
+                b.extend(tokens[truncate<usize>(k)].view())?;
+                if (k < sli) {
+                    b.push(46u8)?;
+                }
+                k += 1;
+            }
+        }
+        return Ok(b);
+    }
+}
+
+/// ValidateMapping: a destination's tokens checked (empty ones, functions that are not known, white space), then
+/// the transform made; null when it is good.
+public fn validateMapping(src: Slice<u8>, dest: Slice<u8>) -> TransformError? {
+    if (dest.length == 0) {
+        return null;
+    }
+    let invalid = "invalid mapping destination: invalid transform";
+    var sfwc = false;
+    var start: usize = 0;
+    for (i in 0..dest.length + 1) {
+        if (i < dest.length && dest[i] != 46u8) {
+            continue;
+        }
+        let t = dest[start..i];
+        start = i + 1;
+        if (t.length == 0 || sfwc) {
+            return trError(invalid, t);
+        }
+        let l = t.length;
+        if (l > 4 && t[0] == 123u8 && t[1] == 123u8 && t[l - 2] == 125u8 && t[l - 1] == 125u8) {
+            let accountFns = ["account-hash-import", "account-hash-leaf-remote", "account-hash"];
+            for (k in 0..accountFns.length) {
+                if (trFunctionArgsAnyCase(t, accountFns[k])) {
+                    return trError(TR_NOT_AVAILABLE, t);
+                }
+            }
+            let names = [
+                "partition", "wildcard", "splitFromLeft", "splitFromRight", "sliceFromLeft", "sliceFromRight", "split",
+                "left", "right", "random",
+            ];
+            var known = false;
+            for (k in 0..names.length) {
+                if (trFunctionArgsCamel(t, names[k]).isSome()) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                return trError(TR_UNKNOWN, t);
+            }
+            continue;
+        }
+        if (l == 1 && t[0] == 62u8) {
+            sfwc = true;
+        } else {
+            for (k in 0..l) {
+                let c = t[k];
+                if (c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8) {
+                    return trError(invalid, "".bytes());
+                }
+            }
+        }
+    }
+    return match (newSubjectTransform(src, dest, false)) {
+        Ok(_) => null,
+        Err(e) => e,
+    };
+}

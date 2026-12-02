@@ -1,0 +1,461 @@
+// Direct gets (PLAN.md, phase 4 step 5a): a stream with allow_direct answers $JS.API.DIRECT.GET.<stream> and
+// $JS.API.DIRECT.GET.<stream>.<subject> itself, with the message as a message (its headers and Nats-Stream,
+// Nats-Subject, Nats-Sequence, Nats-Time-Stamp added) or a status, not as an API response (stream.go's
+// subscribeToDirect, processDirectGetRequest, processDirectGetLastBySubjectRequest, getDirectRequest and
+// getDirectMulti).
+
+import json.Json;
+import json.JsonValue;
+
+/// $JS.API.DIRECT.GET, as a subject's prefix.
+const DIRECT_GET: StringView = "$JS.API.DIRECT.GET";
+
+/// JSApiMsgGetRequest as direct gets decode it (json.Unmarshal: unknown fields ignored, a wrong type an error).
+struct DirectReq {
+    seq: u64;
+    lastFor: Vector<u8>;
+    nextFor: Vector<u8>;
+    batch: i64;
+    maxBytes: i64;
+    startTime: i64?;
+    multiLast: Vector<Vector<u8>>;
+    upToSeq: u64;
+    upToTime: i64?;
+    noHdr: bool;
+}
+
+fn emptyDirectReq() -> DirectReq => DirectReq {
+    seq: 0,
+    lastFor: Vector<u8>.create(),
+    nextFor: Vector<u8>.create(),
+    batch: 0,
+    maxBytes: 0,
+    startTime: null,
+    multiLast: Vector<Vector<u8>>.create(),
+    upToSeq: 0,
+    upToTime: null,
+    noHdr: false,
+};
+
+/// A time as Go's time.Time decodes it from JSON: RFC 3339 with "Z" or an offset, as Unix nanoseconds.
+public fn parseRfc3339(text: Slice<u8>) -> i64? {
+    if (text.length < 20) {
+        return null;
+    }
+    let last = text[text.length - 1];
+    if (last == 90u8 || last == 122u8) {
+        return parseGoTime(text);
+    }
+    if (text.length < 25) {
+        return null;
+    }
+    let at = text.length - 6;
+    let sign = text[at];
+    if ((sign != 43u8 && sign != 45u8) || text[at + 3] != 58u8) {
+        return null;
+    }
+    let hh = truncate<i64>(jsDecimal(text[at + 1..at + 3]) ?? 99);
+    let mm = truncate<i64>(jsDecimal(text[at + 4..at + 6]) ?? 99);
+    if (hh > 23 || mm > 59) {
+        return null;
+    }
+    var utc = Vector<u8>.create();
+    if (!utc.extend(text[0..at]).isOk() || !utc.push(90u8).isOk()) {
+        return null;
+    }
+    let base = parseGoTime(utc.view()) ?? { return null; };
+    let offset = (hh * 3600 + mm * 60) * 1000000000;
+    return if (sign == 43u8) base.wrappingSub(offset) else base.wrappingAdd(offset);
+}
+
+/// The request decoded; null when json.Unmarshal would fail.
+fn decodeDirectReq(body: Slice<u8>) -> DirectReq? {
+    var req = emptyDirectReq();
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    if (doc.isNull()) {
+        return req;
+    }
+    let o = doc.asObject() ?? { return null; };
+    for (i in 0..o.length()) {
+        let key = o.keyAt(i);
+        let v = o.valueAt(i);
+        if (v.isNull()) {
+            continue;
+        }
+        if (jsLowerEq(key, "seq")) {
+            req.seq = v.asU64() ?? { return null; };
+        } else if (jsLowerEq(key, "up_to_seq")) {
+            req.upToSeq = v.asU64() ?? { return null; };
+        } else if (jsLowerEq(key, "batch")) {
+            req.batch = v.asI64() ?? { return null; };
+        } else if (jsLowerEq(key, "max_bytes")) {
+            req.maxBytes = v.asI64() ?? { return null; };
+        } else if (jsLowerEq(key, "no_hdr")) {
+            req.noHdr = v.asBool() ?? { return null; };
+        } else if (jsLowerEq(key, "last_by_subj") || jsLowerEq(key, "next_by_subj")) {
+            let s = v.asStr() ?? { return null; };
+            var t = Vector<u8>.create();
+            if (!t.extend(s.bytes()).isOk()) {
+                return null;
+            }
+            if (jsLowerEq(key, "last_by_subj")) {
+                req.lastFor = t;
+            } else {
+                req.nextFor = t;
+            }
+        } else if (jsLowerEq(key, "start_time") || jsLowerEq(key, "up_to_time")) {
+            let s = v.asStr() ?? { return null; };
+            let ts = parseRfc3339(s.bytes()) ?? { return null; };
+            if (jsLowerEq(key, "start_time")) {
+                req.startTime = ts;
+            } else {
+                req.upToTime = ts;
+            }
+        } else if (jsLowerEq(key, "multi_last")) {
+            let list = v.asArray() ?? { return null; };
+            var out = Vector<Vector<u8>>.create();
+            for (k in 0..list.length) {
+                if (list[k].isNull()) {
+                    if (!out.push(Vector<u8>.create()).isOk()) {
+                        return null;
+                    }
+                    continue;
+                }
+                let s = list[k].asStr() ?? { return null; };
+                var t = Vector<u8>.create();
+                if (!t.extend(s.bytes()).isOk() || !out.push(t).isOk()) {
+                    return null;
+                }
+            }
+            req.multiLast = out;
+        }
+    }
+    return req;
+}
+
+/// errorOnRequiredApiLevel: a Nats-Required-Api-Level above this server's (or not a number).
+fn directLevelTooHigh(hdr: Slice<u8>) -> bool {
+    return match (sliceHeader("Nats-Required-Api-Level".bytes(), hdr)) {
+        Some(level) => level.length > 0 && (jsDecimal(level) ?? 1000) > JS_API_LEVEL,
+        null => false,
+    };
+}
+
+impl JetStream {
+    /// subscribeToDirect, or its end: the stream's two subscriptions in the _sys_ queue group.
+    fn jsDirectSubs(borrow mut this, account: u32, name: StringView, on: bool) -> Result<void, RouterError> {
+        for (k in 0..2) {
+            var s = Vector<u8>.create();
+            var ok = s.extend(DIRECT_GET.bytes()).isOk() && s.push(46u8).isOk() && s.extend(name.bytes()).isOk();
+            if (k == 1) {
+                ok = ok && s.extend(".>".bytes()).isOk();
+            }
+            var q = Vector<u8>.create();
+            ok = ok && q.extend("_sys_".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            let cmd = if (on) Cmd.JsQueueSub(account, s, q) else Cmd.JsUnsub(account, s);
+            if (!this.out.push(cmd).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// A message for a direct get's requester: `hdr` (empty: none) and the payload.
+    fn jsDirectOut(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        hdr: Vector<u8>,
+        payload: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var to = Vector<u8>.create();
+        var all = hdr;
+        let len: i64 = if (all.length > 0) truncate<i64>(all.length) else -1;
+        let ok = to.extend(reply).isOk() && all.extend(payload).isOk() &&
+            this.out.push(Cmd.JsMsg(account, to, Vector<u8>.create(), len, all, Vector<u8>.create())).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// $JS.API.DIRECT.GET.<stream>[.<subject>], taken by the stream's subscription.
+    fn jsDirectGet(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let reply = w.reply.view();
+        if (reply.length == 0) {
+            return Ok();
+        }
+        // The stream's name, and the subject after it (the last-by-subject form).
+        let rest = w.subject.view()[DIRECT_GET.length() + 1..w.subject.length];
+        var dot: usize = 0;
+        while (dot < rest.length && rest[dot] != 46u8) {
+            dot += 1;
+        }
+        let stream = match (this.streamIndex(w.account, rest[0..dot])) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        if (!this.streams[stream].cfg.allowDirect) {
+            return Ok();
+        }
+        let account = w.account;
+        if (directLevelTooHigh(w.hdr.view())) {
+            return this.jsStatusText(account, reply, "NATS/1.0 412 Required Api Level\r\n\r\n");
+        }
+        let body = w.body.view();
+        if (dot < rest.length) {
+            // processDirectGetLastBySubjectRequest.
+            var req = emptyDirectReq();
+            if (body.length > 0) {
+                req = decodeDirectReq(body) ?? {
+                    return this.jsStatusText(account, reply, "NATS/1.0 408 Malformed Request\r\n\r\n");
+                };
+            }
+            let key = rest[dot + 1..rest.length];
+            let bad = key.length == 0 || req.lastFor.length > 0 || req.nextFor.length > 0 ||
+                req.multiLast.length > 0 || req.seq != 0 || req.batch != 0 || req.startTime.isSome() ||
+                req.upToSeq != 0 || req.upToTime.isSome();
+            if (bad) {
+                return this.jsStatusText(account, reply, "NATS/1.0 408 Bad Request\r\n\r\n");
+            }
+            if (!req.lastFor.extend(key).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsDirectRequest(account, stream, reply, borrow req);
+        }
+        if (body.length == 0) {
+            return this.jsStatusText(account, reply, "NATS/1.0 408 Empty Request\r\n\r\n");
+        }
+        let req = decodeDirectReq(body) ?? {
+            return this.jsStatusText(account, reply, "NATS/1.0 408 Malformed Request\r\n\r\n");
+        };
+        if (req.seq == 0 && req.lastFor.length == 0 && req.nextFor.length == 0 && req.multiLast.length == 0 &&
+            req.startTime.isNull()) {
+            return this.jsStatusText(account, reply, "NATS/1.0 408 Empty Request\r\n\r\n");
+        }
+        let last = req.lastFor.length > 0;
+        let conflict = (req.seq > 0 && last) || (req.seq > 0 && req.startTime.isSome()) ||
+            (req.startTime.isSome() && last) || (last && req.nextFor.length > 0) || (last && req.batch > 0) ||
+            (last && req.multiLast.length > 0) || (req.nextFor.length > 0 && req.multiLast.length > 0) ||
+            (req.upToSeq > 0 && req.upToTime.isSome());
+        if (conflict) {
+            return this.jsStatusText(account, reply, "NATS/1.0 408 Bad Request\r\n\r\n");
+        }
+        return this.jsDirectRequest(account, stream, reply, borrow req);
+    }
+
+    /// genDirectGetHeader: the message's own header with the direct get's lines added (or those alone).
+    fn jsDirectHeader(
+        borrow this,
+        stream: usize,
+        m: borrow StoredMsg,
+        batch: bool,
+        np: u64,
+        lseq: u64,
+    ) -> Result<Vector<u8>, AllocError> {
+        var out = Vector<u8>.create();
+        if (m.hdr.length > 2) {
+            out.extend(m.hdr.view()[0..m.hdr.length - 2])?;
+        } else {
+            out.extend("NATS/1.0\r\n".bytes())?;
+        }
+        out.extend("Nats-Stream: ".bytes())?;
+        out.extend(this.streams[stream].cfg.name.view().bytes())?;
+        out.extend("\r\nNats-Subject: ".bytes())?;
+        out.extend(m.subject.view())?;
+        out.extend("\r\nNats-Sequence: ".bytes())?;
+        appendDecimal(mut out, m.seq)?;
+        out.extend("\r\nNats-Time-Stamp: ".bytes())?;
+        out.extend(formatTime(truncate<u64>(m.ts)).view().bytes())?;
+        if (batch) {
+            out.extend("\r\nNats-Num-Pending: ".bytes())?;
+            appendDecimal(mut out, np)?;
+            out.extend("\r\nNats-Last-Sequence: ".bytes())?;
+            appendDecimal(mut out, lseq)?;
+        }
+        out.extend("\r\n\r\n".bytes())?;
+        return Ok(out);
+    }
+
+    /// getDirectRequest.
+    fn jsDirectRequest(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        reply: Slice<u8>,
+        req: borrow DirectReq,
+    ) -> Result<void, RouterError> {
+        if (req.multiLast.length > 0) {
+            return this.jsDirectMulti(account, stream, reply, req);
+        }
+        var seq = match (req.startTime) {
+            Some(t) => this.streams[stream].store.getSeqFromTime(t),
+            null => req.seq,
+        };
+        let next = req.nextFor.view();
+        var np: u64 = 0;
+        var lseq: u64 = 0;
+        var validThrough: u64 = 0;
+        let isBatch = req.batch != 0;
+        let batch: i64 = if (isBatch) req.batch else 1;
+        if (isBatch) {
+            np = match (this.streams[stream].store.numPending(seq, next, false)) {
+                Ok(n) => n,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { return Ok(); }
+            };
+            validThrough = this.streams[stream].store.indexState().lastSeq;
+        }
+        let mb: i64 = if (req.maxBytes == 0) this.jsMaxPending else req.maxBytes;
+        var sent: i64 = 0;
+        var i: i64 = 0;
+        while (i < batch) {
+            var skip: u64 = 0;
+            let found = if (seq > 0 && next.length == 0) {
+                let r = if (i == 0 && !isBatch) this.streams[stream].store.loadMsg(seq)
+                    else this.streams[stream].store.loadNextMsg(">".bytes(), seq, mut skip);
+                r
+            } else if (next.length > 0) this.streams[stream].store.loadNextMsg(next, seq, mut skip)
+                else this.streams[stream].store.loadLastMsg(req.lastFor.view());
+            let m = match (found) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {
+                    if (batch > 1 && i > 0) {
+                        break;
+                    }
+                    return this.jsStatusText(account, reply, "NATS/1.0 404 Message Not Found\r\n\r\n");
+                }
+            };
+            // The next lookup starts after what was found (LoadNextMsg's sequence, or the one asked).
+            seq = m.seq + 1;
+            var hdr = Vector<u8>.create();
+            if (!req.noHdr) {
+                if (isBatch && np > 0) {
+                    np -= 1;
+                }
+                hdr = match (this.jsDirectHeader(stream, borrow m, isBatch, np, lseq)) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+            }
+            lseq = m.seq;
+            this.jsDirectOut(account, reply, hdr, m.msg.view())?;
+            sent += truncate<i64>(m.subject.length + m.hdr.length + m.msg.length);
+            if (sent >= mb) {
+                break;
+            }
+            i += 1;
+        }
+        if (isBatch) {
+            if (this.streams[stream].store.indexState().lastSeq > validThrough) {
+                np = match (this.streams[stream].store.numPending(seq, next, false)) {
+                    Ok(n) => n,
+                    Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => { return Ok(); }
+                };
+            }
+            var eob = Vector<u8>.create();
+            let ok = eob.extend("NATS/1.0 204 EOB\r\nNats-Num-Pending: ".bytes()).isOk() &&
+                appendDecimal(mut eob, np).isOk() && eob.extend("\r\nNats-Last-Sequence: ".bytes()).isOk() &&
+                appendDecimal(mut eob, lseq).isOk() && eob.extend("\r\n\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsStatus(account, reply, eob);
+        }
+        return Ok();
+    }
+
+    /// getDirectMulti: the last message of each subject matching the filters, up to a sequence or a time.
+    fn jsDirectMulti(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        reply: Slice<u8>,
+        req: borrow DirectReq,
+    ) -> Result<void, RouterError> {
+        let mb: i64 = if (req.maxBytes == 0) this.jsMaxPending else req.maxBytes;
+        var upTo = req.upToSeq;
+        match (req.upToTime) {
+            Some(t) => {
+                upTo = this.streams[stream].store.getSeqFromTime(t);
+                if (upTo <= this.streams[stream].store.indexState().firstSeq) {
+                    return this.jsStatusText(account, reply, "NATS/1.0 404 No Results\r\n\r\n");
+                }
+                upTo -= 1;
+            }
+            null => {}
+        }
+        if (upTo == 0) {
+            upTo = this.streams[stream].store.indexState().lastSeq;
+        }
+        let seqs = match (this.streams[stream].store.multiLastSeqs(borrow req.multiLast, upTo, 1024)) {
+            Ok(s) => s,
+            Err(StoreError.TooManyResults) => {
+                return this.jsStatusText(account, reply, "NATS/1.0 413 Too Many Results\r\n\r\n");
+            }
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(e) => {
+                var h = Vector<u8>.create();
+                let ok = h.extend("NATS/1.0 500 ".bytes()).isOk() && h.extend(storeErrorText(e).bytes()).isOk() &&
+                    h.extend("\r\n\r\n".bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsStatus(account, reply, h);
+            }
+        };
+        if (seqs.length == 0) {
+            return this.jsStatusText(account, reply, "NATS/1.0 404 No Results\r\n\r\n");
+        }
+        var np = seqs.length as u64;
+        var lseq: u64 = 0;
+        var sentBytes: i64 = 0;
+        var sent: i64 = 0;
+        for (k in 0..seqs.length) {
+            if (np > 0) {
+                np -= 1;
+            }
+            if (seqs[k] < req.seq) {
+                continue;
+            }
+            let m = match (this.streams[stream].store.loadMsg(seqs[k])) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {
+                    return this.jsStatusText(account, reply, "NATS/1.0 404 Message Not Found\r\n\r\n");
+                }
+            };
+            let hdr = match (this.jsDirectHeader(stream, borrow m, true, np, lseq)) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            lseq = m.seq;
+            this.jsDirectOut(account, reply, hdr, m.msg.view())?;
+            sentBytes += truncate<i64>(m.subject.length + m.hdr.length + m.msg.length);
+            if (sentBytes >= mb) {
+                break;
+            }
+            sent += 1;
+            if (req.batch > 0 && sent >= req.batch) {
+                break;
+            }
+        }
+        var eob = Vector<u8>.create();
+        let ok = eob.extend("NATS/1.0 204 EOB\r\nNats-Num-Pending: ".bytes()).isOk() &&
+            appendDecimal(mut eob, np).isOk() && eob.extend("\r\nNats-Last-Sequence: ".bytes()).isOk() &&
+            appendDecimal(mut eob, lseq).isOk() && eob.extend("\r\nNats-UpTo-Sequence: ".bytes()).isOk() &&
+            appendDecimal(mut eob, upTo).isOk() && eob.extend("\r\n\r\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStatus(account, reply, eob);
+    }
+}

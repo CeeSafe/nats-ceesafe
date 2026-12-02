@@ -402,6 +402,8 @@ public enum Cmd {
     /// none), header and payload, and the subject subscribers see (empty: the routed one; jsPubMsg's dsubj and subj).
     JsMsg(u32, Vector<u8>, Vector<u8>, i64, Vector<u8>, Vector<u8>),
     JsSub(u32, Vector<u8>),
+    /// A JetStream subscription in a queue group (a stream's direct gets, in _sys_).
+    JsQueueSub(u32, Vector<u8>, Vector<u8>),
     JsUnsub(u32, Vector<u8>),
     /// A push consumer's deliver subject and queue group: watch its interest (registerNotification), the
     /// interest now on the channel; JsUnwatch ends one watch.
@@ -4564,6 +4566,9 @@ public struct Router {
                 sent?;
             }
             Cmd.JsSub(account, subject) => { let _ = this.addInternalSub(account, subject.view(), JS_STREAM)?; }
+            Cmd.JsQueueSub(account, subject, queue) => {
+                let _ = this.addInternalQueueSub(account, subject.view(), queue.view(), JS_STREAM)?;
+            }
             Cmd.JsInterest(account, subject, queue, answer) => {
                 let now = this.deliveryInterest(account, subject.view(), queue.view())?;
                 var found = false;
@@ -5241,6 +5246,46 @@ public struct Router {
 
     /// processMsgResults in one account: to its subscriptions that match, and one member of each queue group.
     /// A message that came through a service import does not go on to stream imports (shadows).
+    /// A message for a subscription of the server's own, queued to be answered after this publish.
+    fn queueInternal(
+        borrow mut this,
+        slot: u32,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+        from: u64,
+    ) -> Result<void, RouterError> {
+        var req = InternalRequest {
+            kind: this.subs[slot as usize].handler,
+            subject: Vector<u8>.create(),
+            reply: Vector<u8>.create(),
+            from: from,
+            body: Vector<u8>.create(),
+            account: account,
+            hdr: Vector<u8>.create(),
+        };
+        let split = hdr > 0 && truncate<usize>(hdr) <= message.length;
+        if (split && (req.kind == JS_API || req.kind == JS_STREAM)) {
+            if (!req.hdr.extend(message[0..truncate<usize>(hdr)]).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let payload = if (split) message[truncate<usize>(hdr)..message.length] else message;
+        let r: Slice<u8> = match (reply) {
+            Some(v) => v,
+            null => [],
+        };
+        let ok = req.body.extend(payload).isOk() && req.subject.extend(subject).isOk() && req.reply.extend(r).isOk() &&
+            this.internalQueue.push(req).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.subs[slot as usize].delivered += 1;
+        return Ok();
+    }
+
     fn deliverIn(
         borrow mut this,
         account: u32,
@@ -5295,48 +5340,22 @@ public struct Router {
         let plain = result.psubs();
         for (i in 0..plain.length) {
             let slot = plain[i];
-            if (this.subs[slot as usize].handler == JS_API && subject.length > 26 &&
-                subject[0..26] == "$JS.API.CONSUMER.MSG.NEXT.".bytes()) {
-                // A pull request is the consumer's own subscription's (processServiceImport's checkJS).
+            if (this.subs[slot as usize].handler == JS_API &&
+                ((subject.length > 26 && subject[0..26] == "$JS.API.CONSUMER.MSG.NEXT.".bytes()) ||
+                    (subject.length >= 18 && subject[0..18] == "$JS.API.DIRECT.GET".bytes()))) {
+                // A pull request is the consumer's own subscription's, a direct get the stream's
+                // (processServiceImport's checkJS).
                 continue;
             }
             if (this.subs[slot as usize].handler != 0) {
                 // The system client's: answered after this publish (sendInternalResponse).
-                var req = InternalRequest {
-                    kind: this.subs[slot as usize].handler,
-                    subject: Vector<u8>.create(),
-                    reply: Vector<u8>.create(),
-                    from: from,
-                    body: Vector<u8>.create(),
-                    account: account,
-                    hdr: Vector<u8>.create(),
-                };
-                if (hdr > 0 && truncate<usize>(hdr) <= message.length &&
-                    (req.kind == JS_API || req.kind == JS_STREAM)) {
-                    if (!req.hdr.extend(message[0..truncate<usize>(hdr)]).isOk()) {
+                match (this.queueInternal(slot, account, subject, reply, hdr, message, from)) {
+                    Ok() => {}
+                    Err(e) => {
                         this.result = result;
-                        return Err(RouterError.NoMemory);
+                        return Err(e);
                     }
                 }
-                let payload = if (hdr > 0 && truncate<usize>(
-                    hdr,
-                ) <= message.length) message[truncate<usize>(hdr)..message.length]
-                    else message;
-                if (!req.body.extend(payload).isOk()) {
-                    this.result = result;
-                    return Err(RouterError.NoMemory);
-                }
-                let r: Slice<u8> = match (reply) {
-                    Some(v) => v,
-                    null => [],
-                };
-                let ok = req.subject.extend(subject).isOk() && req.reply.extend(r).isOk() &&
-                    this.internalQueue.push(req).isOk();
-                if (!ok) {
-                    this.result = result;
-                    return Err(RouterError.NoMemory);
-                }
-                this.subs[slot as usize].delivered += 1;
                 delivered = true;
                 continue;
             }
@@ -5481,6 +5500,19 @@ public struct Router {
                 if ((imported && this.subs[m as usize].importOf != 0) || !this.shadowLive(m) ||
                     !this.canDeliver(m, from, fromEcho)) {
                     continue;
+                }
+                if (this.subs[m as usize].handler != 0) {
+                    // A queue subscription of the server's own (a stream's direct get, in the _sys_ group).
+                    match (this.queueInternal(m, account, subject, reply, hdr, message, from)) {
+                        Ok() => {}
+                        Err(e) => {
+                            this.result = result;
+                            return Err(e);
+                        }
+                    }
+                    delivered = true;
+                    groupDone = true;
+                    break;
                 }
                 let isShadow = this.subs[m as usize].importOf != 0 && this.shadowTarget(m, subject, mut mapped)?;
                 let target = if (isShadow) mapped.view() else subject;

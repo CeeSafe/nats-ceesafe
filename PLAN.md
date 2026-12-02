@@ -1720,7 +1720,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
-| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | | |
+| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c next (message TTLs), then 5d mirrors and sources, 5e KV and object store through nats.go | `direct.cee`, `transform.cee`, `republish.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
@@ -2093,6 +2093,56 @@ What was run, 2026-12-02:
   settings alone.
 - **Consumers:** the consumer probe under each cipher, plaintext to encrypted, and the three conversions (12 chains):
   the same consumers, states and deliveries as nats-server's.
+
+**Step 5a, direct get** (2026-12-02; stream.go's subscribeToDirect, processDirectGetRequest,
+processDirectGetLastBySubjectRequest, getDirectRequest, getDirectMulti, genDirectGetHeader; client.go's checkJS;
+jetstream_api.go's jsMsgGetRequest):
+- A stream with allow_direct subscribes $JS.API.DIRECT.GET.<stream> and $JS.API.DIRECT.GET.<stream>.> in the _sys_
+  queue group (made, ended with the stream or by an update that turns allow_direct on or off). The router now hands
+  a queue group's member of the server's own to its handler, as it does a plain subscription. The `$JS.API.>`
+  subscription leaves DIRECT.GET subjects to the stream, as it leaves MSG.NEXT to the consumer.
+- The answer is a message, not an API response: the stored message's header with Nats-Stream, Nats-Subject,
+  Nats-Sequence and Nats-Time-Stamp added (none at all with no_hdr), or a status: 404 Message Not Found, 404 No
+  Results, 408 Empty Request, 408 Malformed Request, 408 Bad Request, 412 Required Api Level, 413 Too Many Results.
+  The request decodes as json.Unmarshal does (unknown fields ignored, a wrong type malformed, null empty).
+- Batches add Nats-Num-Pending and Nats-Last-Sequence and end with 204 EOB; multi_last gives each matching subject's
+  last message up to up_to_seq or up_to_time (at most 1024), with Nats-UpTo-Sequence on the EOB; max_bytes defaults
+  to the server's max_pending. start_time and up_to_time are RFC 3339 with Z or an offset; times past 2262 wrap as
+  Go's UnixNano does.
+- STREAM.MSG.GET now takes start_time too, and refuses only a batch or max_bytes above 0 (multi_last and up_to_*
+  are ignored there, as nats-server ignores them).
+- The conformance normaliser masks Nats-Time-Stamp, and so the sizes on its HMSG line.
+
+What was run, 2026-12-02:
+- Suite `js` gained four cases: direct gets by sequence, last and next by subject, no headers, the refusals, the
+  API level, start times; batches, max bytes, multi last up to a sequence and a time; allow_direct off, on by an
+  update, off again, a deleted stream, and the API's message get with start_time; a file stream, with a client's own
+  subscription beside it. 33 cases, all the same, three runs.
+
+**Step 5b, subject transforms and republish** (2026-12-02; subject_transform.go, sublist.go's ValidateMapping,
+stream.go's checkStreamCfg, processJetStreamMsg and update):
+- `transform.cee` is subject_transform.go: a destination's tokens are literal or mapping functions of the source's
+  wildcards: $n and {{wildcard(n)}}, {{partition(n, ...)}} (FNV-1a), {{splitFromLeft}}, {{splitFromRight}},
+  {{sliceFromLeft}}, {{sliceFromRight}}, {{left}}, {{right}}, {{split}}, {{random}}; the strict form imports use;
+  the regexes' quirks (only a name's capitals and first letter take either case, a function found anywhere in a
+  {{...}} token, greedy arguments); the account functions refused as nats-server refuses them in a transform; and
+  the errors word for word. ValidateMapping too.
+- A stream's subject_transform maps what it stores (a subject the source does not match is stored as published);
+  republish publishes each stored message on its mapped subject after the rollup and before the PubAck, with
+  Nats-Stream, Nats-Subject, Nats-Sequence, Nats-Time-Stamp and Nats-Last-Sequence (the subject's sequence before
+  it), and Nats-Msg-Size and no payload with headers_only. An invalid or reserved subject ($JS.API, _R_, ...) is
+  not republished. Updates change or remove either.
+- The checks: the transform's source, its destination (stream transform: ...), republish's empty source as '>',
+  the implicit '>' to '>' republish of a transformed single subject, a destination that forms a cycle, and one that
+  makes no transform.
+
+What was run, 2026-12-02:
+- **Against nats-server's code:** `tests/fixtures/transforms.txt`, from nats-server's NewSubjectTransformWithStrict
+  and Match (a Go program in the scratchpad): 90 transforms made or refused, strict and not, and 312 subjects
+  mapped (random's left out).
+- Suite `js` gained two cases: transforms stored as mapped, with functions, changed and removed by updates, and
+  the refused ones; republish with headers, headers only, a transform's implicit republish, a filtered source, a
+  suppressed $JS.API destination, refusals, and an update that ends it. 35 cases, all the same.
 
 ## Later phases
 

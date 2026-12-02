@@ -47,6 +47,57 @@ struct JsStream {
     consumers: Vector<JsConsumer>;
     /// A file stream's directory (null for memory storage).
     disk: StreamDisk?;
+    /// The subject transform (itr) and the republish transform (tr).
+    itr: SubjectTransform?;
+    rtr: SubjectTransform?;
+}
+
+/// A stream's transforms from its configuration: the subject transform's and republish's (none when not given, or
+/// with no destination).
+fn jsStreamTransforms(cfg: borrow StreamCfg) -> (SubjectTransform?, SubjectTransform?) {
+    var itr: SubjectTransform? = null;
+    var rtr: SubjectTransform? = null;
+    if (cfg.hasTransform) {
+        itr = match (newSubjectTransform(cfg.trSrc.view().bytes(), cfg.trDest.view().bytes(), false)) {
+            Ok(t) => t,
+            Err(_) => null,
+        };
+    }
+    if (cfg.hasRepublish) {
+        let src = if (cfg.rpSrc.view().length() == 0) ">" else cfg.rpSrc.view();
+        let dest = if (cfg.rpDest.view().length() == 0) ">" else cfg.rpDest.view();
+        rtr = match (newSubjectTransform(src.bytes(), dest.bytes(), false)) {
+            Ok(t) => t,
+            Err(_) => null,
+        };
+    }
+    return (itr, rtr);
+}
+
+/// IsValidPublishSubject and not isReservedDestination: a subject a stream may republish to.
+fn jsRepublishable(subject: Slice<u8>) -> bool {
+    if (!isValidLiteralSubject(subject)) {
+        return false;
+    }
+    let prefixes = ["_R_.", "_GR_.", "$GR."];
+    for (k in 0..prefixes.length) {
+        let p = prefixes[k].bytes();
+        if (subject.length > p.length && subject[0..p.length] == p) {
+            return false;
+        }
+    }
+    if (subject.length > 4 && subject[0..4] == "$JS.".bytes()) {
+        let second = jsToken(subject, 4);
+        if (second == "API".bytes() || second == "ACK".bytes() || second == "FC".bytes() ||
+            second == "SNAPSHOT".bytes() || second == "EVENT".bytes()) {
+            return false;
+        }
+        let third = if (5 + second.length <= subject.length) jsToken(subject, 5 + second.length) else "".bytes();
+        if (third == "API".bytes()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// A consumer: its name, checked configuration and creation time; the next stream sequence to look at (sseq) and
@@ -130,6 +181,8 @@ public struct JetStream {
     jsNames: Vector<String>;
     /// The store's encryption (jetstream's key and cipher), when it has a key.
     jsCrypt: StoreCrypt?;
+    /// The server's max_pending: a direct get's bytes when it names none.
+    jsMaxPending: i64;
     /// File changes the work so far made, for the task to run on a worker thread.
     diskOps: Vector<DiskOp>;
     out: Vector<Cmd>;
@@ -498,6 +551,7 @@ impl JetStream {
             jsStoreRoot: jsDup(storeRoot)?,
             jsNames: Vector<String>.create(),
             jsCrypt: crypt,
+            jsMaxPending: 67108864,
             diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
         };
@@ -520,6 +574,11 @@ impl JetStream {
         return Ok(js);
     }
 
+    /// The server's max_pending (direct gets' default limit on bytes).
+    public fn setMaxPending(borrow mut this, n: u64) {
+        this.jsMaxPending = checkedTruncate<i64>(n) ?? 67108864;
+    }
+
     public fn handle(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
         if ((w.account as usize) >= this.jsAccounts.length) {
             return Ok();
@@ -535,6 +594,10 @@ impl JetStream {
         }
         if (w.subject.length > 8 && w.subject.view()[0..8] == "$JS.ACK.".bytes()) {
             return this.jsAck(w);
+        }
+        if (w.subject.length > DIRECT_GET.length() + 1 &&
+            w.subject.view()[0..DIRECT_GET.length() + 1] == "$JS.API.DIRECT.GET.".bytes()) {
+            return this.jsDirectGet(w);
         }
         let next = "$JS.API.CONSUMER.MSG.NEXT.".bytes();
         if (w.subject.length > next.length && w.subject.view()[0..next.length] == next) {
@@ -919,6 +982,10 @@ impl JetStream {
             }
         }
         this.jsSubscribe(account, borrow cfg.subjects, true)?;
+        if (cfg.allowDirect) {
+            this.jsDirectSubs(account, cfg.name.view(), true)?;
+        }
+        let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
             cfg: cfg,
@@ -928,6 +995,8 @@ impl JetStream {
             lastMsgId: Vector<u8>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
+            itr: itr,
+            rtr: rtr,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -1010,7 +1079,13 @@ impl JetStream {
         }
         this.jsSubscribe(account, borrow gone, false)?;
         this.jsSubscribe(account, borrow came, true)?;
+        if (old.allowDirect != checked.allowDirect) {
+            this.jsDirectSubs(account, checked.name.view(), checked.allowDirect)?;
+        }
         let storeCfg = jsStoreConfig(borrow checked);
+        let (itr, rtr) = jsStreamTransforms(borrow checked);
+        this.streams[index].itr = itr;
+        this.streams[index].rtr = rtr;
         this.streams[index].cfg = checked;
         this.jsWriteMeta(index)?;
         match (this.streams[index].store.updateConfig(storeCfg)) {
@@ -1115,6 +1190,9 @@ impl JetStream {
             null => {}
         }
         this.jsSubscribe(account, borrow gone.cfg.subjects, false)?;
+        if (gone.cfg.allowDirect) {
+            this.jsDirectSubs(account, gone.cfg.name.view(), false)?;
+        }
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
         if (!ok) {
@@ -1299,13 +1377,35 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         let noHdr = jsOptBool(borrow opts, "no_hdr");
-        let unsupported = jsOpt(borrow opts, "batch").isSome() || jsOpt(borrow opts, "max_bytes").isSome() ||
-            jsOpt(borrow opts, "start_time").isSome() || jsOpt(borrow opts, "multi_last").isSome() ||
-            jsOpt(borrow opts, "up_to_seq").isSome() || jsOpt(borrow opts, "up_to_time").isSome();
-        let bad =
-            unsupported || (seq > 0 && lastFor.length > 0) ||
-                (seq == 0 && lastFor.length == 0 && nextFor.length == 0) ||
-                (lastFor.length > 0 && nextFor.length > 0);
+        // A start time (as of): RFC 3339; another text is the decoder's error.
+        var startTime: i64? = null;
+        match (jsOpt(borrow opts, "start_time")) {
+            Some(v) => {
+                if (!v.isNull()) {
+                    let text = v.asStr() ?? "";
+                    startTime = parseRfc3339(text.bytes());
+                    if (startTime.isNull()) {
+                        var d = String.create();
+                        let ok = d.append("parsing time \"").isOk() && d.append(text).isOk() &&
+                            d.append("\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"").isOk() &&
+                            d.append(text).isOk() && d.append("\" as \"2006\"").isOk();
+                        if (!ok) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        return this.jsFail(account, reply, kind, jsInvalidJson(d.view()), "");
+                    }
+                }
+            }
+            null => {}
+        }
+        // This version does not support batch.
+        if (jsOptI64(borrow opts, "batch") > 0 || jsOptI64(borrow opts, "max_bytes") > 0) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let hasStart = startTime.isSome();
+        let bad = (seq > 0 && lastFor.length > 0) ||
+            (seq == 0 && lastFor.length == 0 && nextFor.length == 0 && !hasStart) || (seq > 0 && hasStart) ||
+            (hasStart && lastFor.length > 0) || (lastFor.length > 0 && nextFor.length > 0);
         if (bad) {
             return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
         }
@@ -1314,8 +1414,12 @@ impl JetStream {
             null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
         };
         var skip: u64 = 0;
-        let found = if (seq > 0 && nextFor.length == 0) this.streams[index].store.loadMsg(seq)
-            else if (nextFor.length > 0) this.streams[index].store.loadNextMsg(nextFor.view(), seq, mut skip)
+        let from = match (startTime) {
+            Some(t) => this.streams[index].store.getSeqFromTime(t),
+            null => seq,
+        };
+        let found = if (from > 0 && nextFor.length == 0) this.streams[index].store.loadMsg(from)
+            else if (nextFor.length > 0) this.streams[index].store.loadNextMsg(nextFor.view(), from, mut skip)
             else this.streams[index].store.loadLastMsg(lastFor.view());
         var m = match (found) {
             Ok(m) => m,
@@ -1438,14 +1542,14 @@ impl JetStream {
     /// stored and acknowledged.
     fn jsIngest(borrow mut this, req: borrow JsWork) -> Result<void, RouterError> {
         let account = req.account;
-        let subject = req.subject.view();
+        let published = req.subject.view();
         var found: usize? = null;
         for (i in 0..this.streams.length) {
             if (this.streams[i].account != account) {
                 continue;
             }
             for (k in 0..this.streams[i].cfg.subjects.length) {
-                if (subjectMatches(subject, this.streams[i].cfg.subjects[k].view().bytes())) {
+                if (subjectMatches(published, this.streams[i].cfg.subjects[k].view().bytes())) {
                     found = i;
                 }
             }
@@ -1454,6 +1558,22 @@ impl JetStream {
             Some(i) => i,
             null => { return Ok(); }
         };
+        // The stream's subject transform: a subject its source matches is stored as mapped.
+        var mapped = Vector<u8>.create();
+        if (!mapped.extend(published).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        match (borrow this.streams[index].itr) {
+            Some(tr) => {
+                match (tr.matchSubject(published)) {
+                    Ok(Some(m)) => { mapped = m; }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        let subject = mapped.view();
         let reply = req.reply.view();
         let hdr = req.hdr.view();
         let msg = req.body.view();
@@ -1616,6 +1736,30 @@ impl JetStream {
             }
             return this.jsPubAck(account, reply, index, seq, false);
         }
+        // Republishing: the subject mapped (a reserved or invalid one suppressed), and the subject's last sequence
+        // before this message.
+        var rpSubject = Vector<u8>.create();
+        var rpLast: u64 = 0;
+        match (borrow this.streams[index].rtr) {
+            Some(tr) => {
+                match (tr.matchSubject(subject)) {
+                    Ok(Some(m)) => {
+                        if (jsRepublishable(m.view())) {
+                            rpSubject = m;
+                        }
+                    }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        if (rpSubject.length > 0) {
+            rpLast = match (this.streams[index].store.loadLastSeq(subject)) {
+                Ok(s) => s,
+                Err(_) => 0,
+            };
+        }
         let stored = this.streams[index].store.storeMsg(subject, hdr, msg, now);
         // The message on disk before what its limits removed.
         match (stored) {
@@ -1659,6 +1803,9 @@ impl JetStream {
                 Ok(_) => {}
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
+        }
+        if (rpSubject.length > 0) {
+            this.jsRepublish(index, rpSubject, subject, hdr, msg, seq, now, rpLast)?;
         }
         this.jsStoreEvents(index)?;
         this.jsPubAck(account, reply, index, seq, false)?;
@@ -1917,6 +2064,10 @@ impl JetStream {
             }
         }
         this.jsSubscribe(account, borrow cfg.subjects, true)?;
+        if (cfg.allowDirect) {
+            this.jsDirectSubs(account, cfg.name.view(), true)?;
+        }
+        let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
             cfg: cfg,
@@ -1926,6 +2077,8 @@ impl JetStream {
             lastMsgId: Vector<u8>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
+            itr: itr,
+            rtr: rtr,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -2136,13 +2289,28 @@ impl Router {
     public fn systemAccount(borrow this) -> u32 => this.system;
 
     /// A subscription of the server's own in an account, answered by `kind`.
-    fn addInternalSub(borrow mut this, account: u32, subject: Slice<u8>, kind: u8) -> Result<u32, RouterError> {
+    fn addInternalSub(borrow mut this, account: u32, subject: Slice<u8>, kind: u8) -> Result<u32, RouterError> =>
+        this.addInternalQueueSub(account, subject, "".bytes(), kind);
+
+    /// One in a queue group (none when `queue` is empty).
+    fn addInternalQueueSub(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        queue: Slice<u8>,
+        kind: u8,
+    ) -> Result<u32, RouterError> {
         let slot = this.newSlot()?;
-        match (this.accounts[account as usize].insert(subject, null, slot)) {
+        let q: Slice<u8>? = if (queue.length > 0) queue else null;
+        match (this.accounts[account as usize].insert(subject, q, slot)) {
             Ok() => { this.spaceStats[account as usize].inserts += 1; }
             Err(_) => { return Err(RouterError.NoMemory); }
         }
-        this.noteInterest(account, subject, null, 1);
+        this.noteInterest(account, subject, q, 1);
+        var qv = Vector<u8>.create();
+        if (!qv.extend(queue).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
         var s = Vector<u8>.create();
         var sid = Vector<u8>.create();
         var sidText = String.create();
@@ -2156,8 +2324,8 @@ impl Router {
             conn: SYSTEM_CONN,
             account: account,
             subject: s,
-            queue: Vector<u8>.create(),
-            hasQueue: false,
+            queue: qv,
+            hasQueue: queue.length > 0,
             sid: sid,
             max: 0,
             delivered: 0,
