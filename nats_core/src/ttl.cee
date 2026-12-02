@@ -1,0 +1,460 @@
+// Message TTLs and age limits (PLAN.md, phase 4 step 5c): per-message TTLs from the Nats-TTL header (stream.go's
+// getMessageTTL and parseMessageTTL), max_age, and subject delete markers, as memstore.go's and filestore.go's
+// expireMsgs do them. A stream keeps the TTLs it holds (the timed hash wheel's entries) and the time of its next
+// check; JetStream's task wakes for the earliest.
+
+/// A message's expiry by its TTL (a HashWheelEntry).
+struct TtlEntry {
+    seq: u64;
+    expires: i64;
+}
+
+const SECOND: i64 = 1000000000;
+
+/// leadingInt: the digits at `i`, with Go's overflow rule (above 1<<63).
+fn goLeadingInt(b: Slice<u8>, i: borrow mut usize) -> u64? {
+    var x: u64 = 0;
+    while (i < b.length && b[i] >= 48u8 && b[i] <= 57u8) {
+        if (x > 922337203685477580u64) {
+            return null;
+        }
+        x = x * 10 + (b[i] - 48u8) as u64;
+        if (x > 9223372036854775808u64) {
+            return null;
+        }
+        i += 1;
+    }
+    return x;
+}
+
+/// time.ParseDuration, in nanoseconds: `[-+]?([0-9]*(\.[0-9]*)?[a-z]+)+`, or "0"; null where Go gives an error.
+public fn parseGoDuration(text: Slice<u8>) -> i64? {
+    var i: usize = 0;
+    var neg = false;
+    if (text.length > 0 && (text[0] == 45u8 || text[0] == 43u8)) {
+        neg = text[0] == 45u8;
+        i = 1;
+    }
+    if (text.length - i == 1 && text[i] == 48u8) {
+        return 0;
+    }
+    if (i == text.length) {
+        return null;
+    }
+    var d: u64 = 0;
+    while (i < text.length) {
+        let c = text[i];
+        if (!(c == 46u8 || (c >= 48u8 && c <= 57u8))) {
+            return null;
+        }
+        let before = i;
+        var v = goLeadingInt(text, mut i) ?? { return null; };
+        let pre = i != before;
+        var post = false;
+        var f: u64 = 0;
+        var scale: f64 = 1.0;
+        if (i < text.length && text[i] == 46u8) {
+            i += 1;
+            let start = i;
+            var overflow = false;
+            while (i < text.length && text[i] >= 48u8 && text[i] <= 57u8) {
+                if (!overflow) {
+                    if (f > 922337203685477580u64) {
+                        overflow = true;
+                    } else {
+                        let y = f * 10 + (text[i] - 48u8) as u64;
+                        if (y > 9223372036854775808u64) {
+                            overflow = true;
+                        } else {
+                            f = y;
+                            scale = scale * 10.0;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            post = i != start;
+        }
+        if (!pre && !post) {
+            return null;
+        }
+        let unitStart = i;
+        while (i < text.length && !(text[i] == 46u8 || (text[i] >= 48u8 && text[i] <= 57u8))) {
+            i += 1;
+        }
+        if (i == unitStart) {
+            return null;
+        }
+        let u = text[unitStart..i];
+        let unit: u64 = if (u == "ns".bytes()) 1
+            else if (u == "us".bytes() || u == "µs".bytes() || u == "μs".bytes()) 1000
+            else if (u == "ms".bytes()) 1000000
+            else if (u == "s".bytes()) 1000000000
+            else if (u == "m".bytes()) 60000000000
+            else if (u == "h".bytes()) 3600000000000
+            else { return null; };
+        if (v > 9223372036854775808u64 / unit) {
+            return null;
+        }
+        v = v * unit;
+        if (f > 0) {
+            v = v + saturatingTruncate<u64>(round<f64>(f) * (round<f64>(unit) / scale));
+            if (v > 9223372036854775808u64) {
+                return null;
+            }
+        }
+        d = d + v;
+        if (d > 9223372036854775808u64) {
+            return null;
+        }
+    }
+    if (neg) {
+        return truncate<i64>(0u64.wrappingSub(d));
+    }
+    if (d > 9223372036854775807u64) {
+        return null;
+    }
+    return truncate<i64>(d);
+}
+
+/// parseMessageTTL: seconds (a duration of at least a second, or a whole number), -1 for "never" and 0 for none;
+/// null when invalid.
+public fn parseMessageTtl(text: Slice<u8>) -> i64? {
+    if (text.length == 5) {
+        var lower = [0u8; 5];
+        for (k in 0..5) {
+            let c = text[k];
+            lower[k] = if (c >= 65u8 && c <= 90u8) c + 32u8 else c;
+        }
+        if (lower[0..5] == "never".bytes()) {
+            return -1;
+        }
+    }
+    match (parseGoDuration(text)) {
+        Some(dur) => {
+            if (dur < SECOND) {
+                return null;
+            }
+            return dur / SECOND;
+        }
+        null => {}
+    }
+    // parseInt64: digits only, -1 for anything else (Go's int64 wrapping as it multiplies).
+    if (text.length == 0) {
+        return null;
+    }
+    var n: i64 = 0;
+    for (k in 0..text.length) {
+        let c = text[k];
+        if (c < 48u8 || c > 57u8) {
+            return null;
+        }
+        n = n.wrappingMul(10).wrappingAdd((c - 48u8) as i64);
+    }
+    if (n < 0) {
+        return null;
+    }
+    return n;
+}
+
+/// getMessageTTL: the Nats-TTL header's seconds (0 without one); null when invalid.
+public fn messageTtl(hdr: Slice<u8>) -> i64? {
+    let v = sliceHeader("Nats-TTL".bytes(), hdr) ?? { return 0; };
+    if (v.length == 0) {
+        return 0;
+    }
+    return parseMessageTtl(v);
+}
+
+/// isSubjectDeleteMarker: a marker's reason, or a KV purge.
+fn isSubjectDeleteMarker(hdr: Slice<u8>) -> bool {
+    match (sliceHeader("Nats-Marker-Reason".bytes(), hdr)) {
+        Some(v) => {
+            if (v.length > 0) {
+                return true;
+            }
+        }
+        null => {}
+    }
+    return match (sliceHeader("KV-Operation".bytes(), hdr)) {
+        Some(v) => v == "PURGE".bytes(),
+        null => false,
+    };
+}
+
+/// time.Duration's String for whole seconds.
+fn goSecondsText(out: borrow mut Vector<u8>, secs: i64) -> Result<void, AllocError> {
+    var t = String.create();
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if (h > 0) {
+        t.appendNumber(h)?;
+        t.append("h")?;
+    }
+    if (h > 0 || m > 0) {
+        t.appendNumber(m)?;
+        t.append("m")?;
+    }
+    t.appendNumber(s)?;
+    t.append("s")?;
+    return out.extend(t.view().bytes());
+}
+
+/// The header with its Nats-TTL set to `secs` (removeHeaderIfPresent, then genHeader).
+fn withTtlHeader(hdr: Slice<u8>, secs: i64) -> Result<Vector<u8>, AllocError> {
+    var h = Vector<u8>.create();
+    h.extend(hdr)?;
+    let key = "Nats-TTL".bytes();
+    loop {
+        let start = headerKeyIndex(key, h.view()) ?? { break; };
+        if (start < 1 || h[start - 1] != 10u8) {
+            break;
+        }
+        let index = start + key.length;
+        if (index >= h.length || h[index] != 58u8) {
+            break;
+        }
+        var end: usize? = null;
+        var k = start;
+        while (k + 1 < h.length) {
+            if (h[k] == 13u8 && h[k + 1] == 10u8) {
+                end = k;
+                break;
+            }
+            k += 1;
+        }
+        let e = end ?? { break; };
+        var rest = Vector<u8>.create();
+        rest.extend(h.view()[0..start])?;
+        rest.extend(h.view()[e + 2..h.length])?;
+        h = rest;
+        if (h.length <= 12) {
+            h = Vector<u8>.create();
+            break;
+        }
+    }
+    var out = Vector<u8>.create();
+    if (h.length > 2) {
+        out.extend(h.view()[0..h.length - 2])?;
+    } else {
+        out.extend("NATS/1.0\r\n".bytes())?;
+    }
+    out.extend("Nats-TTL: ".bytes())?;
+    var t = String.create();
+    t.appendNumber(secs)?;
+    out.extend(t.view().bytes())?;
+    out.extend("\r\n\r\n".bytes())?;
+    return Ok(out);
+}
+
+impl JetStream {
+    /// recoverTTLState: the TTLs of the messages a stream holds.
+    fn jsRecoverTtls(borrow mut this, index: usize) -> Result<void, RouterError> {
+        this.streams[index].ttls = Vector<TtlEntry>.create();
+        var seq: u64 = 0;
+        loop {
+            var skip: u64 = 0;
+            let sm = match (this.streams[index].store.loadNextMsg("".bytes(), seq, mut skip)) {
+                Ok(m) => m,
+                Err(_) => { break; }
+            };
+            let ttl = messageTtl(sm.hdr.view()) ?? 0;
+            if (ttl > 0) {
+                let expires = sm.ts.wrappingAdd(ttl.wrappingMul(SECOND));
+                if (!this.streams[index].ttls.push(TtlEntry { seq: sm.seq, expires: expires }).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            seq = sm.seq + 1;
+        }
+        return Ok();
+    }
+
+    /// A stored message's TTL kept, and the next check brought forward to its expiry or the stream's age limit.
+    fn jsTrackTtl(borrow mut this, index: usize, seq: u64, ts: i64, ttl: i64) -> Result<void, RouterError> {
+        var at: i64 = 0;
+        if (this.streams[index].cfg.allowMsgTtl && ttl > 0) {
+            at = ts.wrappingAdd(ttl.wrappingMul(SECOND));
+            if (!this.streams[index].ttls.push(TtlEntry { seq: seq, expires: at }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        } else if (this.streams[index].cfg.maxAge > 0 && ttl >= 0) {
+            at = ts.wrappingAdd(this.streams[index].cfg.maxAge);
+        }
+        let current = this.streams[index].expireAt;
+        if (at > 0 && (current == 0 || at < current)) {
+            this.streams[index].expireAt = at;
+        }
+        return Ok();
+    }
+
+    /// resetAgeChk: the stream's next check, its earliest TTL or its oldest message that can age out (0 for none).
+    fn jsNextExpiry(borrow mut this, index: usize) {
+        var next: i64 = 0;
+        for (k in 0..this.streams[index].ttls.length) {
+            let at = this.streams[index].ttls[k].expires;
+            if (next == 0 || at < next) {
+                next = at;
+            }
+        }
+        let maxAge = this.streams[index].cfg.maxAge;
+        if (maxAge > 0) {
+            var seq: u64 = 0;
+            loop {
+                var skip: u64 = 0;
+                let sm = match (this.streams[index].store.loadNextMsg("".bytes(), seq, mut skip)) {
+                    Ok(m) => m,
+                    Err(_) => { break; }
+                };
+                if ((messageTtl(sm.hdr.view()) ?? 0) < 0) {
+                    seq = sm.seq + 1;
+                    continue;
+                }
+                let at = sm.ts.wrappingAdd(maxAge);
+                if (next == 0 || at < next) {
+                    next = at;
+                }
+                break;
+            }
+        }
+        this.streams[index].expireAt = next;
+    }
+
+    /// expireMsgsOnRecover: a file stream read back drops what max_age removed meanwhile, those that never expire
+    /// too (not with subject delete markers, which go through the stream).
+    fn jsExpireOnRecover(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let maxAge = this.streams[index].cfg.maxAge;
+        if (maxAge == 0 || this.streams[index].cfg.subjectDeleteMarkerTtl > 0) {
+            return Ok();
+        }
+        let minAge = truncate<i64>(nowNs()) - maxAge;
+        loop {
+            var skip: u64 = 0;
+            let sm = match (this.streams[index].store.loadNextMsg("".bytes(), 0, mut skip)) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { break; }
+            };
+            if (sm.ts > minAge) {
+                break;
+            }
+            match (this.streams[index].store.removeMsg(sm.seq, false)) {
+                Ok(true) => {}
+                Ok(false) => { break; }
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { break; }
+            }
+        }
+        return this.jsStoreEvents(index);
+    }
+
+    /// The earliest stream check, 0 for none.
+    fn jsNextExpiryAll(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (s in 0..this.streams.length) {
+            let at = this.streams[s].expireAt;
+            if (at > 0 && (next == 0 || at < next)) {
+                next = at;
+            }
+        }
+        return next;
+    }
+
+    /// The streams whose check is due.
+    public fn expireDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var s: usize = 0;
+        while (s < this.streams.length) {
+            let at = this.streams[s].expireAt;
+            if (at > 0 && at <= now) {
+                this.jsExpire(s, now)?;
+                this.jsNextExpiry(s);
+            }
+            s += 1;
+        }
+        return Ok();
+    }
+
+    /// One message expired (handleRemovalOrSdm): with subject delete markers, a subject's last message is replaced by
+    /// a marker that rolls it up; otherwise it is removed.
+    fn jsExpireOne(
+        borrow mut this,
+        index: usize,
+        seq: u64,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let sdmTtl = this.streams[index].cfg.subjectDeleteMarkerTtl / SECOND;
+        if (sdmTtl > 0) {
+            let msgs = match (this.streams[index].store.filteredState(0, subject)) {
+                Ok(ss) => ss.msgs,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => 0,
+            };
+            if (msgs == 1 && !isSubjectDeleteMarker(hdr)) {
+                var marker = Vector<u8>.create();
+                let ok = marker.extend("NATS/1.0\r\nNats-Marker-Reason: MaxAge\r\nNats-TTL: ".bytes()).isOk() &&
+                    goSecondsText(mut marker, sdmTtl).isOk() &&
+                    marker.extend("\r\nNats-Rollup: sub\r\n\r\n".bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                let account = this.streams[index].account;
+                return this.jsProcess(index, account, subject, "".bytes(), marker.view(), "".bytes());
+            }
+        }
+        match (this.streams[index].store.removeMsg(seq, false)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return this.jsStoreEvents(index);
+    }
+
+    /// expireMsgs: messages older than max_age (but those that never expire), then those whose TTL ran out, in
+    /// sequence order.
+    fn jsExpire(borrow mut this, index: usize, now: i64) -> Result<void, RouterError> {
+        let maxAge = this.streams[index].cfg.maxAge;
+        if (maxAge > 0) {
+            var seq: u64 = 0;
+            loop {
+                var skip: u64 = 0;
+                let sm = match (this.streams[index].store.loadNextMsg("".bytes(), seq, mut skip)) {
+                    Ok(m) => m,
+                    Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => { break; }
+                };
+                if (sm.ts > now - maxAge) {
+                    break;
+                }
+                seq = sm.seq + 1;
+                if (sm.hdr.length > 0 && (messageTtl(sm.hdr.view()) ?? 0) < 0) {
+                    continue;
+                }
+                this.jsExpireOne(index, sm.seq, sm.subject.view(), sm.hdr.view())?;
+            }
+        }
+        // The TTLs due, out of the wheel, by sequence.
+        var due = Vector<TtlEntry>.create();
+        var kept = Vector<TtlEntry>.create();
+        var entries = replace(mut this.streams[index].ttls, Vector<TtlEntry>.create());
+        while (entries.length > 0) {
+            let e = entries.remove(entries.length - 1);
+            let into = if (e.expires <= now) borrow mut due else borrow mut kept;
+            if (!into.push(e).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.streams[index].ttls = kept;
+        due.sortBy((a, b) => if (a.seq < b.seq) -1 else if (a.seq > b.seq) 1 else 0);
+        for (k in 0..due.length) {
+            let sm = match (this.streams[index].store.loadMsg(due[k].seq)) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { continue; }
+            };
+            this.jsExpireOne(index, sm.seq, sm.subject.view(), sm.hdr.view())?;
+        }
+        return Ok();
+    }
+}

@@ -1720,7 +1720,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 2. JetStream on one server: the `jetstream` block and account limits, `$JS.API.INFO`, streams (create, info, update, delete, names, list, purge, message get and delete) on memory storage, publishing with PubAcks, de-duplication (`Nats-Msg-Id`) and the expected-sequence headers | **done** 2026-12-01 (2a: enable, INFO, create, info, names, delete, PubAcks, limits; 2b: update, list, purge, message get and delete, info's details, de-duplication, expected headers, rollups) | `jetstream.cee` (options, stream configurations), `jetstream_api.cee` (JetStream's task, the API), `router.cee` (its subscriptions); suite `js` |
 | 3. Consumers: durable and ephemeral, push and pull (`MSG.NEXT` with batch, expires, no_wait), the ack policies and acks (`+ACK`, `-NAK`, `+WPI`, `+TERM`, `+NXT`), ack wait and redelivery, max deliver, deliver and replay policies, filter subjects, flow control and heartbeats, consumer info, names, list and delete; interest and work-queue retention | 3a **done** 2026-12-01 (the consumer API: create, update, info, names, list, delete, deliver policies, pending counts, inactive ephemerals); 3b **done** 2026-12-01 (pull requests and delivery, acks, redelivery, max deliver); 3c **done** 2026-12-01 (push delivery, interest, flow control, heartbeats); 3d **done** 2026-12-01 (interest and work-queue retention); step 3 done | `consumer.cee` (configurations), `consumer_api.cee` (the API, pending counts, deletion), `pull.cee` (pull requests, delivery, acks) |
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
-| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c next (message TTLs), then 5d mirrors and sources, 5e KV and object store through nats.go | `direct.cee`, `transform.cee`, `republish.cee` |
+| 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d next (mirrors and sources), then 5e KV and object store through nats.go | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | | |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
@@ -2143,6 +2143,39 @@ What was run, 2026-12-02:
 - Suite `js` gained two cases: transforms stored as mapped, with functions, changed and removed by updates, and
   the refused ones; republish with headers, headers only, a transform's implicit republish, a filtered source, a
   suppressed $JS.API destination, refusals, and an update that ends it. 35 cases, all the same.
+
+**Step 5c, message TTLs and age limits** (2026-12-02; stream.go's getMessageTTL, parseMessageTTL and
+processJetStreamMsg; memstore.go's and filestore.go's expireMsgs, resetAgeChk, recoverTTLState and
+handleRemovalOrSdm; filestore.go's expireMsgsOnRecover; sdm.go):
+- **Nats-TTL** is parsed as nats-server parses it: "never" (any case) is -1, a Go duration of at least a second is
+  its whole seconds (time.ParseDuration ported with its overflow rules), else a whole number (parseInt64, with its
+  wrapping); anything else is invalid. A TTL on a stream without allow_msg_ttl is refused (10166) unless it parses
+  as 0; an invalid one is refused (10165) after the interest check and republish state, as nats-server orders them.
+  With subject delete markers, a shorter TTL is raised to theirs and the header rewritten (removeHeaderIfPresent,
+  genHeader), but with max_msgs_per_subject 1.
+- **Expiry:** each stream keeps its messages' TTLs (the hash wheel's entries) and the time of its next check, the
+  earliest TTL or its oldest message that can age out; JetStream's task wakes for the earliest stream's. A check
+  removes what max_age passed (but messages that never expire), then the TTLs due, by sequence. Removals go
+  through the store's events, so consumers' pending counts and the disk follow.
+- **Subject delete markers:** a subject's last message, when it expires and is not a marker itself, is replaced by
+  a marker (`Nats-Marker-Reason: MaxAge`, `Nats-TTL` as Go prints the duration, `Nats-Rollup: sub`) stored through
+  the stream as any message is, whose rollup removes it. Processing is synchronous here, so sdm.go's pending
+  tracking always finds nothing pending and is not kept.
+- **Recovery:** a file stream's TTLs are found again by scanning its messages, as nats-server does when it has no
+  `thw.db` (that file is not written; nats-server scans without it, and a stale one only adds entries it drops).
+  With max_age and no markers, what aged out while the server was down is removed at once, those that never
+  expire too, as expireMsgsOnRecover does.
+- **Timing:** checks run at the expiry times themselves; nats-server's timer runs at least 250 ms apart and may be
+  later. Results are the same; when they are seen can differ by that much.
+
+What was run, 2026-12-02:
+- **Against nats-server's code:** `tests/fixtures/message_ttls.txt`, 72 inputs through nats-server's
+  parseMessageTTL (a Go program in the scratchpad): all the same.
+- Suite `js` gained a case: TTLs refused, invalid and accepted, expiry with a consumer's pending count, max_age with
+  a message that never expires, markers by age and by TTL, and a TTL raised to the markers'. 36 cases, all the same.
+- **File stores across a restart** (a scratchpad probe): four streams (TTLs, max_age with "never", markers,
+  a long TTL) and a consumer written by one server, read 2.5 s after it stopped and 2.5 s later by the same or the
+  other: all four pairings give the same.
 
 ## Later phases
 

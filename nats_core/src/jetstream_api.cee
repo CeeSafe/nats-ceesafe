@@ -50,6 +50,9 @@ struct JsStream {
     /// The subject transform (itr) and the republish transform (tr).
     itr: SubjectTransform?;
     rtr: SubjectTransform?;
+    /// The TTLs of the messages held (the timed hash wheel) and the time of the next expiry check (0 for none).
+    ttls: Vector<TtlEntry>;
+    expireAt: i64;
 }
 
 /// A stream's transforms from its configuration: the subject transform's and republish's (none when not given, or
@@ -277,8 +280,10 @@ public async fn jetStreamTask(
         }
     }
     loop {
-        // The next inactive consumer's time bounds the wait.
-        let next = state.nextDeletion();
+        // The next inactive consumer's or stream expiry's time bounds the wait.
+        let deletion = state.nextDeletion();
+        let expiry = state.jsNextExpiryAll();
+        let next = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
         var got: JsWork? = null;
         if (next == 0) {
             got = match (await work.recvAsync()) {
@@ -345,6 +350,10 @@ public async fn jetStreamTask(
             null => {}
         }
         match (state.deleteInactive(truncate<i64>(nowNs()))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        match (state.expireDue(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
@@ -997,6 +1006,8 @@ impl JetStream {
             disk: disk,
             itr: itr,
             rtr: rtr,
+            ttls: Vector<TtlEntry>.create(),
+            expireAt: 0,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -1086,6 +1097,7 @@ impl JetStream {
         let (itr, rtr) = jsStreamTransforms(borrow checked);
         this.streams[index].itr = itr;
         this.streams[index].rtr = rtr;
+        let ttlsOn = checked.allowMsgTtl && !old.allowMsgTtl;
         this.streams[index].cfg = checked;
         this.jsWriteMeta(index)?;
         match (this.streams[index].store.updateConfig(storeCfg)) {
@@ -1093,6 +1105,10 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         }
         this.jsStoreEvents(index)?;
+        if (ttlsOn) {
+            this.jsRecoverTtls(index)?;
+        }
+        this.jsNextExpiry(index);
         return this.jsCreated(account, reply, index, kind, false);
     }
 
@@ -1558,6 +1574,19 @@ impl JetStream {
             Some(i) => i,
             null => { return Ok(); }
         };
+        return this.jsProcess(index, account, published, req.reply.view(), req.hdr.view(), req.body.view());
+    }
+
+    /// processJetStreamMsg for the stream at `index`.
+    fn jsProcess(
+        borrow mut this,
+        index: usize,
+        account: u32,
+        published: Slice<u8>,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
         // The stream's subject transform: a subject its source matches is stored as mapped.
         var mapped = Vector<u8>.create();
         if (!mapped.extend(published).isOk()) {
@@ -1574,9 +1603,6 @@ impl JetStream {
             null => {}
         }
         let subject = mapped.view();
-        let reply = req.reply.view();
-        let hdr = req.hdr.view();
-        let msg = req.body.view();
         let now = truncate<i64>(nowNs());
         if (this.streams[index].cfg.sealed) {
             return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
@@ -1604,7 +1630,7 @@ impl JetStream {
             if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
                 return this.jsPubFail(account, reply, index, jsError(400, 10060, "expected stream does not match"));
             }
-            if (jsHasHeader(hdr, "Nats-TTL") && !this.streams[index].cfg.allowMsgTtl) {
+            if ((messageTtl(hdr) ?? 0) != 0 && !this.streams[index].cfg.allowMsgTtl) {
                 return this.jsPubFail(account, reply, index, jsError(400, 10166, "per-message TTL is disabled"));
             }
             let perSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence")?;
@@ -1760,13 +1786,33 @@ impl JetStream {
                 Err(_) => 0,
             };
         }
-        let stored = this.streams[index].store.storeMsg(subject, hdr, msg, now);
+        // The message's TTL; with subject delete markers, at least theirs (but with one message per subject).
+        var ttl = match (messageTtl(hdr)) {
+            Some(t) => t,
+            null => { return this.jsPubFail(account, reply, index, jsError(400, 10165, "invalid per-message TTL")); }
+        };
+        var adjusted = Vector<u8>.create();
+        var useAdjusted = false;
+        let cfgSdm = this.streams[index].cfg.subjectDeleteMarkerTtl;
+        if (ttl > 0 && cfgSdm > 0 && this.streams[index].cfg.maxMsgsPer != 1) {
+            let minTtl = cfgSdm / SECOND;
+            if (ttl < minTtl) {
+                ttl = minTtl;
+                adjusted = match (withTtlHeader(hdr, ttl)) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                useAdjusted = true;
+            }
+        }
+        let storedHdr = if (useAdjusted) adjusted.view() else hdr;
+        let stored = this.streams[index].store.storeMsg(subject, storedHdr, msg, now);
         // The message on disk before what its limits removed.
         match (stored) {
             Ok(s) => {
                 var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
                 let wrote = match (borrow mut this.streams[index].disk) {
-                    Some(d) => d.appendMsg(mut ops, s, subject, hdr, msg, now),
+                    Some(d) => d.appendMsg(mut ops, s, subject, storedHdr, msg, now),
                     null => Ok(),
                 };
                 this.diskOps = ops;
@@ -1784,6 +1830,7 @@ impl JetStream {
             Err(e) => { return this.jsPubFail(account, reply, index, jsError(503, 10077, storeErrorText(e))); }
         };
         this.jsSignal(index, seq, subject);
+        this.jsTrackTtl(index, seq, now, ttl)?;
         this.streams[index].lastMsgId = msgId;
         if (this.streams[index].lastMsgId.length > 0 && this.streams[index].cfg.duplicates > 0) {
             var id = Vector<u8>.create();
@@ -1805,7 +1852,7 @@ impl JetStream {
             }
         }
         if (rpSubject.length > 0) {
-            this.jsRepublish(index, rpSubject, subject, hdr, msg, seq, now, rpLast)?;
+            this.jsRepublish(index, rpSubject, subject, storedHdr, msg, seq, now, rpLast)?;
         }
         this.jsStoreEvents(index)?;
         this.jsPubAck(account, reply, index, seq, false)?;
@@ -2079,12 +2126,19 @@ impl JetStream {
             disk: disk,
             itr: itr,
             rtr: rtr,
+            ttls: Vector<TtlEntry>.create(),
+            expireAt: 0,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
         }
         // Its consumers (obs): configurations and states read back.
         let index = this.streams.length - 1;
+        this.jsExpireOnRecover(index)?;
+        if (this.streams[index].cfg.allowMsgTtl) {
+            this.jsRecoverTtls(index)?;
+        }
+        this.jsNextExpiry(index);
         while (consumers.length > 0) {
             let fc = consumers.remove(0);
             this.jsAdoptConsumer(index, fc)?;
