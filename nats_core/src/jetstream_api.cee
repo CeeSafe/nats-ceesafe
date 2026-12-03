@@ -50,6 +50,8 @@ struct DedupeEntry {
 /// messages (the duplicate window) and the last message's id (lmsgId).
 struct JsStream {
     account: u32;
+    /// Whether its $JSC.SI subscription is held (a clustered stream's leader, step 7b).
+    infoSub: bool;
     cfg: StreamCfg;
     created: i64;
     store: MemStore;
@@ -211,6 +213,12 @@ public struct JetStream {
     /// expected size at its bootstrap), the system account, and the meta group's node once started.
     jsClustered: bool;
     jsServerName: String;
+    jsClusterName: String;
+    /// Set while an assignment is acted on with no answer to send: jsSend sends and counts nothing.
+    jsQuiet: bool;
+    /// Set while an assignment's request is answered: its reply is the one the meta leader saw, in the system
+    /// account (sendAPIResponse publishes with no account, i.e. in the system account).
+    jsAnswerSystem: bool;
     jsRoutes: u32;
     jsSystem: u32;
     meta: RaftNode?;
@@ -350,6 +358,8 @@ public async fn jetStreamTask(
             Err(_) => { return Ok(); }
         }
     }
+    // The first report at once (statsz carries it, and a cluster's placement needs it: nodeInfo.selectable).
+    state.reportAt = truncate<i64>(nowNs());
     loop {
         // The next inactive consumer's or stream expiry's time bounds the wait.
         let deletion = state.nextDeletion();
@@ -696,6 +706,9 @@ impl JetStream {
             out: Vector<Cmd>.create(),
             jsOutcome: 0,
             jsClustered: false,
+            jsClusterName: String.create(),
+            jsQuiet: false,
+            jsAnswerSystem: false,
             jsServerName: String.create(),
             jsRoutes: 0,
             jsSystem: system,
@@ -741,7 +754,7 @@ impl JetStream {
             if (w.account == this.jsSystem && w.interest < 0 && this.metaHandle(w)?) {
                 return Ok();
             }
-            if (w.api) {
+            if (w.interest < 0 && this.jsClusterWork(w)?) {
                 return Ok();
             }
         }
@@ -808,6 +821,10 @@ impl JetStream {
         body: Vector<u8>,
         counted: Counted,
     ) -> Result<void, RouterError> {
+        // An assignment acted on without an answer to send (no reply, or the log replayed) is not counted either.
+        if (this.jsQuiet) {
+            return Ok();
+        }
         match (counted) {
             Counted.Request => { this.jsApiTotal[account as usize] += 1; }
             Counted.Failure => {
@@ -820,7 +837,8 @@ impl JetStream {
             return Ok();
         }
         var r = Vector<u8>.create();
-        if (!r.extend(reply).isOk() || !this.out.push(Cmd.JsPublish(account, r, body)).isOk()) {
+        let to = if (this.jsAnswerSystem) this.jsSystem else account;
+        if (!r.extend(reply).isOk() || !this.out.push(Cmd.JsPublish(to, r, body)).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return Ok();
@@ -988,7 +1006,16 @@ impl JetStream {
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        if (withCluster) {
+        if (this.jsClustered) {
+            // clusterInfo of an R1 stream (no Raft group): the cluster's name and this server as its leader.
+            let ok2 = out.extend(",\"cluster\":{\"name\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsClusterName.view().bytes()).isOk() &&
+                out.extend(",\"leader\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsServerName.view().bytes()).isOk() && out.push(125u8).isOk();
+            if (!ok2) {
+                return Err(RouterError.NoMemory);
+            }
+        } else if (withCluster) {
             let ok2 = out.extend(",\"cluster\":{\"leader\":".bytes()).isOk() &&
                 jsonText(mut out, this.jsServerId.view().bytes()).isOk() && out.push(125u8).isOk();
             if (!ok2) {
@@ -1157,7 +1184,19 @@ impl JetStream {
                 "",
             );
         }
-        let created = truncate<i64>(nowNs());
+        return this.jsInstallStream(account, reply, cfg, truncate<i64>(nowNs()), kind);
+    }
+
+    /// A stream made from a configuration checked (by this server's API, or the meta leader's for an assignment),
+    /// then the create's answer.
+    fn jsInstallStream(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        cfg: StreamCfg,
+        created: i64,
+        kind: StringView,
+    ) -> Result<void, RouterError> {
         var store = MemStore.create(jsStoreConfig(borrow cfg));
         var disk: StreamDisk? = null;
         if (!jsMemoryStorage(borrow cfg)) {
@@ -1184,6 +1223,7 @@ impl JetStream {
         let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
+            infoSub: false,
             cfg: cfg,
             created: created,
             store: store,
@@ -1262,6 +1302,18 @@ impl JetStream {
                 "",
             );
         }
+        return this.jsApplyUpdate(account, reply, index, checked, kind);
+    }
+
+    /// A stream's configuration changed to one checked, then the update's answer.
+    fn jsApplyUpdate(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        index: usize,
+        checked: StreamCfg,
+        kind: StringView,
+    ) -> Result<void, RouterError> {
         // The subjects that went and came.
         let old = match (copyStreamCfg(borrow this.streams[index].cfg)) {
             Ok(c) => c,
@@ -1390,7 +1442,18 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
         };
-        // The consumers' waiting requests hear first (the stream stops them), then the answer.
+        this.jsDropStream(account, index)?;
+        var out = Vector<u8>.create();
+        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// A stream deleted with its consumers and its files: the consumers' waiting requests hear first (the stream
+    /// stops them).
+    fn jsDropStream(borrow mut this, account: u32, index: usize) -> Result<void, RouterError> {
         for (i in 0..this.streams[index].consumers.length) {
             this.jsConsumerGone(index, i)?;
         }
@@ -1404,12 +1467,7 @@ impl JetStream {
         if (gone.cfg.allowDirect) {
             this.jsDirectSubs(account, gone.cfg.name.view(), false)?;
         }
-        var out = Vector<u8>.create();
-        let ok = apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk();
-        if (!ok) {
-            return Err(RouterError.NoMemory);
-        }
-        return this.jsSend(account, reply, out, Counted.Request);
+        return Ok();
     }
 
     /// STREAM.NAMES and STREAM.LIST (with a subject the streams must cover, and an offset).
@@ -2316,6 +2374,10 @@ impl JetStream {
         if (setStaticMetadata(mut given).isErr()) {
             return Err(RouterError.NoMemory);
         }
+        // A clustered stream carries its placement (the meta leader's to act on).
+        if (this.jsClustered && given.unsupported.view() == "placement") {
+            given.unsupported.clear();
+        }
         let cfg = match (checkStreamCfg(borrow given)) {
             Ok(c) => c,
             Err(_) => { return Ok(); }
@@ -2367,6 +2429,7 @@ impl JetStream {
         let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
+            infoSub: false,
             cfg: cfg,
             created: rec.created,
             store: store,

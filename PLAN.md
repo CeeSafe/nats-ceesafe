@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does) | `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2369,6 +2369,47 @@ What was run, 2026-12-03:
   follower is caught up with our snapshot (its first append did not match, a snapshot and peer state followed) and
   ends with the stream it never received as an entry. A create sent before nats-server's first election ends gets no
   answer: two empty logs do not form a quorum (runAsCandidate), so the scenarios now wait for a leader first.
+
+**Step 7b, R1 streams placed on this server** (2026-12-03; jetstream_cluster.go's processStreamAssignment,
+processClusterCreateStream, processUpdateStreamAssignment, processClusterUpdateStream, processStreamRemoval,
+processClusterDeleteStream, processStreamLeaderChange, createRaftGroup, selectPeerGroup, handleClusterStreamInfoRequest;
+jetstream_api.go's sendAPIResponse; events.go's processNewServer; opts.go's server_tags). Recorded first by tracing a
+three-server nats-server cluster with an R1 stream placed on n1 by a tag (raft/trace7b.py, scratchpad):
+- **Who answers what:** the meta leader takes create, update and delete (its checks: overlaps, storage changes),
+  names and list; the stream's only peer makes the stream from the assignment and answers the create (did_create, or
+  the info alone for the same configuration again), the update and the delete, and answers info, message get and
+  delete, and purge itself. An R1 stream has no Raft group (createRaftGroup returns for one peer). The list's entries
+  come from the stream's server through `$JSC.SI.<account>.<stream>`, a StreamInfo without `type` and with the static
+  metadata only. Answers to an assignment's request go to the reply the meta leader saw, in the system account
+  (sendAPIResponse publishes with no account). In a cluster a stream's info carries `"cluster":{"name","leader"}`.
+- **This server** (`cluster_streams.cee`): the meta state reports what each entry changed (with the request's
+  subject and reply, which entries carry and snapshots do not); a stream placed here alone is made from the
+  assignment's configuration with its created time, brought to a new one, or dropped (removed, or placed elsewhere);
+  a snapshot reconciles them all, unanswered. Answers are counted only when sent (not while the log is replayed). Its
+  `$JSC.SI` subscription is held while the stream is here. Streams recovered from disk at start keep their placement
+  and messages, and the assignments find them there.
+- **Placement needs:** `server_tags` (trimmed, lowercased, once each; in /varz and in every event's server object),
+  `placement` in stream configurations (cluster, tags, preferred; written after duplicate_window; a standalone server
+  still refuses it), and JetStream's report from the start: statsz went out without its `jetstream` section until
+  JetStream's task first had work, and a server without it is not selectable (nodeInfo.selectable), so creates were
+  refused as "peer offline". A server seen for the first time now gets this server's statsz at once
+  (processNewServer).
+- **Not done yet:** JetStream's advisories (stream actions and API audits; this server sends none, as before, alone or
+  clustered); the account usage updates (`$JSC.ARU`, binary, every second); an assignment this server cannot carry out
+  is not reported back (`$SYS.JSC.STREAM.ASSIGNMENT.RESULT`); consumers on these streams, streams with more replicas
+  (their Raft groups) and the API as meta leader are the next parts.
+
+What was run, 2026-12-03:
+- trace7b.py (create, create again, publishes with a duplicate and a wrong expected sequence, info, names, list,
+  message get, update, an update changing storage, message delete, info with subjects, purges, a missing stream, an
+  overlapping create, delete, info and names after) on ns ns ns and cs ns ns, memory and file storage: the answers
+  and the cluster's `$JSC`/`$SYS.JSC` traffic the same, but for `_nats.ver` (nats-server's is a -dev build) and the
+  advisories. restart7b.py (an R1 file and an R1 memory stream across n1's restart; the file stream deleted while n1
+  is down): the same (messages kept on file, a memory stream empty again, the deleted stream's directory gone when n1
+  is back). Both start n1 with n2 and n3 and restart n1 when it wins the first election (a fresh cluster's first
+  leader depends on which servers' votes count; this server does not answer the API as meta leader yet).
+- `jetstream_tests.cee`'s `placementIsKept` (nats-server's assigned configuration written back byte for byte),
+  `meta_state_tests.cee` (the changes and their replies).
 
 ## Later phases
 

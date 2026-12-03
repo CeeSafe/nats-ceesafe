@@ -1,0 +1,273 @@
+// Clustered JetStream's streams on this server (PLAN.md, phase 4 step 7b): what the meta group's assignments ask of
+// it (jetstream_cluster.go's processStreamAssignment, processClusterCreateStream, processUpdateStreamAssignment,
+// processClusterUpdateStream, processStreamRemoval, processClusterDeleteStream and processStreamLeaderChange's
+// answer), for the streams placed on this server alone (R1, which have no Raft group: createRaftGroup), and the
+// requests a stream's leader answers: its info for the meta leader ($JSC.SI.<account>.<stream>,
+// handleClusterStreamInfoRequest) and the API's info, message get and delete, and purge.
+
+/// clusterStreamInfoT
+const JSC_STREAM_INFO: StringView = "$JSC.SI.";
+
+impl JetStream {
+    /// The router's index of the account named.
+    fn jsAccountNamed(borrow this, name: Slice<u8>) -> u32? {
+        for (i in 0..this.jsNames.length) {
+            if (this.jsNames[i].view().bytes() == name) {
+                return Some(truncate<u32>(i));
+            }
+        }
+        return null;
+    }
+
+    /// This server's peer id in the meta group.
+    fn jsPeerId(borrow this) -> Vector<u8> {
+        var v = Vector<u8>.create();
+        match (borrow this.meta) {
+            Some(node) => { let _ = v.extend(node.id.view()); }
+            null => {}
+        }
+        return v;
+    }
+
+    /// Whether the assignment at `i` places its stream on this server alone.
+    fn jsPlacedHere(borrow this, i: usize) -> Result<bool, RouterError> {
+        let peers = match (this.metaStreams[i].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let me = this.jsPeerId();
+        return Ok(peers.length == 1 && me.length > 0 && peers[0].view() == me.view());
+    }
+
+    /// The changes the meta group's entries made, acted on in order.
+    fn jsClusterApply(borrow mut this, changes: Vector<MetaChange>) -> Result<void, RouterError> {
+        for (c in changes.iter()) {
+            if (c.op == META_ALL) {
+                this.jsClusterReconcile()?;
+            } else if (c.op == META_ASSIGN_STREAM || c.op == META_UPDATE_STREAM || c.op == META_REMOVE_STREAM) {
+                this.jsClusterStream(c)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// A snapshot replaced the assignments: each stream placed here is made (or brought to its configuration), and
+    /// each one held here and no longer placed here goes; no answers.
+    fn jsClusterReconcile(borrow mut this) -> Result<void, RouterError> {
+        var i: usize = 0;
+        while (i < this.metaStreams.length) {
+            if (this.jsPlacedHere(i)?) {
+                let account = this.jsAccountNamed(this.metaStreams[i].account.view());
+                match (account) {
+                    Some(a) => { this.jsClusterEnsure(a, i, "".bytes(), META_ASSIGN_STREAM)?; }
+                    null => {}
+                }
+            }
+            i += 1;
+        }
+        var k: usize = 0;
+        while (k < this.streams.length) {
+            let account = this.streams[k].account;
+            let name = copyText(this.streams[k].cfg.name.view());
+            let accountName = copyText(
+                if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "",
+            );
+            let kept = match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name.view().bytes())) {
+                Some(at) => this.jsPlacedHere(at)?,
+                null => false,
+            };
+            if (kept) {
+                k += 1;
+            } else {
+                this.jsClusterDrop(account, k)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// One stream's assignment changed: made, updated or removed here as it asks, and the request answered (by the
+    /// stream's leader, this server) when the entry carries a reply and the log is not being replayed.
+    fn jsClusterStream(borrow mut this, c: borrow MetaChange) -> Result<void, RouterError> {
+        let account = this.jsAccountNamed(c.account.view()) ?? { return Ok(); };
+        let reply = if (this.metaRecovering) "".bytes() else c.reply.view();
+        let local = this.streamIndex(account, c.stream.view());
+        if (c.op == META_REMOVE_STREAM) {
+            match (local) {
+                Some(k) => {
+                    this.jsClusterDrop(account, k)?;
+                    // processClusterDeleteStream's answer, from the stream's leader.
+                    var out = Vector<u8>.create();
+                    let ok = apiHead(mut out, "stream_delete_response").isOk() &&
+                        out.extend(",\"success\":true}".bytes()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return this.jsQuietSend(account, reply, out);
+                }
+                null => { return Ok(); }
+            }
+        }
+        let at = metaStreamAt(borrow this.metaStreams, c.account.view(), c.stream.view()) ?? { return Ok(); };
+        if (!this.jsPlacedHere(at)?) {
+            // Placed elsewhere: a copy held here goes, unanswered.
+            match (local) {
+                Some(k) => { this.jsClusterDrop(account, k)?; }
+                null => {}
+            }
+            return Ok();
+        }
+        return this.jsClusterEnsure(account, at, reply, c.op);
+    }
+
+    /// The assignment at `at` made true here: the stream made from its configuration (processClusterCreateStream),
+    /// or the one held brought to it (processClusterUpdateStream); then the answer to `reply`, as the op's request
+    /// expects (a create's with did_create when made, an update's).
+    fn jsClusterEnsure(
+        borrow mut this,
+        account: u32,
+        at: usize,
+        reply: Slice<u8>,
+        op: u8,
+    ) -> Result<void, RouterError> {
+        var cfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        // The meta leader placed it: placement is no longer this server's to refuse.
+        if (cfg.unsupported.view() == "placement") {
+            cfg.unsupported.clear();
+        }
+        let createdText = this.metaStreams[at].createdJson();
+        let created = if (createdText.length >= 2) parseRfc3339(
+            createdText[1..createdText.length - 1],
+        ) ?? truncate<i64>(
+            nowNs(),
+        ) else truncate<i64>(nowNs());
+        let name = copyText(cfg.name.view());
+        let kind = if (op == META_UPDATE_STREAM) "stream_update_response" else "stream_create_response";
+        match (this.streamIndex(account, name.view().bytes())) {
+            null => {
+                this.jsQuiet = reply.length == 0;
+                this.jsAnswerSystem = true;
+                let r = this.jsInstallStream(account, reply, cfg, created, "stream_create_response");
+                this.jsQuiet = false;
+                this.jsAnswerSystem = false;
+                r?;
+                return this.jsHoldInfoSub(account, name.view());
+            }
+            Some(k) => {
+                // Recovered from disk at start: its info subscription now.
+                this.jsHoldInfoSub(account, name.view())?;
+                this.jsQuiet = reply.length == 0;
+                this.jsAnswerSystem = true;
+                let r = if (sameStreamCfg(borrow this.streams[k].cfg, borrow cfg)) this.jsCreated(
+                    account,
+                    reply,
+                    k,
+                    kind,
+                    false,
+                ) else this.jsApplyUpdate(account, reply, k, cfg, kind);
+                this.jsQuiet = false;
+                this.jsAnswerSystem = false;
+                return r;
+            }
+        }
+    }
+
+    /// A stream held here dropped, with its info subscription.
+    fn jsClusterDrop(borrow mut this, account: u32, k: usize) -> Result<void, RouterError> {
+        let name = copyText(this.streams[k].cfg.name.view());
+        let held = this.streams[k].infoSub;
+        this.jsDropStream(account, k)?;
+        if (held) {
+            return this.jsInfoSub(account, name.view(), false);
+        }
+        return Ok();
+    }
+
+    /// The stream's info subscription, made once.
+    fn jsHoldInfoSub(borrow mut this, account: u32, name: StringView) -> Result<void, RouterError> {
+        let k = this.streamIndex(account, name.bytes()) ?? { return Ok(); };
+        if (this.streams[k].infoSub) {
+            return Ok();
+        }
+        this.streams[k].infoSub = true;
+        return this.jsInfoSub(account, name, true);
+    }
+
+    /// The stream's $JSC.SI.<account>.<stream> subscription in the system account (the stream's leader takes it).
+    fn jsInfoSub(borrow mut this, account: u32, name: StringView, on: bool) -> Result<void, RouterError> {
+        var s = Vector<u8>.create();
+        let accountName =
+            if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "";
+        let ok = s.extend(JSC_STREAM_INFO.bytes()).isOk() && s.extend(accountName.bytes()).isOk() &&
+            s.push(46u8).isOk() && s.extend(name.bytes()).isOk();
+        if (!ok || !this.out.push(if (on) Cmd.JsSub(this.jsSystem, s) else Cmd.JsUnsub(this.jsSystem, s)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// An answer sent only when there is a reply (jsSend counts it then).
+    fn jsQuietSend(borrow mut this, account: u32, reply: Slice<u8>, out: Vector<u8>) -> Result<void, RouterError> {
+        if (reply.length == 0) {
+            return Ok();
+        }
+        this.jsAnswerSystem = true;
+        let r = this.jsSend(account, reply, out, Counted.Request);
+        this.jsAnswerSystem = false;
+        return r;
+    }
+
+    /// The clustered server's share of a request: $JSC.SI for a stream held here, and the API requests its leader
+    /// answers (info, message get and delete, purge); true when it was this server's to take (answered or not).
+    fn jsClusterWork(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        if (w.account == this.jsSystem && subject.length > JSC_STREAM_INFO.length() &&
+            subject[0..JSC_STREAM_INFO.length()] == JSC_STREAM_INFO.bytes()) {
+            this.jsClusterStreamInfo(subject[JSC_STREAM_INFO.length()..subject.length], w.reply.view())?;
+            return Ok(true);
+        }
+        if (!w.api) {
+            return Ok(false);
+        }
+        let prefixes = [
+            "$JS.API.STREAM.INFO.",
+            "$JS.API.STREAM.PURGE.",
+            "$JS.API.STREAM.MSG.GET.",
+            "$JS.API.STREAM.MSG.DELETE.",
+        ];
+        for (p in prefixes) {
+            if (subject.length > p.length() && subject[0..p.length()] == p.bytes()) {
+                let name = subject[p.length()..subject.length];
+                if (this.streamIndex(w.account, name).isSome()) {
+                    this.jsApi(w)?;
+                }
+                return Ok(true);
+            }
+        }
+        return Ok(true);
+    }
+
+    /// handleClusterStreamInfoRequest: the stream's info (static metadata only) for the meta leader's list.
+    fn jsClusterStreamInfo(borrow mut this, rest: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+        var dot: usize = 0;
+        while (dot < rest.length && rest[dot] != 46u8) {
+            dot += 1;
+        }
+        if (dot >= rest.length) {
+            return Ok();
+        }
+        let account = this.jsAccountNamed(rest[0..dot]) ?? { return Ok(); };
+        let index = this.streamIndex(account, rest[dot + 1..rest.length]) ?? { return Ok(); };
+        var body = Vector<u8>.create();
+        let none = Vector<SubjectState>.create();
+        this.jsStreamInfoBody(mut body, index, false, true, borrow none, false)?;
+        var out = Vector<u8>.create();
+        let ok = out.push(123u8).isOk() && out.extend(body.view()[1..body.length]).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(this.jsSystem, reply, out, Counted.Uncounted);
+    }
+}
