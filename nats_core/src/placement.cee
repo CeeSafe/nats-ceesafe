@@ -1,0 +1,492 @@
+import json.Json;
+import json.JsonValue;
+
+// Clustered JetStream's view of the servers (PLAN.md, phase 4 step 7f): what each server's statsz says of its
+// JetStream (server.go's nodeInfo, events.go's remoteServerUpdate and remoteServerShutdown), and the meta leader's
+// choice of peers for a new stream's group (jetstream_cluster.go's selectPeerGroup, createGroupForStream,
+// groupNameForStream and setPreferred).
+
+/// jsExcludePlacement: a server with this tag takes no assets.
+const JS_EXCLUDE_PLACEMENT: StringView = "!jetstream";
+
+/// A server as its statsz describes it (nodeInfo): its node id (getHash of its name), name, cluster and tags, its
+/// JetStream config and usage once a statsz carried them (selectable), and whether it said it shut down.
+struct JsNode {
+    node: Vector<u8>;
+    name: String;
+    cluster: String;
+    tags: Vector<String>;
+    selectable: bool;
+    maxMemory: i64;
+    maxStore: i64;
+    memory: u64;
+    store: u64;
+    reservedMemory: u64;
+    reservedStore: u64;
+    offline: bool;
+}
+
+/// Why no peers were found (selectPeerError), with the tags a peer missed or had excluded, in the order seen.
+struct PeerError {
+    excludeTag: bool;
+    offline: bool;
+    noStorage: bool;
+    misc: bool;
+    noJsCluster: bool;
+    missing: Vector<String>;
+    excluded: Vector<String>;
+}
+
+fn plNumber(v: borrow JsonValue?, key: StringView) -> i64 => match (v) {
+    Some(o) => match (o.get(key)) {
+        Some(n) => n.asI64() ?? 0,
+        null => 0,
+    },
+    null => 0,
+};
+
+fn plText(v: borrow JsonValue, key: StringView) -> String => match (v.get(key)) {
+    Some(s) => copyText(s.asStr() ?? ""),
+    null => String.create(),
+};
+
+fn plHas(list: borrow Vector<String>, tag: StringView) -> bool {
+    for (i in 0..list.length) {
+        if (list[i].view() == tag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn plAddOnce(list: borrow mut Vector<String>, tag: StringView) -> Result<void, AllocError> {
+    if (!plHas(list, tag)) {
+        list.push(jsDup(tag)?)?;
+    }
+    return Ok();
+}
+
+/// selectPeerError.Error.
+fn peerErrorText(e: borrow PeerError) -> Result<String, AllocError> {
+    var b = copyText("no suitable peers for placement");
+    if (e.offline) {
+        b.append(", peer offline")?;
+    }
+    if (e.excludeTag) {
+        b.append(", exclude tag set")?;
+    }
+    if (e.noStorage) {
+        b.append(", insufficient storage")?;
+    }
+    if (e.misc) {
+        b.append(", miscellaneous issue")?;
+    }
+    if (e.noJsCluster) {
+        b.append(", jetstream not enabled in cluster")?;
+    }
+    if (e.missing.length > 0) {
+        b.append(", tags not matched [")?;
+        for (i in 0..e.missing.length) {
+            if (i > 0) {
+                b.append(", ")?;
+            }
+            b.append("'")?;
+            b.append(e.missing[i].view())?;
+            b.append("'")?;
+        }
+        b.append("]")?;
+    }
+    if (e.excluded.length > 0) {
+        b.append(", tags excluded [")?;
+        for (i in 0..e.excluded.length) {
+            if (i > 0) {
+                b.append(", ")?;
+            }
+            b.append("'")?;
+            b.append(e.excluded[i].view())?;
+            b.append("'")?;
+        }
+        b.append("]")?;
+    }
+    return Ok(b);
+}
+
+/// A candidate peer (selectPeerGroup's wn): its id, available bytes, whether offline, and its streams.
+struct PeerCandidate {
+    id: Vector<u8>;
+    avail: u64;
+    off: bool;
+    streams: u64;
+}
+
+/// syncSubject's suffix and getHash(nuid.Next())'s stand-in: `count` random base-62 characters.
+fn plRandom(out: borrow mut Vector<u8>, count: usize) -> Result<void, AllocError> {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
+    for (k in 0..count) {
+        let d = match (Random.below(62)) {
+            Ok(n) => truncate<usize>(n),
+            Err(_) => 0,
+        };
+        out.push(digits[d])?;
+    }
+    return Ok();
+}
+
+impl JetStream {
+    /// The server's tags (server_tags), its own node's.
+    public fn setTags(borrow mut this, tags: borrow Vector<String>) -> Result<void, AllocError> {
+        this.jsTags.clear();
+        for (i in 0..tags.length) {
+            this.jsTags.push(jsDup(tags[i].view())?)?;
+        }
+        return Ok();
+    }
+
+    fn jsNodeAt(borrow this, node: Slice<u8>) -> usize? {
+        for (i in 0..this.jsNodes.length) {
+            if (this.jsNodes[i].node.view() == node) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// Another server's statsz ($SYS.SERVER.<id>.STATSZ: its node replaced, selectable once it carries JetStream's
+    /// config and stats) or shutdown ($SYS.SERVER.<id>.SHUTDOWN: its node offline).
+    fn jsNodeEvent(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let doc = match (Json.parse(w.body.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let shutdown = w.subject.length > 9 && w.subject.view()[w.subject.length - 9..w.subject.length] ==
+            ".SHUTDOWN".bytes();
+        let info = if (shutdown) Some(borrow doc) else doc.get("server");
+        let si = info ?? { return Ok(); };
+        let name = plText(si, "name");
+        if (name.view().length() == 0 || name.view() == this.jsServerName.view()) {
+            return Ok();
+        }
+        let node = hashSize(name.view().bytes(), 8);
+        if (shutdown) {
+            match (this.jsNodeAt(node.view())) {
+                Some(i) => { this.jsNodes[i].offline = true; }
+                null => {}
+            }
+            return Ok();
+        }
+        var n = JsNode {
+            node: node,
+            name: name,
+            cluster: plText(si, "cluster"),
+            tags: Vector<String>.create(),
+            selectable: false,
+            maxMemory: 0,
+            maxStore: 0,
+            memory: 0,
+            store: 0,
+            reservedMemory: 0,
+            reservedStore: 0,
+            offline: false,
+        };
+        match (si.get("tags")) {
+            Some(list) => {
+                for (k in 0..list.length()) {
+                    match (list.at(k)) {
+                        Some(t) => {
+                            if (!n.tags.push(copyText(t.asStr() ?? "")).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
+        match (doc.get("statsz")) {
+            Some(st) => {
+                match (st.get("jetstream")) {
+                    Some(js) => {
+                        let cfg = js.get("config");
+                        let stats = js.get("stats");
+                        n.selectable = cfg.isSome() && stats.isSome();
+                        n.maxMemory = plNumber(cfg, "max_memory");
+                        n.maxStore = plNumber(cfg, "max_storage");
+                        n.memory = truncate<u64>(plNumber(stats, "memory"));
+                        n.store = truncate<u64>(plNumber(stats, "storage"));
+                        n.reservedMemory = truncate<u64>(plNumber(stats, "reserved_memory"));
+                        n.reservedStore = truncate<u64>(plNumber(stats, "reserved_storage"));
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (this.jsNodeAt(n.node.view())) {
+            Some(i) => { this.jsNodes[i] = n; }
+            null => {
+                if (!this.jsNodes.push(n).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// This server's own node (the one statsz refreshes as it is sent): its config and usage now.
+    fn jsSelfNode(borrow mut this) -> Result<JsNode, AllocError> {
+        let r = this.report()?;
+        var tags = Vector<String>.create();
+        for (i in 0..this.jsTags.length) {
+            tags.push(jsDup(this.jsTags[i].view())?)?;
+        }
+        return Ok(JsNode {
+            node: hashSize(this.jsServerName.view().bytes(), 8),
+            name: jsDup(this.jsServerName.view())?,
+            cluster: jsDup(this.jsClusterName.view())?,
+            tags: tags,
+            selectable: true,
+            maxMemory: r.maxMemory,
+            maxStore: r.maxStore,
+            memory: r.memory,
+            store: r.store,
+            reservedMemory: r.reservedMemory,
+            reservedStore: r.reservedStore,
+            offline: false,
+        });
+    }
+
+    /// The streams assigned to `peer` (peerAssets' streams).
+    fn jsPeerStreams(borrow this, peer: Slice<u8>) -> Result<u64, AllocError> {
+        var n: u64 = 0;
+        for (i in 0..this.metaStreams.length) {
+            let peers = this.metaStreams[i].peers()?;
+            for (k in 0..peers.length) {
+                if (peers[k].view() == peer) {
+                    n += 1;
+                }
+            }
+        }
+        return Ok(n);
+    }
+
+    /// selectPeerGroup for a new group of `r` peers in `cluster`: the meta group's peers in a random order, those of
+    /// the cluster, heard from (selectable), not excluded, with the placement's tags and room for max_bytes; online
+    /// ones first, then the most room, then the fewest streams.
+    fn jsSelectPeers(
+        borrow mut this,
+        r: usize,
+        cluster: StringView,
+        cfg: borrow StreamCfg,
+    ) -> Result<Result<Vector<Vector<u8>>, PeerError>, AllocError> {
+        var err = PeerError {
+            excludeTag: false,
+            offline: false,
+            noStorage: false,
+            misc: false,
+            noJsCluster: false,
+            missing: Vector<String>.create(),
+            excluded: Vector<String>.create(),
+        };
+        if (cluster.length() == 0) {
+            err.misc = true;
+            return Ok(Err(err));
+        }
+        var ids = Vector<Vector<u8>>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                for (k in 0..node.peerCount()) {
+                    var id = Vector<u8>.create();
+                    id.extend(node.peerId(k))?;
+                    ids.push(id)?;
+                }
+            }
+            null => {}
+        }
+        // Shuffle them up.
+        var k = ids.length;
+        while (k > 1) {
+            let j = match (Random.below(k as u64)) {
+                Ok(n) => truncate<usize>(n),
+                Err(_) => 0,
+            };
+            k -= 1;
+            ids.swap(k, j);
+        }
+        let me = hashSize(this.jsServerName.view().bytes(), 8);
+        let maxBytes: u64 = if (cfg.maxBytes > 0) truncate<u64>(cfg.maxBytes) else 0;
+        var nodes = Vector<PeerCandidate>.create();
+        var online: usize = 0;
+        for (p in 0..ids.length) {
+            let ni = if (ids[p].view() == me.view()) this.jsSelfNode()? else match (this.jsNodeAt(ids[p].view())) {
+                Some(i) => JsNode {
+                    node: jzDup(this.jsNodes[i].node.view())?,
+                    name: jsDup(this.jsNodes[i].name.view())?,
+                    cluster: jsDup(this.jsNodes[i].cluster.view())?,
+                    tags: copyTags(borrow this.jsNodes[i].tags),
+                    selectable: this.jsNodes[i].selectable,
+                    maxMemory: this.jsNodes[i].maxMemory,
+                    maxStore: this.jsNodes[i].maxStore,
+                    memory: this.jsNodes[i].memory,
+                    store: this.jsNodes[i].store,
+                    reservedMemory: this.jsNodes[i].reservedMemory,
+                    reservedStore: this.jsNodes[i].reservedStore,
+                    offline: this.jsNodes[i].offline,
+                },
+                null => {
+                    err.misc = true;
+                    continue;
+                }
+            };
+            if (ni.cluster.view() != cluster) {
+                continue;
+            }
+            if (!ni.selectable) {
+                err.offline = true;
+                continue;
+            }
+            if (plHas(borrow ni.tags, JS_EXCLUDE_PLACEMENT)) {
+                err.excludeTag = true;
+                continue;
+            }
+            var matched = true;
+            for (t in 0..cfg.placementTags.length) {
+                if (!matched) {
+                    break;
+                }
+                let given = cfg.placementTags[t].view();
+                let exclude = given.length() > 0 && given.bytes()[0] == 33u8;
+                let tag = if (exclude) (StringView.fromUtf8(given.bytes()[1..given.length()]) ?? "") else given;
+                let contains = plHas(borrow ni.tags, tag);
+                if (exclude && contains) {
+                    matched = false;
+                    plAddOnce(mut err.excluded, tag)?;
+                } else if (!exclude && !contains) {
+                    matched = false;
+                    plAddOnce(mut err.missing, tag)?;
+                }
+            }
+            if (!matched) {
+                continue;
+            }
+            var available: u64 = 0;
+            match (cfg.storage) {
+                Storage.Memory => {
+                    let used = if (ni.memory > ni.reservedMemory) ni.memory else ni.reservedMemory;
+                    if (ni.maxMemory > 0 && truncate<u64>(ni.maxMemory) > used) {
+                        available = truncate<u64>(ni.maxMemory) - used;
+                    }
+                }
+                Storage.File => {
+                    let used = if (ni.store > ni.reservedStore) ni.store else ni.reservedStore;
+                    if (ni.maxStore > 0 && truncate<u64>(ni.maxStore) > used) {
+                        available = truncate<u64>(ni.maxStore) - used;
+                    }
+                }
+            }
+            if (maxBytes > 0 && maxBytes > available) {
+                err.noStorage = true;
+                continue;
+            }
+            let streams = this.jsPeerStreams(ids[p].view())?;
+            nodes.push(
+                PeerCandidate { id: jzDup(ids[p].view())?, avail: available, off: ni.offline, streams: streams },
+            )?;
+            if (!ni.offline) {
+                online += 1;
+            }
+        }
+        let quorum = r / 2 + 1;
+        let missingNodes = nodes.length < r;
+        if (missingNodes || online < quorum) {
+            if (ids.length == 0) {
+                err.noJsCluster = true;
+            } else if (!missingNodes) {
+                err.offline = true;
+            }
+            return Ok(Err(err));
+        }
+        // Online first, then the most available, then the fewest streams (an insertion sort keeps the shuffled
+        // order among equals).
+        var sorted = Vector<PeerCandidate>.create();
+        while (nodes.length > 0) {
+            let c = nodes.remove(0);
+            var at: usize = 0;
+            while (at < sorted.length && !plBefore(borrow c, borrow sorted[at])) {
+                at += 1;
+            }
+            sorted.insert(at, c)?;
+        }
+        var out = Vector<Vector<u8>>.create();
+        for (i in 0..r) {
+            out.push(jzDup(sorted[i].id.view())?)?;
+        }
+        return Ok(Ok(out));
+    }
+
+    /// createGroupForStream's group, as JSON (raftGroup: name, peers, store, cluster, preferred): a new name
+    /// (groupNameForStream), and the one peer as preferred, else a random online one.
+    fn jsNewGroup(
+        borrow mut this,
+        peers: borrow Vector<Vector<u8>>,
+        cfg: borrow StreamCfg,
+        cluster: StringView,
+    ) -> Result<Vector<u8>, AllocError> {
+        let memory = match (cfg.storage) {
+            Storage.Memory => true,
+            Storage.File => false,
+        };
+        var out = Vector<u8>.create();
+        out.extend("{\"name\":\"S-R".bytes())?;
+        var n = String.create();
+        n.appendNumber(peers.length as u64)?;
+        out.extend(n.view().bytes())?;
+        out.extend((if (memory) "M-" else "F-").bytes())?;
+        plRandom(mut out, 8)?;
+        out.extend("\",\"peers\":[".bytes())?;
+        for (i in 0..peers.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsonText(mut out, peers[i].view())?;
+        }
+        out.extend("],\"store\":".bytes())?;
+        out.extend((if (memory) "\"memory\"" else "\"file\"").bytes())?;
+        out.extend(",\"cluster\":".bytes())?;
+        jsonText(mut out, cluster.bytes())?;
+        if (peers.length > 0) {
+            var online = Vector<usize>.create();
+            for (i in 0..peers.length) {
+                let off = match (this.jsNodeAt(peers[i].view())) {
+                    Some(k) => this.jsNodes[k].offline,
+                    null => peers[i].view() != hashSize(this.jsServerName.view().bytes(), 8).view(),
+                };
+                if (!off) {
+                    online.push(i)?;
+                }
+            }
+            let pick = if (peers.length == 1) 0 else if (online.length == 0) match (Random.below(peers.length as u64)) {
+                Ok(x) => truncate<usize>(x),
+                Err(_) => 0,
+            } else online[match (Random.below(online.length as u64)) {
+                Ok(x) => truncate<usize>(x),
+                Err(_) => 0,
+            }];
+            out.extend(",\"preferred\":".bytes())?;
+            jsonText(mut out, peers[pick].view())?;
+        }
+        out.push(125u8)?;
+        return Ok(out);
+    }
+}
+
+/// Whether `a` sorts before `b`: online (rank) first, then the most available, then the fewest streams.
+fn plBefore(a: borrow PeerCandidate, b: borrow PeerCandidate) -> bool {
+    if (a.off != b.off) {
+        return !a.off;
+    }
+    if (a.avail != b.avail) {
+        return a.avail > b.avail;
+    }
+    return a.streams < b.streams;
+}

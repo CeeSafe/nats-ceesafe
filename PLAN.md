@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2540,6 +2540,76 @@ What was run, 2026-12-03:
 - raft/scenario.py follow lead rolling snapshot oursnap: all the same; "create A1 via n2" and "create A2 via n2" got
   no answer, the known gap while this server leads the meta group (seen in 7a, 7b and 7d too). imp/full.sh: as in 7d
   but for the unit tests, 149 passed (3 new).
+
+**Step 7f, the meta leader's stream API** (2026-12-03; jetstream_api.go's jsAccountInfoRequest,
+jsStreamCreateRequest, jsStreamUpdateRequest, jsStreamDeleteRequest, jsStreamNamesRequest, jsStreamListRequest and
+jsStreamInfoRequest in clustered mode; jetstream_cluster.go's jsClusteredStreamRequest,
+jsClusteredStreamUpdateRequestLocked, jsClusteredStreamDeleteRequest, jsClusteredStreamListRequest, isLeaderless,
+selectPeerGroup, createGroupForStream, groupNameForStream, setPreferredMember and the encode*StreamAssignment
+functions; server.go's nodeInfo, events.go's remoteServerUpdate and remoteServerShutdown). Until now a request this
+server took as meta leader went unanswered (the scenarios' "create A1 via n2: no answer"). Now (`meta_api.cee`):
+- **Raft's Propose:** the leader appends one normal entry and sends it (`propose`); the node also says whether it
+  knows no leader and when it was made (isLeaderless's grace of lostQuorumInterval, 10 s).
+- **Which server answers:** INFO, STREAM.CREATE, UPDATE, DELETE, NAMES and LIST are the meta leader's; the others
+  stay silent, unless the group has had no leader for 10 s, when every server answers 503 10008 ("JetStream system
+  temporarily unavailable"). STREAM.INFO of a stream with no assignment: the meta leader says 404 10059, a leaderless
+  server 503 10008 (nats-server delays that one by 500 ms; this server does not); an assigned stream's info stays its
+  leader's (7b).
+- **Create:** the configuration checked as a standalone create checks it (placement is allowed when clustered), an
+  existing assignment with the same configuration proposed again with its group, sync subject and created time (a
+  different one refused, 400 10058), the subjects checked against the account's other assignments (400 10065), and
+  a new group placed: selectPeerGroup over the meta group's peers in a random order, keeping those in the request's
+  cluster (or the placement's), heard from (a statsz with JetStream's config and stats; this server's own node is its
+  report), without `!jetstream`, with the placement's tags (a `!` tag excludes) and room for max_bytes; online first,
+  then the most room (max_memory or max_storage less the larger of used and reserved), then the fewest streams. No
+  peers: 400 10005 with selectPeerError's text ("no suitable peers for placement, tags not matched ['nope']"). The
+  group is `S-R<n><M|F>-` and 8 random characters, the one peer preferred (else a random online one); the sync
+  subject `$JSC.SYNC.` and 8 random characters. The entry is the op byte and json.Encoder's object with its newline:
+  the requester (Nats-Request-Info without jwt and issuer_key, forProposal), created, the configuration (static
+  metadata only), group, sync, subject and reply. The members answer it once applied (7b), as with a nats-server
+  leader.
+- **Update:** not found 404 10059; the configuration checked against the assigned one (configUpdateCheck), the
+  subjects against the others; the group kept without its preferred peer, sync and created kept, proposed as
+  updateStreamOp (11). A move (a new placement), a change of replicas or of retention is not proposed yet: no answer.
+- **Delete:** not found 404 10059; else the assignment's group, configuration and created time with an empty sync,
+  proposed as removeStreamOp (2).
+- **Names** from the assignments (a stream without subjects matches the filter by its name), in name order, 1024 a
+  page. **List** asks each assigned stream's leader for its info (`$JSC.SI.<account>.<stream>`, the reply on
+  `$SYS._INBOX.<this server's hash>.<8 random>`, which JetStream subscribes once), and answers when all have come or
+  after 4 s, by name, the consumer counts the assigned ones, those not heard from as `missing`. A list's error answer
+  has `"streams":[]` (jsStreamListRequest starts with an empty list; 7e wrote null for it, standalone too).
+- **Account info** clustered: the streams and consumers the meta group assigned and what their max_bytes reserve
+  (times the replicas); memory and storage are still this server's own.
+- **The servers' view** (`placement.cee`): the router passes each `$SYS.SERVER.<id>.STATSZ` and `.SHUTDOWN` it
+  hears to JetStream, which keeps each server's name, cluster, tags, JetStream config and usage, and whether it shut
+  down (nodeToInfo); the server's own tags come from server_tags.
+- **Not done yet:** consumers through the meta leader (CONSUMER.CREATE, DELETE, NAMES, LIST, and the consumer info of
+  an unassigned stream); inflight proposals (a second create of the same stream before the first applies is checked
+  against the assignments only); account limits (max_streams, reservations) before proposing; offline peers
+  (allPeersOffline: a stream whose peers are all gone is listed as missing after 4 s rather than at once, and its
+  update is not refused); R>1 groups are placed as nats-server places them but this server does not run them;
+  `$JSC.ARU`, so the meta leader's account info counts only its own API calls and storage; the unique_tag,
+  max_ha_assets and a peer's lag in placement; this server's max_memory is 256 MiB (it does not know the system's
+  memory), against nats-server's three quarters of it, so memory streams without tags favour nats-server's nodes.
+
+What was run, 2026-12-03:
+- f7/entries.py (scratchpad): a sys client records the meta group's append entries while an APP client creates
+  (placed by tag, again, overlapping, nowhere, anywhere), updates, asks for names, the info of a missing stream, lists
+  (all, of nothing, from 1), account info and deletes; ns ns ns against cs ns ns with this server led into meta
+  leadership (META.LEADER.STEPDOWN with a preferred peer). The entries and the answers are the same but for times,
+  ids, random group and sync names; the stream placed by storage alone goes to the node with the most room, which
+  differs from run to run (each node's max_storage is three quarters of the disk's space when it started); the
+  account info's API total misses the calls other servers answered (`$JSC.ARU`).
+- f7/alone.py: one node of three, before and after lostQuorumInterval: INFO, NAMES, LIST, CREATE, DELETE and
+  STREAM.INFO the same as nats-server's (nothing at first, then 503 10008).
+- raft/trace7c.py and trace7e1.py on cs ns ns: as in 7e (random consumer names only); adv/trace7d.py and trace7e.py:
+  as in 7e.
+- meta_api_tests.cee: `proposalClientDropsTheJwt`, `listInfosTakeTheAssignedConsumers`,
+  `peerErrorsReadAsNatsServerWritesThem` and `peersSortByRoomThenStreams`.
+- raft/scenario.py follow lead rolling snapshot oursnap: RESULT same for each; creates through n2 while this server
+  leads are now answered (21 streams created).
+- imp/full.sh: 153 unit tests pass, 0 sweep failures; every suite as in 7e but for one case of routes (mutualboth),
+  which differed once and was the same in three runs after (timing; routes do not touch the meta group).
 
 ## Later phases
 

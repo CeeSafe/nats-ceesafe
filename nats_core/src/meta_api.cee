@@ -1,0 +1,930 @@
+import json.Json;
+
+// Clustered JetStream's API at the meta leader (PLAN.md, phase 4 step 7f): the requests only the meta leader
+// answers or proposes (jetstream_api.go's jsAccountInfoRequest, jsStreamCreateRequest, jsStreamUpdateRequest,
+// jsStreamDeleteRequest and jsStreamNamesRequest in clustered mode; jetstream_cluster.go's jsClusteredStreamRequest,
+// jsClusteredStreamUpdateRequestLocked and jsClusteredStreamDeleteRequest, encodeAddStreamAssignment,
+// encodeUpdateStreamAssignment and encodeDeleteStreamAssignment). The assignment's members answer a proposal once
+// it applies (cluster_streams.cee); the meta leader answers only what it refuses.
+
+/// JSClusterNotAvailErr
+const CLUSTER_NOT_AVAILABLE: StringView = "JetStream system temporarily unavailable";
+
+/// Which of the meta leader's requests a subject is.
+enum MetaRequest {
+    AccountInfo,
+    StreamNames,
+    StreamCreate,
+    StreamUpdate,
+    StreamDelete,
+    StreamList,
+}
+
+/// The object `t` without its top-level member `key` (ClientInfo.forProposal drops jwt and issuer_key).
+fn maDrop(t: Slice<u8>, key: StringView) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    let span = msMember(t, key) ?? {
+        out.extend(t)?;
+        return Ok(out);
+    };
+    // The key's opening quote: the last `"key"` before the value.
+    var q = span.start;
+    var ks: usize? = null;
+    while (q > 0) {
+        q -= 1;
+        if (t[q] == 34u8 && q + key.length() + 2 <= span.start && t[q + 1..q + 1 + key.length()] == key.bytes() &&
+            t[q + 1 + key.length()] == 34u8) {
+            ks = Some(q);
+            break;
+        }
+    }
+    let start = ks ?? {
+        out.extend(t)?;
+        return Ok(out);
+    };
+    // With the comma before it, else the one after it.
+    var from = start;
+    var to = span.end;
+    var b = from;
+    while (b > 0 && (t[b - 1] == 32u8 || t[b - 1] == 10u8)) {
+        b -= 1;
+    }
+    if (b > 0 && t[b - 1] == 44u8) {
+        from = b - 1;
+    } else {
+        var a = to;
+        while (a < t.length && (t[a] == 32u8 || t[a] == 10u8)) {
+            a += 1;
+        }
+        if (a < t.length && t[a] == 44u8) {
+            to = a + 1;
+        }
+    }
+    out.extend(t[0..from])?;
+    out.extend(t[to..t.length])?;
+    return Ok(out);
+}
+
+/// A string member of the object `t` (empty when absent or not a string; escapes left as they are).
+fn maString(t: Slice<u8>, key: StringView) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    match (msMember(t, key)) {
+        Some(span) => {
+            if (span.end >= span.start + 2 && t[span.start] == 34u8) {
+                out.extend(t[span.start + 1..span.end - 1])?;
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// Whether two configurations' placements are equal (reflect.DeepEqual of Placement).
+fn maSamePlacement(a: borrow StreamCfg, b: borrow StreamCfg) -> bool {
+    if (a.hasPlacement != b.hasPlacement || a.placementCluster.view() != b.placementCluster.view() ||
+        a.placementPreferred.view() != b.placementPreferred.view() ||
+        a.placementTags.length != b.placementTags.length) {
+        return false;
+    }
+    for (i in 0..a.placementTags.length) {
+        if (a.placementTags[i].view() != b.placementTags[i].view()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn maRetention(r: Retention) -> u8 => match (r) {
+    Retention.Limits => 0,
+    Retention.Interest => 1,
+    Retention.WorkQueue => 2,
+};
+
+impl JetStream {
+    /// The meta leader's requests: true when the subject is one (answered, proposed, or left to the leader).
+    fn jsMetaWork(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let create = "$JS.API.STREAM.CREATE.";
+        let update = "$JS.API.STREAM.UPDATE.";
+        let delete = "$JS.API.STREAM.DELETE.";
+        let info = "$JS.API.STREAM.INFO.";
+        if (subject.length > info.length() && subject[0..info.length()] == info.bytes()) {
+            return this.jsMetaStreamInfo(w, subject[info.length()..subject.length]);
+        }
+        var name = "".bytes();
+        let what = if (subject == "$JS.API.INFO".bytes()) MetaRequest.AccountInfo
+            else if (subject == "$JS.API.STREAM.NAMES".bytes()) MetaRequest.StreamNames
+            else if (subject == "$JS.API.STREAM.LIST".bytes()) MetaRequest.StreamList
+            else if (subject.length > create.length() && subject[0..create.length()] == create.bytes()) {
+                name = subject[create.length()..subject.length];
+                MetaRequest.StreamCreate
+            } else if (subject.length > update.length() && subject[0..update.length()] == update.bytes()) {
+                name = subject[update.length()..subject.length];
+                MetaRequest.StreamUpdate
+            } else if (subject.length > delete.length() && subject[0..delete.length()] == delete.bytes()) {
+                name = subject[delete.length()..subject.length];
+                MetaRequest.StreamDelete
+            } else {
+                return Ok(false);
+            };
+        let kind = match (what) {
+            MetaRequest.AccountInfo => "account_info_response",
+            MetaRequest.StreamNames => "stream_names_response",
+            MetaRequest.StreamCreate => "stream_create_response",
+            MetaRequest.StreamUpdate => "stream_update_response",
+            MetaRequest.StreamDelete => "stream_delete_response",
+            MetaRequest.StreamList => "stream_list_response",
+        };
+        let tail = match (what) {
+            MetaRequest.StreamNames => ",\"total\":0,\"offset\":0,\"limit\":0,\"streams\":null",
+            MetaRequest.StreamList => ",\"total\":0,\"offset\":0,\"limit\":0,\"streams\":[]",
+            _ => "",
+        };
+        // isLeaderless (no leader, and the group older than lostQuorumInterval): every server says so.
+        let now = truncate<i64>(nowNs());
+        var leaderless = false;
+        var leader = false;
+        match (borrow this.meta) {
+            Some(node) => {
+                leaderless = node.leaderless() && now - node.created() > LOST_QUORUM;
+                leader = node.isLeader();
+            }
+            null => {}
+        }
+        if (leaderless) {
+            this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), tail)?;
+            return Ok(true);
+        }
+        if (!leader) {
+            return Ok(true);
+        }
+        match (what) {
+            MetaRequest.AccountInfo => { this.jsAccountInfo(w.account, w.reply.view())?; }
+            MetaRequest.StreamNames => { this.jsMetaStreamNames(w.account, w.reply.view(), w.body.view())?; }
+            MetaRequest.StreamCreate => { this.jsMetaStreamCreate(w, name)?; }
+            MetaRequest.StreamUpdate => { this.jsMetaStreamUpdate(w, name)?; }
+            MetaRequest.StreamDelete => { this.jsMetaStreamDelete(w, name)?; }
+            MetaRequest.StreamList => { this.jsMetaStreamList(w)?; }
+        }
+        return Ok(true);
+    }
+
+    /// jsStreamInfoRequest's clustered start for a stream with no assignment: the meta leader says it is not found,
+    /// any server says the cluster is unavailable once leaderless; an assigned stream's info is its leader's (false).
+    fn jsMetaStreamInfo(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<bool, RouterError> {
+        let accountName = copyText(this.jsNames[w.account as usize].view());
+        if (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name).isSome()) {
+            return Ok(false);
+        }
+        let kind = "stream_info_response";
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0";
+        let now = truncate<i64>(nowNs());
+        var leaderless = false;
+        var leader = false;
+        match (borrow this.meta) {
+            Some(node) => {
+                leaderless = node.leaderless() && now - node.created() > LOST_QUORUM;
+                leader = node.isLeader();
+            }
+            null => {}
+        }
+        if (leader) {
+            if (!this.jsHas(w.account)) {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10039, NOT_ENABLED), paged)?;
+            } else {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(404, 10059, "stream not found"), paged)?;
+            }
+        } else if (leaderless) {
+            this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), paged)?;
+        }
+        return Ok(true);
+    }
+
+    /// The account's assigned streams' configurations, decoded (an assignment's that does not decode is left out).
+    fn jsAssignedCfgs(borrow this, account: u32) -> Result<Vector<StreamCfg>, AllocError> {
+        var out = Vector<StreamCfg>.create();
+        let accountName = this.jsNames[account as usize].view().bytes();
+        for (i in 0..this.metaStreams.length) {
+            if (this.metaStreams[i].account.view() != accountName) {
+                continue;
+            }
+            match (decodeStreamCfg(this.metaStreams[i].configJson())) {
+                Ok(c) => { out.push(c)?; }
+                Err(_) => {}
+            }
+        }
+        return Ok(out);
+    }
+
+    /// subjectsOverlap: whether `cfg`'s subjects collide with another assigned stream's in the account.
+    fn jsAssignedOverlap(borrow this, account: u32, cfg: borrow StreamCfg) -> Result<bool, AllocError> {
+        let cfgs = this.jsAssignedCfgs(account)?;
+        for (other in cfgs.iter()) {
+            if (other.name.view() == cfg.name.view()) {
+                continue;
+            }
+            for (a in 0..other.subjects.length) {
+                for (b in 0..cfg.subjects.length) {
+                    if (subjectsCollide(other.subjects[a].view().bytes(), cfg.subjects[b].view().bytes())) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    /// One proposal to the meta group: the op byte, then the assignment as json.Encoder writes it (a newline at the
+    /// end): client (forProposal), created, stream, group, sync, subject and reply (when there is one).
+    fn jsProposeStream(
+        borrow mut this,
+        op: u8,
+        info: Slice<u8>,
+        created: Slice<u8>,
+        cfg: Slice<u8>,
+        group: Slice<u8>,
+        sync: Slice<u8>,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var e = Vector<u8>.create();
+        let client = match (maDrop(info, "jwt")) {
+            Ok(c) => match (maDrop(c.view(), "issuer_key")) {
+                Ok(d) => d,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var ok = e.push(op).isOk() && e.push(123u8).isOk();
+        if (client.length > 0 && client.view() != "null".bytes()) {
+            ok = ok && e.extend("\"client\":".bytes()).isOk() && e.extend(client.view()).isOk() && e.push(44u8).isOk();
+        }
+        ok = ok && e.extend("\"created\":".bytes()).isOk() && e.extend(created).isOk() &&
+            e.extend(",\"stream\":".bytes()).isOk() && e.extend(cfg).isOk() && e.extend(",\"group\":".bytes()).isOk() &&
+            e.extend(group).isOk() && e.extend(",\"sync\":".bytes()).isOk() && e.extend(sync).isOk() &&
+            e.extend(",\"subject\":".bytes()).isOk() && jsonText(mut e, subject).isOk();
+        if (reply.length > 0) {
+            ok = ok && e.extend(",\"reply\":".bytes()).isOk() && jsonText(mut e, reply).isOk();
+        }
+        ok = ok && e.extend("}\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let now = truncate<i64>(nowNs());
+        match (borrow mut this.meta) {
+            Some(node) => {
+                match (node.propose(e, now)) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        return match (this.metaDrain()) {
+            Ok() => Ok(),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+    }
+
+    /// jsClusteredStreamRequest: the configuration checked as a create's, an equal assignment's group, sync and
+    /// created time kept (another configuration refused), the account's other streams' subjects not overlapping,
+    /// and a new group placed (createGroupForStream) when there is none; then the assignment proposed.
+    fn jsMetaStreamCreate(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_create_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let cfg = match (this.jsRequestedCfg(account, name, w.body.view(), true)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        let accountName = copyText(this.jsNames[account as usize].view());
+        var group = Vector<u8>.create();
+        var sync = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name)) {
+            Some(i) => {
+                let same = match (decodeStreamCfg(this.metaStreams[i].configJson())) {
+                    Ok(old) => sameStreamCfg(borrow old, borrow cfg),
+                    Err(_) => false,
+                };
+                if (!same) {
+                    return this.jsFail(
+                        account,
+                        reply,
+                        kind,
+                        jsError(400, 10058, "stream name already in use with a different configuration"),
+                        "",
+                    );
+                }
+                let ok = group.extend(this.metaStreams[i].group.view()).isOk() &&
+                    sync.extend(this.metaStreams[i].sync.view()).isOk() &&
+                    created.extend(this.metaStreams[i].createdJson()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        match (this.jsAssignedOverlap(account, borrow cfg)) {
+            Ok(true) => {
+                return this.jsFail(
+                    account,
+                    reply,
+                    kind,
+                    jsError(400, 10065, "subjects overlap with an existing stream"),
+                    "",
+                );
+            }
+            Ok(false) => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        if (group.length == 0) {
+            // The request's cluster, unless the placement names one.
+            let fromClient = match (maString(w.info.view(), "cluster")) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let cluster = copyText(
+                if (cfg.hasPlacement && cfg.placementCluster.view().length() > 0) cfg.placementCluster.view()
+                    else (StringView.fromUtf8(fromClient.view()) ?? ""),
+            );
+            let r: usize = if (cfg.replicas > 1) truncate<usize>(cfg.replicas) else 1;
+            let picked = match (this.jsSelectPeers(r, cluster.view(), borrow cfg)) {
+                Ok(p) => p,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let peers = match (picked) {
+                Ok(p) => p,
+                Err(pe) => {
+                    let text = match (peerErrorText(borrow pe)) {
+                        Ok(t) => t,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                    return this.jsFail(account, reply, kind, jsError(400, 10005, text.view()), "");
+                }
+            };
+            group = match (this.jsNewGroup(borrow peers, borrow cfg, cluster.view())) {
+                Ok(g) => g,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+        }
+        if (sync.length == 0 || sync.view() == "\"\"".bytes()) {
+            sync.clear();
+            let ok = sync.extend(
+                "\"$JSC.SYNC.".bytes(),
+            ).isOk() && plRandom(mut sync, 8).isOk() && sync.push(34u8).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (created.length == 0 && !jsonTime(mut created, truncate<i64>(nowNs())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var cfgJson = Vector<u8>.create();
+        if (!writeStreamCfg(mut cfgJson, borrow cfg, "", JS_API_LEVEL).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeStream(
+            META_ASSIGN_STREAM,
+            w.info.view(),
+            created.view(),
+            cfgJson.view(),
+            group.view(),
+            sync.view(),
+            w.subject.view(),
+            reply,
+        );
+    }
+
+    /// jsClusteredStreamUpdateRequestLocked for an update that keeps the replicas, the retention and the placement:
+    /// the assignment's group without a preferred peer, its sync and created time, the configuration checked
+    /// against the assigned one; a move or a change of replicas or retention is not proposed yet (no answer).
+    fn jsMetaStreamUpdate(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_update_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let cfg = match (this.jsRequestedCfg(account, name, w.body.view(), false)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name) ?? {
+            return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "");
+        };
+        let old = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        let checked = match (jsUpdateCheck(borrow old, cfg)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        match (this.jsAssignedOverlap(account, borrow checked)) {
+            Ok(true) => {
+                return this.jsFail(
+                    account,
+                    reply,
+                    kind,
+                    jsError(400, 10065, "subjects overlap with an existing stream"),
+                    "",
+                );
+            }
+            Ok(false) => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        let moved = checked.hasPlacement && !maSamePlacement(borrow old, borrow checked);
+        if (moved || checked.replicas != old.replicas || maRetention(checked.retention) != maRetention(old.retention)) {
+            return Ok();
+        }
+        // All other updates make sure no preferred is set.
+        var group = Vector<u8>.create();
+        let g = this.metaStreams[at].group.view();
+        let ok = match (msMember(g, "preferred")) {
+            Some(_) => match (maDrop(g, "preferred")) {
+                Ok(d) => group.extend(d.view()).isOk(),
+                Err(_) => false,
+            },
+            null => group.extend(g).isOk(),
+        };
+        var sync = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        var cfgJson = Vector<u8>.create();
+        let ok2 = ok && sync.extend(this.metaStreams[at].sync.view()).isOk() &&
+            created.extend(this.metaStreams[at].createdJson()).isOk() &&
+            writeStreamCfg(mut cfgJson, borrow checked, "", JS_API_LEVEL).isOk();
+        if (!ok2) {
+            return Err(RouterError.NoMemory);
+        }
+        if (sync.length == 0 || sync.view() == "\"\"".bytes()) {
+            sync.clear();
+            let made = sync.extend(
+                "\"$JSC.SYNC.".bytes(),
+            ).isOk() && plRandom(mut sync, 8).isOk() && sync.push(34u8).isOk();
+            if (!made) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return this.jsProposeStream(
+            META_UPDATE_STREAM,
+            w.info.view(),
+            created.view(),
+            cfgJson.view(),
+            group.view(),
+            sync.view(),
+            w.subject.view(),
+            reply,
+        );
+    }
+
+    /// jsClusteredStreamDeleteRequest: the assignment's group, configuration and created time, an empty sync.
+    fn jsMetaStreamDelete(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_delete_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name) ?? {
+            return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "");
+        };
+        var group = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        var cfgJson = Vector<u8>.create();
+        let ok = group.extend(this.metaStreams[at].group.view()).isOk() &&
+            created.extend(this.metaStreams[at].createdJson()).isOk() &&
+            cfgJson.extend(this.metaStreams[at].configJson()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeStream(
+            META_REMOVE_STREAM,
+            w.info.view(),
+            created.view(),
+            cfgJson.view(),
+            group.view(),
+            "\"\"".bytes(),
+            w.subject.view(),
+            reply,
+        );
+    }
+
+    /// STREAM.NAMES from the assignments: those covering the subject (a stream without subjects by its name), in
+    /// name order.
+    fn jsMetaStreamNames(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        body: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_names_response";
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0,\"streams\":null";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["subject", "offset"];
+        let opts = match (jsOptions(body, known[..], "JSApiStreamNamesRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let filter = match (jsOptText(borrow opts, "subject")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        let cfgs = match (this.jsAssignedCfgs(account)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var names = Vector<String>.create();
+        for (c in cfgs.iter()) {
+            if (filter.length > 0) {
+                var covers = false;
+                if (c.subjects.length == 0) {
+                    covers = subjectsCollide(filter.view(), c.name.view().bytes());
+                }
+                for (k in 0..c.subjects.length) {
+                    if (subjectsCollide(filter.view(), c.subjects[k].view().bytes())) {
+                        covers = true;
+                    }
+                }
+                if (!covers) {
+                    continue;
+                }
+            }
+            var at: usize = 0;
+            while (at < names.length && names[at].view().compare(c.name.view()) < 0) {
+                at += 1;
+            }
+            if (!names.insert(at, copyText(c.name.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let total = names.length;
+        let offset = if (given > 0) truncate<usize>(given) else 0;
+        let from = if (offset > total) total else offset;
+        let limit: usize = 1024;
+        let to = if (from + limit > total) total else from + limit;
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, total as u64).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, from as u64).isOk() && out.extend(",\"limit\":".bytes()).isOk() &&
+            jsonNumber(mut out, limit as u64).isOk() && out.extend(",\"streams\":".bytes()).isOk();
+        if (to == from) {
+            ok = ok && out.extend("null}".bytes()).isOk();
+        } else {
+            ok = ok && out.push(91u8).isOk();
+            for (k in from..to) {
+                ok = ok && (k == from || out.push(44u8).isOk()) && jsonText(mut out, names[k].view().bytes()).isOk();
+            }
+            ok = ok && out.extend("]}".bytes()).isOk();
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+}
+
+/// JSApiListLimit
+const LIST_LIMIT: usize = 256;
+/// jsClusteredStreamListRequest's wait for the streams' leaders.
+const LIST_TIMEOUT: i64 = 4000000000;
+
+/// A STREAM.LIST the meta leader gathers ($JSC.SI to each stream's leader, answered on `inbox`): the request (its
+/// account, reply, audit and path), its page, the streams still awaited with their assigned consumers, the infos
+/// received and the names missed, and when it gives up.
+struct ListGather {
+    inbox: Vector<u8>;
+    account: u32;
+    reply: Vector<u8>;
+    answerSystem: bool;
+    reqSubject: Vector<u8>;
+    reqBody: Vector<u8>;
+    reqInfo: Vector<u8>;
+    total: usize;
+    offset: usize;
+    waiting: Vector<Vector<u8>>;
+    consumers: Vector<u64>;
+    got: Vector<Vector<u8>>;
+    missing: Vector<Vector<u8>>;
+    deadline: i64;
+}
+
+/// A stream info's config name (empty when it has none).
+fn maInfoName(t: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    match (msMember(t, "config")) {
+        Some(span) => { out = maString(t[span.start..span.end], "name")?; }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// The stream info `t` with its state's consumer_count set to `n`.
+fn maSetConsumers(t: Slice<u8>, n: u64) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    let state = msMember(t, "state") ?? {
+        out.extend(t)?;
+        return Ok(out);
+    };
+    let inner = t[state.start..state.end];
+    let count = msMember(inner, "consumer_count") ?? {
+        out.extend(t)?;
+        return Ok(out);
+    };
+    out.extend(t[0..state.start + count.start])?;
+    var digits = String.create();
+    digits.appendNumber(n)?;
+    out.extend(digits.view().bytes())?;
+    out.extend(t[state.start + count.end..t.length])?;
+    return Ok(out);
+}
+
+impl JetStream {
+    /// The system's response inbox prefix ($SYS._INBOX.<hash of the server's name>.), subscribed once.
+    fn jsInbox(borrow mut this) -> Result<Vector<u8>, AllocError> {
+        var pre = Vector<u8>.create();
+        pre.extend("$SYS._INBOX.".bytes())?;
+        pre.extend(hashSize(this.jsServerName.view().bytes(), 8).view())?;
+        pre.push(46u8)?;
+        if (!this.jsInboxSubbed) {
+            var sub = Vector<u8>.create();
+            sub.extend(pre.view())?;
+            sub.push(42u8)?;
+            this.out.push(Cmd.JsSub(this.jsSystem, sub))?;
+            this.jsInboxSubbed = true;
+        }
+        plRandom(mut pre, 8)?;
+        return Ok(pre);
+    }
+
+    /// jsClusteredStreamListRequest: the assigned streams covering the subject, in name order, one page of them;
+    /// each one's info asked of its leader ($JSC.SI.<account>.<stream>), answered when all have come or after 4s.
+    fn jsMetaStreamList(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let kind = "stream_list_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0,\"streams\":[]";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["subject", "offset"];
+        let opts = match (jsOptions(w.body.view(), known[..], "JSApiStreamListRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let filter = match (jsOptText(borrow opts, "subject")) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        let accountName = copyText(this.jsNames[account as usize].view());
+        // The assignments covering the subject, by name.
+        var order = Vector<usize>.create();
+        for (i in 0..this.metaStreams.length) {
+            if (this.metaStreams[i].account.view() != accountName.view().bytes()) {
+                continue;
+            }
+            let c = match (decodeStreamCfg(this.metaStreams[i].configJson())) {
+                Ok(c) => c,
+                Err(_) => { continue; }
+            };
+            if (filter.length > 0) {
+                var covers = false;
+                if (c.subjects.length == 0) {
+                    covers = subjectsCollide(filter.view(), c.name.view().bytes());
+                }
+                for (k in 0..c.subjects.length) {
+                    if (subjectsCollide(filter.view(), c.subjects[k].view().bytes())) {
+                        covers = true;
+                    }
+                }
+                if (!covers) {
+                    continue;
+                }
+            }
+            var at: usize = 0;
+            while (at < order.length && msLess(
+                this.metaStreams[order[at]].name.view(),
+                this.metaStreams[i].name.view(),
+            )) {
+                at += 1;
+            }
+            if (!order.insert(at, i).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let total = order.length;
+        let offset = if (given <= 0) 0 else if (truncate<usize>(given) > total) total else truncate<usize>(given);
+        let to = if (offset + LIST_LIMIT > total) total else offset + LIST_LIMIT;
+        if (to == offset) {
+            var out = Vector<u8>.create();
+            let ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":0,\"offset\":".bytes()).isOk() &&
+                jsonNumber(
+                    mut out,
+                    offset as u64,
+                ).isOk() && out.extend(",\"limit\":256,\"streams\":[]}".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsSend(account, reply, out, Counted.Request);
+        }
+        let inbox = match (this.jsInbox()) {
+            Ok(i) => i,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var g = ListGather {
+            inbox: inbox,
+            account: account,
+            reply: Vector<u8>.create(),
+            answerSystem: this.jsAnswerSystem,
+            reqSubject: Vector<u8>.create(),
+            reqBody: Vector<u8>.create(),
+            reqInfo: Vector<u8>.create(),
+            total: total,
+            offset: offset,
+            waiting: Vector<Vector<u8>>.create(),
+            consumers: Vector<u64>.create(),
+            got: Vector<Vector<u8>>.create(),
+            missing: Vector<Vector<u8>>.create(),
+            deadline: truncate<i64>(nowNs()) + LIST_TIMEOUT,
+        };
+        var ok = g.reply.extend(reply).isOk() && g.reqSubject.extend(this.jsReqSubject.view()).isOk() &&
+            g.reqBody.extend(this.jsReqBody.view()).isOk() && g.reqInfo.extend(this.jsReqInfo.view()).isOk();
+        for (k in offset..to) {
+            let sa = borrow this.metaStreams[order[k]];
+            var subject = Vector<u8>.create();
+            var to2 = Vector<u8>.create();
+            var name = Vector<u8>.create();
+            ok = ok && subject.extend(JSC_STREAM_INFO.bytes()).isOk() && subject.extend(sa.account.view()).isOk() &&
+                subject.push(46u8).isOk() && subject.extend(sa.name.view()).isOk() &&
+                to2.extend(g.inbox.view()).isOk() && name.extend(sa.name.view()).isOk() &&
+                g.consumers.push(sa.consumers.length as u64).isOk() && g.waiting.push(name).isOk() &&
+                this.out.push(
+                    Cmd.JsMsg(this.jsSystem, subject, to2, -1, Vector<u8>.create(), Vector<u8>.create()),
+                ).isOk();
+        }
+        if (!ok || !this.jsLists.push(g).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A stream info on a gather's inbox: noted (its consumers the assigned ones), and the list answered when it was
+    /// the last one awaited; false when the subject is no gather's.
+    fn jsListReply(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        var at: usize? = null;
+        for (i in 0..this.jsLists.length) {
+            if (this.jsLists[i].inbox.view() == w.subject.view()) {
+                at = Some(i);
+            }
+        }
+        let i = at ?? { return Ok(false); };
+        let body = w.body.view();
+        let name = match (maInfoName(body)) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var k: usize? = null;
+        for (j in 0..this.jsLists[i].waiting.length) {
+            if (this.jsLists[i].waiting[j].view() == name.view()) {
+                k = Some(j);
+            }
+        }
+        let j = k ?? { return Ok(true); };
+        let n = this.jsLists[i].consumers[j];
+        let _ = this.jsLists[i].waiting.remove(j);
+        let _ = this.jsLists[i].consumers.remove(j);
+        let offline = match (maString(body, "offline_reason")) {
+            Ok(r) => r.length > 0,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (offline) {
+            if (!this.jsLists[i].missing.push(name).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        } else {
+            let info = match (if (n > 0) maSetConsumers(body, n) else maDrop(body, "offline_reason")) {
+                Ok(x) => x,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (!this.jsLists[i].got.push(info).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (this.jsLists[i].waiting.length == 0) {
+            let g = this.jsLists.remove(i);
+            this.jsListAnswer(g)?;
+        }
+        return Ok(true);
+    }
+
+    /// The gathers past their time: answered with the streams not heard from as missing.
+    fn jsListsExpire(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var i: usize = 0;
+        while (i < this.jsLists.length) {
+            if (now < this.jsLists[i].deadline) {
+                i += 1;
+                continue;
+            }
+            var g = this.jsLists.remove(i);
+            while (g.waiting.length > 0) {
+                if (!g.missing.push(g.waiting.remove(0)).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            this.jsListAnswer(g)?;
+        }
+        return Ok();
+    }
+
+    /// The earliest gather's time (0 for none).
+    fn jsListsNext(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (i in 0..this.jsLists.length) {
+            if (next == 0 || this.jsLists[i].deadline < next) {
+                next = this.jsLists[i].deadline;
+            }
+        }
+        return next;
+    }
+
+    /// The list's answer, audited as its request: the infos by name, the total, page and the missing names.
+    fn jsListAnswer(borrow mut this, g: ListGather) -> Result<void, RouterError> {
+        var names = Vector<Vector<u8>>.create();
+        for (i in 0..g.got.length) {
+            match (maInfoName(g.got[i].view())) {
+                Ok(n) => {
+                    if (!names.push(n).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        var order = Vector<usize>.create();
+        for (i in 0..g.got.length) {
+            var at: usize = 0;
+            while (at < order.length && msLess(names[order[at]].view(), names[i].view())) {
+                at += 1;
+            }
+            if (!order.insert(at, i).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, "stream_list_response").isOk() && out.extend(",\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, g.total as u64).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, g.offset as u64).isOk() && out.extend(",\"limit\":256,\"streams\":[".bytes()).isOk();
+        for (k in 0..order.length) {
+            ok = ok && (k == 0 || out.push(44u8).isOk()) && out.extend(g.got[order[k]].view()).isOk();
+        }
+        ok = ok && out.push(93u8).isOk();
+        if (g.missing.length > 0) {
+            ok = ok && out.extend(",\"missing\":[".bytes()).isOk();
+            for (k in 0..g.missing.length) {
+                ok = ok && (k == 0 || out.push(44u8).isOk()) && jsonText(mut out, g.missing[k].view()).isOk();
+            }
+            ok = ok && out.push(93u8).isOk();
+        }
+        ok = ok && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let wasSystem = this.jsAnswerSystem;
+        this.jsReqSubject.clear();
+        this.jsReqBody.clear();
+        this.jsReqInfo.clear();
+        let set = this.jsReqSubject.extend(g.reqSubject.view()).isOk() &&
+            this.jsReqBody.extend(g.reqBody.view()).isOk() && this.jsReqInfo.extend(g.reqInfo.view()).isOk();
+        if (!set) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsAnswerSystem = g.answerSystem;
+        let r = this.jsSend(g.account, g.reply.view(), out, Counted.Request);
+        this.jsAnswerSystem = wasSystem;
+        this.jsReqSubject.clear();
+        this.jsReqBody.clear();
+        this.jsReqInfo.clear();
+        return r;
+    }
+}
+
+/// Byte order of two names (Go's string comparison).
+fn msLess(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return a.length < b.length;
+}
