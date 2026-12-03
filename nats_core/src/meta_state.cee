@@ -1,0 +1,510 @@
+// Clustered JetStream's meta state (PLAN.md, phase 4 step 7a; jetstream_cluster.go's applyMetaEntries,
+// processStreamAssignment and the others' bookkeeping, encodeMetaSnapshot, decodeMetaSnapshot): the stream and
+// consumer assignments the meta group committed, and its snapshots.
+//
+// An assignment keeps nats-server's raw JSON where nats-server keeps json.RawMessage or writes back what it read
+// (the configuration, the group, the created time, sync), so a snapshot carries them byte for byte; the client is
+// kept as forAssignmentSnap writes it (account, service, cluster).
+
+import json.Json;
+import json.JsonValue;
+
+/// entryOp: the meta group's operations (the first byte of a normal entry).
+const META_ASSIGN_STREAM: u8 = 0;
+const META_ASSIGN_CONSUMER: u8 = 1;
+const META_REMOVE_STREAM: u8 = 2;
+const META_REMOVE_CONSUMER: u8 = 3;
+const META_ASSIGN_COMPRESSED_CONSUMER: u8 = 9;
+const META_UPDATE_STREAM: u8 = 11;
+
+/// A Go zero time, for an assignment without one.
+const META_ZERO_TIME: StringView = "\"0001-01-01T00:00:00Z\"";
+
+/// The meta layer's timer (compactInterval).
+const META_COMPACT_INTERVAL: i64 = 60000000000;
+
+/// A consumer's assignment: its account (the client's service account), name, stream, client (forAssignmentSnap's
+/// JSON), and raw created time, configuration and group, with the group's name.
+public struct MetaConsumer {
+    public account: Vector<u8>;
+    public name: Vector<u8>;
+    public stream: Vector<u8>;
+    client: Vector<u8>;
+    created: Vector<u8>;
+    config: Vector<u8>;
+    group: Vector<u8>;
+    groupName: Vector<u8>;
+}
+
+/// A stream's assignment: as a consumer's, with sync (raw) and its consumers.
+public struct MetaStream {
+    public account: Vector<u8>;
+    public name: Vector<u8>;
+    client: Vector<u8>;
+    created: Vector<u8>;
+    config: Vector<u8>;
+    group: Vector<u8>;
+    groupName: Vector<u8>;
+    sync: Vector<u8>;
+    public consumers: Vector<MetaConsumer>;
+}
+
+/// A value's bytes in a JSON text.
+struct MsSpan {
+    start: usize;
+    end: usize;
+}
+
+fn msWs(t: Slice<u8>, i: usize) -> usize {
+    var j = i;
+    while (j < t.length && (t[j] == 32u8 || t[j] == 9u8 || t[j] == 10u8 || t[j] == 13u8)) {
+        j += 1;
+    }
+    return j;
+}
+
+/// The end of the JSON value at `i` (after whitespace); null when it is malformed.
+fn msSkip(t: Slice<u8>, i: usize) -> usize? {
+    var j = msWs(t, i);
+    if (j >= t.length) {
+        return null;
+    }
+    let c = t[j];
+    if (c == 34u8) {
+        j += 1;
+        while (j < t.length) {
+            if (t[j] == 92u8) {
+                j += 2;
+            } else if (t[j] == 34u8) {
+                return j + 1;
+            } else {
+                j += 1;
+            }
+        }
+        return null;
+    }
+    if (c == 123u8 || c == 91u8) {
+        var depth: usize = 0;
+        while (j < t.length) {
+            let d = t[j];
+            if (d == 34u8) {
+                j = msSkip(t, j) ?? { return null; };
+                continue;
+            }
+            if (d == 123u8 || d == 91u8) {
+                depth += 1;
+            } else if (d == 125u8 || d == 93u8) {
+                depth -= 1;
+                if (depth == 0) {
+                    return j + 1;
+                }
+            }
+            j += 1;
+        }
+        return null;
+    }
+    while (j < t.length) {
+        let d = t[j];
+        if (d == 44u8 || d == 125u8 || d == 93u8 || d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8) {
+            break;
+        }
+        j += 1;
+    }
+    return j;
+}
+
+/// A top-level member's value in the object `t` (keys without escapes, as encoding/json writes field names).
+fn msMember(t: Slice<u8>, key: StringView) -> MsSpan? {
+    var j = msWs(t, 0);
+    if (j >= t.length || t[j] != 123u8) {
+        return null;
+    }
+    j += 1;
+    loop {
+        j = msWs(t, j);
+        if (j >= t.length || t[j] == 125u8) {
+            return null;
+        }
+        if (t[j] == 44u8) {
+            j += 1;
+            continue;
+        }
+        let ke = msSkip(t, j) ?? { return null; };
+        if (ke < j + 2) {
+            return null;
+        }
+        let k = t[(j + 1)..(ke - 1)];
+        j = msWs(t, ke);
+        if (j >= t.length || t[j] != 58u8) {
+            return null;
+        }
+        let vs = msWs(t, j + 1);
+        let ve = msSkip(t, vs) ?? { return null; };
+        if (k == key.bytes()) {
+            return Some(MsSpan { start: vs, end: ve });
+        }
+        j = ve;
+    }
+}
+
+/// The elements of the array `t[s.start..s.end]`.
+fn msElements(t: Slice<u8>, s: borrow MsSpan) -> Result<Vector<MsSpan>, AllocError> {
+    var out = Vector<MsSpan>.create();
+    var j = msWs(t, s.start);
+    if (j >= s.end || t[j] != 91u8) {
+        return Ok(out);
+    }
+    j += 1;
+    loop {
+        j = msWs(t, j);
+        if (j >= s.end || t[j] == 93u8) {
+            return Ok(out);
+        }
+        if (t[j] == 44u8) {
+            j += 1;
+            continue;
+        }
+        let e = msSkip(t, j) ?? { return Ok(out); };
+        out.push(MsSpan { start: j, end: e })?;
+        j = e;
+    }
+}
+
+fn msRaw(t: Slice<u8>, key: StringView, fallback: StringView) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    match (msMember(t, key)) {
+        Some(s) => { v.extend(t[s.start..s.end])?; }
+        null => { v.extend(fallback.bytes())?; }
+    }
+    return Ok(v);
+}
+
+fn msStr(doc: borrow JsonValue, pointer: StringView) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    match (doc.pointer(pointer)) {
+        Some(x) => {
+            match (x.asStr()) {
+                Some(s) => { v.extend(s.bytes())?; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return Ok(v);
+}
+
+/// forAssignmentSnap's client: account, service and cluster, each when set.
+fn msClient(doc: borrow JsonValue) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(123u8)?;
+    var first = true;
+    for (key in ["acc", "svc", "cluster"]) {
+        var pointer = String.from("/client/")?;
+        pointer.append(key)?;
+        let v = msStr(doc, pointer.view())?;
+        if (v.length > 0) {
+            jsonKey(mut out, key, first)?;
+            jsonText(mut out, v.view())?;
+            first = false;
+        }
+    }
+    out.push(125u8)?;
+    return Ok(out);
+}
+
+/// serviceAccount: the service account when set, else the account.
+fn msAccount(doc: borrow JsonValue) -> Result<Vector<u8>, AllocError> {
+    let svc = msStr(doc, "/client/svc")?;
+    if (svc.length > 0) {
+        return Ok(svc);
+    }
+    return msStr(doc, "/client/acc");
+}
+
+/// A stream assignment's JSON (decodeStreamAssignment); null when it is not one.
+fn msDecodeStream(t: Slice<u8>) -> Result<MetaStream?, AllocError> {
+    let doc = match (Json.parse(t)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(null); }
+    };
+    let name = msStr(borrow doc, "/stream/name")?;
+    if (name.length == 0) {
+        return Ok(null);
+    }
+    return Ok(Some(MetaStream {
+        account: msAccount(borrow doc)?,
+        name: name,
+        client: msClient(borrow doc)?,
+        created: msRaw(t, "created", META_ZERO_TIME)?,
+        config: msRaw(t, "stream", "null")?,
+        group: msRaw(t, "group", "null")?,
+        groupName: msStr(borrow doc, "/group/name")?,
+        sync: msRaw(t, "sync", "\"\"")?,
+        consumers: Vector<MetaConsumer>.create(),
+    }));
+}
+
+/// A consumer assignment's JSON (decodeConsumerAssignment); null when it is not one.
+fn msDecodeConsumer(t: Slice<u8>) -> Result<MetaConsumer?, AllocError> {
+    let doc = match (Json.parse(t)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(null); }
+    };
+    let name = msStr(borrow doc, "/name")?;
+    if (name.length == 0) {
+        return Ok(null);
+    }
+    return Ok(Some(MetaConsumer {
+        account: msAccount(borrow doc)?,
+        name: name,
+        stream: msStr(borrow doc, "/stream")?,
+        client: msClient(borrow doc)?,
+        created: msRaw(t, "created", META_ZERO_TIME)?,
+        config: msRaw(t, "consumer", "null")?,
+        group: msRaw(t, "group", "null")?,
+        groupName: msStr(borrow doc, "/group/name")?,
+    }));
+}
+
+/// decodeMetaSnapshot: the assignments in a snapshot's data (S2, then a JSON array of writeableStreamAssignment);
+/// null when it cannot be read.
+public fn metaDecodeSnapshot(data: Slice<u8>) -> Result<Vector<MetaStream>?, AllocError> {
+    var streams = Vector<MetaStream>.create();
+    if (data.length == 0) {
+        return Ok(Some(streams));
+    }
+    var text = Vector<u8>.create();
+    match (s2DecodeBlock(data, 1 << 30, mut text)) {
+        Ok() => {}
+        Err(S2Error.NoMemory) => { return Err(AllocError.OutOfMemory); }
+        Err(_) => { return Ok(null); }
+    }
+    let t = text.view();
+    let whole = MsSpan { start: 0, end: t.length };
+    for (s in msElements(t, borrow whole)?.iter()) {
+        let one = t[s.start..s.end];
+        var sa = msDecodeStream(one)? ?? { return Ok(null); };
+        match (msMember(one, "Consumers")) {
+            Some(cs) => {
+                for (c in msElements(one, borrow cs)?.iter()) {
+                    var ca = msDecodeConsumer(one[c.start..c.end])? ?? { return Ok(null); };
+                    if (ca.stream.length == 0) {
+                        ca.stream.extend(sa.name.view())?;
+                    }
+                    sa.consumers.push(ca)?;
+                }
+            }
+            null => {}
+        }
+        streams.push(sa)?;
+    }
+    return Ok(Some(streams));
+}
+
+/// encodeMetaSnapshot's JSON (before S2): writeableStreamAssignment for each stream, its consumers'
+/// writeableConsumerAssignment in "Consumers".
+public fn metaSnapshotJson(streams: borrow Vector<MetaStream>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(91u8)?;
+    var firstStream = true;
+    for (sa in streams.iter()) {
+        if (!firstStream) {
+            out.push(44u8)?;
+        }
+        firstStream = false;
+        out.extend("{\"client\":".bytes())?;
+        out.extend(sa.client.view())?;
+        out.extend(",\"created\":".bytes())?;
+        out.extend(sa.created.view())?;
+        out.extend(",\"stream\":".bytes())?;
+        out.extend(sa.config.view())?;
+        out.extend(",\"group\":".bytes())?;
+        out.extend(sa.group.view())?;
+        out.extend(",\"sync\":".bytes())?;
+        out.extend(sa.sync.view())?;
+        out.extend(",\"Consumers\":[".bytes())?;
+        var firstConsumer = true;
+        for (ca in sa.consumers.iter()) {
+            if (!firstConsumer) {
+                out.push(44u8)?;
+            }
+            firstConsumer = false;
+            out.extend("{\"client\":".bytes())?;
+            out.extend(ca.client.view())?;
+            out.extend(",\"created\":".bytes())?;
+            out.extend(ca.created.view())?;
+            out.extend(",\"name\":".bytes())?;
+            jsonText(mut out, ca.name.view())?;
+            out.extend(",\"stream\":".bytes())?;
+            jsonText(mut out, ca.stream.view())?;
+            out.extend(",\"consumer\":".bytes())?;
+            out.extend(ca.config.view())?;
+            out.extend(",\"group\":".bytes())?;
+            out.extend(ca.group.view())?;
+            out.push(125u8)?;
+        }
+        out.extend("]}".bytes())?;
+    }
+    out.push(93u8)?;
+    return Ok(out);
+}
+
+/// encodeMetaSnapshot: nothing when there are no streams, else the JSON as one S2 block (s2.Encode: compressed
+/// where that helps, else one literal).
+public fn metaEncodeSnapshot(streams: borrow Vector<MetaStream>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    if (streams.length == 0) {
+        return Ok(out);
+    }
+    let text = metaSnapshotJson(streams)?;
+    let compressed = match (s2EncodeBlock(text.view(), mut out)) {
+        Ok(b) => b,
+        Err(_) => { return Err(AllocError.OutOfMemory); }
+    };
+    if (!compressed) {
+        var n = text.length;
+        while (n >= 0x80) {
+            out.push(truncate<u8>(n | 0x80))?;
+            n = n >> 7;
+        }
+        out.push(truncate<u8>(n))?;
+        match (s2Literal(mut out, text.view())) {
+            Ok() => {}
+            Err(_) => { return Err(AllocError.OutOfMemory); }
+        }
+    }
+    return Ok(out);
+}
+
+fn msStreamAt(streams: borrow Vector<MetaStream>, account: Slice<u8>, name: Slice<u8>) -> usize? {
+    for (i in 0..streams.length) {
+        if (streams[i].account.view() == account && streams[i].name.view() == name) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+fn msConsumerAt(sa: borrow MetaStream, name: Slice<u8>) -> usize? {
+    for (i in 0..sa.consumers.length) {
+        if (sa.consumers[i].name.view() == name) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// processStreamAssignment's bookkeeping: the assignment replaces the stream's, keeping its consumers.
+fn msAssignStream(streams: borrow mut Vector<MetaStream>, sa0: MetaStream) -> Result<void, AllocError> {
+    var sa = sa0;
+    match (msStreamAt(streams, sa.account.view(), sa.name.view())) {
+        Some(i) => {
+            sa.consumers = replace(mut streams[i].consumers, Vector<MetaConsumer>.create());
+            streams[i] = sa;
+        }
+        null => { streams.push(sa)?; }
+    }
+    return Ok();
+}
+
+/// processUpdateStreamAssignment's: only a stream assigned is updated.
+fn msUpdateStream(streams: borrow mut Vector<MetaStream>, sa0: MetaStream) {
+    var sa = sa0;
+    match (msStreamAt(streams, sa.account.view(), sa.name.view())) {
+        Some(i) => {
+            sa.consumers = replace(mut streams[i].consumers, Vector<MetaConsumer>.create());
+            streams[i] = sa;
+        }
+        null => {}
+    }
+}
+
+/// processStreamRemoval's.
+fn msRemoveStream(streams: borrow mut Vector<MetaStream>, sa: borrow MetaStream) {
+    match (msStreamAt(streams, sa.account.view(), sa.name.view())) {
+        Some(i) => { let _ = streams.remove(i); }
+        null => {}
+    }
+}
+
+/// processConsumerAssignment's: on a stream assigned only.
+fn msAssignConsumer(streams: borrow mut Vector<MetaStream>, ca: MetaConsumer) -> Result<void, AllocError> {
+    let i = msStreamAt(streams, ca.account.view(), ca.stream.view()) ?? { return Ok(); };
+    match (msConsumerAt(borrow streams[i], ca.name.view())) {
+        Some(k) => { streams[i].consumers[k] = ca; }
+        null => { streams[i].consumers.push(ca)?; }
+    }
+    return Ok();
+}
+
+/// processConsumerRemoval's: only the consumer assigned (the same group, or the same created time).
+fn msRemoveConsumer(streams: borrow mut Vector<MetaStream>, ca: borrow MetaConsumer) {
+    let i = msStreamAt(streams, ca.account.view(), ca.stream.view()) ?? { return; };
+    let k = msConsumerAt(borrow streams[i], ca.name.view()) ?? { return; };
+    let oca = borrow streams[i].consumers[k];
+    let same = ca.groupName.view() == oca.groupName.view() ||
+        (ca.created.view() != META_ZERO_TIME.bytes() && ca.created.view() == oca.created.view());
+    if (same) {
+        let _ = streams[i].consumers.remove(k);
+    }
+}
+
+/// What applying a committed entry did: a peer entry, or a snapshot applied.
+const META_APPLIED_PEER: u8 = 1;
+const META_APPLIED_SNAPSHOT: u8 = 2;
+
+/// applyMetaEntries for one entry; the bits above. A malformed entry is skipped (nats-server stops applying).
+public fn metaApplyEntry(streams: borrow mut Vector<MetaStream>, e: borrow RaftEntry) -> Result<u8, AllocError> {
+    if (e.kind == ENTRY_SNAPSHOT) {
+        match (metaDecodeSnapshot(e.data.view())?) {
+            Some(s) => {
+                var fresh = s;
+                streams.clear();
+                while (fresh.length > 0) {
+                    streams.push(fresh.remove(0))?;
+                }
+            }
+            null => {}
+        }
+        return Ok(META_APPLIED_SNAPSHOT);
+    }
+    if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
+        return Ok(META_APPLIED_PEER);
+    }
+    if (e.kind != ENTRY_NORMAL || e.data.length == 0) {
+        return Ok(0);
+    }
+    let op = e.data[0];
+    let body = e.data.view()[1..e.data.length];
+    if (op == META_ASSIGN_STREAM || op == META_UPDATE_STREAM || op == META_REMOVE_STREAM) {
+        let sa = msDecodeStream(body)? ?? { return Ok(0); };
+        if (op == META_ASSIGN_STREAM) {
+            msAssignStream(streams, sa)?;
+        } else if (op == META_UPDATE_STREAM) {
+            msUpdateStream(streams, sa);
+        } else {
+            msRemoveStream(streams, borrow sa);
+        }
+        return Ok(0);
+    }
+    if (op == META_ASSIGN_CONSUMER || op == META_REMOVE_CONSUMER || op == META_ASSIGN_COMPRESSED_CONSUMER) {
+        var text = Vector<u8>.create();
+        if (op == META_ASSIGN_COMPRESSED_CONSUMER) {
+            var reader = S2Reader.create();
+            match (reader.feed(body, mut text)) {
+                Ok() => {}
+                Err(S2Error.NoMemory) => { return Err(AllocError.OutOfMemory); }
+                Err(_) => { return Ok(0); }
+            }
+        } else {
+            text.extend(body)?;
+        }
+        let ca = msDecodeConsumer(text.view())? ?? { return Ok(0); };
+        if (op == META_REMOVE_CONSUMER) {
+            msRemoveConsumer(streams, borrow ca);
+        } else {
+            msAssignConsumer(streams, ca)?;
+        }
+    }
+    return Ok(0);
+}

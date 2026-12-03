@@ -1,6 +1,6 @@
 // Clustered JetStream's meta group (PLAN.md, phase 4 step 6; jetstream_cluster.go's setupMetaGroup): its Raft node
-// in the system account, its log in <store>/jetstream/$SYS/_js_/_meta_. Step 6 runs the node only: what it commits
-// is applied as nothing (step 7 applies the assignments).
+// in the system account, its log in <store>/jetstream/$SYS/_js_/_meta_. What it commits is applied to the
+// assignments (meta_state.cee), which it snapshots as nats-server does.
 
 /// defaultMetaGroupName
 public const META_GROUP: StringView = "_meta_";
@@ -60,19 +60,77 @@ impl JetStream {
             node.campaign(now);
         }
         this.meta = Some(node);
+        // The log replayed (the snapshot and the entries committed), then the recovered signal: a snapshot at once
+        // (doSnapshot(true)), and the timer from now on.
+        this.metaRecovering = true;
+        this.metaDrain()?;
+        this.metaRecovering = false;
+        this.metaSnapAt = now + META_COMPACT_INTERVAL;
+        this.metaSnapshot(true)?;
         return this.metaDrain();
     }
 
-    /// What the node did, moved to the task's queues; what it committed counts as applied.
+    /// doSnapshot: the assignments as the meta group's snapshot at its applied index (not while the log is being
+    /// replayed).
+    fn metaSnapshot(borrow mut this, force: bool) -> Result<void, RaftError> {
+        if (this.metaRecovering || this.meta.isNull()) {
+            return Ok();
+        }
+        let data = match (metaEncodeSnapshot(borrow this.metaStreams)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RaftError.NoMemory); }
+        };
+        match (borrow mut this.meta) {
+            Some(node) => { let _ = node.snapshotApplied(data, force)?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The assignments the meta group holds (for monitoring and tests).
+    public fn metaAssignments(borrow this) -> borrow(this) Vector<MetaStream> => borrow this.metaStreams;
+
+    /// What the node committed, applied to the assignments (applyMetaEntries), with the snapshots that follows
+    /// (after peer entries, after a leader's snapshot on a follower, on becoming leader); then what it did, moved to
+    /// the task's queues.
     fn metaDrain(borrow mut this) -> Result<void, RaftError> {
+        var batch = Vector<RaftCommitted>.create();
+        var leader = false;
+        match (borrow mut this.meta) {
+            Some(node) => {
+                batch = replace(mut node.committed, Vector<RaftCommitted>.create());
+                leader = node.isLeader();
+            }
+            null => {}
+        }
+        var applied: u8 = 0;
+        var last: u64 = 0;
+        for (c in batch.iter()) {
+            for (e in c.entries.iter()) {
+                match (metaApplyEntry(mut this.metaStreams, e)) {
+                    Ok(bits) => { applied = applied | bits; }
+                    Err(_) => { return Err(RaftError.NoMemory); }
+                }
+            }
+            last = c.index;
+        }
+        if (last > 0) {
+            match (borrow mut this.meta) {
+                Some(node) => { node.appliedTo(last); }
+                null => {}
+            }
+        }
+        if ((applied & META_APPLIED_PEER) != 0 || ((applied & META_APPLIED_SNAPSHOT) != 0 && !leader)) {
+            this.metaSnapshot(true)?;
+        }
+        if (leader && !this.metaWasLeader) {
+            this.metaSnapshot(false)?;
+        }
+        this.metaWasLeader = leader;
         var ops = Vector<DiskOp>.create();
         var cmds = Vector<Cmd>.create();
         match (borrow mut this.meta) {
             Some(node) => {
-                while (node.committed.length > 0) {
-                    let c = node.committed.remove(0);
-                    node.appliedTo(c.index);
-                }
                 ops = replace(mut node.ops, Vector<DiskOp>.create());
                 cmds = replace(mut node.out, Vector<Cmd>.create());
             }
@@ -112,14 +170,33 @@ impl JetStream {
     }
 
     /// The meta group's next timer (0 for none).
-    public fn metaNext(borrow this) -> i64 => match (borrow this.meta) {
-        Some(node) => node.nextDeadline(),
-        null => 0,
-    };
+    public fn metaNext(borrow this) -> i64 {
+        return match (borrow this.meta) {
+            Some(node) => {
+                let d = node.nextDeadline();
+                if (d == 0 || this.metaSnapAt < d) this.metaSnapAt else d
+            }
+            null => 0,
+        };
+    }
+
+    /// Shutting down: a last snapshot (doSnapshot on quit); its disk operations are left to the task.
+    public fn metaStop(borrow mut this) {
+        let _ = this.metaSnapshot(false);
+        let _ = this.metaDrain();
+    }
 
     /// The meta group's timers; true when a campaign waits for the vote subject's interest.
     public fn metaTick(borrow mut this, now: i64) -> Result<bool, RouterError> {
         var wants = false;
+        if (this.meta.isSome() && now >= this.metaSnapAt) {
+            this.metaSnapAt = now + META_COMPACT_INTERVAL;
+            match (this.metaSnapshot(false)) {
+                Ok() => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+        }
         match (borrow mut this.meta) {
             Some(node) => {
                 match (node.tick(now)) {

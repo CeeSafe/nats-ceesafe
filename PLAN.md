@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | | |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does) | `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2337,6 +2337,38 @@ What was run, 2026-12-02:
   /jsz meta_cluster, /raftz and statsz `jetstream` section have nats-server's shape and agree on leader, peers,
   current and lag; $SYS.REQ.SERVER.PING.RAFTZ is answered by all three. The scenarios (follow, lead, rolling,
   snapshot) agree as before (the scenario script now starts only nodes that are not running).
+
+**Step 7a, the meta layer's state and snapshots** (2026-12-03; jetstream_cluster.go's applyMetaEntries,
+processStreamAssignment, processUpdateStreamAssignment, processStreamRemoval, processConsumerAssignment,
+processConsumerRemoval, metaSnapshot, decodeMetaSnapshot, applyMetaSnapshot and monitorCluster's doSnapshot; raft.go's
+CreateSnapshotCheckpoint and InstallSnapshot):
+- **The state** (`meta_state.cee`): the stream assignments by account (the client's service account, else its
+  account), each with its consumers, kept as nats-server writes them: the client, created time, the configuration's raw
+  JSON, the group, sync subject. Meta entries are an op byte and json.Encoder's JSON: assignStream (0) replaces a
+  stream and keeps its consumers, updateStream (11) only an existing one, removeStream (2) drops it; assignConsumer (1)
+  and assignCompressedConsumer (9, an S2 stream) need their stream; removeConsumer (3) only when the group's name
+  matches, or the created time does and is not zero. A snapshot entry replaces the whole state.
+- **Snapshots:** the data is the S2 block of the writeableStreamAssignment array (empty without streams), the
+  configurations' raw JSON written back as they came, and Go's map order not fixed. Taken as doSnapshot: forced after
+  recovery, after peer entries and after a leader's snapshot applied as a follower; otherwise on becoming leader, every
+  60 seconds and on shutdown (JetStream's task snapshots before it stops; `Cmd.Shutdown` closes its queue). A
+  checkpoint needs something applied, the applied entry still in the log, and no catch-up running unless forced.
+- **Not done yet:** the assignments are only kept, not acted on: this server neither creates the streams and consumers
+  it is assigned nor answers the API as meta leader (a create sent while it leads goes unanswered, as before); those
+  are the next parts of step 7.
+
+What was run, 2026-12-03:
+- `meta_state_tests.cee`: a snapshot nats-server wrote (a three-server cluster with an R3 file stream and an R1 memory
+  stream, a consumer on each) decodes to 2 streams and 2 consumers, and its JSON written again is byte for byte what
+  nats-server's own s2.Decode gives (raftdump's new `snapshot-data` line, scratchpad); our S2 block decodes to the same.
+  The entries' rules on synthetic entries.
+- Mixed clusters (cs ns ns): follow, lead, rolling and snapshot agree across the three nodes; every snapshot this
+  server wrote passes its checksum and decodes in nats-server's code with the streams created (6, 2, 1 and 7). A new
+  scenario, `oursnap`: a nats-server follower stops, a stream is created without it, the nats-server leader stops,
+  and the follower comes back to this server as the only possible leader, which compacts on becoming leader; the
+  follower is caught up with our snapshot (its first append did not match, a snapshot and peer state followed) and
+  ends with the stream it never received as an entry. A create sent before nats-server's first election ends gets no
+  answer: two empty logs do not form a quorum (runAsCandidate), so the scenarios now wait for a leader first.
 
 ## Later phases
 

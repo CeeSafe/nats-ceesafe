@@ -1,0 +1,110 @@
+// Tests of the meta layer's assignments and snapshots (src/meta_state.cee).
+
+// tests/fixtures/meta_snapshot.txt: a meta snapshot nats-server 4d4596372 wrote (2026-12-02) on stopping a
+// three-server cluster with streams ORDERS (R3, file, consumer D1) and KV (R1, memory, a description with `<`, `>`
+// and `&`, consumer C2), in its first line as hex (the whole file: header, peer state, data, checksum); in its second,
+// the data's JSON as nats-server's own s2.Decode gives it (raftdump's snapshot-data).
+
+fn msFixture() -> (Vector<u8>, Vector<u8>) {
+    let text = readFixture("meta_snapshot.txt");
+    var first = Vector<u8>.create();
+    var second = Vector<u8>.create();
+    var line = 0;
+    for (b in text.view()) {
+        if (b == 10u8) {
+            line += 1;
+        } else if (line == 0) {
+            first.push(b)!;
+        } else if (line == 1) {
+            second.push(b)!;
+        }
+    }
+    return (s2Hex(StringView.fromUtf8(first.view()) ?? ""), second);
+}
+
+fn msCount(streams: borrow Vector<MetaStream>) -> usize {
+    var n: usize = 0;
+    for (sa in streams.iter()) {
+        n += sa.consumers.length;
+    }
+    return n;
+}
+
+@test
+fn metaSnapshotIsNatsServers() -> Result<void, TestFailure> {
+    let (file, want) = msFixture();
+    let snap = match (decodeSnapshot("_meta_", file.view())) {
+        Ok(s) => s,
+        Err(_) => { return Err(TestFailure.create("the snapshot file decodes")); }
+    };
+    let streams = match (metaDecodeSnapshot(snap.data.view())) {
+        Ok(Some(s)) => s,
+        _ => { return Err(TestFailure.create("the snapshot's data decodes")); }
+    };
+    Check.isTrue(streams.length == 2, "two streams")?;
+    Check.isTrue(msCount(borrow streams) == 2, "two consumers")?;
+    // Written again, the same JSON, in the same order.
+    let json = metaSnapshotJson(borrow streams)!;
+    var message = String.from("the JSON written again: ")!;
+    message.append(StringView.fromUtf8(json.view()) ?? "(not UTF-8)")!;
+    Check.isTrue(json.view() == want.view(), message.view())?;
+    // Encoded (S2) and decoded, the same.
+    let encoded = metaEncodeSnapshot(borrow streams)!;
+    var plain = Vector<u8>.create();
+    Check.isTrue(s2DecodeBlock(encoded.view(), 1 << 20, mut plain).isOk(), "our S2 block decodes")?;
+    Check.isTrue(plain.view() == want.view(), "our snapshot's JSON")?;
+    return Ok();
+}
+
+fn msEntry(op: u8, json: StringView) -> RaftEntry {
+    var data = Vector<u8>.create();
+    data.push(op)!;
+    data.extend(json.bytes())!;
+    return RaftEntry { kind: ENTRY_NORMAL, data: data };
+}
+
+@test
+fn metaEntriesApply() -> Result<void, TestFailure> {
+    var streams = Vector<MetaStream>.create();
+    let client = "\"client\":{\"acc\":\"APP\",\"user\":\"a\",\"server\":\"n1\",\"cluster\":\"C\"}";
+    var s1 = String.from("{")!;
+    s1.append(client)!;
+    s1.append(
+        ",\"created\":\"2026-12-02T21:09:01.5Z\",\"stream\":{\"name\":\"S\",\"subjects\":[\"s.>\"]},\"group\":{\"name\":\"S-R1M-x\",\"peers\":[\"a\"],\"store\":1},\"sync\":\"_INBOX.y\"}\n",
+    )!;
+    Check.isTrue(metaApplyEntry(mut streams, borrow msEntry(0, s1.view()))! == 0, "assign")?;
+    Check.isTrue(streams.length == 1 && streams[0].account.view() == "APP".bytes(), "assigned in APP")?;
+    var c1 = String.from("{")!;
+    c1.append(client)!;
+    c1.append(
+        ",\"created\":\"2026-12-02T21:09:02Z\",\"name\":\"C\",\"stream\":\"S\",\"consumer\":{\"ack_policy\":\"none\"},\"group\":{\"name\":\"C-R1M-z\",\"peers\":[\"a\"],\"store\":1}}\n",
+    )!;
+    let _ = metaApplyEntry(mut streams, borrow msEntry(1, c1.view()))!;
+    Check.isTrue(msCount(borrow streams) == 1, "consumer assigned")?;
+    // A consumer of a stream not assigned is dropped.
+    var c2 = String.from("{")!;
+    c2.append(client)!;
+    c2.append(",\"name\":\"D\",\"stream\":\"T\",\"consumer\":{},\"group\":{\"name\":\"D-R1M-z\"}}")!;
+    let _ = metaApplyEntry(mut streams, borrow msEntry(1, c2.view()))!;
+    Check.isTrue(msCount(borrow streams) == 1, "no stream, no consumer")?;
+    // The stream assigned again (an update of its placement) keeps its consumers.
+    let _ = metaApplyEntry(mut streams, borrow msEntry(0, s1.view()))!;
+    Check.isTrue(msCount(borrow streams) == 1, "consumers kept")?;
+    // A removal for another group (and no created time) leaves the consumer.
+    var r1 = String.from("{")!;
+    r1.append(client)!;
+    r1.append(",\"name\":\"C\",\"stream\":\"S\",\"consumer\":{},\"group\":{\"name\":\"C-R1M-other\"}}")!;
+    let _ = metaApplyEntry(mut streams, borrow msEntry(3, r1.view()))!;
+    Check.isTrue(msCount(borrow streams) == 1, "another group's removal ignored")?;
+    let _ = metaApplyEntry(mut streams, borrow msEntry(3, c1.view()))!;
+    Check.isTrue(msCount(borrow streams) == 0, "consumer removed")?;
+    // Peer entries and snapshots are reported.
+    let peer = RaftEntry { kind: ENTRY_ADD_PEER, data: Vector<u8>.create() };
+    Check.isTrue(metaApplyEntry(mut streams, borrow peer)! == 1, "a peer entry")?;
+    let _ = metaApplyEntry(mut streams, borrow msEntry(2, s1.view()))!;
+    Check.isTrue(streams.length == 0, "stream removed")?;
+    let empty = RaftEntry { kind: ENTRY_SNAPSHOT, data: Vector<u8>.create() };
+    Check.isTrue(metaApplyEntry(mut streams, borrow empty)! == 2, "a snapshot")?;
+    Check.isTrue(metaEncodeSnapshot(borrow streams)!.length == 0, "no streams, an empty snapshot")?;
+    return Ok();
+}
