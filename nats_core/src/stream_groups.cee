@@ -1373,3 +1373,270 @@ impl JetStream {
         return this.jsGroupDrain(k);
     }
 }
+
+/// The stepdown request's placement (JSApiLeaderStepdownRequest's Placement).
+struct StepdownPlacement {
+    cluster: String;
+    tags: Vector<String>;
+    preferred: String;
+}
+
+/// isJSONObjectOrArray: past JSON's white space, `{` or `[`.
+fn sgJsonObjectOrArray(body: Slice<u8>) -> bool {
+    for (b in body.iter()) {
+        if (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) {
+            continue;
+        }
+        return b == 123u8 || b == 91u8;
+    }
+    return false;
+}
+
+/// A placement field's text, or the decoder's error for another kind.
+fn sgPlacementText(v: borrow JsonValue, field: StringView) -> Result<String, JsError> {
+    match (v.asStr()) {
+        Some(s) => { return Ok(jsCopy(s)); }
+        null => {}
+    }
+    if (v.isNull()) {
+        return Ok(String.create());
+    }
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal ");
+    let _ = d.append(jsGoKind(v));
+    let _ = d.append(" into Go struct field JSApiLeaderStepdownRequest.placement.");
+    let _ = d.append(field);
+    let _ = d.append(" of type string");
+    return Err(jsInvalidJson(d.view()));
+}
+
+/// The request's placement, decoded as unmarshalRequest decodes it (unknown fields refused); none when the body is
+/// not a JSON object or array, or names none.
+fn sgStepdownPlacement(body: Slice<u8>) -> Result<StepdownPlacement?, JsError> {
+    if (!sgJsonObjectOrArray(body)) {
+        return Ok(null);
+    }
+    let known = ["placement"];
+    let doc = jsOptions(body, known[..], "JSApiLeaderStepdownRequest")? ?? { return Ok(null); };
+    let o = doc.asObject() ?? { return Ok(null); };
+    for (i in 0..o.length()) {
+        let v = o.valueAt(i);
+        if (v.isNull()) {
+            continue;
+        }
+        let p = v.asObject() ?? {
+            var d = String.create();
+            let _ = d.append("json: cannot unmarshal ");
+            let _ = d.append(jsGoKind(v));
+            let _ = d.append(" into Go struct field JSApiLeaderStepdownRequest.placement of type server.Placement");
+            return Err(jsInvalidJson(d.view()));
+        };
+        var out = StepdownPlacement {
+            cluster: String.create(),
+            tags: Vector<String>.create(),
+            preferred: String.create(),
+        };
+        for (j in 0..p.length()) {
+            let k = p.keyAt(j);
+            let x = p.valueAt(j);
+            if (jsLowerEq(k, "cluster")) {
+                out.cluster = sgPlacementText(x, "cluster")?;
+            } else if (jsLowerEq(k, "preferred")) {
+                out.preferred = sgPlacementText(x, "preferred")?;
+            } else if (jsLowerEq(k, "tags")) {
+                out.tags.clear();
+                if (x.isNull()) {
+                    continue;
+                }
+                if (!x.isArray()) {
+                    var d = String.create();
+                    let _ = d.append("json: cannot unmarshal ");
+                    let _ = d.append(jsGoKind(x));
+                    let _ = d.append(
+                        " into Go struct field JSApiLeaderStepdownRequest.placement.tags of type []string",
+                    );
+                    return Err(jsInvalidJson(d.view()));
+                }
+                for (t in 0..x.length()) {
+                    match (x.at(t)) {
+                        Some(s) => {
+                            if (!out.tags.push(sgPlacementText(s, "tags")?).isOk()) {
+                                return Err(jsNoMemory());
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            } else {
+                return Err(jsUnknownField(k));
+            }
+        }
+        return Ok(Some(out));
+    }
+    return Ok(null);
+}
+
+impl JetStream {
+    /// jsStreamLeaderStepDownRequest, clustered: STREAM.LEADER.STEPDOWN.<name>. The meta group leaderless is
+    /// unavailable everywhere, an unassigned stream not found by the meta leader; then the stream's leader answers:
+    /// its group leaderless is unavailable, the placement picks the peer to hand over to
+    /// (getStepDownPreferredPlacement), and the node steps down (StepDown).
+    fn jsStreamStepdown(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_leader_stepdown_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        let now = truncate<i64>(nowNs());
+        var leaderless = false;
+        var metaLeader = false;
+        match (borrow this.meta) {
+            Some(node) => {
+                leaderless = node.leaderless() && now - node.created() > LOST_QUORUM;
+                metaLeader = node.isLeader();
+            }
+            null => {}
+        }
+        if (leaderless) {
+            return this.jsFail(account, reply, kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "");
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        if (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name).isNull()) {
+            if (metaLeader) {
+                return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "");
+            }
+            return Ok();
+        }
+        if (directLevelTooHigh(w.hdr.view())) {
+            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), "");
+        }
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let index = this.streamIndex(account, name) ?? { return Ok(); };
+        let k = match (this.jsReplicated(index)) {
+            Some(k) => k,
+            null => {
+                // A stream on one server has no group: it leads, and says so.
+                var out = Vector<u8>.create();
+                if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsSend(account, reply, out, Counted.Request);
+            }
+        };
+        if (this.jsGroups[k].node.leaderless() && now - this.jsGroups[k].node.created() > LOST_QUORUM) {
+            return this.jsFail(account, reply, kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "");
+        }
+        if (!this.jsGroups[k].leader) {
+            return Ok();
+        }
+        let placement = match (sgStepdownPlacement(w.body.view())) {
+            Ok(p) => p,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        var preferred = Vector<u8>.create();
+        match (borrow placement) {
+            Some(p) => {
+                match (this.jsStepdownPreferred(k, p)) {
+                    Ok(id) => { preferred = id; }
+                    Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+                }
+            }
+            null => {}
+        }
+        var online = Vector<Vector<u8>>.create();
+        for (n in this.jsNodes.iter()) {
+            if (!n.offline && !online.push(copyBytesOf(n.node.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (this.jsGroups[k].node.stepDownTo(preferred.view(), borrow online, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        var out = Vector<u8>.create();
+        if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        return this.jsGroupDrain(k);
+    }
+
+    /// getStepDownPreferredPlacement: the named server's peer (not this one, which leads), else a random online
+    /// peer other than this one in the cluster and with every tag asked for.
+    fn jsStepdownPreferred(borrow this, k: usize, p: borrow StepdownPlacement) -> Result<Vector<u8>, JsError> {
+        let node = borrow this.jsGroups[k].node;
+        let me = this.jsPeerId();
+        let names = match (this.jsNodeNames()) {
+            Ok(n) => n,
+            Err(_) => { return Err(jsNoMemory()); }
+        };
+        if (p.preferred.view().length() > 0) {
+            var found = Vector<u8>.create();
+            for (i in 0..node.peerCount()) {
+                for (n in names.iter()) {
+                    if (n.node.view() == node.peerId(i) && n.name.view() == p.preferred.view() && found.length == 0) {
+                        found = copyBytesOf(node.peerId(i));
+                    }
+                }
+            }
+            if (found.length > 0 && found.view() == me.view()) {
+                return Err(
+                    jsErrorWith(
+                        400,
+                        10005,
+                        "preferred server ",
+                        sgQuoted(p.preferred.view(), " is already leader").view(),
+                    ),
+                );
+            }
+            if (found.length == 0) {
+                return Err(
+                    jsErrorWith(400, 10005, "preferred server ", sgQuoted(p.preferred.view(), " not known").view()),
+                );
+            }
+            return Ok(found);
+        }
+        var possible = Vector<Vector<u8>>.create();
+        for (i in 0..node.peerCount()) {
+            let id = node.peerId(i);
+            if (id == me.view()) {
+                continue;
+            }
+            let at = this.jsNodeAt(id) ?? { continue; };
+            let ni = borrow this.jsNodes[at];
+            if (ni.offline || (p.cluster.view().length() > 0 && ni.cluster.view() != p.cluster.view())) {
+                continue;
+            }
+            var all = true;
+            for (t in p.tags.iter()) {
+                var has = false;
+                for (u in ni.tags.iter()) {
+                    if (jsLowerEq(u.view(), t.view()) || u.view() == t.view()) {
+                        has = true;
+                    }
+                }
+                all = all && has;
+            }
+            if (all) {
+                if (!possible.push(copyBytesOf(id)).isOk()) {
+                    return Err(jsNoMemory());
+                }
+            }
+        }
+        if (possible.length == 0) {
+            return Err(jsError(400, 10005, "no replacement peer connected"));
+        }
+        let pick = truncate<usize>(rnRandom(0, truncate<i64>(possible.length)));
+        return Ok(possible.remove(pick));
+    }
+}
+
+/// Go's %q of a server name, then `rest`.
+fn sgQuoted(name: StringView, rest: StringView) -> String {
+    var raw = Vector<u8>.create();
+    let _ = jsonText(mut raw, name.bytes());
+    var s = jsCopy(StringView.fromUtf8(raw.view()) ?? "");
+    let _ = s.append(rest);
+    return s;
+}
