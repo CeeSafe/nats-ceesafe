@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers); 7g **done** 2026-12-03 (the meta leader's consumer API: creates, updates and deletes proposed, inactive consumers removed, names, list, info, the leaderless answers; the API decoder's JSON errors) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream); 7g: `meta_consumers.cee`, `consumer_api.cee` (`jsConsumerReqCheck`), `jetstream.cee` (`goJsonScan`) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2610,6 +2610,68 @@ What was run, 2026-12-03:
   leads are now answered (21 streams created).
 - imp/full.sh: 153 unit tests pass, 0 sweep failures; every suite as in 7e but for one case of routes (mutualboth),
   which differed once and was the same in three runs after (timing; routes do not touch the meta group).
+
+**Step 7g, the meta leader's consumer API** (2026-12-03; jetstream_api.go's jsConsumerCreateRequest,
+jsConsumerDeleteRequest, jsConsumerNamesRequest, jsConsumerListRequest and jsConsumerInfoRequest in clustered mode;
+jetstream_cluster.go's jsClusteredConsumerRequest, jsClusteredConsumerDeleteRequest, jsClusteredConsumerListRequest,
+createGroupForConsumer, groupNameForConsumer, encodeAddConsumerAssignment, encodeDeleteConsumerAssignment and
+processConsumerAssignmentDelete; jetstream_versioning.go's copyConsumerMetadata). Until now a consumer request this
+server took as meta leader went unanswered. Now (`meta_consumers.cee`):
+- **Which server answers:** CONSUMER.CREATE (and DURABLE.CREATE), DELETE, NAMES and LIST are the meta leader's; a
+  leaderless group's servers answer 503 10008 (names and list with `"consumers":[]`). A create's body is read
+  first, so every server answers one that is not JSON. A direct consumer is its stream leader's (not handled
+  clustered yet), a direct sourcing one too when its stream is limits'; otherwise the meta leader's, made a durable
+  with flow control (as jsClusteredConsumerRequest upgrades it).
+- **Create:** the subject's checks as standalone (`jsConsumerReqCheck`, now shared), the stream's assignment (404
+  10059), the defaults and checks against the assigned stream's configuration, the stream identity a sourcing
+  request may expect, the stream's max_consumers against its assigned consumers that are not direct or sourcing
+  (400 10026). An assigned consumer of that name: its metadata's required level copied (copyConsumerMetadata), create
+  with another configuration refused (400 10148), an update checked (checkNewConsumerConfig), its group and created
+  time kept; a change of replicas is not proposed yet (no answer). A new one: update refused (400 10149), a group of
+  the stream's online peers (`C-R<n><M|F>-` and 8 random characters, the stream's cluster, the peer preferred; none:
+  503 10023), an ephemeral named with 8 random characters unique among the assigned, a work queue's rules against
+  the assigned consumers (10098, 10101, 10099, 10100). The entry is assignConsumerOp (1) and the assignment as
+  json.Encoder writes it: client (forProposal), created, name, stream, consumer (static metadata only), group,
+  subject, reply. The consumer's member answers once it applies (7c).
+- **Delete:** stream 404 10059, consumer 404 10014; else the assignment's group, configuration and created time
+  with this request's requester, subject and reply, as removeConsumerOp (3).
+- **Inactive consumers:** every server subscribes to `$SYS.JSC.CONSUMER.ASSIGNMENT.DELETE`; the meta leader proposes
+  the removal when the assignment's created time is the one asked about, with the assignment's own requester and
+  subject (kept as the entry or snapshot carried them) and no reply.
+- **Names** from the assignments, every consumer, by name, 1024 a page; **list** asks each consumer's leader
+  (`$JSC.CI.<account>.<stream>.<consumer>`, the 7f gather and inbox) and answers when all have come or after 4 s; a
+  stream with no assignment lists nothing (total 0), as jsClusteredConsumerListRequest does.
+- **Info** of a consumer with no assignment: the meta leader says the stream (10059) or the consumer (10014) is not
+  found, a leaderless server 503 10008 (nats-server delays it 500 ms; this server does not); an assigned consumer's
+  info stays its leader's, and a leaderless server that does not hold it says 503.
+- **Found on the way, standalone too:** names and list errors end in `"consumers":[]` (the response starts with an
+  empty list), and an offset past the end is answered as the end. The API's JSON errors are unmarshalRequest's
+  json.Decoder's: " at offset N" after a syntax error (nats-server adds it), what follows the first value read as
+  another value ("invalid character 'x' looking for beginning of value at offset 14" rather than "after top-level
+  value"), a body of white space empty. A pull request's (json.Unmarshal) keeps the old text.
+- **Not done yet:** inflight proposals; account limits (max_consumers, max_ack_pending) and the server's default
+  consumer limits; allPeersOffline (an update of a consumer whose peers are all gone is not refused, a listed one is
+  missing after 4 s rather than at once); scale up and down; `$SYS.JSC.CONSUMER.ASSIGNMENT.RESULT` (a member's
+  failure to create) and `.CREATE`; direct consumers in a cluster; the consumer list's `offline` map; several JSON
+  values in one request (nats-server's decoder reads them all, later fields winning; this server refuses the second).
+
+What was run, 2026-12-03:
+- f7/centries.py (scratchpad): streams on n1 (one of them work queue, one with max_consumers 1), then durable
+  creates (again, other configuration with create, update), an ephemeral, a legacy durable, a filtered one, on a
+  missing stream, an update of a missing consumer, deliver last per subject unfiltered, work queue consumers, over
+  the limit, names (from 2, of a missing stream), lists, infos, deletes, account info and a named ephemeral left
+  inactive for 1 s; ns ns ns against cs ns ns with n1 led into meta leadership: the entries and answers the same
+  but for times, ids, random group and ephemeral names. ns ns ns against ns cs ns with n2 leading (this server
+  proposes, nats-server's n1 holds the consumers): the same but for the account info's API total (`$JSC.ARU`).
+- f7/alone.py with the consumer requests added: the same as nats-server's, early and late.
+- f7/sa.py, sa3.py: standalone names and list errors and offsets, and 21 bodies that are not JSON, the same as
+  nats-server's (one, white space only, was not before).
+- meta_consumers_tests.cee: `consumerReplicasFollowTheStream`, `metadataCopiedFromTheAssignment`,
+  `consumerSubjectsSplit`, `decoderErrorsCarryTheirOffset`.
+- Regression (f7/reg7g.sh): trace7c and trace7e1 (cs ns ns), adv trace7d and trace7e (cs), entries.py (cs ns ns, n1
+  leading): the same as before but for times, random names and placement (the consumer advisory and the API audit
+  come in either order, as they do from nats-server); scenario.py follow, lead, rolling, snapshot, oursnap: all the
+  same; full.sh: 157 unit tests pass, every comparison the same (mutualboth's one difference in 7f did not recur).
 
 ## Later phases
 

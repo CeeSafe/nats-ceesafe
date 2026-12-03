@@ -1,0 +1,899 @@
+import json.Json;
+
+// Clustered JetStream's consumer API at the meta leader (PLAN.md, phase 4 step 7g): jetstream_api.go's
+// jsConsumerCreateRequest, jsConsumerDeleteRequest, jsConsumerNamesRequest, jsConsumerListRequest and
+// jsConsumerInfoRequest in clustered mode; jetstream_cluster.go's jsClusteredConsumerRequest,
+// jsClusteredConsumerDeleteRequest, jsClusteredConsumerListRequest, createGroupForConsumer,
+// encodeAddConsumerAssignment, encodeDeleteConsumerAssignment and processConsumerAssignmentDelete. The consumer's
+// members answer a proposal once it applies (cluster_streams.cee); the meta leader answers only what it refuses.
+
+/// Which of the meta leader's consumer requests a subject is.
+enum MetaConsumerRequest {
+    Create,
+    Delete,
+    Names,
+    List,
+}
+
+/// ConsumerConfig.replicas: a consumer's replicas on its stream (an old-style ephemeral on a limits stream is one).
+fn mcReplicas(cfg: borrow ConsumerCfg, stream: borrow StreamCfg) -> i64 {
+    if (cfg.replicas == 0 || cfg.replicas > stream.replicas) {
+        let limits = match (stream.retention) {
+            Retention.Limits => true,
+            _ => false,
+        };
+        if (cfg.durable.view().length() == 0 && limits && cfg.replicas == 0) {
+            return 1;
+        }
+        return stream.replicas;
+    }
+    return cfg.replicas;
+}
+
+/// A consumer assignment's configuration, decoded (null when it does not decode).
+fn mcDecode(t: Slice<u8>) -> ConsumerCfg? {
+    let doc = match (Json.parse(t)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    return match (decodeConsumerCfg(borrow doc)) {
+        Ok(c) => Some(c),
+        Err(_) => null,
+    };
+}
+
+/// The metadata value of `key`, if set.
+fn mcMeta(cfg: borrow ConsumerCfg, key: StringView) -> String? {
+    for (i in 0..cfg.meta.length) {
+        if (cfg.meta[i].key.view() == key) {
+            return Some(copyText(cfg.meta[i].value.view()));
+        }
+    }
+    return null;
+}
+
+/// Metadata `key` removed.
+fn mcDropMeta(cfg: borrow mut ConsumerCfg, key: StringView) {
+    var i: usize = 0;
+    while (i < cfg.meta.length) {
+        if (cfg.meta[i].key.view() == key) {
+            let _ = cfg.meta.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// copyConsumerMetadata: the dynamic keys dropped, the required API level the previous configuration's.
+fn mcCopyMetadata(cfg: borrow mut ConsumerCfg, prev: borrow ConsumerCfg) -> Result<void, AllocError> {
+    mcDropMeta(mut cfg, "_nats.ver");
+    mcDropMeta(mut cfg, "_nats.level");
+    match (mcMeta(prev, "_nats.req.level")) {
+        Some(v) => { ccSetMeta(mut cfg, "_nats.req.level", v.view())?; }
+        null => { mcDropMeta(mut cfg, "_nats.req.level"); }
+    }
+    return Ok();
+}
+
+/// The parts of a consumer subject after `$JS.API.CONSUMER.`, split at the dots.
+fn mcTokens(rest: Slice<u8>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    var cur = Vector<u8>.create();
+    for (i in 0..rest.length) {
+        if (rest[i] == 46u8) {
+            out.push(cur)?;
+            cur = Vector<u8>.create();
+        } else {
+            cur.push(rest[i])?;
+        }
+    }
+    out.push(cur)?;
+    return Ok(out);
+}
+
+impl JetStream {
+    /// Whether the meta group has had no leader for longer than lostQuorumInterval, and whether this server leads it.
+    fn jsMetaRole(borrow this) -> (bool, bool) {
+        let now = truncate<i64>(nowNs());
+        var leaderless = false;
+        var leader = false;
+        match (borrow this.meta) {
+            Some(node) => {
+                leaderless = node.leaderless() && now - node.created() > LOST_QUORUM;
+                leader = node.isLeader();
+            }
+            null => {}
+        }
+        return (leaderless, leader);
+    }
+
+    /// The meta leader's consumer requests: true when the subject is one (answered, proposed, or left to the meta
+    /// leader); false for the others, a consumer's own leader's (its info, a mirror's or source's direct consumer).
+    fn jsMetaConsumerWork(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let pre = "$JS.API.CONSUMER.";
+        if (subject.length <= pre.length() || subject[0..pre.length()] != pre.bytes()) {
+            return Ok(false);
+        }
+        let tokens = match (mcTokens(subject[pre.length()..subject.length])) {
+            Ok(t) => t,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let op = tokens[0].view();
+        if (op == "INFO".bytes() && tokens.length == 3) {
+            return this.jsMetaConsumerInfo(w, tokens[1].view(), tokens[2].view());
+        }
+        let what = if (op == "CREATE".bytes() && tokens.length >= 2) MetaConsumerRequest.Create
+            else if (op == "DURABLE".bytes() && tokens.length >= 2 &&
+                tokens[1].view() == "CREATE".bytes()) MetaConsumerRequest.Create
+            else if (op == "DELETE".bytes() && tokens.length == 3) MetaConsumerRequest.Delete
+            else if (op == "NAMES".bytes() && tokens.length == 2) MetaConsumerRequest.Names
+            else if (op == "LIST".bytes() && tokens.length == 2) MetaConsumerRequest.List
+            else {
+                return Ok(false);
+            };
+        let kind = match (what) {
+            MetaConsumerRequest.Create => "consumer_create_response",
+            MetaConsumerRequest.Delete => "consumer_delete_response",
+            MetaConsumerRequest.Names => "consumer_names_response",
+            MetaConsumerRequest.List => "consumer_list_response",
+        };
+        let tail = match (what) {
+            MetaConsumerRequest.Names => ",\"total\":0,\"offset\":0,\"limit\":0,\"consumers\":[]",
+            MetaConsumerRequest.List => ",\"total\":0,\"offset\":0,\"limit\":0,\"consumers\":[]",
+            _ => "",
+        };
+        let (leaderless, leader) = this.jsMetaRole();
+        match (what) {
+            MetaConsumerRequest.Create => {
+                // The request is read before anything else (every server answers one that does not decode); a
+                // direct consumer is its stream leader's, a direct sourcing one too when its stream is limits'.
+                var req = match (decodeConsumerRequest(w.body.view())) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        this.jsFail(w.account, w.reply.view(), kind, e, "")?;
+                        return Ok(true);
+                    }
+                };
+                if (req.cfg.direct) {
+                    if (!req.cfg.sourcing) {
+                        return Ok(false);
+                    }
+                    let accountName = copyText(this.jsNames[w.account as usize].view());
+                    let streamName = if (op == "DURABLE".bytes()) (if (tokens.length > 2) tokens[2].view()
+                        else "".bytes()) else tokens[1].view();
+                    let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName) ?? {
+                        return Ok(true);
+                    };
+                    let limits = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+                        Ok(c) => match (c.retention) {
+                            Retention.Limits => true,
+                            _ => false,
+                        },
+                        Err(_) => true,
+                    };
+                    if (limits) {
+                        return Ok(false);
+                    }
+                }
+                if (leaderless) {
+                    this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "")?;
+                    return Ok(true);
+                }
+                if (!leader) {
+                    return Ok(true);
+                }
+                this.jsMetaConsumerCreate(w, borrow tokens, req)?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if (leaderless) {
+            this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), tail)?;
+            return Ok(true);
+        }
+        if (!leader) {
+            return Ok(true);
+        }
+        match (what) {
+            MetaConsumerRequest.Delete => { this.jsMetaConsumerDelete(w, tokens[1].view(), tokens[2].view())?; }
+            MetaConsumerRequest.Names => { this.jsMetaConsumerNames(w, tokens[1].view())?; }
+            MetaConsumerRequest.List => { this.jsMetaConsumerList(w, tokens[1].view())?; }
+            MetaConsumerRequest.Create => {}
+        }
+        return Ok(true);
+    }
+
+    /// jsConsumerInfoRequest's clustered start for a consumer with no assignment: the meta leader says the stream or
+    /// the consumer is not found, a leaderless server that the cluster is unavailable. An assigned consumer's info
+    /// is its leader's (false), or unavailable from a leaderless server that does not hold it.
+    fn jsMetaConsumerInfo(
+        borrow mut this,
+        w: borrow JsWork,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        let kind = "consumer_info_response";
+        let accountName = copyText(this.jsNames[w.account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName);
+        let assigned = match (at) {
+            Some(a) => this.jsAssignedConsumer(a, name).isSome(),
+            null => false,
+        };
+        let (leaderless, leader) = this.jsMetaRole();
+        if (assigned) {
+            let local = match (this.streamIndex(w.account, streamName)) {
+                Some(s) => this.consumerIndex(s, name).isSome(),
+                null => false,
+            };
+            if (!local && leaderless && !leader) {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "")?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if (leader) {
+            if (!this.jsHas(w.account)) {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10039, NOT_ENABLED), "")?;
+            } else if (at.isNull()) {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(404, 10059, "stream not found"), "")?;
+            } else {
+                this.jsFail(w.account, w.reply.view(), kind, jsError(404, 10014, "consumer not found"), "")?;
+            }
+        } else if (leaderless) {
+            this.jsFail(w.account, w.reply.view(), kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "")?;
+        }
+        return Ok(true);
+    }
+
+    /// One consumer proposal: the op byte, then the assignment as json.Encoder writes it: client (forProposal),
+    /// created, name, stream, consumer, group, subject and reply (when there is one).
+    fn jsProposeConsumer(
+        borrow mut this,
+        op: u8,
+        info: Slice<u8>,
+        created: Slice<u8>,
+        name: Slice<u8>,
+        stream: Slice<u8>,
+        cfg: Slice<u8>,
+        group: Slice<u8>,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var e = Vector<u8>.create();
+        let client = match (maDrop(info, "jwt")) {
+            Ok(c) => match (maDrop(c.view(), "issuer_key")) {
+                Ok(d) => d,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            },
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var ok = e.push(op).isOk() && e.push(123u8).isOk();
+        if (client.length > 0 && client.view() != "null".bytes()) {
+            ok = ok && e.extend("\"client\":".bytes()).isOk() && e.extend(client.view()).isOk() && e.push(44u8).isOk();
+        }
+        ok = ok && e.extend("\"created\":".bytes()).isOk() && e.extend(created).isOk() &&
+            e.extend(",\"name\":".bytes()).isOk() && jsonText(mut e, name).isOk() &&
+            e.extend(",\"stream\":".bytes()).isOk() && jsonText(mut e, stream).isOk() &&
+            e.extend(",\"consumer\":".bytes()).isOk() && e.extend(cfg).isOk() &&
+            e.extend(",\"group\":".bytes()).isOk() && e.extend(group).isOk();
+        if (subject.length > 0) {
+            ok = ok && e.extend(",\"subject\":".bytes()).isOk() && jsonText(mut e, subject).isOk();
+        }
+        if (reply.length > 0) {
+            ok = ok && e.extend(",\"reply\":".bytes()).isOk() && jsonText(mut e, reply).isOk();
+        }
+        ok = ok && e.extend("}\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let now = truncate<i64>(nowNs());
+        match (borrow mut this.meta) {
+            Some(node) => {
+                match (node.propose(e, now)) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        return match (this.metaDrain()) {
+            Ok() => Ok(),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+    }
+
+    /// createGroupForConsumer: the stream's peers that are online, as many as the consumer's replicas (shuffled when
+    /// fewer than the stream's), in the stream's cluster; null when there are not enough.
+    fn jsConsumerGroup(
+        borrow mut this,
+        at: usize,
+        cfg: borrow ConsumerCfg,
+        scfg: borrow StreamCfg,
+    ) -> Result<Vector<u8>?, AllocError> {
+        let replicas = mcReplicas(cfg, scfg);
+        var peers = this.metaStreams[at].peers()?;
+        if (peers.length == 0 || cfg.replicas > truncate<i64>(peers.length) || replicas > truncate<i64>(peers.length)) {
+            return Ok(null);
+        }
+        let me = hashSize(this.jsServerName.view().bytes(), 8);
+        var active = Vector<Vector<u8>>.create();
+        for (i in 0..peers.length) {
+            let on = match (this.jsNodeAt(peers[i].view())) {
+                Some(k) => !this.jsNodes[k].offline,
+                null => peers[i].view() == me.view(),
+            };
+            if (on) {
+                var p = Vector<u8>.create();
+                p.extend(peers[i].view())?;
+                active.push(p)?;
+            }
+        }
+        if (replicas / 2 + 1 > truncate<i64>(active.length)) {
+            return Ok(null);
+        }
+        if (replicas > 0 && replicas < truncate<i64>(peers.length)) {
+            // rand.Shuffle, then the first `replicas`.
+            var shuffled = Vector<Vector<u8>>.create();
+            while (active.length > 0) {
+                let j = match (Random.below(active.length as u64)) {
+                    Ok(x) => truncate<usize>(x),
+                    Err(_) => 0,
+                };
+                shuffled.push(active.remove(j))?;
+            }
+            active = shuffled;
+            peers = Vector<Vector<u8>>.create();
+            for (i in 0..truncate<usize>(replicas)) {
+                var p = Vector<u8>.create();
+                p.extend(active[i].view())?;
+                peers.push(p)?;
+            }
+        }
+        let memory = cfg.memStorage || match (scfg.storage) {
+            Storage.Memory => true,
+            Storage.File => false,
+        };
+        let cluster = maString(this.metaStreams[at].group.view(), "cluster")?;
+        let clusterText = copyText(StringView.fromUtf8(cluster.view()) ?? "");
+        return Ok(Some(this.jsGroupJson("C", borrow peers, memory, clusterText.view())?));
+    }
+
+    /// jsClusteredConsumerRequest.
+    fn jsMetaConsumerCreate(
+        borrow mut this,
+        w: borrow JsWork,
+        tokens: borrow Vector<Vector<u8>>,
+        req0: ConsumerRequest,
+    ) -> Result<void, RouterError> {
+        let rk = "consumer_create_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        var req = req0;
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, rk, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        // The subject's parts as jsConsumerCreateRequest reads them.
+        var streamName = Vector<u8>.create();
+        var subjectName = Vector<u8>.create();
+        var filter = Vector<u8>.create();
+        var kind: u8 = 0;
+        var ok = true;
+        if (tokens[0].view() == "DURABLE".bytes()) {
+            if (tokens.length != 4) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10016, "consumer expected to be durable but no durable name set in subject"),
+                    "",
+                );
+            }
+            kind = 2;
+            ok = streamName.extend(tokens[2].view()).isOk() && subjectName.extend(tokens[3].view()).isOk();
+        } else {
+            ok = streamName.extend(tokens[1].view()).isOk();
+            if (tokens.length >= 3) {
+                kind = 1;
+                ok = ok && subjectName.extend(tokens[2].view()).isOk();
+            }
+            for (k in 3..tokens.length) {
+                ok = ok && (k == 3 || filter.push(46u8).isOk()) && filter.extend(tokens[k].view()).isOk();
+            }
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!this.jsConsumerReqCheck(
+            account,
+            reply,
+            rk,
+            streamName.view(),
+            subjectName.view(),
+            filter.view(),
+            kind,
+            mut req,
+        )?) {
+            return Ok();
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName.view()) ?? {
+            return this.jsFail(account, reply, rk, jsError(404, 10059, "stream not found"), "");
+        };
+        let scfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        var cfg = req.cfg;
+        // A direct sourcing consumer of a stream that is not limits' becomes a durable one with flow control.
+        if (cfg.direct && cfg.sourcing && cfg.name.view().length() > 0) {
+            cfg.direct = false;
+            cfg.durable = copyText(cfg.name.view());
+            cfg.ackPolicy = AckPolicy.FlowControl;
+            cfg.ackWait = 0;
+            cfg.maxDeliver = 0;
+            cfg.inactiveThreshold = 0;
+        }
+        setConsumerDefaults(mut cfg, borrow scfg);
+        match (checkConsumerCfg(borrow cfg, borrow scfg)) {
+            Ok() => {}
+            Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
+        }
+        // The stream's identity, which such a request may expect.
+        if (cfg.direct || cfg.sourcing) {
+            let c = this.metaStreams[at].createdJson();
+            let identity = hashSize(if (c.length >= 2) c[1..c.length - 1] else c, 8);
+            match (sliceHeader("Nats-Stream-Identity".bytes(), w.hdr.view())) {
+                Some(want) => {
+                    if (want.length > 0 && want != identity.view()) {
+                        var d = String.create();
+                        let good = d.append("consumer's stream identity does not match: ").isOk() &&
+                            d.append(StringView.fromUtf8(identity.view()) ?? "").isOk();
+                        if (!good) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        return this.jsFail(account, reply, rk, jsError(400, 10225, d.view()), "");
+                    }
+                }
+                null => {}
+            }
+        }
+        var oname = Vector<u8>.create();
+        let given = if (cfg.name.view().length() > 0) cfg.name.view() else cfg.durable.view();
+        if (!oname.extend(given.bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let existing = if (oname.length > 0) this.jsAssignedConsumer(at, oname.view()) else null;
+        let action = copyText(req.action.view());
+        let sourcingOne = cfg.direct || cfg.sourcing;
+        // The stream's limit on consumers, counting the assigned ones that are not direct or sourcing.
+        if (action.view() != "update" && !sourcingOne && scfg.maxConsumers > 0 && existing.isNull()) {
+            var total: i64 = 0;
+            for (k in 0..this.metaStreams[at].consumers.length) {
+                match (mcDecode(this.metaStreams[at].consumers[k].configJson())) {
+                    Some(c) => {
+                        if (!c.direct && !c.sourcing) {
+                            total += 1;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            if (total >= scfg.maxConsumers) {
+                return this.jsFail(account, reply, rk, jsError(400, 10026, "maximum consumers limit reached"), "");
+            }
+        }
+        var group = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        match (existing) {
+            Some(k) => {
+                let old = mcDecode(this.metaStreams[at].consumers[k].configJson()) ?? { return Ok(); };
+                if (!mcCopyMetadata(mut cfg, borrow old).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                if (cfg.sourcing && cfg.durable.view().length() > 0) {
+                    cfg.deliverPolicy = old.deliverPolicy;
+                    cfg.optStartSeq = old.optStartSeq;
+                }
+                let same = sameConsumerCfg(borrow old, borrow cfg);
+                if (action.view() == "create" && !same) {
+                    return this.jsFail(account, reply, rk, jsError(400, 10148, "consumer already exists"), "");
+                }
+                if (!same) {
+                    match (checkConsumerUpdate(borrow old, borrow cfg)) {
+                        Ok() => {}
+                        Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
+                    }
+                }
+                if (action.view() != "create" && !setStaticConsumerMetadata(mut cfg).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                // A change of replicas (a scale up or down) is not proposed yet.
+                if (mcReplicas(borrow old, borrow scfg) != mcReplicas(borrow cfg, borrow scfg)) {
+                    return Ok();
+                }
+                let good = group.extend(this.metaStreams[at].consumers[k].group.view()).isOk() &&
+                    created.extend(this.metaStreams[at].consumers[k].createdJson()).isOk();
+                if (!good) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {
+                if ((oname.length > 0 || action.view() != "create") && !setStaticConsumerMetadata(mut cfg).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                if (action.view() == "update") {
+                    return this.jsFail(account, reply, rk, jsError(400, 10149, "consumer does not exist"), "");
+                }
+                group = match (this.jsConsumerGroup(at, borrow cfg, borrow scfg)) {
+                    Ok(Some(g)) => g,
+                    Ok(null) => {
+                        return this.jsFail(account, reply, rk, jsError(503, 10023, "insufficient resources"), "");
+                    }
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                // An ephemeral's name, unique among the stream's consumers.
+                if (cfg.durable.view().length() == 0 && cfg.name.view().length() == 0) {
+                    loop {
+                        var made = Vector<u8>.create();
+                        if (!jsConsumerName(mut made).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        if (this.jsAssignedConsumer(at, made.view()).isNull()) {
+                            oname = made;
+                            break;
+                        }
+                    }
+                }
+                if (this.jsWorkQueueRefused(account, reply, at, borrow cfg, borrow scfg, oname.view())?) {
+                    return Ok();
+                }
+                if (!jsonTime(mut created, truncate<i64>(nowNs())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        var cfgJson = Vector<u8>.create();
+        if (!writeConsumerCfg(mut cfgJson, borrow cfg, "", 0).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeConsumer(
+            META_ASSIGN_CONSUMER,
+            w.info.view(),
+            created.view(),
+            oname.view(),
+            streamName.view(),
+            cfgJson.view(),
+            group.view(),
+            w.subject.view(),
+            reply,
+        );
+    }
+
+    /// A work queue stream's rules for a new consumer (explicit or flow control acks, deliver all, a filter that no
+    /// other consumer's overlaps), against the assigned consumers; true when refused and answered.
+    fn jsWorkQueueRefused(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        at: usize,
+        cfg: borrow ConsumerCfg,
+        scfg: borrow StreamCfg,
+        name: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        let rk = "consumer_create_response";
+        let wq = match (scfg.retention) {
+            Retention.WorkQueue => true,
+            _ => false,
+        };
+        if (!wq || cfg.direct || cfg.sourcing) {
+            return Ok(false);
+        }
+        let acks = match (cfg.ackPolicy) {
+            AckPolicy.Explicit => true,
+            AckPolicy.FlowControl => true,
+            _ => false,
+        };
+        if (!acks) {
+            this.jsFail(account, reply, rk, jsError(400, 10098, "workqueue stream requires explicit ack"), "")?;
+            return Ok(true);
+        }
+        let all = match (cfg.deliverPolicy) {
+            DeliverPolicy.All => true,
+            _ => false,
+        };
+        if (!all) {
+            this.jsFail(
+                account,
+                reply,
+                rk,
+                jsError(400, 10101, "consumer must be deliver all on workqueue stream"),
+                "",
+            )?;
+            return Ok(true);
+        }
+        let mine = match (consumerFilters(cfg)) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        for (k in 0..this.metaStreams[at].consumers.length) {
+            if (this.metaStreams[at].consumers[k].name.view() == name) {
+                continue;
+            }
+            let other = mcDecode(this.metaStreams[at].consumers[k].configJson()) ?? { continue; };
+            if (other.direct || other.sourcing) {
+                continue;
+            }
+            if (mine.length == 0) {
+                this.jsFail(
+                    account,
+                    reply,
+                    rk,
+                    jsError(400, 10099, "multiple non-filtered consumers not allowed on workqueue stream"),
+                    "",
+                )?;
+                return Ok(true);
+            }
+            let theirs = match (consumerFilters(borrow other)) {
+                Ok(f) => f,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (a in 0..mine.length) {
+                for (b in 0..theirs.length) {
+                    if (subjectsCollide(mine[a].view().bytes(), theirs[b].view().bytes())) {
+                        this.jsFail(
+                            account,
+                            reply,
+                            rk,
+                            jsError(400, 10100, "filtered consumer not unique on workqueue stream"),
+                            "",
+                        )?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    /// jsClusteredConsumerDeleteRequest: the assignment's group, configuration and created time, proposed for removal
+    /// with this request's requester, subject and reply.
+    fn jsMetaConsumerDelete(
+        borrow mut this,
+        w: borrow JsWork,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let kind = "consumer_delete_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName) ?? {
+            return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "");
+        };
+        let k = this.jsAssignedConsumer(at, name) ?? {
+            return this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), "");
+        };
+        var group = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        var cfgJson = Vector<u8>.create();
+        let ok = group.extend(this.metaStreams[at].consumers[k].group.view()).isOk() &&
+            created.extend(this.metaStreams[at].consumers[k].createdJson()).isOk() &&
+            cfgJson.extend(this.metaStreams[at].consumers[k].configJson()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeConsumer(
+            META_REMOVE_CONSUMER,
+            w.info.view(),
+            created.view(),
+            name,
+            streamName,
+            cfgJson.view(),
+            group.view(),
+            w.subject.view(),
+            reply,
+        );
+    }
+
+    /// processConsumerAssignmentDelete: an inactive consumer's member asks the meta leader to remove it; proposed
+    /// (with the assignment's requester and subject, no reply) when the assignment is still the one made then.
+    fn jsMetaInactiveDelete(borrow mut this, body: Slice<u8>) -> Result<void, RouterError> {
+        let (_, leader) = this.jsMetaRole();
+        if (!leader) {
+            return Ok();
+        }
+        let r1 = maString(body, "account");
+        let r2 = maString(body, "stream");
+        let r3 = maString(body, "consumer");
+        let r4 = maString(body, "created");
+        if (!r1.isOk() || !r2.isOk() || !r3.isOk() || !r4.isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let account = r1!;
+        let stream = r2!;
+        let consumer = r3!;
+        let when = r4!;
+        if (consumer.length == 0) {
+            return Ok();
+        }
+        let at = metaStreamAt(borrow this.metaStreams, account.view(), stream.view()) ?? { return Ok(); };
+        let k = this.jsAssignedConsumer(at, consumer.view()) ?? { return Ok(); };
+        let c = this.metaStreams[at].consumers[k].createdJson();
+        let mine = parseRfc3339(if (c.length >= 2) c[1..c.length - 1] else c);
+        let theirs = parseRfc3339(when.view());
+        if (mine.isNull() || theirs.isNull() || mine != theirs) {
+            return Ok();
+        }
+        var client = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        var cfgJson = Vector<u8>.create();
+        var group = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let ca = borrow this.metaStreams[at].consumers[k];
+        let ok = client.extend(ca.rawClient.view()).isOk() && created.extend(ca.createdJson()).isOk() &&
+            cfgJson.extend(ca.configJson()).isOk() && group.extend(ca.group.view()).isOk() &&
+            subject.extend(ca.subject.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeConsumer(
+            META_REMOVE_CONSUMER,
+            client.view(),
+            created.view(),
+            consumer.view(),
+            stream.view(),
+            cfgJson.view(),
+            group.view(),
+            subject.view(),
+            "".bytes(),
+        );
+    }
+
+    /// The stream's assigned consumers' indexes, by name.
+    fn jsAssignedConsumerOrder(borrow this, at: usize) -> Result<Vector<usize>, AllocError> {
+        var order = Vector<usize>.create();
+        let cs = borrow this.metaStreams[at].consumers;
+        for (i in 0..cs.length) {
+            var p: usize = 0;
+            while (p < order.length && msLess(cs[order[p]].name.view(), cs[i].name.view())) {
+                p += 1;
+            }
+            order.insert(p, i)?;
+        }
+        return Ok(order);
+    }
+
+    /// CONSUMER.NAMES.<stream> from the assignments: every consumer, by name, 1024 a page.
+    fn jsMetaConsumerNames(borrow mut this, w: borrow JsWork, streamName: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "consumer_names_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0,\"consumers\":[]";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["offset"];
+        let opts = match (jsOptions(w.body.view(), known[..], "JSApiConsumersRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName) ?? {
+            return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), paged);
+        };
+        let order = match (this.jsAssignedConsumerOrder(at)) {
+            Ok(o) => o,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let total = order.length;
+        let offset = if (given <= 0) 0 else if (truncate<usize>(given) > total) total else truncate<usize>(given);
+        let to = if (offset + 1024 > total) total else offset + 1024;
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, total as u64).isOk() && out.extend(",\"offset\":".bytes()).isOk() &&
+            jsonNumber(mut out, offset as u64).isOk() && out.extend(",\"limit\":1024,\"consumers\":[".bytes()).isOk();
+        for (k in offset..to) {
+            ok = ok && (k == offset || out.push(44u8).isOk()) &&
+                jsonText(mut out, this.metaStreams[at].consumers[order[k]].name.view()).isOk();
+        }
+        ok = ok && out.extend("]}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// jsClusteredConsumerListRequest: the stream's assigned consumers by name, one page of them, each one's info
+    /// asked of its leader ($JSC.CI.<account>.<stream>.<consumer>), answered when all have come or after 4s; a stream
+    /// not assigned lists nothing.
+    fn jsMetaConsumerList(borrow mut this, w: borrow JsWork, streamName: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "consumer_list_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0,\"consumers\":[]";
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
+        }
+        let known = ["offset"];
+        let opts = match (jsOptions(w.body.view(), known[..], "JSApiConsumersRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, paged); }
+        };
+        let given = jsOptI64(borrow opts, "offset");
+        let accountName = copyText(this.jsNames[account as usize].view());
+        var order = Vector<usize>.create();
+        let found = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName);
+        match (found) {
+            Some(a) => {
+                order = match (this.jsAssignedConsumerOrder(a)) {
+                    Ok(o) => o,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+            }
+            null => {}
+        }
+        let total = order.length;
+        let offset = if (given <= 0) 0 else if (truncate<usize>(given) > total) total else truncate<usize>(given);
+        let to = if (offset + LIST_LIMIT > total) total else offset + LIST_LIMIT;
+        if (to == offset) {
+            // An empty page: its total is 0 (jsClusteredConsumerListRequest sets only the limit and offset).
+            var out = Vector<u8>.create();
+            let ok = apiHead(mut out, kind).isOk() && out.extend(",\"total\":0,\"offset\":".bytes()).isOk() &&
+                jsonNumber(
+                    mut out,
+                    offset as u64,
+                ).isOk() && out.extend(",\"limit\":256,\"consumers\":[]}".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsSend(account, reply, out, Counted.Request);
+        }
+        let at = found ?? { return Ok(); };
+        let inbox = match (this.jsInbox()) {
+            Ok(i) => i,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var g = ListGather {
+            inbox: inbox,
+            account: account,
+            reply: Vector<u8>.create(),
+            answerSystem: this.jsAnswerSystem,
+            reqSubject: Vector<u8>.create(),
+            reqBody: Vector<u8>.create(),
+            reqInfo: Vector<u8>.create(),
+            total: total,
+            offset: offset,
+            waiting: Vector<Vector<u8>>.create(),
+            consumers: Vector<u64>.create(),
+            got: Vector<Vector<u8>>.create(),
+            missing: Vector<Vector<u8>>.create(),
+            deadline: truncate<i64>(nowNs()) + LIST_TIMEOUT,
+            ofConsumers: true,
+        };
+        var ok = g.reply.extend(reply).isOk() && g.reqSubject.extend(this.jsReqSubject.view()).isOk() &&
+            g.reqBody.extend(this.jsReqBody.view()).isOk() && g.reqInfo.extend(this.jsReqInfo.view()).isOk();
+        for (k in offset..to) {
+            let ca = borrow this.metaStreams[at].consumers[order[k]];
+            var subject = Vector<u8>.create();
+            var to2 = Vector<u8>.create();
+            var name = Vector<u8>.create();
+            ok = ok && subject.extend(JSC_CONSUMER_INFO.bytes()).isOk() && subject.extend(ca.account.view()).isOk() &&
+                subject.push(46u8).isOk() && subject.extend(streamName).isOk() && subject.push(46u8).isOk() &&
+                subject.extend(ca.name.view()).isOk() && to2.extend(g.inbox.view()).isOk() &&
+                name.extend(ca.name.view()).isOk() && g.consumers.push(0).isOk() && g.waiting.push(name).isOk() &&
+                this.out.push(
+                    Cmd.JsMsg(this.jsSystem, subject, to2, -1, Vector<u8>.create(), Vector<u8>.create()),
+                ).isOk();
+        }
+        if (!ok || !this.jsLists.push(g).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+}
