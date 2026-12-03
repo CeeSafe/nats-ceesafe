@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2495,6 +2495,51 @@ What was run, 2026-12-03:
 - `jetstream_tests.cee`'s `sampleFrequencyIsParseIntOfThePercent` (Go's ParseInt values) and `termReasonsAreTrimmed`.
 - raft/scenario.py follow lead rolling snapshot oursnap: RESULT same for each (the one "no answer", create A1 via n2,
   as in 7c); the full regression (imp/full.sh) as 7c but for the unit tests, 144 passed, 0 failed, 0 sweep failures.
+
+**Step 7e, the API through the system account** (2026-12-03; jetstream.go's
+enableAllJetStreamServiceImportsAndMappings and enableJetStreamInfoServiceImportOnly, jetstream_api.go's
+setJetStreamExportSubs, apiDispatch, getRequestInfo and sendAPIResponse, client.go's processServiceImport and setHeader).
+nats-server's API is one subscription on `$JS.API.>` in the system account (sysSubscribe, which routes carry); every
+other account imports it (shared), and the import's own subscription is not sent to routes. Before, this server
+subscribed in each account and sent that interest to the routes, so a request a client of nats-server made reached it
+in its account without a requester (its audits had the client `{}`, 7d), and a request one of its own clients made
+never reached a nats-server: a stream create sent here while a nats-server led the meta group had no answer. Now:
+- **Each account's request** on `$JS.API.<...>` (not `$JS.API.CONSUMER.MSG.NEXT.` nor `$JS.API.DIRECT.GET`, which
+  the consumer's and the stream's own subscriptions take, processServiceImport's checkJS) from a client, a leaf or
+  JetStream itself (a mirror's or a source's consumer) goes into the system account under the same subject, with
+  the requester's client info in `Nats-Request-Info` (getClientInfo(true), as 7d wrote it) and its reply mapped to a
+  new `_R_.` subject there for one answer (two minutes; a `$JS.ACK.` reply is kept). The header is set as
+  client.setHeader does: every earlier copy removed (a forged requester is replaced), the new one at the header's
+  end, and a header left with only its line starts again from `NATS/1.0`. Requests from routes and gateways are not
+  imported (they come in the system account).
+- **The system account's subscription** takes this server's and the other servers' requests alike: the account is
+  the header's `svc`, else its `acc` (an unknown account: no answer); META.LEADER.STEPDOWN, SERVER.REMOVE,
+  SERVER.EVACUATE, META.RESCUE and `$JS.API.ACCOUNT.` are left to their own subscriptions. Without a header, only
+  `$JS.API.INFO` is the system account's own (JetStream not enabled for it); anything else a client or a leaf here
+  sent in the system account is refused with a `system_response` (503 10039), its audit (in the system account, not traced) with the
+  client `null` as sendAPIErrResponse(nil, ...) writes it.
+- **Every answer** goes in the system account (sendInternalAccountMsg(nil, ...)), the reply leading back.
+- Without a system account each account keeps its own subscription, as before.
+- The error answers of STREAM.NAMES and LIST and CONSUMER.NAMES and LIST end with `"streams":null` or
+  `"consumers":null` (the lists' json tags have no omitempty); a non-JetStream account's names request showed it.
+- **Not done yet:** the JetStream domain's API mappings (`$JS.<domain>.API.>`), and the leaf connections' deny of
+  `$JS.API.>` in the accounts when JetStream is reached through the system account.
+
+What was run, 2026-12-03:
+- adv/trace7e.py on nats-server and this server alone (a system account client watching `$JS.API.>` and `_R_.>`,
+  account info, a stream create, info with a forged requester and with another header, a non-JetStream account's info
+  and names, the system account's own requests with and without a requester (an account, a service, an unknown
+  account), a request without a reply, a pull and a direct get, a meta stepdown): the same, but for client ids, rtts
+  and start times.
+- adv/trace7d.py again: as in 7d (random names only).
+- raft/trace7c.py on cs ns ns against ns ns ns: the same `$JS.EVENT` traffic but for random names and the order within
+  a step; the info audits of a client of n2 that 7d left `{}` now name it. trace7e1.py (trace7c.py driven through n1,
+  this server, while n2 or n3 leads the meta group): the same as nats-server's, the stream created through n1 included.
+- imports_tests.cee: `requestInfoHeaderIsSetAtTheEnd` (client.setHeader's cases), `jetStreamImportLeavesPullsAndDirectGets`
+  and `requestAccountPrefersTheService`.
+- raft/scenario.py follow lead rolling snapshot oursnap: all the same; "create A1 via n2" and "create A2 via n2" got
+  no answer, the known gap while this server leads the meta group (seen in 7a, 7b and 7d too). imp/full.sh: as in 7d
+  but for the unit tests, 149 passed (3 new).
 
 ## Later phases
 

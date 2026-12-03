@@ -712,6 +712,79 @@ fn appendJsonText(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, Allo
     return Ok();
 }
 
+/// The service imports' default response threshold (DEFAULT_SERVICE_EXPORT_RESPONSE_THRESHOLD), JetStream's.
+const JS_RESPONSE_THRESHOLD_MS: u64 = 120000;
+
+/// What JetStream's import of $JS.API.> takes: not a pull request (the consumer's own subscription's) nor a direct
+/// get (the stream's), processServiceImport's checkJS.
+fn jsImported(subject: Slice<u8>) -> bool {
+    let api = "$JS.API.".bytes();
+    if (subject.length <= api.length || subject[0..api.length] != api) {
+        return false;
+    }
+    let next = "$JS.API.CONSUMER.MSG.NEXT.".bytes();
+    let direct = "$JS.API.DIRECT.GET".bytes();
+    return !(subject.length >= next.length && subject[0..next.length] == next) &&
+        !(subject.length >= direct.length && subject[0..direct.length] == direct);
+}
+
+/// client.setHeader(key, value): the message's header without `key` (removeHeaderIfPresent, every one), then
+/// `key: value` at its end; returns the new header's size. A header left with nothing but its line is "NATS/1.0".
+fn withHeader(
+    out: borrow mut Vector<u8>,
+    hdr: i64,
+    message: Slice<u8>,
+    key: Slice<u8>,
+    value: Slice<u8>,
+) -> Result<i64, AllocError> {
+    out.clear();
+    var rest: usize = 0;
+    if (hdr > 2 && truncate<usize>(hdr) <= message.length) {
+        rest = truncate<usize>(hdr);
+        var h = Vector<u8>.create();
+        h.extend(message[0..rest - 2])?;
+        loop {
+            let start = headerKeyIndex(key, h.view()) ?? { break; };
+            if (start < 1 || h[start - 1] != 10u8) {
+                break;
+            }
+            let index = start + key.length;
+            if (index >= h.length || h[index] != 58u8) {
+                break;
+            }
+            var end = start;
+            while (end + 1 < h.length && !(h[end] == 13u8 && h[end + 1] == 10u8)) {
+                end += 1;
+            }
+            if (end + 1 >= h.length) {
+                break;
+            }
+            var cut = Vector<u8>.create();
+            cut.extend(h.view()[0..start])?;
+            cut.extend(h.view()[end + 2..h.length])?;
+            h = cut;
+            if (h.length <= 12) {
+                h.clear();
+                break;
+            }
+        }
+        if (h.length == 0) {
+            out.extend("NATS/1.0\r\n".bytes())?;
+        } else {
+            out.extend(h.view())?;
+        }
+    } else {
+        out.extend("NATS/1.0\r\n".bytes())?;
+    }
+    out.extend(key)?;
+    out.extend(": ".bytes())?;
+    out.extend(value)?;
+    out.extend("\r\n\r\n".bytes())?;
+    let size = out.length;
+    out.extend(message[rest..message.length])?;
+    return Ok(truncate<i64>(size));
+}
+
 /// setHeader(ClientInfoHdr, ...): the message with a Nats-Request-Info header added; returns its header size.
 fn withRequestInfo(
     out: borrow mut Vector<u8>,
@@ -894,6 +967,9 @@ public struct Router {
     internalQueue: Vector<InternalRequest>;
     /// JetStream's task (jetstream_api.cee): what its subscriptions take goes to it.
     jsWork: Channel<JsWork>?;
+    /// enableAllJetStreamServiceImportsAndMappings: an account's $JS.API requests go to the system account's
+    /// subscription (sysSubscribe), shared, with a reply mapped back (false: no system account, each account's own).
+    jsImport: bool;
     /// The deliver subjects JetStream watches, and the interest it was last told.
     jsWatches: Vector<JsWatch>;
     /// JetStream's last report, and the servers known by node id (nodeToInfo).
@@ -1057,6 +1133,7 @@ public struct Router {
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
             jsWork: null,
+            jsImport: false,
             jsReport: null,
             nodes: Vector<NodeName>.create(),
             jsWatches: Vector<JsWatch>.create(),
@@ -5978,6 +6055,11 @@ public struct Router {
                 delivered = this.serviceRequest(k, from, subject, r, hdr, message)? || delivered;
             }
         }
+        // JetStream's API: through the system account (the import from it every account has, shared).
+        if (this.jsImport && account != this.system && !this.fromRoute && this.fromGateway == 0 &&
+            jsImported(subject)) {
+            delivered = this.jsServiceRequest(from, account, subject, r, hdr, message)? || delivered;
+        }
         // A response to a service request: the account's subscription on its `_R_.` prefix.
         if (subject.length > 4 && subject[0..4] == "_R_.".bytes() && this.responses[account as usize].length() > 0) {
             delivered = this.serviceResponse(account, from, subject, r, hdr, message)? || delivered;
@@ -6045,6 +6127,60 @@ public struct Router {
         if (!delivered) {
             match (borrow newReply) {
                 Some(v) => { let _ = this.responses[dest as usize].remove(v); }
+                null => {}
+            }
+        }
+        return Ok(delivered);
+    }
+
+    /// processServiceImport for JetStream's import of $JS.API.> from the system account: the request in the system
+    /// account with the requester's full client info (share) in its Nats-Request-Info header, and its reply mapped
+    /// back for one response (a $JS.ACK reply is kept). It reaches this server's API and the other servers'.
+    fn jsServiceRequest(
+        borrow mut this,
+        from: u64,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        let hs = if (hdr > 0 && truncate<usize>(hdr) <= message.length) message[0..truncate<usize>(hdr)]
+            else message[0..0];
+        var info = Vector<u8>.create();
+        if (!this.requestInfo(mut info, from, account, subject, hs).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var mappedReply = false;
+        let newReply: Vector<u8>? = match (reply) {
+            Some(rp) => {
+                let ack = "$JS.ACK.".bytes();
+                if (rp.length >= ack.length && rp[0..ack.length] == ack) {
+                    var v = Vector<u8>.create();
+                    if (!v.extend(rp).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    Some(v)
+                } else {
+                    mappedReply = true;
+                    Some(this.addResponse(this.system, account, rp, ResponseType.Singleton, JS_RESPONSE_THRESHOLD_MS)?)
+                }
+            }
+            null => null,
+        };
+        var msg = Vector<u8>.create();
+        let newHdr = match (withHeader(mut msg, hdr, message, "Nats-Request-Info".bytes(), info.view())) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let nr: Slice<u8>? = match (borrow newReply) {
+            Some(v) => v.view(),
+            null => null,
+        };
+        let delivered = this.deliverIn(this.system, subject, nr, newHdr, msg.view(), from, true, true)?;
+        if (!delivered && mappedReply) {
+            match (borrow newReply) {
+                Some(v) => { let _ = this.responses[this.system as usize].remove(v); }
                 null => {}
             }
         }

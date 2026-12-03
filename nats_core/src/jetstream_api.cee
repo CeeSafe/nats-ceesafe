@@ -21,7 +21,14 @@ public struct JsWork {
     /// An API request's requester as ClientInfo JSON (the Nats-Request-Info nats-server's import adds), for the
     /// API's audit advisories.
     public info: Vector<u8>;
+    /// How an API request came: in its account (VIA_ACCOUNT), through the system account with its requester in the
+    /// header (VIA_SYSTEM, answered there), or from a system account client without one (VIA_SYSTEM_DENIED).
+    public path: u8;
 }
+
+const VIA_ACCOUNT: u8 = 0;
+const VIA_SYSTEM: u8 = 1;
+const VIA_SYSTEM_DENIED: u8 = 2;
 
 /// The work channel closed (the server shutting down): the meta group's last snapshot, written before the task ends.
 async fn jsStopped(state: borrow mut JetStream) {
@@ -791,7 +798,18 @@ impl JetStream {
         }
         // An API request's answers are audited with it; other work's are not.
         this.jsNoteRequest(w)?;
-        let r = this.handleWork(w);
+        if (w.path != VIA_ACCOUNT) {
+            // sendAPIResponse: the answer in the system account, where the reply leads back to the requester.
+            this.jsAnswerSystem = true;
+        }
+        let r = if (w.path == VIA_SYSTEM_DENIED) this.jsFail(
+            w.account,
+            w.reply.view(),
+            "system_response",
+            jsError(503, 10039, NOT_ENABLED),
+            "",
+        ) else this.handleWork(w);
+        this.jsAnswerSystem = false;
         this.jsReqSubject.clear();
         this.jsReqBody.clear();
         this.jsReqInfo.clear();
@@ -1537,7 +1555,8 @@ impl JetStream {
         list: bool,
     ) -> Result<void, RouterError> {
         let kind = if (list) "stream_list_response" else "stream_names_response";
-        let paged = ",\"total\":0,\"offset\":0,\"limit\":0";
+        // The list is null in an error (its json tag has no omitempty).
+        let paged = ",\"total\":0,\"offset\":0,\"limit\":0,\"streams\":null";
         if (!this.jsHas(account)) {
             return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), paged);
         }
@@ -2612,15 +2631,31 @@ fn jsStreamMeta(cfg: borrow StreamCfg, created: i64) -> Result<Vector<u8>, Alloc
     return Ok(out);
 }
 
+/// The system's own API requests, which apiDispatch leaves to their subscriptions.
+fn jsSystemDirective(subject: Slice<u8>) -> bool {
+    let account = "$JS.API.ACCOUNT.".bytes();
+    return subject == "$JS.API.META.LEADER.STEPDOWN".bytes() || subject == "$JS.API.SERVER.REMOVE".bytes() ||
+        subject == "$JS.API.SERVER.EVACUATE".bytes() || subject == "$JS.API.META.RESCUE".bytes() ||
+        (subject.length >= account.length && subject[0..account.length] == account);
+}
+
 fn jsMemoryStorage(cfg: borrow StreamCfg) -> bool => match (cfg.storage) {
     Storage.Memory => true,
     Storage.File => false,
 };
 
 impl Router {
-    /// enableJetStream: the API's subscription in every account but the system's; what they take goes to `work`.
-    public fn setJetStream(borrow mut this, work: Channel<JsWork>) -> Result<void, RouterError> {
+    /// enableJetStream: the API's subscription, the system account's (each account imports it), or without a
+    /// system account each account's own; what they take goes to `work`.
+    public fn setJetStream(borrow mut this, work: Channel<JsWork>, system: u32) -> Result<void, RouterError> {
         this.jsWork = work;
+        if (system != NO_SYSTEM) {
+            // setJetStreamExportSubs: the system account's subscription, which routes carry; the accounts reach it
+            // through their import (jsServiceRequest).
+            let _ = this.addInternalSub(system, "$JS.API.>".bytes(), JS_API)?;
+            this.jsImport = true;
+            return Ok();
+        }
         for (a in 0..this.names.length) {
             if (truncate<u32>(a) != this.system) {
                 let _ = this.addInternalSub(truncate<u32>(a), "$JS.API.>".bytes(), JS_API)?;
@@ -2699,6 +2734,7 @@ impl Router {
                 body: Vector<u8>.create(),
                 via: Vector<u8>.create(),
                 info: Vector<u8>.create(),
+                path: VIA_ACCOUNT,
             };
             match (borrow this.jsWork) {
                 Some(c) => { let _ = c.trySend(w); }
@@ -2783,6 +2819,7 @@ impl Router {
             body: Vector<u8>.create(),
             via: Vector<u8>.create(),
             info: Vector<u8>.create(),
+            path: VIA_ACCOUNT,
         };
         let ok = w.via.extend(req.matched.view()).isOk() && w.subject.extend(req.subject.view()).isOk() &&
             w.reply.extend(req.reply.view()).isOk() &&
@@ -2790,7 +2827,48 @@ impl Router {
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
-        if (w.api && !this.requestInfo(mut w.info, req.from, req.account, req.subject.view(), req.hdr.view()).isOk()) {
+        if (w.api && this.jsImport && req.account == this.system) {
+            // apiDispatch: the system's directives have subscriptions of their own; a request with its requester
+            // in the header is that account's; one without is the system account's only for $JS.API.INFO, else
+            // refused if a client or a leaf here sent it.
+            if (jsSystemDirective(req.subject.view())) {
+                return Ok();
+            }
+            match (sliceHeader("Nats-Request-Info".bytes(), req.hdr.view())) {
+                Some(v) => {
+                    let name = match (requestAccount(v)) {
+                        Ok(n) => n,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                    w.account = this.accountNamed(name.view()) ?? { return Ok(); };
+                    w.path = VIA_SYSTEM;
+                    if (!w.info.extend(v).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {
+                    if (req.subject.view() == "$JS.API.INFO".bytes()) {
+                        w.path = VIA_SYSTEM;
+                        if (!w.info.extend("{}".bytes()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    } else {
+                        let local = match (this.conns.get(borrow req.from)) {
+                            Some(c) => req.from != SYSTEM_CONN && !c.route && !c.gwOut && !c.gwIn,
+                            null => false,
+                        };
+                        if (!local) {
+                            return Ok();
+                        }
+                        w.path = VIA_SYSTEM_DENIED;
+                        if (!w.info.extend("null".bytes()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                }
+            }
+        } else if (w.api &&
+            !this.requestInfo(mut w.info, req.from, req.account, req.subject.view(), req.hdr.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
         match (borrow this.jsWork) {
