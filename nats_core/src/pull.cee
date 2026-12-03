@@ -399,8 +399,18 @@ impl JsConsumer {
         }
     }
 
-    /// The store's UpdateDelivered.
+    /// updateDelivered: proposed to a replicated consumer's group (and applied to the store as committed), else
+    /// the store's UpdateDelivered.
     fn stDelivered(borrow mut this, dseq: u64, sseq: u64, dc: u64, ts: i64, now: i64) -> Result<void, AllocError> {
+        if (this.group) {
+            this.ldt = now;
+            return this.proposals.push(jcDeliveredEntry(dseq, sseq, dc, ts)?);
+        }
+        return this.stDeliveredNow(dseq, sseq, dc, ts, now);
+    }
+
+    /// The store's UpdateDelivered.
+    fn stDeliveredNow(borrow mut this, dseq: u64, sseq: u64, dc: u64, ts: i64, now: i64) -> Result<void, AllocError> {
         this.dirty = true;
         this.ldt = now;
         if (dc != 1 && this.ackNone()) {
@@ -447,8 +457,37 @@ impl JsConsumer {
         return Ok();
     }
 
-    /// The store's UpdateAcks (explicit: this message only).
+    /// updateAcks: proposed to a replicated consumer's group, else the store's UpdateAcks.
     fn stAcks(borrow mut this, dseq0: u64, sseq: u64, explicit: bool, now: i64) {
+        if (this.group) {
+            this.lat = now;
+            match (jcAcksEntry(dseq0, sseq, explicit)) {
+                Ok(e) => { let _ = this.proposals.push(e); }
+                Err(_) => {}
+            }
+            return;
+        }
+        this.stAcksNow(dseq0, sseq, explicit, now);
+    }
+
+    /// updateSkipped: a replicated consumer's leader tells its group where it goes on from.
+    fn stSkipped(borrow mut this, sseq: u64) -> Result<void, AllocError> {
+        if (!this.group || this.follower) {
+            return Ok();
+        }
+        return this.proposals.push(jcSkipEntry(sseq)?);
+    }
+
+    /// addClusterPendingRequest and removeClusterPendingRequest.
+    fn stRequest(borrow mut this, add: bool, reply: Slice<u8>) -> Result<void, AllocError> {
+        var e = Vector<u8>.create();
+        e.push(if (add) OP_ADD_PENDING_REQUEST else OP_REMOVE_PENDING_REQUEST)?;
+        e.extend(reply)?;
+        return this.proposals.push(e);
+    }
+
+    /// The store's UpdateAcks (explicit: this message only).
+    fn stAcksNow(borrow mut this, dseq0: u64, sseq: u64, explicit: bool, now: i64) {
         this.dirty = true;
         this.lat = now;
         if (this.ackNone()) {
@@ -594,6 +633,10 @@ impl JsConsumer {
 impl JetStream {
     /// A status message (a header with no payload) to a pull request's reply.
     fn jsStatus(borrow mut this, account: u32, reply: Slice<u8>, hdr: Vector<u8>) -> Result<void, RouterError> {
+        // sendPullStatus: after a replicated consumer's deliveries to the same reply.
+        if (this.jcDeferStatus(account, reply, borrow hdr)?) {
+            return Ok();
+        }
         var to = Vector<u8>.create();
         if (!to.extend(reply).isOk()) {
             return Err(RouterError.NoMemory);
@@ -774,6 +817,10 @@ impl JetStream {
             return Err(RouterError.NoMemory);
         }
         c3.wlast = now;
+        // addClusterPendingRequest: the group's followers hear of it.
+        if (c3.group && !c3.stRequest(true, reply).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
         return this.jsGather(account, stream, index);
     }
 
@@ -801,6 +848,9 @@ impl JetStream {
                     if (wr.expires > c.wlast) {
                         c.wlast = wr.expires;
                     }
+                    if (c.group && !c.stRequest(false, wr.reply.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
                     this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
                     continue;
                 }
@@ -808,6 +858,9 @@ impl JetStream {
                     let wr = c.waiting.remove(i);
                     if (now > c.wlast) {
                         c.wlast = now;
+                    }
+                    if (c.group && !c.stRequest(false, wr.reply.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
                     }
                     this.jsStatusText(account, wr.reply.view(), "NATS/1.0 404 No Messages\r\n\r\n")?;
                     continue;
@@ -883,6 +936,9 @@ impl JetStream {
                         }
                     } else {
                         let wr = c.waiting.remove(0);
+                        if (c.group && !c.stRequest(false, wr.reply.view()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
                         this.jsStatusPending(
                             account,
                             wr.reply.view(),
@@ -912,13 +968,19 @@ impl JetStream {
                         }
                     }
                 } else {
-                    let _ = c.waiting.remove(0);
+                    let done = c.waiting.remove(0);
+                    if (c.group && !c.stRequest(false, done.reply.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
                 }
                 return Ok(target);
             }
             let wr = c.waiting.remove(0);
             if (wr.expires > c.wlast) {
                 c.wlast = wr.expires;
+            }
+            if (c.group && !c.stRequest(false, wr.reply.view()).isOk()) {
+                return Err(RouterError.NoMemory);
             }
             this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
         }
@@ -986,6 +1048,9 @@ impl JetStream {
             if (c.lss.length == 1) {
                 c.sseq = c.lssResume;
                 c.lss = Vector<u64>.create();
+                if (c.group && !c.stSkipped(c.sseq).isOk()) {
+                    return Err(JsNextErr.NoMemory);
+                }
             } else {
                 let _ = c.lss.remove(0);
                 c.sseq = seq;
@@ -1028,6 +1093,14 @@ impl JetStream {
         }
         let c2 = borrow mut this.streams[stream].consumers[index];
         if (sseq >= c2.sseq) {
+            // A jump to the end: the group's other members skip too (updateSkipped).
+            let eof = match (borrow got) {
+                Err(StoreError.Eof) => true,
+                _ => false,
+            };
+            if (sseq != c2.sseq && eof && c2.group && !c2.stSkipped(sseq + 1).isOk()) {
+                return Err(JsNextErr.NoMemory);
+            }
             c2.sseq = sseq + 1;
         }
         return match (got) {
@@ -1041,6 +1114,9 @@ impl JetStream {
     /// loopAndGatherMsgs, for a pull consumer: deliver while requests wait and messages are there, then process the
     /// waiting requests.
     fn jsGather(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
+        if (this.streams[stream].consumers[index].follower) {
+            return Ok();
+        }
         let push = !this.streams[stream].consumers[index].isPull();
         var stalled = false;
         loop {
@@ -1212,12 +1288,20 @@ impl JetStream {
                 c.fcsz += psz;
             }
         }
+        // replicateDeliveries: a replicated consumer that acks (without flow control) sends once the delivery is
+        // committed.
+        let held = c.group && !c.ackNone() && !c.cfg.flowControl;
         var to = Vector<u8>.create();
         var message = Vector<u8>.create();
         let hl: i64 = if (hdr.length > 0) truncate<i64>(hdr.length) else -1;
-        let ok = to.extend(dsubj).isOk() && message.extend(hdr.view()).isOk() && message.extend(body.view()).isOk() &&
-            this.out.push(Cmd.JsMsg(account, to, ack, hl, message, subject)).isOk();
+        let ok = to.extend(dsubj).isOk() && message.extend(hdr.view()).isOk() && message.extend(body.view()).isOk();
         if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let cmd = Cmd.JsMsg(account, to, ack, hl, message, subject);
+        if (held) {
+            this.jcHoldDelivery(stream, index, seq, dsubj, cmd)?;
+        } else if (!this.out.push(cmd).isOk()) {
             return Err(RouterError.NoMemory);
         }
         if (needFc) {
@@ -1472,7 +1556,7 @@ impl JetStream {
             if (!this.jsAckMsg(stream, index, sseq, dseq, dc, false)?) {
                 skipReply = true;
                 if (ackSync && reply.length > 0) {
-                    this.jsSendEmpty(account, reply)?;
+                    this.jsAckReply(account, stream, index, sseq, reply)?;
                 }
             }
         } else if (msg.length >= 4 && msg[0..4] == "+NXT".bytes()) {
@@ -1499,7 +1583,7 @@ impl JetStream {
             if (!this.jsAckMsg(stream, index, sseq, dseq, dc, false)?) {
                 skipReply = true;
                 if (ackSync && reply.length > 0) {
-                    this.jsSendEmpty(account, reply)?;
+                    this.jsAckReply(account, stream, index, sseq, reply)?;
                 }
             }
             // processTerm's advisory, with the reason after +TERM (trimmed).
@@ -1543,6 +1627,21 @@ impl JetStream {
             null => { return Ok(); }
         };
         return this.jsSampleAck(stream, index, sseq, dseq, dc, ts);
+    }
+
+    /// updateAcks' reply: a replicated consumer's once the ack is committed (addAckReply), else now.
+    fn jsAckReply(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (this.streams[stream].consumers[index].group) {
+            return this.jcHoldReply(stream, index, sseq, account, reply);
+        }
+        return this.jsSendEmpty(account, reply);
     }
 
     fn jsSendEmpty(borrow mut this, account: u32, reply: Slice<u8>) -> Result<void, RouterError> {
@@ -1752,6 +1851,9 @@ impl JetStream {
 
     /// The consumer's time-driven work due by `now`: the pending check, waiting requests' expiry and heartbeats.
     fn jsConsumerTimers(borrow mut this, stream: usize, index: usize, now: i64) -> Result<void, RouterError> {
+        if (this.streams[stream].consumers[index].follower) {
+            return Ok();
+        }
         let account = this.streams[stream].account;
         let p = this.streams[stream].consumers[index].ptmrAt;
         if (p != 0 && p <= now) {
@@ -1781,8 +1883,14 @@ impl JetStream {
 
     /// releaseAnyPendingRequests and the ack subscription's end, as a consumer goes.
     fn jsConsumerGone(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
-        // Its delete advisory (stopWithFlags with the advisory: an API delete, inactivity, its stream deleted).
-        this.jsConsumerAction(stream, index, false)?;
+        // Its delete advisory (stopWithFlags with the advisory: an API delete, inactivity, its stream deleted); a
+        // replicated consumer's from its leader, which steps down first; its group goes.
+        if (!this.streams[stream].consumers[index].follower) {
+            this.jsConsumerAction(stream, index, false)?;
+        }
+        if (this.streams[stream].consumers[index].group) {
+            this.jcDropGroup(stream, index)?;
+        }
         let account = this.streams[stream].account;
         let waiting = replace(mut this.streams[stream].consumers[index].waiting, Vector<JsWaiting>.create());
         for (i in 0..waiting.length) {
@@ -1820,7 +1928,30 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
+        // A follower took no subscriptions.
+        if (this.streams[stream].consumers[index].follower) {
+            return Ok();
+        }
         return this.jsAckSubs(stream, index, false);
+    }
+
+    /// signalPullConsumers, as the server shuts down: each waiting pull request of a consumer that is not
+    /// replicated by its own configuration (num_replicas at most 1) told 409 Server Shutdown, with what it still
+    /// wanted.
+    public fn jsSignalPullConsumers(borrow mut this) -> Result<void, RouterError> {
+        for (s in 0..this.streams.length) {
+            let account = this.streams[s].account;
+            for (i in 0..this.streams[s].consumers.length) {
+                if (this.streams[s].consumers[i].cfg.replicas > 1) {
+                    continue;
+                }
+                let waiting = replace(mut this.streams[s].consumers[i].waiting, Vector<JsWaiting>.create());
+                for (w in waiting.iter()) {
+                    this.jsStatusPending(account, w.reply.view(), "409 Server Shutdown", w.n, w.b)?;
+                }
+            }
+        }
+        return Ok();
     }
 
     /// The ack subscriptions of a consumer that acks: $JS.ACK.<stream>.<consumer>.*.*.*.*.* (ackSubjOld) and

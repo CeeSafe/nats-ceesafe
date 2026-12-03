@@ -54,6 +54,14 @@ struct JsGroup {
     /// The catch-ups this server sends as leader, and the sync subject it listens on while it leads.
     serving: Vector<CatchupServe>;
     syncSub: Vector<u8>;
+    /// A consumer's group (phase 4 step 7k; empty for a stream's): the consumer, the deliveries and statuses
+    /// waiting for their delivered entries, the ack replies waiting for their acks, the pull requests the leader
+    /// told of (prm, a follower's), and the last snapshot's time.
+    consumer: String;
+    jcHeld: Vector<JcHeld>;
+    jcReplies: Vector<JcReply>;
+    prm: Vector<Vector<u8>>;
+    lastSnap: i64;
 }
 
 /// A group to start once its directory has been read (on a worker thread, by the task).
@@ -68,6 +76,8 @@ public struct JsGroupOpen {
     reqSubject: Vector<u8>;
     reqReply: Vector<u8>;
     reqClient: Vector<u8>;
+    /// The consumer, for a consumer's group.
+    consumer: String;
 }
 
 /// A stream message entry's fields (decodeStreamMsg).
@@ -220,7 +230,8 @@ impl JetStream {
     /// The group of the stream `name` in `account`.
     fn jsGroupOf(borrow this, account: u32, name: Slice<u8>) -> usize? {
         for (k in 0..this.jsGroups.length) {
-            if (this.jsGroups[k].account == account && this.jsGroups[k].stream.view().bytes() == name) {
+            if (this.jsGroups[k].account == account && this.jsGroups[k].stream.view().bytes() == name &&
+                this.jsGroups[k].consumer.view().length() == 0) {
                 return Some(k);
             }
         }
@@ -309,6 +320,7 @@ impl JetStream {
             reqSubject: Vector<u8>.create(),
             reqReply: Vector<u8>.create(),
             reqClient: Vector<u8>.create(),
+            consumer: String.create(),
         };
         match (c) {
             Some(ch) => {
@@ -342,8 +354,9 @@ impl JetStream {
     /// peer of a new group (CampaignImmediately); then its log replayed.
     public fn jsGroupStart(borrow mut this, open: JsGroupOpen, st: RaftDiskState) -> Result<void, RouterError> {
         // The stream may have gone while the directory was read.
-        if (this.streamIndex(open.account, open.stream.view().bytes()).isNull() ||
-            this.jsGroupNamed(open.name.view().bytes()).isSome()) {
+        let si = this.streamIndex(open.account, open.stream.view().bytes()) ?? { return Ok(); };
+        if (this.jsGroupNamed(open.name.view().bytes()).isSome() ||
+            (open.consumer.view().length() > 0 && this.consumerIndex(si, open.consumer.view().bytes()).isNull())) {
             return Ok();
         }
         let id = this.jsPeerId();
@@ -389,11 +402,17 @@ impl JetStream {
             reqSubject: open.reqSubject,
             reqReply: open.reqReply,
             reqClient: open.reqClient,
-            snapAt: now + SNAP_INTERVAL + rnRandom(0, SNAP_JITTER),
+            snapAt: now + (if (open.consumer.view().length() > 0) JC_COMPACT_INTERVAL else SNAP_INTERVAL) +
+                rnRandom(0, SNAP_JITTER),
             held: Vector<RaftCommitted>.create(),
             catchup: null,
             serving: Vector<CatchupServe>.create(),
             syncSub: Vector<u8>.create(),
+            consumer: open.consumer,
+            jcHeld: Vector<JcHeld>.create(),
+            jcReplies: Vector<JcReply>.create(),
+            prm: Vector<Vector<u8>>.create(),
+            lastSnap: 0,
         };
         if (!this.jsGroups.push(g).isOk()) {
             return Err(RouterError.NoMemory);
@@ -484,8 +503,13 @@ impl JetStream {
             }
             this.jsCatchupTick(k, now)?;
             if (now >= this.jsGroups[k].snapAt) {
-                this.jsGroups[k].snapAt = now + SNAP_INTERVAL + rnRandom(0, SNAP_JITTER);
-                this.jsGroupSnapshot(k, false)?;
+                if (this.jsGroups[k].consumer.view().length() > 0) {
+                    this.jsGroups[k].snapAt = now + JC_COMPACT_INTERVAL + rnRandom(0, SNAP_JITTER);
+                    this.jcSnapshot(k, false)?;
+                } else {
+                    this.jsGroups[k].snapAt = now + SNAP_INTERVAL + rnRandom(0, SNAP_JITTER);
+                    this.jsGroupSnapshot(k, false)?;
+                }
             }
             this.jsGroupDrain(k)?;
             k += 1;
@@ -536,6 +560,9 @@ impl JetStream {
     /// What a group's node committed, applied to its stream (applyStreamEntries); a change of its leader acted on
     /// (processStreamLeaderChange); what the node did, moved to the task's queues.
     fn jsGroupDrain(borrow mut this, k: usize) -> Result<void, RouterError> {
+        if (this.jsGroups[k].consumer.view().length() > 0) {
+            return this.jcDrain(k);
+        }
         let clfs = this.jsGroups[k].clfs;
         // What waited for a catch-up first (unless one still runs), then what the log committed since.
         if (this.jsGroups[k].catchup.isNull() && this.jsGroups[k].held.length > 0) {
@@ -1656,12 +1683,7 @@ impl JetStream {
             }
             null => {}
         }
-        var online = Vector<Vector<u8>>.create();
-        for (n in this.jsNodes.iter()) {
-            if (!n.offline && !online.push(copyBytesOf(n.node.view())).isOk()) {
-                return Err(RouterError.NoMemory);
-            }
-        }
+        let online = this.jsOnlinePeers()?;
         match (this.jsGroups[k].node.stepDownTo(preferred.view(), borrow online, now)) {
             Ok(_) => {}
             Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
@@ -1673,6 +1695,18 @@ impl JetStream {
         }
         this.jsSend(account, reply, out, Counted.Request)?;
         return this.jsGroupDrain(k);
+    }
+
+    /// The servers JetStream knows to be online (statsz), by peer id: where a leader may hand over (StepDown's
+    /// live peers).
+    fn jsOnlinePeers(borrow this) -> Result<Vector<Vector<u8>>, RouterError> {
+        var online = Vector<Vector<u8>>.create();
+        for (n in this.jsNodes.iter()) {
+            if (!n.offline && !online.push(copyBytesOf(n.node.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(online);
     }
 
     /// getStepDownPreferredPlacement: the named server's peer (not this one, which leads), else a random online

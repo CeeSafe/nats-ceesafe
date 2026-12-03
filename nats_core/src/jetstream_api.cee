@@ -31,7 +31,16 @@ const VIA_SYSTEM: u8 = 1;
 const VIA_SYSTEM_DENIED: u8 = 2;
 
 /// The work channel closed (the server shutting down): the meta group's last snapshot, written before the task ends.
-async fn jsStopped(state: borrow mut JetStream) {
+async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>) {
+    // signalPullConsumers: the requests waiting on this server's consumers hear that it stops, and the groups it
+    // leads hand over (stepdownRaftNodes), while the router still runs.
+    if (state.jsSignalPullConsumers().isOk()) {
+        state.jsStepdownAll();
+        let cmds = replace(mut state.out, Vector<Cmd>.create());
+        if (cmds.length > 0) {
+            let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+        }
+    }
     state.jsGroupsStop();
     state.metaStop();
     let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
@@ -187,6 +196,12 @@ struct JsConsumer {
     dirty: bool;
     /// Its key when the store is encrypted (obs/<name>/meta.key).
     diskKey: StoreKey?;
+    /// Replicated (a consumer's Raft group runs it, phase 4 step 7k): what changes its store is proposed, and
+    /// applied by every member; a follower delivers nothing and takes no acks or requests.
+    group: bool;
+    follower: bool;
+    /// The leader's entries for its group, proposed after the work at hand (the proposal queue, phead).
+    proposals: Vector<Vector<u8>>;
 }
 
 /// A push consumer create's deliver subject and queue group, with the interest the router gave for it.
@@ -410,7 +425,7 @@ public async fn jetStreamTask(
             got = match (await work.recvAsync()) {
                 Ok(Some(w)) => w,
                 Ok(null) => {
-                    await jsStopped(mut state);
+                    await jsStopped(mut state, borrow commands);
                     return Ok();
                 }
                 Err(_) => { return Ok(); }
@@ -430,7 +445,7 @@ public async fn jetStreamTask(
             match (heard) {
                 Ok(Some(w)) => { got = w; }
                 Ok(null) => {
-                    await jsStopped(mut state);
+                    await jsStopped(mut state, borrow commands);
                     return Ok();
                 }
                 Err(_) => {}
@@ -632,6 +647,11 @@ public async fn jetStreamTask(
                 Ok() => {}
                 Err(_) => { return Err(ServeError.NoMemory); }
             }
+        }
+        // Replicated consumers' proposals, queued by the work above.
+        match (state.jcFlushProposals()) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
         }
         // The disk first: a message is written before its PubAck goes; consumers' state after it.
         match (state.jsFlushConsumers()) {
@@ -932,6 +952,11 @@ impl JetStream {
                 w.subject.view()[0..stepdown.length] == stepdown) {
                 return this.jsStreamStepdown(w, w.subject.view()[stepdown.length..w.subject.length]);
             }
+            let cstepdown = "$JS.API.CONSUMER.LEADER.STEPDOWN.".bytes();
+            if (w.api && w.interest < 0 && w.subject.length > cstepdown.length &&
+                w.subject.view()[0..cstepdown.length] == cstepdown) {
+                return this.jcConsumerStepdown(w, w.subject.view()[cstepdown.length..w.subject.length]);
+            }
             if (w.interest < 0 && this.jsClusterWork(w)?) {
                 return Ok();
             }
@@ -1098,6 +1123,11 @@ impl JetStream {
             if (op == "PURGE".bytes()) {
                 return this.jsStreamPurge(account, reply, name, body);
             }
+        }
+        if (tokens.length == 5 && tokens[0] == "CONSUMER".bytes() && tokens[1] == "LEADER".bytes() &&
+            tokens[2] == "STEPDOWN".bytes()) {
+            let kind = "consumer_leader_stepdown_response";
+            return this.jsFail(account, reply, kind, jsError(503, 10010, "JetStream clustering support required"), "");
         }
         if (tokens.length >= 3 && tokens[0] == "CONSUMER".bytes()) {
             return this.jsConsumerApi(account, reply, borrow tokens, body, req.hdr.view());

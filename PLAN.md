@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers); 7g **done** 2026-12-03 (the meta leader's consumer API: creates, updates and deletes proposed, inactive consumers removed, names, list, info, the leaderless answers; the API decoder's JSON errors); 7h **done** 2026-12-03 (replicated streams: a member's Raft group, the log applied, the leader's proposals, answers and advisories); 7i **done** 2026-12-03 (STREAM.LEADER.STEPDOWN: the leadership handed to a preferred or picked peer); 7j **done** 2026-12-03 (a stream group's snapshots, as nats-server encodes them, and the `$JSC.SYNC` catch-up both ways) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream); 7g: `meta_consumers.cee`, `consumer_api.cee` (`jsConsumerReqCheck`), `jetstream.cee` (`goJsonScan`); 7h: `stream_groups.cee`, `cluster_streams.cee` (`jsClusterReplica`), `raft_run.cee` (`campaignNow`, `close`), `jetstream_api.cee` (the clustered apply's checks); 7i: `stream_groups.cee` (`jsStreamStepdown`), `raft_run.cee` (`stepDownTo`); 7j: `stream_catchup.cee`, `stream_groups.cee` (`jsGroupApplyBatch`), `raft_run.cee` (`compactable`) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers); 7g **done** 2026-12-03 (the meta leader's consumer API: creates, updates and deletes proposed, inactive consumers removed, names, list, info, the leaderless answers; the API decoder's JSON errors); 7h **done** 2026-12-03 (replicated streams: a member's Raft group, the log applied, the leader's proposals, answers and advisories); 7i **done** 2026-12-03 (STREAM.LEADER.STEPDOWN: the leadership handed to a preferred or picked peer); 7j **done** 2026-12-03 (a stream group's snapshots, as nats-server encodes them, and the `$JSC.SYNC` catch-up both ways); 7k **done** 2026-12-04 (replicated consumers: a member's group, deliveries, acks and pull requests replicated, snapshots, CONSUMER.LEADER.STEPDOWN, leaders handed over at shutdown) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream); 7g: `meta_consumers.cee`, `consumer_api.cee` (`jsConsumerReqCheck`), `jetstream.cee` (`goJsonScan`); 7h: `stream_groups.cee`, `cluster_streams.cee` (`jsClusterReplica`), `raft_run.cee` (`campaignNow`, `close`), `jetstream_api.cee` (the clustered apply's checks); 7i: `stream_groups.cee` (`jsStreamStepdown`), `raft_run.cee` (`stepDownTo`); 7j: `stream_catchup.cee`, `stream_groups.cee` (`jsGroupApplyBatch`), `raft_run.cee` (`compactable`); 7k: `consumer_groups.cee`, `pull.cee` (proposals, held deliveries, `jsSignalPullConsumers`), `raft_run.cee` (`proposeMulti`), `stream_catchup.cee` (`jsStepdownAll`) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2814,6 +2814,67 @@ What was run, 2026-12-03:
   round trip times and the order of one concurrent entry), 7h's entries (cs,ns,ns; cs,cs,cs with a step down to
   n1: the same but for peer order), 7h's restart and 7i's step downs (the same).
 - `ceesafec test` in nats_core: 162 passed.
+
+**Step 7k, replicated consumers** (2026-12-04; jetstream_cluster.go's processClusterCreateConsumer,
+monitorConsumer, applyConsumerEntries, applyConsumerMsgOpLocked, processReplicatedAckLocked,
+processConsumerLeaderChange, sendConsumerLeaderElectAdvisory, processClusterDeleteConsumer; consumer.go's setLeader,
+readStoredState, updateDelivered, updateAcks, updateSkipped, addReplicatedQueuedMsg, sendPullStatus,
+add/removeClusterPendingRequest, checkPendingRequests, stopWithFlags; jetstream_api.go's
+jsConsumerLeaderStepDownRequest; jetstream.go's signalPullConsumers; raft.go's stepdownRaftNodes). In
+`consumer_groups.cee`:
+- **The group:** a consumer whose assignment has several peers, this server among them, is made here as a follower
+  (no subscriptions, no deliveries, no timers; its store empty) and gets a Raft group as a stream does (the
+  assignment's group, its preferred peer campaigning first); the groups are the streams' (JsGroup with the
+  consumer's name). A consumer read back from disk that the meta layer says is replicated becomes a follower.
+- **The leader** (setLeader): the store's state taken (readStoredState, the pending check within 500 ms to 1.5 s),
+  or, when the store has none, its starting sequence chosen then and proposed (updateSkipped); its subscriptions,
+  push setup and inactivity timer; the pull requests a former leader had (prm) told `409 Leadership Change`; the
+  leader elected advisory (the consumer's account and the system's); the first leader answers the create and sends
+  the create advisory. A follower forgets what only a leader keeps.
+- **Proposals:** what changes the store is proposed instead of applied (delivered: uvarints and a varint time;
+  acks: uvarints and a 1 for explicit; skip: little endian; pull requests added and removed, with their reply),
+  queued while the work at hand runs and proposed together after it (ProposeMulti); every member, the leader too,
+  applies them to its store as they commit. A delivery of a consumer that acks (without flow control) goes out once
+  its delivered entry commits, and a pull status to the same reply after it; an ack's reply once the ack commits.
+- **Snapshots:** the store's state as o.dat holds it, once 1,024 entries (with some bytes) or 64 KiB were applied
+  since the last, not within 10 s of it unless forced; on the timer (2 minutes and up to one more); at shutdown. A
+  follower's store takes a snapshot unless its own is newer.
+- **Answers:** info is the leader's (its cluster section the group's); a delete is answered by the leader, which
+  steps down first (a leader transfer), and sends the delete advisory; the group's directory goes.
+- **CONSUMER.LEADER.STEPDOWN:** as the stream's (7i): the leader hands over to the placement's server or a live
+  peer; a consumer the meta layer does not have is refused by every server (404 10014); an R1 consumer's server says
+  success; standalone, 503 10010.
+- **Shutdown, for every consumer and group:** the waiting pull requests of consumers not replicated by their own
+  configuration hear `409 Server Shutdown` with what they still wanted (signalPullConsumers); the meta group and
+  every group this server leads hand over to a live peer (stepdownRaftNodes), so a stream led here no longer waits
+  for an election when this server stops (found by the snapshot probe: 1,200 of 1,500 publishes were lost while
+  the others elected). 7j's own step downs (a leader given a snapshot past its stream, a stalled catch-up) now pick
+  a live peer as well: they were given no online peers, so they stepped down without a transfer.
+- **Not done yet:** interest and work queue retention for replicated consumers (processReplicatedAck's stream acks
+  run on the leader at once); reset (resetSeqOp) and sourcing consumers; scaling a consumer up or down; the lost
+  quorum advisory; replicated memory consumers' group logs are files here; a consumer's peer removal.
+- **A difference found, not of this step:** a service import's response that reaches this server over a route goes
+  only to this server's subscribers of the reply; nats-server forwards the mapped reply to the other servers'
+  subscribers too (seen with several clients on the same inbox; unique inboxes are unaffected).
+
+What was run, 2026-12-04:
+- consumer_groups_tests.cee: `consumerEntriesAsNatsServerWrites` (the delivered, acks and skip entries against
+  nats-server's own encoders, a Go program in the scratchpad).
+- The consumer groups' raft traffic decoded (`$NRG.AE.C-*`) with a pull consumer's fetches, acks with and without a
+  reply, a nak, info, a push consumer that acks all, and the deletes, against three nats-servers: the same entries,
+  answers, deliveries and advisories for cs,ns,ns, ns,cs,ns and cs,cs,cs, file and memory storage; with the pull
+  consumer's leadership moved to n1 midway, for cs,ns,ns, ns,cs,cs and cs,cs,cs.
+- Failover: two fetched, one acked, a pull request left waiting, the consumer's leader stopped; the new leader's
+  info, the redeliveries after the ack wait, the acks, the old leader back and one more message, in every
+  arrangement with this server leading, following or stopped: the same as nats-server's but for placement (the
+  peers' order and which server led).
+- Snapshots: 1,500 messages fetched and acked one by one with a member stopped, which then needs the leader's
+  snapshot, then leads: the same for cs,ns,ns, ns,cs,ns (a nats-server installed this server's consumer snapshot)
+  and cs,cs,cs (but for a placement-dependent "already leader" answer).
+- Earlier steps again: 7c and 7e1 traces, 7d and 7e advisories, the 7a scenarios (follow, lead, rolling, snapshot,
+  oursnap: the same), the full suite (163 tests pass; nothing else changed), 7h entries cs,ns,ns (no section
+  differing), 7i stepdown in cs,cs,cs (only the peer state's order of peers), restart and stepdown (the same), 7j
+  snapshots cs,ns,ns (only `min_applied`, which varies from run to run: 110 and 115 in two runs of this server).
 
 ## Later phases
 

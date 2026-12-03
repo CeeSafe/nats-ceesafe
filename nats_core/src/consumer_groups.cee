@@ -1,0 +1,872 @@
+import json.Json;
+
+// Replicated consumers on this server (PLAN.md, phase 4 step 7k): a consumer whose assignment places it on several
+// servers, this one among them, has a Raft group of its own (jetstream_cluster.go's processClusterCreateConsumer and
+// createRaftGroup, monitorConsumer, applyConsumerEntries, applyConsumerMsgOpLocked). Every member keeps the consumer
+// and its store; the group's leader runs it (consumer.go's setLeader): it delivers, takes the acks and the pull
+// requests, and proposes what changes the store (updateDelivered, updateAcks, updateSkipped,
+// addClusterPendingRequest, removeClusterPendingRequest), which every member applies. A delivery of a consumer that
+// acks goes out once its delivered entry is committed (addReplicatedQueuedMsg), a pull request's status after its
+// deliveries (sendPullStatus), an ack's reply once the ack is (addAckReply). The groups are the streams' (JsGroup,
+// with the consumer's name).
+
+/// entryOp: updateDeliveredOp, updateAcksOp, updateSkipOp, addPendingRequest, removePendingRequest.
+const OP_UPDATE_DELIVERED: u8 = 7;
+const OP_UPDATE_ACKS: u8 = 8;
+const OP_UPDATE_SKIP: u8 = 10;
+const OP_ADD_PENDING_REQUEST: u8 = 12;
+const OP_REMOVE_PENDING_REQUEST: u8 = 13;
+/// monitorConsumer's snapshots: every 2 minutes (and up to one more, spread), or once 1,024 entries or 64 KiB were
+/// applied since the last, but not within 10 seconds of it unless forced.
+const JC_COMPACT_INTERVAL: i64 = 120000000000;
+const JC_COMPACT_SIZE_MIN: u64 = 65536;
+const JC_COMPACT_NUM_MIN: u64 = 1024;
+const JC_MIN_SNAP_DELTA: i64 = 10000000000;
+
+/// A delivery (sseq > 0) waiting for its delivered entry, or a pull status (sseq 0) waiting for the deliveries to
+/// its reply.
+struct JcHeld {
+    sseq: u64;
+    to: Vector<u8>;
+    cmd: Cmd;
+}
+
+/// An ack's reply waiting for its acks entry.
+struct JcReply {
+    sseq: u64;
+    account: u32;
+    reply: Vector<u8>;
+}
+
+/// A consumer by its stream and index.
+struct JcAt {
+    stream: usize;
+    index: usize;
+}
+
+/// updateDelivered's entry: the op, then the delivered and stream sequences and the count as uvarints, the time as
+/// a varint.
+fn jcDeliveredEntry(dseq: u64, sseq: u64, dc: u64, ts: i64) -> Result<Vector<u8>, AllocError> {
+    var e = Vector<u8>.create();
+    e.push(OP_UPDATE_DELIVERED)?;
+    csUvarint(mut e, dseq)?;
+    csUvarint(mut e, sseq)?;
+    csUvarint(mut e, dc)?;
+    csVarint(mut e, ts)?;
+    return Ok(e);
+}
+
+/// updateAcks' entry: the op, the sequences, and a 1 for an explicit ack.
+fn jcAcksEntry(dseq: u64, sseq: u64, explicit: bool) -> Result<Vector<u8>, AllocError> {
+    var e = Vector<u8>.create();
+    e.push(OP_UPDATE_ACKS)?;
+    csUvarint(mut e, dseq)?;
+    csUvarint(mut e, sseq)?;
+    if (explicit) {
+        e.push(1u8)?;
+    }
+    return Ok(e);
+}
+
+/// updateSkipped's entry: the op and the sequence, little endian.
+fn jcSkipEntry(sseq: u64) -> Result<Vector<u8>, AllocError> {
+    var e = Vector<u8>.create();
+    e.push(OP_UPDATE_SKIP)?;
+    for (i in 0..8) {
+        e.push(truncate<u8>(sseq >> (8 * truncate<u64>(i))))?;
+    }
+    return Ok(e);
+}
+
+impl JetStream {
+    // ---- The groups and their consumers.
+    /// The group of the consumer at (stream, index).
+    fn jcGroupFor(borrow this, stream: usize, index: usize) -> usize? {
+        let account = this.streams[stream].account;
+        let s = this.streams[stream].cfg.name.view();
+        let c = this.streams[stream].consumers[index].name.view();
+        for (k in 0..this.jsGroups.length) {
+            let g = borrow this.jsGroups[k];
+            if (g.account == account && g.consumer.view().length() > 0 && g.consumer.view() == c &&
+                g.stream.view() == s) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// The consumer of group `k` here.
+    fn jcLocal(borrow this, k: usize) -> JcAt? {
+        let stream = this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes()) ?? {
+            return null;
+        };
+        let index = this.consumerIndex(stream, this.jsGroups[k].consumer.view().bytes()) ?? { return null; };
+        return JcAt { stream: stream, index: index };
+    }
+
+    /// Whether the consumer assignment (at, k) is replicated with this server among its peers.
+    fn jcMemberHere(borrow this, at: usize, k: usize) -> Result<bool, RouterError> {
+        let peers = match (this.metaStreams[at].consumers[k].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let me = this.jsPeerId();
+        if (peers.length < 2 || me.length == 0) {
+            return Ok(false);
+        }
+        for (p in peers.iter()) {
+            if (p.view() == me.view()) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// processClusterCreateConsumer for a replicated consumer this server is a member of: the consumer made here
+    /// (a follower until its group elects it) or updated, made a follower of its group when it was read back from
+    /// disk; its group wanted. A change with a reply is answered by the group's first leader (a new consumer) or
+    /// its leader now (an update).
+    fn jcEnsure(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        at: usize,
+        k: usize,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        client: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let doc = match (Json.parse(this.metaStreams[at].consumers[k].configJson())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let cfg = match (decodeConsumerCfg(borrow doc)) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        let name = copyText(StringView.fromUtf8(this.metaStreams[at].consumers[k].name.view()) ?? "");
+        var fresh = false;
+        match (this.consumerIndex(stream, name.view().bytes())) {
+            null => {
+                let createdText = this.metaStreams[at].consumers[k].createdJson();
+                let created = if (createdText.length >= 2) parseRfc3339(
+                    createdText[1..createdText.length - 1],
+                ) ?? truncate<i64>(
+                    nowNs(),
+                ) else truncate<i64>(nowNs());
+                let index = this.jsConsumerMake(stream, copyText(name.view()), cfg, created, true)?;
+                if (!this.streams[stream].consumers[index].isPull()) {
+                    let c = borrow this.streams[stream].consumers[index];
+                    let hint = JsPushHint {
+                        account: account,
+                        subject: copyBytesOf(c.cfg.deliverSubject.view().bytes()),
+                        queue: copyBytesOf(c.cfg.deliverGroup.view().bytes()),
+                        interest: false,
+                    };
+                    if (!this.jsWatchQueue.push(hint).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                fresh = true;
+            }
+            Some(i) => {
+                if (!this.streams[stream].consumers[i].group) {
+                    this.jcFollow(stream, i)?;
+                }
+                if (!sameConsumerCfg(borrow this.streams[stream].consumers[i].cfg, borrow cfg)) {
+                    this.jsConsumerUpdateTo(account, stream, i, cfg)?;
+                }
+                // An update: the leader answers it now.
+                if (!this.streams[stream].consumers[i].follower && reply.length > 0) {
+                    this.jsEntryRequest(subject, client)?;
+                    let wasSystem = this.jsAnswerSystem;
+                    this.jsAnswerSystem = true;
+                    let r = this.jsConsumerAnswerWith(
+                        account,
+                        reply,
+                        "consumer_create_response",
+                        stream,
+                        i,
+                        "".bytes(),
+                    );
+                    this.jsAnswerSystem = wasSystem;
+                    this.jsReqSubject.clear();
+                    this.jsReqInfo.clear();
+                    r?;
+                }
+            }
+        }
+        return this.jcGroupWanted(
+            account,
+            at,
+            k,
+            if (fresh) subject else "".bytes(),
+            if (fresh) reply else "".bytes(),
+            client,
+        );
+    }
+
+    /// A consumer read back from disk, now replicated: a follower until its group elects it (its subscriptions
+    /// given up, what it had in flight forgotten; its store kept).
+    fn jcFollow(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let leading = !this.streams[stream].consumers[index].follower;
+        this.streams[stream].consumers[index].group = true;
+        if (leading) {
+            this.jsAckSubs(stream, index, false)?;
+        }
+        jcForget(mut this.streams[stream].consumers[index]);
+        return Ok();
+    }
+
+    /// The consumer assignment (at, k) asks for a group here: queued for the task to start, once (as a stream's).
+    fn jcGroupWanted(
+        borrow mut this,
+        account: u32,
+        at: usize,
+        k: usize,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        client: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let group = this.metaStreams[at].consumers[k].groupName.view();
+        if (this.jsGroupNamed(group).isSome()) {
+            return Ok();
+        }
+        for (o in this.jsGroupOpens.iter()) {
+            if (o.name.view().bytes() == group) {
+                return Ok();
+            }
+        }
+        let name = match (StringView.fromUtf8(group)) {
+            Some(v) => copyText(v),
+            null => { return Ok(); }
+        };
+        let stream = copyText(StringView.fromUtf8(this.metaStreams[at].name.view()) ?? "");
+        let consumer = copyText(StringView.fromUtf8(this.metaStreams[at].consumers[k].name.view()) ?? "");
+        let dir = match (this.jsGroupDir(name.view())) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let peers = match (this.metaStreams[at].consumers[k].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let preferred = match (sgText(this.metaStreams[at].consumers[k].group.view(), "preferred")) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let answer = !this.metaRecovering && reply.length > 0;
+        let open = JsGroupOpen {
+            name: name,
+            dir: dir,
+            account: account,
+            stream: stream,
+            peers: peers,
+            preferred: preferred,
+            responded: !answer,
+            reqSubject: if (answer) copyBytesOf(subject) else Vector<u8>.create(),
+            reqReply: if (answer) copyBytesOf(reply) else Vector<u8>.create(),
+            reqClient: if (answer) copyBytesOf(client) else Vector<u8>.create(),
+            consumer: consumer,
+        };
+        if (!this.jsGroupOpens.push(open).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// stopWithFlags for a replicated consumer: its leader steps down first (a leader transfer), then the group
+    /// stops and its directory goes.
+    fn jcDropGroup(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let k = this.jcGroupFor(stream, index) ?? { return Ok(); };
+        if (this.jsGroups[k].node.isLeader()) {
+            let online = this.jsOnlinePeers()?;
+            match (this.jsGroups[k].node.stepDownTo("".bytes(), borrow online, truncate<i64>(nowNs()))) {
+                Ok(_) => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            this.jsGroupFlush(k)?;
+        }
+        return this.jsGroupDelete(k);
+    }
+
+    // ---- The leader's proposals and what waits for them.
+
+    /// The consumers' queued entries proposed to their groups (loopAndForwardProposals), after each piece of work.
+    public fn jcFlushProposals(borrow mut this) -> Result<void, RouterError> {
+        for (s in 0..this.streams.length) {
+            for (i in 0..this.streams[s].consumers.length) {
+                if (this.streams[s].consumers[i].proposals.length == 0) {
+                    continue;
+                }
+                let entries = replace(mut this.streams[s].consumers[i].proposals, Vector<Vector<u8>>.create());
+                let k = match (this.jcGroupFor(s, i)) {
+                    Some(k) => k,
+                    null => { continue; }
+                };
+                match (this.jsGroups[k].node.proposeMulti(entries, truncate<i64>(nowNs()))) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                this.jsGroupFlush(k)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// addReplicatedQueuedMsg: a delivery kept until its delivered entry is committed.
+    fn jcHoldDelivery(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        to: Slice<u8>,
+        cmd: Cmd,
+    ) -> Result<void, RouterError> {
+        let k = match (this.jcGroupFor(stream, index)) {
+            Some(k) => k,
+            null => {
+                if (!this.out.push(cmd).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                return Ok();
+            }
+        };
+        if (!this.jsGroups[k].jcHeld.push(JcHeld { sseq: sseq, to: copyBytesOf(to), cmd: cmd }).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// addAckReply: an ack's reply kept until the ack is committed.
+    fn jcHoldReply(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        account: u32,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let k = this.jcGroupFor(stream, index) ?? { return this.jsSendEmpty(account, reply); };
+        // One reply a sequence (replies[sseq]).
+        var i: usize = 0;
+        while (i < this.jsGroups[k].jcReplies.length) {
+            if (this.jsGroups[k].jcReplies[i].sseq == sseq) {
+                let _ = this.jsGroups[k].jcReplies.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if (!this.jsGroups[k].jcReplies.push(
+            JcReply { sseq: sseq, account: account, reply: copyBytesOf(reply) },
+        ).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// sendPullStatus: a status to a reply that deliveries wait for goes after them (true: kept).
+    fn jcDeferStatus(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        hdr: borrow Vector<u8>,
+    ) -> Result<bool, RouterError> {
+        for (k in 0..this.jsGroups.length) {
+            var waits = false;
+            for (h in this.jsGroups[k].jcHeld.iter()) {
+                if (h.sseq > 0 && h.to.view() == reply) {
+                    waits = true;
+                    break;
+                }
+            }
+            if (!waits) {
+                continue;
+            }
+            let len = truncate<i64>(hdr.length);
+            let cmd = Cmd.JsMsg(
+                account,
+                copyBytesOf(reply),
+                Vector<u8>.create(),
+                len,
+                copyBytesOf(hdr.view()),
+                Vector<u8>.create(),
+            );
+            if (!this.jsGroups[k].jcHeld.push(JcHeld { sseq: 0, to: copyBytesOf(reply), cmd: cmd }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    /// A committed delivery's message sent, then the statuses that waited for the last of its reply's deliveries.
+    fn jcRelease(borrow mut this, k: usize, sseq: u64) -> Result<void, RouterError> {
+        var at: usize? = null;
+        for (i in 0..this.jsGroups[k].jcHeld.length) {
+            if (this.jsGroups[k].jcHeld[i].sseq == sseq) {
+                at = Some(i);
+                break;
+            }
+        }
+        let i = at ?? { return Ok(); };
+        let h = this.jsGroups[k].jcHeld.remove(i);
+        if (!this.out.push(h.cmd).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (o in this.jsGroups[k].jcHeld.iter()) {
+            if (o.sseq > 0 && o.to.view() == h.to.view()) {
+                return Ok();
+            }
+        }
+        var j: usize = 0;
+        while (j < this.jsGroups[k].jcHeld.length) {
+            if (this.jsGroups[k].jcHeld[j].sseq == 0 && this.jsGroups[k].jcHeld[j].to.view() == h.to.view()) {
+                let s = this.jsGroups[k].jcHeld.remove(j);
+                if (!this.out.push(s.cmd).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        return Ok();
+    }
+
+    // ---- Applying the log.
+
+    /// monitorConsumer's loop: what the node committed applied (applyConsumerEntries), the snapshot thresholds, a
+    /// change of leader acted on (processConsumerLeaderChange); what the node did, moved to the task's queues.
+    fn jcDrain(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let batch = replace(mut this.jsGroups[k].node.committed, Vector<RaftCommitted>.create());
+        var last: u64 = 0;
+        for (c in batch.iter()) {
+            for (e in c.entries.iter()) {
+                if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
+                    this.jcApply(k, e.data.view())?;
+                } else if (e.kind == ENTRY_SNAPSHOT && !this.jsGroups[k].leader) {
+                    this.jcProcessSnapshot(k, e.data.view());
+                }
+            }
+            last = c.index;
+        }
+        if (last > 0) {
+            this.jsGroups[k].node.appliedTo(last);
+            let c = this.jsGroups[k].node.compactable();
+            if (!this.jsGroupRecovering &&
+                ((c.bytes > 0 && c.entries >= JC_COMPACT_NUM_MIN) || c.bytes > JC_COMPACT_SIZE_MIN)) {
+                this.jcSnapshot(k, false)?;
+            }
+        }
+        let leader = this.jsGroups[k].node.isLeader();
+        if (leader != this.jsGroups[k].leader) {
+            this.jcLeaderChange(k, leader)?;
+        }
+        if (!leader && !this.jsGroups[k].node.leaderless()) {
+            this.jsGroups[k].responded = true;
+        }
+        return this.jsGroupFlush(k);
+    }
+
+    /// applyConsumerMsgOpLocked: one entry the leader proposed, applied to the consumer's store; the delivery or
+    /// ack reply it held goes out.
+    fn jcApply(borrow mut this, k: usize, data: Slice<u8>) -> Result<void, RouterError> {
+        let at = this.jcLocal(k) ?? { return Ok(); };
+        let now = truncate<i64>(nowNs());
+        let leader = this.jsGroups[k].leader;
+        let op = data[0];
+        var r = CsReader { buf: data, at: 1, bad: false };
+        if (op == OP_UPDATE_DELIVERED) {
+            let dseq = r.uvarint();
+            let sseq = r.uvarint();
+            let dc = r.uvarint();
+            let ts = r.varint();
+            if (r.bad) {
+                return Ok();
+            }
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            if (!c.stDeliveredNow(dseq, sseq, dc, ts, now).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            c.ldt = now;
+            return this.jcRelease(k, sseq);
+        }
+        if (op == OP_UPDATE_ACKS) {
+            let dseq = r.uvarint();
+            let sseq = r.uvarint();
+            if (r.bad) {
+                return Ok();
+            }
+            let explicit = r.at < data.length && data[r.at] == 1u8;
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            c.stAcksNow(dseq, sseq, explicit, now);
+            c.lat = now;
+            var i: usize = 0;
+            while (i < this.jsGroups[k].jcReplies.length) {
+                if (this.jsGroups[k].jcReplies[i].sseq == sseq) {
+                    let rp = this.jsGroups[k].jcReplies.remove(i);
+                    this.jsSendEmpty(rp.account, rp.reply.view())?;
+                } else {
+                    i += 1;
+                }
+            }
+            return Ok();
+        }
+        if (op == OP_UPDATE_SKIP) {
+            if (data.length < 9) {
+                return Ok();
+            }
+            var sseq: u64 = 0;
+            for (i in 0..8) {
+                sseq |= (data[1 + i] as u64) << (8 * truncate<u64>(i));
+            }
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            if (!leader && sseq > c.sseq) {
+                c.sseq = sseq;
+            }
+            if (c.dseq == 0) {
+                c.dseq = 1;
+            }
+            // UpdateStarting.
+            if (sseq > 0 && sseq - 1 > c.st.dStream) {
+                c.st.dStream = sseq - 1;
+                if (c.ackNone()) {
+                    c.st.afStream = sseq - 1;
+                }
+                c.dirty = true;
+            }
+            return Ok();
+        }
+        if (op == OP_ADD_PENDING_REQUEST || op == OP_REMOVE_PENDING_REQUEST) {
+            if (leader) {
+                return Ok();
+            }
+            let reply = data[1..data.length];
+            var i: usize = 0;
+            while (i < this.jsGroups[k].prm.length) {
+                if (this.jsGroups[k].prm[i].view() == reply) {
+                    let _ = this.jsGroups[k].prm.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if (op == OP_ADD_PENDING_REQUEST && !this.jsGroups[k].prm.push(copyBytesOf(reply)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// A snapshot entry on a follower: the store takes the state unless it has a newer one (Update's
+    /// ErrStoreOldUpdate).
+    fn jcProcessSnapshot(borrow mut this, k: usize, data: Slice<u8>) {
+        let at = this.jcLocal(k) ?? { return; };
+        let st = decodeConsumerState(data) ?? { return; };
+        let c = borrow mut this.streams[at.stream].consumers[at.index];
+        if (st.afCons > st.dCons || st.afStream > st.dStream) {
+            return;
+        }
+        if (st.dCons < c.st.dCons || st.afStream < c.st.afStream) {
+            return;
+        }
+        c.st = st;
+        c.dirty = true;
+    }
+
+    /// doSnapshot: the store's state (EncodedState) installed in the node; not while the log is replayed, nor
+    /// within 10 seconds of the last unless forced.
+    fn jcSnapshot(borrow mut this, k: usize, force: bool) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        if (this.jsGroupRecovering || (!force && now - this.jsGroups[k].lastSnap < JC_MIN_SNAP_DELTA)) {
+            return Ok();
+        }
+        let at = this.jcLocal(k) ?? { return Ok(); };
+        let data = match (encodeConsumerState(borrow this.streams[at.stream].consumers[at.index].st, now)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.jsGroups[k].node.snapshotApplied(data, force)) {
+            Ok(true) => { this.jsGroups[k].lastSnap = now; }
+            Ok(false) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok();
+    }
+
+    // ---- CONSUMER.LEADER.STEPDOWN.
+
+    /// jsConsumerLeaderStepDownRequest: the consumer's leader hands its group over (to the placement's server when
+    /// one is named) and says so; an R1 consumer's server says so at once. A consumer the meta layer does not have
+    /// is every server's to refuse; a stream it does not have, the meta leader's.
+    fn jcConsumerStepdown(borrow mut this, w: borrow JsWork, rest: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "consumer_leader_stepdown_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        let now = truncate<i64>(nowNs());
+        var leaderless = false;
+        var metaLeader = false;
+        match (borrow this.meta) {
+            Some(node) => {
+                leaderless = node.leaderless() && now - node.created() > LOST_QUORUM;
+                metaLeader = node.isLeader();
+            }
+            null => {}
+        }
+        if (leaderless) {
+            return this.jsFail(account, reply, kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "");
+        }
+        var dot: usize = 0;
+        while (dot < rest.length && rest[dot] != 46u8) {
+            dot += 1;
+        }
+        let streamName = rest[0..dot];
+        let consumerName = if (dot < rest.length) rest[dot + 1..rest.length] else "".bytes();
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName)) {
+            Some(a) => a,
+            null => {
+                if (metaLeader) {
+                    return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "");
+                }
+                return Ok();
+            }
+        };
+        if (directLevelTooHigh(w.hdr.view())) {
+            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), "");
+        }
+        if (this.jsAssignedConsumer(at, consumerName).isNull()) {
+            return this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), "");
+        }
+        let stream = this.streamIndex(account, streamName) ?? { return Ok(); };
+        let index = this.consumerIndex(stream, consumerName) ?? { return Ok(); };
+        let group = this.jcGroupFor(stream, index);
+        match (group) {
+            Some(k) => {
+                if (this.jsGroups[k].node.leaderless() && now - this.jsGroups[k].node.created() > LOST_QUORUM) {
+                    return this.jsFail(account, reply, kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "");
+                }
+                if (!this.jsGroups[k].leader) {
+                    return Ok();
+                }
+            }
+            null => {
+                if (this.streams[stream].consumers[index].follower) {
+                    return Ok();
+                }
+            }
+        }
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let k = match (group) {
+            Some(k) => k,
+            null => {
+                var out = Vector<u8>.create();
+                if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsSend(account, reply, out, Counted.Request);
+            }
+        };
+        let placement = match (sgStepdownPlacement(w.body.view())) {
+            Ok(p) => p,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        var preferred = Vector<u8>.create();
+        match (borrow placement) {
+            Some(p) => {
+                match (this.jsStepdownPreferred(k, p)) {
+                    Ok(id) => { preferred = id; }
+                    Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+                }
+            }
+            null => {}
+        }
+        let online = this.jsOnlinePeers()?;
+        match (this.jsGroups[k].node.stepDownTo(preferred.view(), borrow online, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        var out = Vector<u8>.create();
+        if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        return this.jsGroupDrain(k);
+    }
+
+    // ---- Leadership.
+
+    /// processConsumerLeaderChange and setLeader: a leader takes the store's state (readStoredState), or proposes
+    /// where it starts when the store has none (updateSkipped), counts what is pending, takes the subscriptions and
+    /// timers, tells the pull requests a former leader had that they are gone (checkPendingRequests), announces
+    /// itself, and the first one answers the create; a follower gives all of that up.
+    fn jcLeaderChange(borrow mut this, k: usize, leader: bool) -> Result<void, RouterError> {
+        this.jsGroups[k].leader = leader;
+        this.jsGroups[k].jcHeld.clear();
+        this.jsGroups[k].jcReplies.clear();
+        let at = this.jcLocal(k) ?? { return Ok(); };
+        let account = this.streams[at.stream].account;
+        if (!leader) {
+            let leading = !this.streams[at.stream].consumers[at.index].follower;
+            if (leading) {
+                this.jsAckSubs(at.stream, at.index, false)?;
+            }
+            jcForget(mut this.streams[at.stream].consumers[at.index]);
+            return Ok();
+        }
+        {
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            c.follower = false;
+            c.proposals.clear();
+        }
+        let hasState = this.streams[at.stream].consumers[at.index].st.dCons != 0 ||
+            this.streams[at.stream].consumers[at.index].st.dStream != 0;
+        if (hasState) {
+            if (!jcReadStored(mut this.streams[at.stream].consumers[at.index]).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        } else {
+            // selectStartingSeqNo, then the start proposed.
+            var lss = Vector<u64>.create();
+            var lssResume: u64 = 0;
+            let cfg = match (copyConsumerCfg(borrow this.streams[at.stream].consumers[at.index].cfg)) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let sseq = this.jsStartingSeq(at.stream, borrow cfg, mut lss, mut lssResume)?;
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            c.sseq = sseq;
+            c.dseq = 1;
+            c.adflr = 0;
+            c.asflr = sseq - 1;
+            c.lss = lss;
+            c.lssResume = lssResume;
+            if (sseq >= 1 && !c.stSkipped(sseq).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.jsRecount(at.stream, at.index)?;
+        this.jsPushStarts(at.stream, at.index);
+        this.jsArmDeletion(at.stream, at.index);
+        this.jsAckSubs(at.stream, at.index, true)?;
+        // checkPendingRequests.
+        let prm = replace(mut this.jsGroups[k].prm, Vector<Vector<u8>>.create());
+        for (p in prm.iter()) {
+            this.jsStatusText(account, p.view(), "NATS/1.0 409 Leadership Change\r\n\r\n")?;
+        }
+        if (!this.jsGroupRecovering) {
+            this.jcLeaderElected(k, at.stream, at.index)?;
+        }
+        let responded = this.jsGroups[k].responded;
+        this.jsGroups[k].responded = true;
+        if (!responded && !this.jsGroupRecovering) {
+            let subject = copyBytesOf(this.jsGroups[k].reqSubject.view());
+            let client = copyBytesOf(this.jsGroups[k].reqClient.view());
+            let reply = copyBytesOf(this.jsGroups[k].reqReply.view());
+            this.jsEntryRequest(subject.view(), client.view())?;
+            let wasSystem = this.jsAnswerSystem;
+            this.jsAnswerSystem = true;
+            let r = this.jsConsumerAnswerWith(
+                account,
+                reply.view(),
+                "consumer_create_response",
+                at.stream,
+                at.index,
+                "".bytes(),
+            );
+            this.jsAnswerSystem = wasSystem;
+            this.jsReqSubject.clear();
+            this.jsReqInfo.clear();
+            r?;
+            this.jsConsumerAction(at.stream, at.index, true)?;
+        }
+        return this.jsGather(account, at.stream, at.index);
+    }
+
+    /// sendConsumerLeaderElectAdvisory: in the consumer's account and the system's (with the account named).
+    fn jcLeaderElected(borrow mut this, k: usize, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let sname = copyBytesOf(this.streams[stream].cfg.name.view().bytes());
+        let cname = copyBytesOf(this.streams[stream].consumers[index].name.view().bytes());
+        var replicas = Vector<u8>.create();
+        if (!this.jsPeersJson(mut replicas, k).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (pass in 0..2) {
+            if (pass == 0 && account == this.jsSystem) {
+                continue;
+            }
+            var body = Vector<u8>.create();
+            var subject = Vector<u8>.create();
+            var ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.consumer_leader_elected").isOk();
+            if (pass == 1) {
+                let accountName =
+                    if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "";
+                ok = ok && jsonKey(mut body, "account", false).isOk() && jsonText(mut body, accountName.bytes()).isOk();
+            }
+            ok = ok && jsonKey(mut body, "stream", false).isOk() && jsonText(mut body, sname.view()).isOk() &&
+                jsonKey(mut body, "consumer", false).isOk() && jsonText(mut body, cname.view()).isOk() &&
+                jsonKey(mut body, "leader", false).isOk() &&
+                jsonText(mut body, this.jsServerName.view().bytes()).isOk() &&
+                jsonKey(mut body, "replicas", false).isOk() && body.extend(replicas.view()).isOk() &&
+                this.jsDomainField(mut body).isOk() && body.push(125u8).isOk() &&
+                subject.extend("$JS.EVENT.ADVISORY.CONSUMER.LEADER_ELECTED.".bytes()).isOk() &&
+                subject.extend(sname.view()).isOk() && subject.push(46u8).isOk() && subject.extend(cname.view()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.jsAdvise(if (pass == 0) account else this.jsSystem, subject, body)?;
+        }
+        return Ok();
+    }
+}
+
+/// setLeader's teardown on a follower: what only a leader keeps (pending, redeliveries, waiting requests, flow
+/// control, the timers, the proposals) forgotten; the store kept.
+fn jcForget(c: borrow mut JsConsumer) {
+    c.follower = true;
+    c.pending.clear();
+    c.rdc.clear();
+    c.rdq.clear();
+    c.waiting.clear();
+    c.proposals.clear();
+    c.npc = 0;
+    c.npf = 0;
+    c.pbytes = 0;
+    c.fcsz = 0;
+    c.fcid.clear();
+    c.ptmrAt = 0;
+    c.wexpAt = 0;
+    c.hbAt = 0;
+    c.deleteAt = 0;
+}
+
+/// readStoredState (applyState): the consumer's sequences, floors, pending and redeliveries from its store; the
+/// pending check soon (500 ms to 1.5 s, or the ack wait when shorter).
+fn jcReadStored(c: borrow mut JsConsumer) -> Result<void, AllocError> {
+    c.sseq = c.st.dStream + 1;
+    c.dseq = c.st.dCons + 1;
+    c.adflr = c.st.afCons;
+    c.asflr = c.st.afStream;
+    c.pending.clear();
+    for (p in c.st.pending.iter()) {
+        c.pending.push(JsPending { sseq: p.sseq, dseq: p.dseq, ts: p.ts })?;
+    }
+    c.rdc.clear();
+    for (r in c.st.rdc.iter()) {
+        c.rdc.push(JsCount { sseq: r.sseq, n: r.n })?;
+    }
+    if (c.pending.length > 0) {
+        var delay: i64 = 500000000 + rnRandom(0, 1000000000);
+        if (c.cfg.ackWait > 0 && c.cfg.ackWait < delay) {
+            delay = c.ackWaitFor(0);
+        }
+        c.ptmrAt = truncate<i64>(nowNs()) + delay;
+    }
+    return Ok();
+}
