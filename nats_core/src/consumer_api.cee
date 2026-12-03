@@ -609,6 +609,7 @@ impl JetStream {
         this.jsPushStarts(stream, index);
         this.jsArmDeletion(stream, index);
         this.jsConsumerStarts(stream, index)?;
+        this.jsConsumerAction(stream, index, true)?;
         return Ok(index);
     }
 
@@ -639,6 +640,9 @@ impl JetStream {
             return Err(RouterError.NoMemory);
         }
         this.jsApiTotal[account as usize] += 1;
+        if (!this.jsQuiet) {
+            this.jsAudit(account, out.view()[truncate<usize>(hl)..out.length])?;
+        }
         if (reply.length == 0) {
             return Ok();
         }
@@ -845,13 +849,48 @@ impl JetStream {
                 _ => {}
             }
         }
+        // decStreamPending: a message still pending for a consumer is terminated (after, as nats-server's goroutine
+        // does): consumer, sequence, its delivery sequence and deliveryCount.
+        var terms = Vector<u64>.create();
+        let now = truncate<i64>(nowNs());
         for (r in 0..removed.length) {
+            let seq = removed[r].seq;
             for (i in 0..this.streams[stream].consumers.length) {
                 let c = borrow mut this.streams[stream].consumers[i];
-                if (removed[r].seq >= c.sseq && jsConsumerMatches(borrow c.cfg, removed[r].subject.view())) {
+                if (seq >= c.sseq && jsConsumerMatches(borrow c.cfg, removed[r].subject.view())) {
                     c.npc -= 1;
                 }
+                if (bulk) {
+                    continue;
+                }
+                match (jpIndex(borrow c.pending, seq)) {
+                    Some(k) => {
+                        let n = jcGet(borrow c.rdc, seq);
+                        let ok = terms.push(i as u64).isOk() && terms.push(seq).isOk() &&
+                            terms.push(c.pending[k].dseq).isOk() && terms.push(if (n >= 1) n else 1).isOk();
+                        if (!ok) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => {
+                        if (jcGet(borrow c.rdc, seq) > 0) {
+                            // Only the redelivered state goes (updateAcks with no delivered sequence).
+                            jcRemove(mut c.rdc, seq);
+                            c.stAcks(0, seq, false, now);
+                        }
+                    }
+                }
             }
+        }
+        var k: usize = 0;
+        while (k + 3 < terms.length) {
+            let i = truncate<usize>(terms[k]);
+            if (i < this.streams[stream].consumers.length) {
+                let _ = this.jsAckMsg(stream, i, terms[k + 1], terms[k + 2], terms[k + 3], true)?;
+                let why = ACK_TERM_UNACKED.bytes();
+                this.jsDeliveryEvent(stream, i, terms[k + 1], terms[k + 2], terms[k + 3], true, why)?;
+            }
+            k += 4;
         }
         if (bulk) {
             for (i in 0..this.streams[stream].consumers.length) {

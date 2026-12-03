@@ -946,6 +946,10 @@ impl JetStream {
                     }
                     null => {}
                 }
+                // notifyDeliveryExceeded, once (the count was raised for this look).
+                if (this.jsMaxDeliveries(stream, index, seq, dc - 1).isErr()) {
+                    return Err(JsNextErr.NoMemory);
+                }
                 continue;
             }
             match (this.streams[stream].store.loadMsg(seq)) {
@@ -958,6 +962,11 @@ impl JetStream {
                         Some(i) => {
                             let pd = c2.pending[i].dseq;
                             if (this.jsAckMsg(stream, index, seq, pd, dc - 1, true).isErr()) {
+                                return Err(JsNextErr.NoMemory);
+                            }
+                            // processTermLocked's advisory for a message gone from the stream.
+                            let why = ACK_TERM_UNACKED.bytes();
+                            if (this.jsDeliveryEvent(stream, index, seq, pd, dc - 1, true, why).isErr()) {
                                 return Err(JsNextErr.NoMemory);
                             }
                         }
@@ -1458,6 +1467,7 @@ impl JetStream {
         var skipReply = sseq == 0;
         let now = truncate<i64>(nowNs());
         if (msg.length == 0 || msg == "+ACK".bytes() || msg == "+OK".bytes()) {
+            this.jsAckSample(stream, index, sseq, dseq, dc)?;
             let ackSync = this.jsAckReplyNow(stream, index, sseq);
             if (!this.jsAckMsg(stream, index, sseq, dseq, dc, false)?) {
                 skipReply = true;
@@ -1466,6 +1476,7 @@ impl JetStream {
                 }
             }
         } else if (msg.length >= 4 && msg[0..4] == "+NXT".bytes()) {
+            this.jsAckSample(stream, index, sseq, dseq, dc)?;
             let _ = this.jsAckMsg(stream, index, sseq, dseq, dc, false)?;
             this.jsPullRequestFor(account, stream, index, reply, w.hdr.view(), msg[4..msg.length])?;
             skipReply = true;
@@ -1491,6 +1502,8 @@ impl JetStream {
                     this.jsSendEmpty(account, reply)?;
                 }
             }
+            // processTerm's advisory, with the reason after +TERM (trimmed).
+            this.jsDeliveryEvent(stream, index, sseq, dseq, dc, true, jsTrimSpace(msg[5..msg.length]))?;
         }
         if (reply.length > 0 && !skipReply) {
             this.jsSendEmpty(account, reply)?;
@@ -1506,6 +1519,30 @@ impl JetStream {
             return false;
         }
         return !c.ackNone();
+    }
+
+    /// sampleAck for an explicit ack of a pending message (processAckMsg with doSample).
+    fn jsAckSample(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        dseq: u64,
+        dc: u64,
+    ) -> Result<void, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        if (sseq >= c.sseq && !c.cfg.flowControl) {
+            return Ok();
+        }
+        match (c.cfg.ackPolicy) {
+            AckPolicy.Explicit => {}
+            _ => { return Ok(); }
+        }
+        let ts = match (jpIndex(borrow c.pending, sseq)) {
+            Some(i) => c.pending[i].ts,
+            null => { return Ok(); }
+        };
+        return this.jsSampleAck(stream, index, sseq, dseq, dc, ts);
     }
 
     fn jsSendEmpty(borrow mut this, account: u32, reply: Slice<u8>) -> Result<void, RouterError> {
@@ -1527,13 +1564,15 @@ impl JetStream {
         arg: Slice<u8>,
         now: i64,
     ) -> Result<void, RouterError> {
+        let c0 = borrow this.streams[stream].consumers[index];
+        if (dseq <= c0.adflr || dseq > c0.dseq) {
+            return Ok();
+        }
+        if (jpIndex(borrow c0.pending, sseq).isNull()) {
+            return Ok();
+        }
+        this.jsDeliveryEvent(stream, index, sseq, dseq, dc, false, [])?;
         let c = borrow mut this.streams[stream].consumers[index];
-        if (dseq <= c.adflr || dseq > c.dseq) {
-            return Ok();
-        }
-        if (jpIndex(borrow c.pending, sseq).isNull()) {
-            return Ok();
-        }
         var a: usize = 0;
         var e = arg.length;
         while (a < e && (arg[a] == 32u8 || arg[a] == 9u8 || arg[a] == 10u8 || arg[a] == 13u8)) {
@@ -1608,6 +1647,8 @@ impl JetStream {
             Ok(st) => st.firstSeq,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
+        // The messages that reached max deliver here (sequence and deliveries), for their advisories after.
+        var exceeded = Vector<u64>.create();
         let c = borrow mut this.streams[stream].consumers[index];
         let ttl = c.cfg.ackWait;
         if (ttl == 0) {
@@ -1662,6 +1703,8 @@ impl JetStream {
                         if (!expired.push(seq).isOk()) {
                             return Err(RouterError.NoMemory);
                         }
+                    } else if (!exceeded.push(seq).isOk() || !exceeded.push(jcGet(borrow c.rdc, seq)).isOk()) {
+                        return Err(RouterError.NoMemory);
                     }
                 }
                 if (c.pending.length < before) {
@@ -1699,6 +1742,11 @@ impl JetStream {
         if (shouldUpdate && !c.stWrite().isOk()) {
             return Err(RouterError.NoMemory);
         }
+        var k: usize = 0;
+        while (k + 1 < exceeded.length) {
+            this.jsMaxDeliveries(stream, index, exceeded[k], exceeded[k + 1])?;
+            k += 2;
+        }
         return Ok();
     }
 
@@ -1733,6 +1781,8 @@ impl JetStream {
 
     /// releaseAnyPendingRequests and the ack subscription's end, as a consumer goes.
     fn jsConsumerGone(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        // Its delete advisory (stopWithFlags with the advisory: an API delete, inactivity, its stream deleted).
+        this.jsConsumerAction(stream, index, false)?;
         let account = this.streams[stream].account;
         let waiting = replace(mut this.streams[stream].consumers[index].waiting, Vector<JsWaiting>.create());
         for (i in 0..waiting.length) {

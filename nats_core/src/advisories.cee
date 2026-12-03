@@ -1,0 +1,310 @@
+// JetStream's advisories and metrics (PLAN.md, phase 4 step 7d; jetstream_events.go, stream.go's
+// sendCreateAdvisory/sendUpdateAdvisoryLocked/sendDeleteAdvisoryLocked, consumer.go's sendCreateAdvisory,
+// sendDeleteAdvisoryLocked, processNak, processTerm, sampleAck and notifyDeliveryExceeded, and jetstream_api.go's
+// sendJetStreamAPIAuditAdvisory). Each is published in the stream's account under $JS.EVENT.ADVISORY or
+// $JS.EVENT.METRIC. nats-server skips the encoding when nobody listens; publishing regardless reaches the same
+// subscribers (a stream that keeps advisories is one of them).
+
+const ADVISORY_API: StringView = "$JS.EVENT.ADVISORY.API";
+const ACK_TERM_UNACKED: StringView = "Unacknowledged message was deleted";
+
+impl JetStream {
+    /// The server's name (s.Name()), which the audit advisories carry; setCluster sets it again.
+    public fn setServerName(borrow mut this, name: StringView) -> Result<void, AllocError> {
+        this.jsServerName = jsDup(name)?;
+        return Ok();
+    }
+
+    /// TypedEvent's fields: `{"type":..,"id":..,"timestamp":..`.
+    fn jsEventHead(out: borrow mut Vector<u8>, kind: StringView) -> Result<void, AllocError> {
+        out.extend("{\"type\":".bytes())?;
+        jsonText(mut out, kind.bytes())?;
+        out.extend(",\"id\":\"".bytes())?;
+        eventId(mut out)?;
+        out.extend("\",\"timestamp\":".bytes())?;
+        jsonText(mut out, formatTime(nowNs()).view().bytes())?;
+        return Ok();
+    }
+
+    /// `,"domain":..` when JetStream has a domain (omitempty).
+    fn jsDomainField(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        let d = this.jsDomain.view();
+        if (d.length() > 0 && d != "_") {
+            jsonKey(mut out, "domain", false)?;
+            jsonText(mut out, d.bytes())?;
+        }
+        return Ok();
+    }
+
+    /// An advisory published in `account` (the stream's outq, or sendInternalAccountMsg).
+    fn jsAdvise(borrow mut this, account: u32, subject: Vector<u8>, body: Vector<u8>) -> Result<void, RouterError> {
+        if (!this.out.push(Cmd.JsPublish(account, subject, body)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// sendJetStreamAPIAuditAdvisory: the request at hand (its subject, requester and payload) and its answer.
+    fn jsAudit(borrow mut this, account: u32, response: Slice<u8>) -> Result<void, RouterError> {
+        if (this.jsReqSubject.length == 0) {
+            return Ok();
+        }
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let info = if (this.jsReqInfo.length > 0) this.jsReqInfo.view() else "{}".bytes();
+        var ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.api_audit").isOk() &&
+            jsonKey(mut body, "server", false).isOk() &&
+            jsonText(mut body, this.jsServerName.view().bytes()).isOk() &&
+            jsonKey(mut body, "client", false).isOk() && body.extend(info).isOk() &&
+            jsonKey(mut body, "subject", false).isOk() && jsonText(mut body, this.jsReqSubject.view()).isOk();
+        if (ok && this.jsReqBody.length > 0) {
+            ok = jsonKey(mut body, "request", false).isOk() && jsonText(mut body, this.jsReqBody.view()).isOk();
+        }
+        ok = ok && jsonKey(mut body, "response", false).isOk() && jsonText(mut body, response).isOk() &&
+            this.jsDomainField(mut body).isOk() && body.push(125u8).isOk() &&
+            subject.extend(ADVISORY_API.bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(account, subject, body);
+    }
+
+    /// The request whose answers jsSend audits (none for work that is not an API request).
+    fn jsNoteRequest(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        this.jsReqSubject.clear();
+        this.jsReqBody.clear();
+        this.jsReqInfo.clear();
+        if (!w.api) {
+            return Ok();
+        }
+        let ok = this.jsReqSubject.extend(w.subject.view()).isOk() && this.jsReqBody.extend(w.body.view()).isOk() &&
+            this.jsReqInfo.extend(w.info.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A stream's create, modify or delete (JSStreamActionAdvisory) on $JS.EVENT.ADVISORY.STREAM.<what>.<name>.
+    fn jsStreamAction(
+        borrow mut this,
+        stream: usize,
+        action: StringView,
+        what: StringView,
+    ) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let name = this.streams[stream].cfg.name.view().bytes();
+        let ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.stream_action").isOk() &&
+            jsonKey(mut body, "stream", false).isOk() && jsonText(mut body, name).isOk() &&
+            jsonKey(mut body, "action", false).isOk() && jsonText(mut body, action.bytes()).isOk() &&
+            this.jsDomainField(mut body).isOk() && body.push(125u8).isOk() &&
+            subject.extend("$JS.EVENT.ADVISORY.STREAM.".bytes()).isOk() && subject.extend(what.bytes()).isOk() &&
+            subject.push(46u8).isOk() && subject.extend(name).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(account, subject, body);
+    }
+
+    /// `{"type":..,"id":..,"timestamp":..,"stream":..,"consumer":..` and the subject `<prefix>.<stream>.<consumer>`.
+    fn jsConsumerEvent(
+        borrow this,
+        body: borrow mut Vector<u8>,
+        subject: borrow mut Vector<u8>,
+        stream: usize,
+        index: usize,
+        kind: StringView,
+        prefix: StringView,
+    ) -> Result<void, AllocError> {
+        let s = this.streams[stream].cfg.name.view().bytes();
+        let c = this.streams[stream].consumers[index].name.view().bytes();
+        JetStream.jsEventHead(mut body, kind)?;
+        jsonKey(mut body, "stream", false)?;
+        jsonText(mut body, s)?;
+        jsonKey(mut body, "consumer", false)?;
+        jsonText(mut body, c)?;
+        subject.extend(prefix.bytes())?;
+        subject.push(46u8)?;
+        subject.extend(s)?;
+        subject.push(46u8)?;
+        subject.extend(c)?;
+        return Ok();
+    }
+
+    /// A consumer's create or delete (JSConsumerActionAdvisory).
+    fn jsConsumerAction(borrow mut this, stream: usize, index: usize, created: bool) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let prefix = if (created) "$JS.EVENT.ADVISORY.CONSUMER.CREATED" else "$JS.EVENT.ADVISORY.CONSUMER.DELETED";
+        let ok = this.jsConsumerEvent(
+            mut body,
+            mut subject,
+            stream,
+            index,
+            "io.nats.jetstream.advisory.v1.consumer_action",
+            prefix,
+        ).isOk() &&
+            jsonKey(mut body, "action", false).isOk() &&
+            jsonText(mut body, if (created) "create".bytes() else "delete".bytes()).isOk() &&
+            this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(this.streams[stream].account, subject, body);
+    }
+
+    /// processNak's advisory (JSConsumerDeliveryNakAdvisory), or processTerm's (JSConsumerDeliveryTerminatedAdvisory,
+    /// with its reason when there is one): the consumer's and the stream's sequences and the deliveries so far.
+    fn jsDeliveryEvent(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        dseq: u64,
+        dc: u64,
+        term: bool,
+        reason: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let kind = if (term) "io.nats.jetstream.advisory.v1.terminated" else "io.nats.jetstream.advisory.v1.nak";
+        let prefix =
+            if (term) "$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED" else "$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED";
+        var ok = this.jsConsumerEvent(mut body, mut subject, stream, index, kind, prefix).isOk() &&
+            jsonKey(mut body, "consumer_seq", false).isOk() && jsonNumber(mut body, dseq).isOk() &&
+            jsonKey(mut body, "stream_seq", false).isOk() && jsonNumber(mut body, sseq).isOk() &&
+            jsonKey(mut body, "deliveries", false).isOk() && jsonNumber(mut body, dc).isOk();
+        if (ok && reason.length > 0) {
+            ok = jsonKey(mut body, "reason", false).isOk() && jsonText(mut body, reason).isOk();
+        }
+        ok = ok && this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(this.streams[stream].account, subject, body);
+    }
+
+    /// notifyDeliveryExceeded (JSConsumerDeliveryExceededAdvisory): a message delivered as often as allowed.
+    fn jsMaxDeliveries(borrow mut this, stream: usize, index: usize, sseq: u64, dc: u64) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let ok = this.jsConsumerEvent(
+            mut body,
+            mut subject,
+            stream,
+            index,
+            "io.nats.jetstream.advisory.v1.max_deliver",
+            "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES",
+        ).isOk() &&
+            jsonKey(mut body, "stream_seq", false).isOk() && jsonNumber(mut body, sseq).isOk() &&
+            jsonKey(mut body, "deliveries", false).isOk() && jsonNumber(mut body, dc).isOk() &&
+            this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(this.streams[stream].account, subject, body);
+    }
+
+    /// sampleAck (JSConsumerAckMetric): for an explicit ack of a pending message, when the consumer's
+    /// sample_freq picks it (shouldSample: none at 0, all from 100, else a random 0..99 at most the frequency).
+    fn jsSampleAck(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        sseq: u64,
+        dseq: u64,
+        dc: u64,
+        deliveredTs: i64,
+    ) -> Result<void, RouterError> {
+        let freq = sampleFrequency(this.streams[stream].consumers[index].cfg.sampleFreq.view());
+        if (freq <= 0) {
+            return Ok();
+        }
+        if (freq < 100) {
+            let pick = match (Random.below(100)) {
+                Ok(n) => n,
+                Err(_) => 100,
+            };
+            if (pick > truncate<u64>(freq)) {
+                return Ok();
+            }
+        }
+        let now = truncate<i64>(nowNs());
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.metric.v1.consumer_ack").isOk() &&
+            jsonKey(mut body, "stream", false).isOk() &&
+            jsonText(mut body, this.streams[stream].cfg.name.view().bytes()).isOk() &&
+            jsonKey(mut body, "consumer", false).isOk() &&
+            jsonText(mut body, this.streams[stream].consumers[index].name.view().bytes()).isOk() &&
+            jsonKey(mut body, "consumer_seq", false).isOk() && jsonNumber(mut body, dseq).isOk() &&
+            jsonKey(mut body, "stream_seq", false).isOk() && jsonNumber(mut body, sseq).isOk() &&
+            jsonKey(mut body, "ack_time", false).isOk() && jsInt(mut body, now - deliveredTs).isOk() &&
+            jsonKey(mut body, "deliveries", false).isOk() && jsonNumber(mut body, dc).isOk() &&
+            this.jsDomainField(mut body).isOk() && body.push(125u8).isOk() &&
+            subject.extend("$JS.EVENT.METRIC.CONSUMER.ACK.".bytes()).isOk() &&
+            subject.extend(this.streams[stream].cfg.name.view().bytes()).isOk() && subject.push(46u8).isOk() &&
+            subject.extend(this.streams[stream].consumers[index].name.view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(this.streams[stream].account, subject, body);
+    }
+}
+
+/// The consumer's sfreq: sample_freq without a trailing `%`, as a 32-bit integer (0 when it is not one; nats-server
+/// keeps the previous value then, which for a new consumer is 0).
+fn sampleFrequency(text: StringView) -> i64 {
+    var b = text.bytes();
+    if (b.length > 0 && b[b.length - 1] == 37u8) {
+        b = b[0..b.length - 1];
+    }
+    if (b.length == 0) {
+        return 0;
+    }
+    var neg = false;
+    var i: usize = 0;
+    if (b[0] == 43u8 || b[0] == 45u8) {
+        neg = b[0] == 45u8;
+        i = 1;
+        if (b.length == 1) {
+            return 0;
+        }
+    }
+    var n: i64 = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (c < 48u8 || c > 57u8) {
+            return 0;
+        }
+        n = n * 10 + ((c - 48u8) as i64);
+        if (n > 2147483648) {
+            return 0;
+        }
+        i += 1;
+    }
+    if (neg) {
+        n = -n;
+    }
+    if (n > 2147483647) {
+        return 0;
+    }
+    return n;
+}
+
+/// bytes.TrimSpace for ASCII white space.
+fn jsTrimSpace<region r>(b: Slice<r, u8>) -> Slice<r, u8> {
+    var a: usize = 0;
+    var e = b.length;
+    while (a < e && jsSpace(b[a])) {
+        a += 1;
+    }
+    while (e > a && jsSpace(b[e - 1])) {
+        e -= 1;
+    }
+    return b[a..e];
+}
+
+fn jsSpace(c: u8) -> bool => c == 32u8 || (c >= 9u8 && c <= 13u8);
