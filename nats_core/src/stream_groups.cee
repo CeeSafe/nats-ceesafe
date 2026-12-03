@@ -1,0 +1,1375 @@
+import json.Json;
+import json.JsonValue;
+
+// Replicated streams on this server (PLAN.md, phase 4 step 7h): a stream whose assignment places it on several
+// servers, this one among them, has a Raft group (jetstream_cluster.go's createRaftGroup), whose log carries what
+// changes the stream (monitorStream, applyStreamEntries, applyStreamMsgOp): its messages (streamMsgOp, compressed
+// past 8 KiB), message deletes (deleteMsgOp) and purges (purgeStreamOp). The group's leader is the stream's leader
+// (processStreamLeaderChange, setLeader): it takes the publishes (processClusteredInboundMsg with
+// checkMsgHeadersPreClusteredProposal's checks) and the API's message deletes and purges, proposes them, and answers
+// them once they are applied; it answers the stream's create and its info. The other members only apply.
+
+/// entryOp: streamMsgOp, purgeStreamOp, deleteMsgOp, compressedStreamMsgOp.
+const OP_STREAM_MSG: u8 = 4;
+const OP_PURGE_STREAM: u8 = 5;
+const OP_DELETE_MSG: u8 = 6;
+const OP_COMPRESSED_STREAM_MSG: u8 = 14;
+/// compressThreshold: a message's subject, reply, header and payload past this are compressed in the log.
+const COMPRESS_THRESHOLD: usize = 8192;
+/// A message's raw size in a memory store and a file store (memStoreMsgSizeRaw, fileStoreMsgSizeRaw), for discard
+/// new's count of what is in flight.
+const MEM_MSG_OVERHEAD: u64 = 16;
+const FILE_MSG_OVERHEAD: u64 = 30;
+
+/// What a subject has in flight on the leader (inflightSubjectRunningTotal): proposals not yet applied.
+struct JsInflight {
+    subject: Vector<u8>;
+    ops: u64;
+    bytes: u64;
+}
+
+/// A replicated stream's group on this server: its name, the stream, the node; whether this server leads it (as
+/// last acted on); the leader's next proposal sequence and the count of proposals that failed when applied (clseq,
+/// clfs), what is in flight, and the message ids proposed but not yet applied; the create's request, answered by
+/// the first leader (sa.responded).
+struct JsGroup {
+    name: String;
+    account: u32;
+    stream: String;
+    node: RaftNode;
+    leader: bool;
+    clseq: u64;
+    clfs: u64;
+    inflight: Vector<JsInflight>;
+    pendingIds: Vector<Vector<u8>>;
+    responded: bool;
+    reqSubject: Vector<u8>;
+    reqReply: Vector<u8>;
+    reqClient: Vector<u8>;
+}
+
+/// A group to start once its directory has been read (on a worker thread, by the task).
+public struct JsGroupOpen {
+    public name: String;
+    public dir: String;
+    account: u32;
+    stream: String;
+    peers: Vector<Vector<u8>>;
+    preferred: Vector<u8>;
+    responded: bool;
+    reqSubject: Vector<u8>;
+    reqReply: Vector<u8>;
+    reqClient: Vector<u8>;
+}
+
+/// A stream message entry's fields (decodeStreamMsg).
+struct StreamMsgEntry {
+    lseq: u64;
+    ts: i64;
+    subject: Vector<u8>;
+    reply: Vector<u8>;
+    hdr: Vector<u8>;
+    msg: Vector<u8>;
+    sourced: bool;
+}
+
+fn sgPut(out: borrow mut Vector<u8>, v: u64, n: usize) -> Result<void, AllocError> {
+    for (i in 0..n) {
+        out.push(truncate<u8>(v >> (truncate<u64>(i) * 8)))?;
+    }
+    return Ok();
+}
+
+/// encodeStreamMsgAllowCompress: the op, the sequence before it and its time, the subject, reply, header and
+/// payload with their lengths, and the flags; compressed (S2) when they come to more than 8 KiB and that is smaller.
+fn encodeStreamMsg(
+    subject: Slice<u8>,
+    reply: Slice<u8>,
+    hdr: Slice<u8>,
+    msg: Slice<u8>,
+    lseq: u64,
+    ts: i64,
+) -> Result<Vector<u8>, AllocError> {
+    var b = Vector<u8>.create();
+    b.push(OP_STREAM_MSG)?;
+    sgPut(mut b, lseq, 8)?;
+    sgPut(mut b, truncate<u64>(ts), 8)?;
+    let sl = if (subject.length > 65535) 65535 else subject.length;
+    let rl = if (reply.length > 65535) 65535 else reply.length;
+    let hl = if (hdr.length > 65535) 65535 else hdr.length;
+    sgPut(mut b, truncate<u64>(sl), 2)?;
+    b.extend(subject[0..sl])?;
+    sgPut(mut b, truncate<u64>(rl), 2)?;
+    b.extend(reply[0..rl])?;
+    sgPut(mut b, truncate<u64>(hl), 2)?;
+    b.extend(hdr[0..hl])?;
+    sgPut(mut b, truncate<u64>(msg.length), 4)?;
+    b.extend(msg)?;
+    b.push(0u8)?;
+    if (sl + rl + hl + msg.length > COMPRESS_THRESHOLD) {
+        var c = Vector<u8>.create();
+        c.push(OP_COMPRESSED_STREAM_MSG)?;
+        let compressed = match (s2EncodeBlock(b.view()[1..b.length], mut c)) {
+            Ok(x) => x,
+            Err(_) => false,
+        };
+        if (compressed && c.length < b.length) {
+            return Ok(c);
+        }
+    }
+    return Ok(b);
+}
+
+/// decodeStreamMsg: null for an entry too short for what its lengths say.
+fn decodeStreamMsg(buf: Slice<u8>) -> Result<StreamMsgEntry?, AllocError> {
+    if (buf.length < 26) {
+        return Ok(null);
+    }
+    var e = StreamMsgEntry {
+        lseq: rfGet(buf, 0, 8),
+        ts: truncate<i64>(rfGet(buf, 8, 8)),
+        subject: Vector<u8>.create(),
+        reply: Vector<u8>.create(),
+        hdr: Vector<u8>.create(),
+        msg: Vector<u8>.create(),
+        sourced: false,
+    };
+    var at: usize = 16;
+    let sl = truncate<usize>(rfGet(buf, at, 2));
+    at += 2;
+    if (buf.length - at < sl) {
+        return Ok(null);
+    }
+    e.subject.extend(buf[at..at + sl])?;
+    at += sl;
+    if (buf.length - at < 2) {
+        return Ok(null);
+    }
+    let rl = truncate<usize>(rfGet(buf, at, 2));
+    at += 2;
+    if (buf.length - at < rl) {
+        return Ok(null);
+    }
+    e.reply.extend(buf[at..at + rl])?;
+    at += rl;
+    if (buf.length - at < 2) {
+        return Ok(null);
+    }
+    let hl = truncate<usize>(rfGet(buf, at, 2));
+    at += 2;
+    if (buf.length - at < hl) {
+        return Ok(null);
+    }
+    e.hdr.extend(buf[at..at + hl])?;
+    at += hl;
+    if (buf.length - at < 4) {
+        return Ok(null);
+    }
+    let ml = truncate<usize>(rfGet(buf, at, 4));
+    at += 4;
+    if (buf.length - at < ml) {
+        return Ok(null);
+    }
+    e.msg.extend(buf[at..at + ml])?;
+    at += ml;
+    if (at < buf.length) {
+        e.sourced = (buf[at] & 1u8) != 0;
+    }
+    return Ok(Some(e));
+}
+
+/// The raw JSON of a member of an entry's document, empty when it has none.
+fn sgRaw(doc: Slice<u8>, key: StringView) -> Result<Vector<u8>, AllocError> => msRaw(doc, key, "");
+
+/// The text of a string member of a document (a group's), empty when it has none.
+fn sgText(doc: Slice<u8>, key: StringView) -> Result<Vector<u8>, AllocError> {
+    let raw = msRaw(doc, key, "")?;
+    var v = Vector<u8>.create();
+    if (raw.length >= 2 && raw[0] == 34u8) {
+        v.extend(raw.view()[1..raw.length - 1])?;
+    }
+    return Ok(v);
+}
+
+/// What a message adds to a store's bytes (memStoreMsgSizeRaw, fileStoreMsgSizeRaw).
+fn sgMsgSize(file: bool, subject: usize, hdr: usize, msg: usize) -> u64 {
+    let n = truncate<u64>(subject + hdr + msg);
+    return if (file) n + FILE_MSG_OVERHEAD else n + MEM_MSG_OVERHEAD;
+}
+
+impl JetStream {
+    // ---- The groups: started from the assignments, found, and driven.
+    /// The group named `name`.
+    fn jsGroupNamed(borrow this, name: Slice<u8>) -> usize? {
+        for (k in 0..this.jsGroups.length) {
+            if (this.jsGroups[k].name.view().bytes() == name) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// The group of the stream `name` in `account`.
+    fn jsGroupOf(borrow this, account: u32, name: Slice<u8>) -> usize? {
+        for (k in 0..this.jsGroups.length) {
+            if (this.jsGroups[k].account == account && this.jsGroups[k].stream.view().bytes() == name) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// The group of the stream at `index`, when it is replicated.
+    fn jsReplicated(borrow this, index: usize) -> usize? =>
+        this.jsGroupOf(this.streams[index].account, this.streams[index].cfg.name.view().bytes());
+
+    /// Whether the stream at `index` is replicated and this server does not lead it (a follower takes no publishes
+    /// and answers no requests).
+    fn jsFollower(borrow this, index: usize) -> bool => match (this.jsReplicated(index)) {
+        Some(k) => !this.jsGroups[k].leader,
+        null => false,
+    };
+
+    /// Whether the assignment at `i` is a replicated stream with this server among its peers.
+    fn jsMemberHere(borrow this, i: usize) -> Result<bool, RouterError> {
+        let peers = match (this.metaStreams[i].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let me = this.jsPeerId();
+        if (peers.length < 2 || me.length == 0) {
+            return Ok(false);
+        }
+        for (p in peers.iter()) {
+            if (p.view() == me.view()) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// A group's directory: <store>/jetstream/$SYS/_js_/<group>.
+    fn jsGroupDir(borrow this, name: StringView) -> Result<String, AllocError> {
+        var d = copyText(this.jsStoreRoot.view());
+        let sys =
+            if ((this.jsSystem as usize) < this.jsNames.length) this.jsNames[this.jsSystem as usize].view() else "$SYS";
+        d.append("/jetstream/")?;
+        d.append(sys)?;
+        d.append("/_js_/")?;
+        d.append(name)?;
+        return Ok(d);
+    }
+
+    /// The assignment at `at` asks for a group here: queued for the task to read its directory and start it
+    /// (processClusterCreateStream's createRaftGroup), once. `c` is the change that asked, whose request the
+    /// first leader answers (none when the log is being replayed).
+    fn jsGroupWanted(borrow mut this, account: u32, at: usize, c: borrow MetaChange?) -> Result<void, RouterError> {
+        let group = this.metaStreams[at].groupName.view();
+        if (this.jsGroupNamed(group).isSome()) {
+            return Ok();
+        }
+        for (o in this.jsGroupOpens.iter()) {
+            if (o.name.view().bytes() == group) {
+                return Ok();
+            }
+        }
+        let name = match (StringView.fromUtf8(group)) {
+            Some(v) => copyText(v),
+            null => { return Ok(); }
+        };
+        let stream = copyText(StringView.fromUtf8(this.metaStreams[at].name.view()) ?? "");
+        let dir = match (this.jsGroupDir(name.view())) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let peers = match (this.metaStreams[at].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let preferred = match (sgText(this.metaStreams[at].group.view(), "preferred")) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var open = JsGroupOpen {
+            name: name,
+            dir: dir,
+            account: account,
+            stream: stream,
+            peers: peers,
+            preferred: preferred,
+            responded: true,
+            reqSubject: Vector<u8>.create(),
+            reqReply: Vector<u8>.create(),
+            reqClient: Vector<u8>.create(),
+        };
+        match (c) {
+            Some(ch) => {
+                if (!this.metaRecovering && ch.reply.length > 0) {
+                    open.responded = false;
+                    let ok = open.reqSubject.extend(ch.subject.view()).isOk() &&
+                        open.reqReply.extend(ch.reply.view()).isOk() && open.reqClient.extend(ch.client.view()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        if (!this.jsGroupOpens.push(open).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The next group to start, for the task.
+    public fn jsGroupOpenNext(borrow mut this) -> JsGroupOpen? {
+        if (this.jsGroupOpens.length == 0) {
+            return null;
+        }
+        return Some(this.jsGroupOpens.remove(0));
+    }
+
+    /// createRaftGroup with the directory read: bootstrapped with the assignment's peers when it has no peer state
+    /// (bootstrapRaftNode, all peers known), started, and campaigning at once when this server is the preferred
+    /// peer of a new group (CampaignImmediately); then its log replayed.
+    public fn jsGroupStart(borrow mut this, open: JsGroupOpen, st: RaftDiskState) -> Result<void, RouterError> {
+        // The stream may have gone while the directory was read.
+        if (this.streamIndex(open.account, open.stream.view().bytes()).isNull() ||
+            this.jsGroupNamed(open.name.view().bytes()).isSome()) {
+            return Ok();
+        }
+        let id = this.jsPeerId();
+        var bootstrap: PeerState? = null;
+        if (st.peers.isNull()) {
+            var known = Vector<Vector<u8>>.create();
+            for (p in open.peers.iter()) {
+                if (!known.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            let size = truncate<u32>(open.peers.length);
+            bootstrap = Some(PeerState { knownPeers: known, clusterSize: size, domainExt: 0 });
+        }
+        let now = truncate<i64>(nowNs());
+        var node = match (RaftNode.open(
+            open.name.view(),
+            id.view(),
+            open.dir.view(),
+            this.jsSystem,
+            st,
+            bootstrap,
+            now,
+        )) {
+            Ok(n) => n,
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return Ok(); }
+        };
+        if (open.preferred.view() == id.view() && node.term == 0) {
+            node.campaignNow(now);
+        }
+        let g = JsGroup {
+            name: open.name,
+            account: open.account,
+            stream: open.stream,
+            node: node,
+            leader: false,
+            clseq: 0,
+            clfs: 0,
+            inflight: Vector<JsInflight>.create(),
+            pendingIds: Vector<Vector<u8>>.create(),
+            responded: open.responded,
+            reqSubject: open.reqSubject,
+            reqReply: open.reqReply,
+            reqClient: open.reqClient,
+        };
+        if (!this.jsGroups.push(g).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let k = this.jsGroups.length - 1;
+        // The log replayed at start: applied without answers.
+        this.jsGroupRecovering = true;
+        let r = this.jsGroupDrain(k);
+        this.jsGroupRecovering = false;
+        return r;
+    }
+
+    /// A group stopped and its directory removed (the node's Delete): its subscriptions end.
+    fn jsGroupDelete(borrow mut this, k: usize) -> Result<void, RouterError> {
+        var g = this.jsGroups.remove(k);
+        var cmds = Vector<Cmd>.create();
+        match (g.node.close()) {
+            Ok(c) => { cmds = c; }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        while (cmds.length > 0) {
+            if (!this.out.push(cmds.remove(0)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var ops = replace(mut g.node.ops, Vector<DiskOp>.create());
+        while (ops.length > 0) {
+            if (!this.diskOps.push(ops.remove(0)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!this.diskOps.push(DiskOp.RemoveDir(copyText(g.node.dir.view()))).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A message on one of a group's subscriptions; false when it is none of theirs.
+    fn jsGroupHandle(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let now = truncate<i64>(nowNs());
+        for (k in 0..this.jsGroups.length) {
+            let handled = match (this.jsGroups[k].node.handleMsg(w.via.view(), w.reply.view(), w.body.view(), now)) {
+                Ok(h) => h,
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => true,
+            };
+            if (handled) {
+                this.jsGroupDrain(k)?;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// The groups' timers, then what they did.
+    public fn jsGroupsTick(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.jsGroups.length) {
+            match (this.jsGroups[k].node.tick(now)) {
+                Ok() => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            this.jsGroupDrain(k)?;
+            k += 1;
+        }
+        return Ok();
+    }
+
+    /// The groups' next timer (0 for none).
+    public fn jsGroupsNext(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (g in this.jsGroups.iter()) {
+            let d = g.node.nextDeadline();
+            if (d != 0 && (next == 0 || d < next)) {
+                next = d;
+            }
+        }
+        return next;
+    }
+
+    /// The vote subject of a group whose campaign waits for its interest (SufficientInterest), for the task to ask
+    /// the router.
+    public fn jsGroupWantsInterest(borrow this) -> Vector<u8>? {
+        for (g in this.jsGroups.iter()) {
+            if (g.node.needInterest) {
+                return Some(copyBytesOf(g.node.voteSubject()));
+            }
+        }
+        return null;
+    }
+
+    /// The interest in a group's vote subject is known: its campaign goes on (or not).
+    public fn jsGroupInterest(borrow mut this, subject: Slice<u8>, count: i64) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        for (k in 0..this.jsGroups.length) {
+            if (this.jsGroups[k].node.needInterest && this.jsGroups[k].node.voteSubject() == subject) {
+                match (this.jsGroups[k].node.interestKnown(count, now)) {
+                    Ok() => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                return this.jsGroupDrain(k);
+            }
+        }
+        return Ok();
+    }
+
+    /// What a group's node committed, applied to its stream (applyStreamEntries); a change of its leader acted on
+    /// (processStreamLeaderChange); what the node did, moved to the task's queues.
+    fn jsGroupDrain(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let batch = replace(mut this.jsGroups[k].node.committed, Vector<RaftCommitted>.create());
+        var last: u64 = 0;
+        for (c in batch.iter()) {
+            for (e in c.entries.iter()) {
+                if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
+                    this.jsGroupApply(k, e.data.view())?;
+                }
+            }
+            last = c.index;
+        }
+        if (last > 0) {
+            this.jsGroups[k].node.appliedTo(last);
+        }
+        let leader = this.jsGroups[k].node.isLeader();
+        if (leader != this.jsGroups[k].leader) {
+            this.jsGroupLeaderChange(k, leader)?;
+        }
+        // Another server led first: the create was its to answer.
+        if (!leader && !this.jsGroups[k].node.leaderless()) {
+            this.jsGroups[k].responded = true;
+        }
+        var ops = replace(mut this.jsGroups[k].node.ops, Vector<DiskOp>.create());
+        while (ops.length > 0) {
+            if (!this.diskOps.push(ops.remove(0)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var cmds = replace(mut this.jsGroups[k].node.out, Vector<Cmd>.create());
+        while (cmds.length > 0) {
+            if (!this.out.push(cmds.remove(0)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    // ---- Applying the log.
+
+    /// One normal entry of a group's log, applied to its stream; the leader answers (unless the log is being
+    /// replayed).
+    fn jsGroupApply(borrow mut this, k: usize, data: Slice<u8>) -> Result<void, RouterError> {
+        let index = match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        let op = data[0];
+        if (op == OP_STREAM_MSG) {
+            return this.jsApplyMsg(k, index, data[1..data.length]);
+        }
+        if (op == OP_COMPRESSED_STREAM_MSG) {
+            var plain = Vector<u8>.create();
+            match (s2DecodeBlock(data[1..data.length], 64 * 1024 * 1024, mut plain)) {
+                Ok() => {}
+                Err(_) => { return Ok(); }
+            }
+            return this.jsApplyMsg(k, index, plain.view());
+        }
+        if (op == OP_DELETE_MSG) {
+            return this.jsApplyDelete(k, index, data[1..data.length]);
+        }
+        if (op == OP_PURGE_STREAM) {
+            return this.jsApplyPurge(k, index, data[1..data.length]);
+        }
+        return Ok();
+    }
+
+    /// Whether the group's answers are sent: its leader's, outside of a replay.
+    fn jsGroupAnswers(borrow this, k: usize) -> bool => this.jsGroups[k].leader && !this.jsGroupRecovering;
+
+    /// applyStreamMsgOp: a message the leader proposed after `lseq` (less the failed ones, clfs): skipped when
+    /// the stream has it already, a gap when it is a skip, else processed (processJetStreamMsg in its clustered
+    /// form: the checks were the leader's before it proposed); a failure counts in clfs.
+    fn jsApplyMsg(borrow mut this, k: usize, index: usize, buf: Slice<u8>) -> Result<void, RouterError> {
+        let e = match (decodeStreamMsg(buf)) {
+            Ok(Some(m)) => m,
+            Ok(null) => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // Flow control from a source's or mirror's origin: the leader answers it.
+        if (e.msg.length == 0 && e.hdr.length > 0 && e.reply.length > 0 && e.hdr.length > 13 &&
+            e.hdr.view()[0..13] == "NATS/1.0 100 ".bytes()) {
+            return Ok();
+        }
+        let last = this.streams[index].store.lastSeqNow();
+        let clfs = this.jsGroups[k].clfs;
+        if (e.lseq < clfs || e.lseq - clfs < last || (e.lseq == 0 && last != 0)) {
+            return Ok();
+        }
+        if (e.subject.length == 0 && e.ts == 0 && e.msg.length == 0 && e.hdr.length == 0) {
+            this.jsSkipRange(index, last + 1, last + 1, truncate<i64>(nowNs()))?;
+            return Ok();
+        }
+        let answers = this.jsGroupAnswers(k);
+        let wasQuiet = this.jsQuiet;
+        this.jsQuiet = !answers;
+        this.jsApplying = true;
+        let r = this.jsProcess(
+            index,
+            this.streams[index].account,
+            e.subject.view(),
+            e.reply.view(),
+            e.hdr.view(),
+            e.msg.view(),
+            e.lseq - clfs,
+            e.ts,
+            e.sourced,
+            true,
+        );
+        this.jsApplying = false;
+        this.jsQuiet = wasQuiet;
+        r?;
+        if (this.jsOutcome == OUT_FAILED) {
+            this.jsGroups[k].clfs += 1;
+        }
+        // What was in flight for its subject (and its message id) is settled.
+        this.jsSettle(k, index, e.subject.view(), e.hdr.view(), e.msg.view())?;
+        return Ok();
+    }
+
+    /// A proposal applied: one less in flight for its subject; its message id no longer pending.
+    fn jsSettle(
+        borrow mut this,
+        k: usize,
+        index: usize,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let file = !jsMemoryStorage(borrow this.streams[index].cfg);
+        let size = sgMsgSize(file, subject.length, hdr.length, msg.length);
+        var i: usize = 0;
+        while (i < this.jsGroups[k].inflight.length) {
+            if (this.jsGroups[k].inflight[i].subject.view() == subject) {
+                let f = borrow mut this.jsGroups[k].inflight[i];
+                if (f.ops > 0) {
+                    f.bytes = if (f.bytes >= size) f.bytes - size else 0;
+                    f.ops -= 1;
+                }
+                if (f.ops == 0) {
+                    let _ = this.jsGroups[k].inflight.remove(i);
+                }
+                break;
+            }
+            i += 1;
+        }
+        if (hdr.length > 0) {
+            let id = jsHeader(hdr, "Nats-Msg-Id")?;
+            if (id.length > 0) {
+                var p: usize = 0;
+                while (p < this.jsGroups[k].pendingIds.length) {
+                    if (this.jsGroups[k].pendingIds[p].view() == id.view()) {
+                        let _ = this.jsGroups[k].pendingIds.remove(p);
+                        break;
+                    }
+                    p += 1;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// The request an applied entry carries (its subject and requester), which the answer's audit names.
+    fn jsEntryRequest(borrow mut this, subject: Slice<u8>, client: Slice<u8>) -> Result<void, RouterError> {
+        this.jsReqSubject.clear();
+        this.jsReqBody.clear();
+        this.jsReqInfo.clear();
+        if (!this.jsReqSubject.extend(subject).isOk() || !this.jsReqInfo.extend(client).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// An answer to an applied entry's reply: in the system account when it came through it (an `_R_.` reply).
+    fn jsEntryAnswer(borrow mut this, account: u32, reply: Slice<u8>, out: Vector<u8>) -> Result<void, RouterError> {
+        let wasSystem = this.jsAnswerSystem;
+        this.jsAnswerSystem = reply.length > 4 && reply[0..4] == "_R_.".bytes();
+        let r = this.jsSend(account, reply, out, Counted.Request);
+        this.jsAnswerSystem = wasSystem;
+        this.jsReqSubject.clear();
+        this.jsReqInfo.clear();
+        return r;
+    }
+
+    /// deleteMsgOp: the message removed (or erased); the leader answers a client's request.
+    fn jsApplyDelete(borrow mut this, k: usize, index: usize, doc: Slice<u8>) -> Result<void, RouterError> {
+        let parsed = match (Json.parse(doc)) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let d: JsonValue? = Some(parsed);
+        let seq = jsOptU64(borrow d, "seq");
+        let noErase = jsOptBool(borrow d, "no_erase");
+        let removed = match (this.streams[index].store.removeMsg(seq, !noErase)) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.jsStoreEvents(index)?;
+        let client = match (sgRaw(doc, "client")) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (client.length == 0 || !this.jsGroupAnswers(k)) {
+            return Ok();
+        }
+        let subject = match (jsOptText(borrow d, "subject")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let reply = match (jsOptText(borrow d, "reply")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var out = Vector<u8>.create();
+        var ok = apiHead(mut out, "stream_msg_delete_response").isOk();
+        if (removed) {
+            ok = ok && out.extend(",\"success\":true}".bytes()).isOk();
+        } else {
+            var t = String.create();
+            ok = ok && t.append("sequence ").isOk() && t.appendNumber(seq).isOk() && t.append(" not found").isOk();
+            let e = jsError(400, 10043, t.view());
+            ok = ok && writeApiError(mut out, borrow e).isOk() && out.push(125u8).isOk();
+        }
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsEntryRequest(subject.view(), client.view())?;
+        return this.jsEntryAnswer(this.streams[index].account, reply.view(), out);
+    }
+
+    /// purgeStreamOp: the purge as requested, below the leader's last sequence when it names none (so that a replay
+    /// does not purge what came after); the leader answers.
+    fn jsApplyPurge(borrow mut this, k: usize, index: usize, doc: Slice<u8>) -> Result<void, RouterError> {
+        let parsed = match (Json.parse(doc)) {
+            Ok(v) => v,
+            Err(_) => { return Ok(); }
+        };
+        let d: JsonValue? = Some(parsed);
+        let lastSeq = jsOptU64(borrow d, "last_seq");
+        var seq: u64 = 0;
+        var keep: u64 = 0;
+        var filter = Vector<u8>.create();
+        var hasRequest = false;
+        let rawRequest = match (sgRaw(doc, "request")) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (rawRequest.length > 0 && rawRequest.view() != "null".bytes()) {
+            match (Json.parse(rawRequest.view())) {
+                Ok(v) => {
+                    hasRequest = true;
+                    let rq: JsonValue? = Some(v);
+                    seq = jsOptU64(borrow rq, "seq");
+                    keep = jsOptU64(borrow rq, "keep");
+                    filter = match (jsOptText(borrow rq, "filter")) {
+                        Ok(f) => f,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+        if (!hasRequest || seq == 0) {
+            if (!hasRequest || keep == 0) {
+                seq = lastSeq + 1;
+            } else if (this.jsGroupRecovering) {
+                return Ok();
+            }
+        }
+        let purged = match (this.streams[index].store.purgeEx(filter.view(), seq, keep)) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.jsStoreEvents(index)?;
+        this.jsPurgeConsumers(index, filter.view(), true)?;
+        if (!this.jsGroupAnswers(k)) {
+            return Ok();
+        }
+        let client = match (sgRaw(doc, "client")) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let subject = match (jsOptText(borrow d, "subject")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let reply = match (jsOptText(borrow d, "reply")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var out = Vector<u8>.create();
+        let ok = apiHead(mut out, "stream_purge_response").isOk() &&
+            out.extend(",\"success\":true,\"purged\":".bytes()).isOk() && jsonNumber(mut out, purged).isOk() &&
+            out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsEntryRequest(subject.view(), client.view())?;
+        return this.jsEntryAnswer(this.streams[index].account, reply.view(), out);
+    }
+
+    // ---- Leadership.
+
+    /// processStreamLeaderChange and setLeader: what was in flight forgotten; a new leader announces itself,
+    /// takes the stream's subjects (subscribeToStream) and its info subscription, and answers the create that made
+    /// the group (with the create advisory); a leader stepping down gives them up.
+    fn jsGroupLeaderChange(borrow mut this, k: usize, leader: bool) -> Result<void, RouterError> {
+        this.jsGroups[k].leader = leader;
+        this.jsGroups[k].clseq = 0;
+        this.jsGroups[k].inflight.clear();
+        this.jsGroups[k].pendingIds.clear();
+        let account = this.jsGroups[k].account;
+        let name = copyText(this.jsGroups[k].stream.view());
+        let index = match (this.streamIndex(account, name.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        var subjects = Vector<String>.create();
+        for (s in this.streams[index].cfg.subjects.iter()) {
+            if (!subjects.push(copyText(s.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!leader) {
+            if (this.streams[index].subscribed) {
+                this.jsSubscribe(account, borrow subjects, false)?;
+                this.streams[index].subscribed = false;
+            }
+            return Ok();
+        }
+        this.jsLeaderElected(k, index)?;
+        if (!this.streams[index].subscribed) {
+            this.jsSubscribe(account, borrow subjects, true)?;
+            this.streams[index].subscribed = true;
+        }
+        let responded = this.jsGroups[k].responded;
+        this.jsGroups[k].responded = true;
+        if (responded || this.jsGroupRecovering) {
+            return Ok();
+        }
+        let subject = copyBytesOf(this.jsGroups[k].reqSubject.view());
+        let client = copyBytesOf(this.jsGroups[k].reqClient.view());
+        let reply = copyBytesOf(this.jsGroups[k].reqReply.view());
+        this.jsEntryRequest(subject.view(), client.view())?;
+        let wasSystem = this.jsAnswerSystem;
+        this.jsAnswerSystem = true;
+        let r = this.jsCreated(account, reply.view(), index, "stream_create_response", true);
+        this.jsAnswerSystem = wasSystem;
+        this.jsReqSubject.clear();
+        this.jsReqInfo.clear();
+        r?;
+        return this.jsStreamAction(index, "create", "CREATED");
+    }
+
+    /// sendStreamLeaderElectAdvisory: in the stream's account and the system's (with the account named).
+    fn jsLeaderElected(borrow mut this, k: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let name = copyBytesOf(this.streams[index].cfg.name.view().bytes());
+        var replicas = Vector<u8>.create();
+        if (!this.jsPeersJson(mut replicas, k).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (pass in 0..2) {
+            if (pass == 0 && account == this.jsSystem) {
+                continue;
+            }
+            var body = Vector<u8>.create();
+            var subject = Vector<u8>.create();
+            var ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.stream_leader_elected").isOk();
+            if (pass == 1) {
+                let accountName =
+                    if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "";
+                ok = ok && jsonKey(mut body, "account", false).isOk() && jsonText(mut body, accountName.bytes()).isOk();
+            }
+            ok = ok && jsonKey(mut body, "stream", false).isOk() && jsonText(mut body, name.view()).isOk() &&
+                jsonKey(mut body, "leader", false).isOk() &&
+                jsonText(mut body, this.jsServerName.view().bytes()).isOk() &&
+                jsonKey(mut body, "replicas", false).isOk() && body.extend(replicas.view()).isOk() &&
+                this.jsDomainField(mut body).isOk() && body.push(125u8).isOk() &&
+                subject.extend("$JS.EVENT.ADVISORY.STREAM.LEADER_ELECTED.".bytes()).isOk() &&
+                subject.extend(name.view()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.jsAdvise(if (pass == 0) account else this.jsSystem, subject, body)?;
+        }
+        return Ok();
+    }
+
+    /// The other servers' names as JetStream knows them (statsz), and this one's.
+    fn jsNodeNames(borrow this) -> Result<Vector<NodeName>, AllocError> {
+        var names = Vector<NodeName>.create();
+        for (n in this.jsNodes.iter()) {
+            names.push(NodeName {
+                node: copyBytesOf(n.node.view()),
+                name: copyText(n.name.view()),
+                cluster: copyText(n.cluster.view()),
+                offline: n.offline,
+            })?;
+        }
+        names.push(NodeName {
+            node: this.jsPeerId(),
+            name: copyText(this.jsServerName.view()),
+            cluster: copyText(this.jsClusterName.view()),
+            offline: false,
+        })?;
+        return Ok(names);
+    }
+
+    /// replicas(node): each peer of the group the server knows (this one too), as Peers() reports it: the leader
+    /// knows each one's lag, a follower only whether it has heard from the leader lately.
+    fn jsPeersJson(borrow mut this, out: borrow mut Vector<u8>, k: usize) -> Result<void, AllocError> {
+        let g = this.jsGroups[k].node.report(String.create())?;
+        let names = this.jsNodeNames()?;
+        let now = truncate<i64>(nowNs());
+        let leading = g.leader.length > 0 && g.leader.view() == g.id.view();
+        var count = 0;
+        out.push(91u8)?;
+        for (p in g.peers.iter()) {
+            let n = match (jzNodeIndex(borrow names, p.id.view())) {
+                Some(n) => n,
+                null => { continue; }
+            };
+            var current = false;
+            var lag: u64 = 0;
+            if (p.id.view() == g.id.view()) {
+                current = true;
+            } else if (leading) {
+                if (g.commit > p.li) {
+                    lag = g.commit - p.li;
+                }
+                current = lag == 0;
+            } else if (p.id.view() == g.leader.view()) {
+                current = p.ts > 0 && now - p.ts <= 3 * 1000000000;
+            }
+            if (count > 0) {
+                out.push(44u8)?;
+            }
+            count += 1;
+            out.extend("{\"name\":".bytes())?;
+            jsonText(mut out, names[n].name.view().bytes())?;
+            out.extend(if (current) ",\"current\":true".bytes() else ",\"current\":false".bytes())?;
+            if (names[n].offline) {
+                out.extend(",\"offline\":true".bytes())?;
+            }
+            out.extend(",\"active\":".bytes())?;
+            jsonNumber(mut out, if (p.ts > 0 && now > p.ts) truncate<u64>(now - p.ts) else 0)?;
+            if (lag > 0) {
+                out.extend(",\"lag\":".bytes())?;
+                jsonNumber(mut out, lag)?;
+            }
+            out.extend(",\"peer\":".bytes())?;
+            jsonText(mut out, p.id.view())?;
+            out.push(125u8)?;
+        }
+        if (count == 0) {
+            out.clear();
+            out.extend("null".bytes())?;
+            return Ok();
+        }
+        out.push(93u8)?;
+        return Ok();
+    }
+
+    /// clusterInfo's replicas (PeerInfo) of a group, as a JSON array (null when there are none).
+    fn jsReplicasJson(borrow mut this, out: borrow mut Vector<u8>, k: usize) -> Result<void, AllocError> {
+        let sys = copyText(
+            if ((this.jsSystem as usize) < this.jsNames.length) this.jsNames[this.jsSystem as usize].view() else "",
+        );
+        let g = this.jsGroups[k].node.report(sys)?;
+        let names = this.jsNodeNames()?;
+        let replicas = jzReplicas(borrow g, borrow names, truncate<i64>(nowNs()))?;
+        if (replicas.length == 0) {
+            out.extend("null".bytes())?;
+            return Ok();
+        }
+        out.push(91u8)?;
+        for (i in 0..replicas.length) {
+            let r = borrow replicas[i];
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            out.extend("{\"name\":".bytes())?;
+            jsonText(mut out, r.name.view().bytes())?;
+            out.extend(if (r.current) ",\"current\":true".bytes() else ",\"current\":false".bytes())?;
+            if (r.offline) {
+                out.extend(",\"offline\":true".bytes())?;
+            }
+            out.extend(",\"active\":".bytes())?;
+            jsonNumber(mut out, r.active)?;
+            if (r.lag > 0) {
+                out.extend(",\"lag\":".bytes())?;
+                jsonNumber(mut out, r.lag)?;
+            }
+            out.extend(",\"peer\":".bytes())?;
+            jsonText(mut out, r.peer.view())?;
+            out.push(125u8)?;
+        }
+        out.push(93u8)?;
+        return Ok();
+    }
+
+    /// clusterInfo of a replicated stream: the cluster, the group, its leader and since when, the system account
+    /// that carries its traffic, and the replicas.
+    fn jsGroupClusterInfo(borrow mut this, out: borrow mut Vector<u8>, k: usize) -> Result<void, AllocError> {
+        let sys = copyText(
+            if ((this.jsSystem as usize) < this.jsNames.length) this.jsNames[this.jsSystem as usize].view() else "",
+        );
+        let g = this.jsGroups[k].node.report(copyText(sys.view()))?;
+        let names = this.jsNodeNames()?;
+        out.extend(",\"cluster\":{\"name\":".bytes())?;
+        jsonText(mut out, this.jsClusterName.view().bytes())?;
+        out.extend(",\"raft_group\":".bytes())?;
+        jsonText(mut out, this.jsGroups[k].name.view().bytes())?;
+        match (jzNodeIndex(borrow names, g.leader.view())) {
+            Some(n) => {
+                out.extend(",\"leader\":".bytes())?;
+                jsonText(mut out, names[n].name.view().bytes())?;
+            }
+            null => {}
+        }
+        if (g.leaderSince > 0) {
+            out.extend(",\"leader_since\":".bytes())?;
+            jsonTime(mut out, g.leaderSince)?;
+        }
+        out.extend(",\"system_account\":true,\"traffic_account\":".bytes())?;
+        jsonText(mut out, sys.view().bytes())?;
+        var replicas = Vector<u8>.create();
+        this.jsReplicasJson(mut replicas, k)?;
+        if (replicas.view() != "null".bytes()) {
+            out.extend(",\"replicas\":".bytes())?;
+            out.extend(replicas.view())?;
+        }
+        out.push(125u8)?;
+        return Ok();
+    }
+
+    // ---- Proposals (the leader's).
+
+    /// processClusteredInboundMsg: a publish to a replicated stream this server leads, checked as
+    /// checkMsgHeadersPreClusteredProposal checks it, then proposed after the leader's last sequence (clseq); the
+    /// PubAck comes once it is applied.
+    fn jsPropose(
+        borrow mut this,
+        k: usize,
+        index: usize,
+        published: Slice<u8>,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        if (this.streams[index].cfg.sealed) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
+        }
+        let maxSize = this.streams[index].cfg.maxMsgSize;
+        if (maxSize >= 0 && (truncate<i64>(
+            hdr.length,
+        ) > maxSize || truncate<i64>(msg.length) > maxSize - truncate<i64>(hdr.length))) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
+        }
+        // The subject the stream stores it under, for the checks.
+        var mapped = copyBytesOf(published);
+        match (borrow this.streams[index].itr) {
+            Some(tr) => {
+                match (tr.matchSubject(published)) {
+                    Ok(Some(m)) => { mapped = m; }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        let subject = mapped.view();
+        let lseq = this.streams[index].store.lastSeqNow();
+        let clfs = this.jsGroups[k].clfs;
+        if (this.jsGroups[k].clseq == 0 || this.jsGroups[k].clseq < lseq + clfs) {
+            this.jsGroups[k].clseq = lseq + clfs;
+        }
+        var msgId = Vector<u8>.create();
+        if (hdr.length > 0) {
+            if (hdr.length > 65535) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10097, "header size exceeds maximum allowed of 64k"),
+                );
+            }
+            if (jsHasHeader(hdr, "Nats-Incr")) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10168, "message counters is disabled"));
+            }
+            let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
+            if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10060, "expected stream does not match"));
+            }
+            match (messageTtl(hdr)) {
+                Some(t) => {
+                    if (t != 0 && !this.streams[index].cfg.allowMsgTtl) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(400, 10166, "per-message TTL is disabled"),
+                        );
+                    }
+                }
+                null => {
+                    if (!this.streams[index].cfg.allowMsgTtl) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(400, 10166, "per-message TTL is disabled"),
+                        );
+                    }
+                    return this.jsPubFail(account, reply, index, jsError(400, 10165, "invalid per-message TTL"));
+                }
+            }
+            msgId = jsHeader(hdr, "Nats-Msg-Id")?;
+            if (msgId.length > 0) {
+                for (p in this.jsGroups[k].pendingIds.iter()) {
+                    if (p.view() == msgId.view()) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(409, 10158, "duplicate message id is in process"),
+                        );
+                    }
+                }
+                let window = this.streams[index].cfg.duplicates;
+                match (this.jsDuplicate(index, msgId.view(), window, truncate<i64>(nowNs()))?) {
+                    Some(seq) => {
+                        if (seq > 0) {
+                            return this.jsPubAck(account, reply, index, seq, true);
+                        }
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(409, 10158, "duplicate message id is in process"),
+                        );
+                    }
+                    null => {}
+                }
+            }
+            if (jsHasHeader(hdr, "Nats-Stream-Source")) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10227, "message stream source header is not allowed"),
+                );
+            }
+            match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
+                Some(want) => {
+                    let mlseq = this.jsGroups[k].clseq - clfs;
+                    if (want != mlseq) {
+                        return this.jsPubFail(account, reply, index, jsWrongLastSequence(mlseq)?);
+                    }
+                    if (this.jsGroups[k].inflight.length > 0) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(400, 10164, "wrong last sequence"),
+                        );
+                    }
+                }
+                null => {}
+            }
+            let perSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence")?;
+            let forSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence-Subject")?;
+            match (jsDecimal(perSubject.view())) {
+                Some(want) => {
+                    let seqSubj = copyBytesOf(if (forSubject.length > 0) forSubject.view() else subject);
+                    for (f in this.jsGroups[k].inflight.iter()) {
+                        if (f.subject.view() == seqSubj.view()) {
+                            return this.jsPubFail(
+                                account,
+                                reply,
+                                index,
+                                jsError(400, 10164, "wrong last sequence"),
+                            );
+                        }
+                    }
+                    var last: u64 = 0;
+                    var failed = false;
+                    match (this.streams[index].store.loadLastSeq(seqSubj.view())) {
+                        Ok(s) => { last = s; }
+                        Err(StoreError.NotFound) => { failed = want != 0; }
+                        Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                        Err(_) => { failed = true; }
+                    }
+                    if (failed || last != want) {
+                        return this.jsPubFail(account, reply, index, jsWrongLastSequence(last)?);
+                    }
+                }
+                null => {
+                    if (forSubject.length > 0) {
+                        return this.jsPubFail(
+                            account,
+                            reply,
+                            index,
+                            jsError(400, 10193, "missing sequence for expected last sequence per subject"),
+                        );
+                    }
+                }
+            }
+            if (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next")) {
+                return this.jsPubFail(account, reply, index, jsError(400, 10188, "message schedules is disabled"));
+            }
+            if (jsHasHeader(hdr, "Nats-Scheduler")) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10212, "message schedules invalid scheduler"),
+                );
+            }
+            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            if (rollup.length > 0) {
+                if (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge) {
+                    return this.jsPubFail(account, reply, index, jsError(500, 10111, "rollup not permitted"));
+                }
+                if (rollup.view() != "sub".bytes() && rollup.view() != "all".bytes()) {
+                    var d = String.create();
+                    var q = Vector<u8>.create();
+                    let ok = jsonText(mut q, rollup.view()).isOk() && d.append("rollup value invalid: ").isOk() &&
+                        d.append(StringView.fromUtf8(q.view()) ?? "").isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return this.jsPubFail(account, reply, index, jsError(500, 10111, d.view()));
+                }
+            }
+        }
+        // Discard new: what is stored and in flight against the limits.
+        let file = !jsMemoryStorage(borrow this.streams[index].cfg);
+        let size = sgMsgSize(file, subject.length, hdr.length, msg.length);
+        if (this.streams[index].cfg.discardNew) {
+            let maxMsgs = this.streams[index].cfg.maxMsgs;
+            let maxBytes = this.streams[index].cfg.maxBytes;
+            if (maxMsgs > 0 || maxBytes > 0) {
+                let st = match (this.streams[index].store.state()) {
+                    Ok(s) => s,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                var msgs = st.msgs + 1;
+                var bytes = st.bytes + size;
+                for (f in this.jsGroups[k].inflight.iter()) {
+                    msgs += f.ops;
+                    bytes += f.bytes;
+                }
+                if (maxMsgs > 0 && msgs > truncate<u64>(maxMsgs)) {
+                    return this.jsPubFail(account, reply, index, jsError(503, 10077, "maximum messages exceeded"));
+                }
+                if (maxBytes > 0 && bytes > truncate<u64>(maxBytes)) {
+                    return this.jsPubFail(account, reply, index, jsError(503, 10077, "maximum bytes exceeded"));
+                }
+            }
+        }
+        // Proposed: the original subject (each member transforms it), after clseq.
+        let now = truncate<i64>(nowNs());
+        let entry = match (encodeStreamMsg(published, reply, hdr, msg, this.jsGroups[k].clseq, now)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.jsGroups[k].node.propose(entry, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return Ok(); }
+        }
+        this.jsGroups[k].clseq += 1;
+        var found = false;
+        for (i in 0..this.jsGroups[k].inflight.length) {
+            if (this.jsGroups[k].inflight[i].subject.view() == subject) {
+                this.jsGroups[k].inflight[i].ops += 1;
+                this.jsGroups[k].inflight[i].bytes += size;
+                found = true;
+            }
+        }
+        if (!found) {
+            let f = JsInflight { subject: copyBytesOf(subject), ops: 1, bytes: size };
+            if (!this.jsGroups[k].inflight.push(f).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (msgId.length > 0 && !this.jsGroups[k].pendingIds.push(msgId).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsGroupDrain(k);
+    }
+
+    /// jsClusteredMsgDeleteRequest: the delete proposed with its request (streamMsgDelete).
+    fn jsProposeDelete(
+        borrow mut this,
+        k: usize,
+        reply: Slice<u8>,
+        seq: u64,
+        noErase: bool,
+    ) -> Result<void, RouterError> {
+        var b = Vector<u8>.create();
+        var ok = b.push(OP_DELETE_MSG).isOk() && b.push(123u8).isOk();
+        if (this.jsReqInfo.length > 0) {
+            ok = ok && b.extend("\"client\":".bytes()).isOk() && b.extend(this.jsReqInfo.view()).isOk() &&
+                b.push(44u8).isOk();
+        }
+        ok = ok && b.extend("\"stream\":".bytes()).isOk() &&
+            jsonText(mut b, this.jsGroups[k].stream.view().bytes()).isOk() && b.extend(",\"seq\":".bytes()).isOk() &&
+            jsonNumber(mut b, seq).isOk();
+        if (noErase) {
+            ok = ok && b.extend(",\"no_erase\":true".bytes()).isOk();
+        }
+        ok = ok && b.extend(",\"subject\":".bytes()).isOk() && jsonText(mut b, this.jsReqSubject.view()).isOk() &&
+            b.extend(",\"reply\":".bytes()).isOk() && jsonText(mut b, reply).isOk() && b.extend("}\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeEntry(k, b);
+    }
+
+    /// jsClusteredStreamPurgeRequest: the purge proposed with the stream's last sequence and the request
+    /// (streamPurge; the request only when one was given).
+    fn jsProposePurge(
+        borrow mut this,
+        k: usize,
+        index: usize,
+        reply: Slice<u8>,
+        given: bool,
+        seq: u64,
+        filter: Slice<u8>,
+        keep: u64,
+    ) -> Result<void, RouterError> {
+        let last = this.streams[index].store.lastSeqNow();
+        var b = Vector<u8>.create();
+        var ok = b.push(OP_PURGE_STREAM).isOk() && b.push(123u8).isOk();
+        if (this.jsReqInfo.length > 0) {
+            ok = ok && b.extend("\"client\":".bytes()).isOk() && b.extend(this.jsReqInfo.view()).isOk() &&
+                b.push(44u8).isOk();
+        }
+        ok = ok && b.extend("\"stream\":".bytes()).isOk() &&
+            jsonText(mut b, this.jsGroups[k].stream.view().bytes()).isOk() &&
+            b.extend(",\"last_seq\":".bytes()).isOk() && jsonNumber(mut b, last).isOk() &&
+            b.extend(",\"subject\":".bytes()).isOk() && jsonText(mut b, this.jsReqSubject.view()).isOk() &&
+            b.extend(",\"reply\":".bytes()).isOk() && jsonText(mut b, reply).isOk();
+        if (given) {
+            ok = ok && b.extend(",\"request\":{".bytes()).isOk();
+            var first = true;
+            if (seq > 0) {
+                ok = ok && b.extend("\"seq\":".bytes()).isOk() && jsonNumber(mut b, seq).isOk();
+                first = false;
+            }
+            if (filter.length > 0) {
+                ok = ok && (first || b.push(44u8).isOk()) && b.extend("\"filter\":".bytes()).isOk() &&
+                    jsonText(mut b, filter).isOk();
+                first = false;
+            }
+            if (keep > 0) {
+                ok = ok && (first || b.push(44u8).isOk()) && b.extend("\"keep\":".bytes()).isOk() &&
+                    jsonNumber(mut b, keep).isOk();
+            }
+            ok = ok && b.push(125u8).isOk();
+        }
+        ok = ok && b.extend("}\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsProposeEntry(k, b);
+    }
+
+    fn jsProposeEntry(borrow mut this, k: usize, entry: Vector<u8>) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        match (this.jsGroups[k].node.propose(entry, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return Ok(); }
+        }
+        return this.jsGroupDrain(k);
+    }
+}
