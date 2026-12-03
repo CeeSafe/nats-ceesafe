@@ -1722,7 +1722,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 4. The file store: block files, the index, recovery after a restart or a crash, compaction; then compression and encryption. A directory written by either server is read by the other | 4a **done** 2026-12-01 (HighwayHash, the file store's semantics, the directory written and recovered, read across the two servers); 4b **done** 2026-12-01 (erasure, blocks, compaction, recovery as history; index.db left to nats-server); 4c **done** 2026-12-01 (consumers on disk and recovered, read across the two servers); 4d **done** 2026-12-02 (S2 compression of blocks, read across the two servers; emptied blocks removed); 4e **done** 2026-12-02 (encryption at rest: XChaCha20-Poly1305 and AES-GCM in CeeSafe, key files, conversions, read across the two servers) | `highwayhash.cee`, `crypt.cee`, `store.cee` (file mode), `filestore.cee`, `consumerstore.cee` |
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
-| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer) |
+| 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies) |
 | 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | | |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
@@ -2410,6 +2410,40 @@ What was run, 2026-12-03:
   leader depends on which servers' votes count; this server does not answer the API as meta leader yet).
 - `jetstream_tests.cee`'s `placementIsKept` (nats-server's assigned configuration written back byte for byte),
   `meta_state_tests.cee` (the changes and their replies).
+
+**Step 7c, R1 consumers on those streams** (2026-12-03; jetstream_cluster.go's processConsumerAssignment,
+processClusterCreateConsumer, processConsumerLeaderChangeWithAssignment, processConsumerRemoval,
+processClusterDeleteConsumer, handleClusterConsumerInfoRequest, sendConsumerAssignmentDelete; consumer.go's
+deleteNotActive; client.go's processMsgResults and jsAckDeliverIdx). Traced first (raft/trace7c.py: durable, the same
+create again, an update by another filter, info, names, list, pulls and an ack, an ephemeral that expires, a push
+consumer whose interest comes later, delete, a missing consumer, the stream deleted with its consumers):
+- **Who answers what:** the meta leader takes create, delete, names and list (its entries come from the consumer's
+  server through `$JSC.CI.<account>.<stream>.<consumer>`); the consumer's server makes it from the assignment (with
+  the meta leader's name for an ephemeral and the assignment's created time) and answers the create (the consumer's
+  info, also for the same configuration again and for an update), the delete, info, and the pulls on the consumer's
+  own subject. A cluster's consumer info carries `"cluster":{"name","leader"}` after num_pending.
+- **Inactivity:** an ephemeral (or any assigned consumer) gone inactive is not deleted where it is: its server asks the
+  meta leader (`$SYS.JSC.CONSUMER.ASSIGNMENT.DELETE` with account, stream, consumer and created time), keeps it until
+  the removal is applied, and asks again after 30 seconds (consumerNotActiveStartInterval). A mirror's or a source's
+  own consumers are not assigned and go as before.
+- **Deliveries across servers:** a delivery is routed by its deliver subject (pa.subject) and shown with the stream's
+  subject (pa.deliver). On a route, leaf or gateway it goes by the deliver subject with the shown one after the ack
+  reply's `@` (`$JS.ACK....@o1.b`); the receiving server matches on the routed subject and shows the one after the
+  `@`, the reply without it. Both sides were missing here: messages pulled or pushed from this server reached a client
+  of another server under the deliver subject (the inbox), and nats-server's deliveries to this server's clients would
+  have shown the inbox too.
+- **Push consumers made from an assignment:** their deliver subjects' interest is asked of the router and watched by
+  JetStream's task after the work that made them (as for push consumers recovered at start).
+- **Not done yet:** as in 7b, the advisories; a consumer assignment this server cannot carry out is not reported back
+  (`$SYS.JSC.CONSUMER.ASSIGNMENT.RESULT`); consumers with more replicas.
+
+What was run, 2026-12-03:
+- trace7c.py on ns ns ns and cs ns ns, memory and file storage: the answers, deliveries and the cluster's
+  `$JSC`/`$SYS.JSC` traffic the same, but for `_nats.ver`, the advisories and the ephemeral's random name; an
+  ephemeral's delete is asked about 3.9 seconds after its create with a 3-second threshold on both. restart7b.py with
+  a durable consumer on the file stream (two pulled, one acked): its delivered and ack floor positions and pending
+  counts the same after this server's restart.
+- `cluster_tests.cee`'s `jsAckRepliesCarryTheShownSubject` (jsAckDeliverIdx's rules).
 
 ## Later phases
 

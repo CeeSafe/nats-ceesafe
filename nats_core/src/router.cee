@@ -1805,8 +1805,8 @@ public struct Router {
     fn sendRouteTargets(
         borrow mut this,
         account: u32,
-        subject: Slice<u8>,
-        reply: Slice<u8>?,
+        subject0: Slice<u8>,
+        reply0: Slice<u8>?,
         hdr: i64,
         message: Slice<u8>,
     ) -> Result<bool, RouterError> {
@@ -1814,6 +1814,28 @@ public struct Router {
             return Ok(false);
         }
         let targets = replace(mut this.routeTargets, Vector<RouteTarget>.create());
+        // A JetStream delivery (routed by its deliver subject, shown with the stream's): across a route, leaf or
+        // gateway it goes by the subject it is routed by, with the shown one after its reply's `@`
+        // (processMsgResults' sendToRoutesOrLeafs, where pa.deliver is the shown subject); the other side takes it
+        // apart.
+        var jsReply = Vector<u8>.create();
+        let shownSubject = copyBytesOf(this.deliverAs.view());
+        let reply = if (shownSubject.length > 0) match (reply0) {
+            Some(r) => {
+                if (jsAckDeliverIdx(r).isNull()) {
+                    let ok = jsReply.extend(r).isOk() && jsReply.push(64u8).isOk() &&
+                        jsReply.extend(shownSubject.view()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    Some(jsReply.view())
+                } else {
+                    Some(r)
+                }
+            }
+            null => null,
+        } else reply0;
+        let subject = subject0;
         // To a gateway, a reply a recent subscription here listens on is mapped to come back to this server.
         var mapped = Vector<u8>.create();
         let mapReply = match (reply) {
@@ -4849,16 +4871,50 @@ public struct Router {
                             s[12..18],
                             a,
                         ) else null;
+                        // A JetStream delivery: `$JS.ACK...@<shown>` routes by the subject it came with and shows the
+                        // one after the `@` (processMsgResults).
+                        var jsDeliver = Vector<u8>.create();
+                        var jsAck = Vector<u8>.create();
+                        let split = match (borrow reply) {
+                            Some(r) => match (jsAckDeliverIdx(r.view())) {
+                                Some(at) => {
+                                    let ok = jsAck.extend(r.view()[0..at]).isOk() &&
+                                        jsDeliver.extend(r.view()[at + 1..r.length]).isOk();
+                                    if (!ok) {
+                                        return Err(RouterError.NoMemory);
+                                    }
+                                    true
+                                }
+                                null => false,
+                            },
+                            null => false,
+                        };
                         let done = match (elsewhere) {
                             Some(route) => this.forwardTo(route, a, s, reply, hdr, message.view()),
-                            null => this.publishIn(
-                                id,
-                                a,
-                                if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
-                                reply,
-                                hdr,
-                                message.view(),
-                            ),
+                            null => {
+                                if (split) {
+                                    this.deliverAs = jsDeliver;
+                                    let sent = this.publishIn(
+                                        id,
+                                        a,
+                                        s,
+                                        Some(jsAck),
+                                        hdr,
+                                        message.view(),
+                                    );
+                                    this.deliverAs = Vector<u8>.create();
+                                    sent
+                                } else {
+                                    this.publishIn(
+                                        id,
+                                        a,
+                                        if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
+                                        reply,
+                                        hdr,
+                                        message.view(),
+                                    )
+                                }
+                            }
                         };
                         this.fromRoute = false;
                         this.fromLeaf = 0;
@@ -6276,4 +6332,21 @@ public struct Router {
         this.dirty.clear();
         return Ok(worst);
     }
+}
+
+/// jsAckDeliverIdx: where a `$JS.ACK.` reply's deliver subject starts (its `@`, after the token's eight dots), when it
+/// carries one.
+fn jsAckDeliverIdx(reply: Slice<u8>) -> usize? {
+    if (reply.length < 8 || reply[0..8] != "$JS.ACK.".bytes()) {
+        return null;
+    }
+    var dots: usize = 0;
+    for (i in 0..reply.length) {
+        if (reply[i] == 46u8) {
+            dots += 1;
+        } else if (reply[i] == 64u8 && dots >= 8) {
+            return Some(i);
+        }
+    }
+    return null;
 }

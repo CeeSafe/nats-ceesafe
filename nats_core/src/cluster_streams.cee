@@ -1,3 +1,5 @@
+import json.Json;
+
 // Clustered JetStream's streams on this server (PLAN.md, phase 4 step 7b): what the meta group's assignments ask of
 // it (jetstream_cluster.go's processStreamAssignment, processClusterCreateStream, processUpdateStreamAssignment,
 // processClusterUpdateStream, processStreamRemoval, processClusterDeleteStream and processStreamLeaderChange's
@@ -46,6 +48,9 @@ impl JetStream {
                 this.jsClusterReconcile()?;
             } else if (c.op == META_ASSIGN_STREAM || c.op == META_UPDATE_STREAM || c.op == META_REMOVE_STREAM) {
                 this.jsClusterStream(c)?;
+            } else if (c.op == META_ASSIGN_CONSUMER || c.op == META_ASSIGN_COMPRESSED_CONSUMER ||
+                c.op == META_REMOVE_CONSUMER) {
+                this.jsClusterConsumer(c)?;
             }
         }
         return Ok();
@@ -82,7 +87,7 @@ impl JetStream {
                 this.jsClusterDrop(account, k)?;
             }
         }
-        return Ok();
+        return this.jsClusterConsumersReconcile();
     }
 
     /// One stream's assignment changed: made, updated or removed here as it asks, and the request answered (by the
@@ -205,6 +210,14 @@ impl JetStream {
         if (!ok || !this.out.push(if (on) Cmd.JsSub(this.jsSystem, s) else Cmd.JsUnsub(this.jsSystem, s)).isOk()) {
             return Err(RouterError.NoMemory);
         }
+        // Its consumers' $JSC.CI.<account>.<stream>.* (each consumer's leader takes its own; here they are all
+        // this server's).
+        var c = Vector<u8>.create();
+        let ok2 = c.extend(JSC_CONSUMER_INFO.bytes()).isOk() && c.extend(accountName.bytes()).isOk() &&
+            c.push(46u8).isOk() && c.extend(name.bytes()).isOk() && c.extend(".*".bytes()).isOk();
+        if (!ok2 || !this.out.push(if (on) Cmd.JsSub(this.jsSystem, c) else Cmd.JsUnsub(this.jsSystem, c)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
         return Ok();
     }
 
@@ -228,8 +241,33 @@ impl JetStream {
             this.jsClusterStreamInfo(subject[JSC_STREAM_INFO.length()..subject.length], w.reply.view())?;
             return Ok(true);
         }
+        if (w.account == this.jsSystem && subject.length > JSC_CONSUMER_INFO.length() &&
+            subject[0..JSC_CONSUMER_INFO.length()] == JSC_CONSUMER_INFO.bytes()) {
+            this.jsClusterConsumerInfo(subject[JSC_CONSUMER_INFO.length()..subject.length], w.reply.view())?;
+            return Ok(true);
+        }
         if (!w.api) {
             return Ok(false);
+        }
+        // CONSUMER.INFO.<stream>.<consumer>, for a consumer here.
+        let ci = "$JS.API.CONSUMER.INFO.";
+        if (subject.length > ci.length() && subject[0..ci.length()] == ci.bytes()) {
+            let rest = subject[ci.length()..subject.length];
+            var dot: usize = 0;
+            while (dot < rest.length && rest[dot] != 46u8) {
+                dot += 1;
+            }
+            if (dot < rest.length) {
+                match (this.streamIndex(w.account, rest[0..dot])) {
+                    Some(s) => {
+                        if (this.consumerIndex(s, rest[dot + 1..rest.length]).isSome()) {
+                            this.jsApi(w)?;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            return Ok(true);
         }
         let prefixes = [
             "$JS.API.STREAM.INFO.",
@@ -263,6 +301,237 @@ impl JetStream {
         var body = Vector<u8>.create();
         let none = Vector<SubjectState>.create();
         this.jsStreamInfoBody(mut body, index, false, true, borrow none, false)?;
+        var out = Vector<u8>.create();
+        let ok = out.push(123u8).isOk() && out.extend(body.view()[1..body.length]).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(this.jsSystem, reply, out, Counted.Uncounted);
+    }
+}
+
+/// clusterConsumerInfoT
+const JSC_CONSUMER_INFO: StringView = "$JSC.CI.";
+/// consumerAssignmentDeleteSubj
+const JSC_CONSUMER_DELETE: StringView = "$SYS.JSC.CONSUMER.ASSIGNMENT.DELETE";
+/// consumerNotActiveStartInterval: how long an inactive consumer waits for the meta leader to remove it before it
+/// asks again.
+const CONSUMER_NOT_ACTIVE_RETRY: i64 = 30000000000;
+
+impl JetStream {
+    /// The assignment of consumer `name` in the stream assignment at `at`.
+    fn jsAssignedConsumer(borrow this, at: usize, name: Slice<u8>) -> usize? {
+        for (k in 0..this.metaStreams[at].consumers.length) {
+            if (this.metaStreams[at].consumers[k].name.view() == name) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// Whether the consumer assignment (at, k) places it on this server alone.
+    fn jsConsumerPlacedHere(borrow this, at: usize, k: usize) -> Result<bool, RouterError> {
+        let peers = match (this.metaStreams[at].consumers[k].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let me = this.jsPeerId();
+        return Ok(peers.length == 1 && me.length > 0 && peers[0].view() == me.view());
+    }
+
+    /// One consumer's assignment changed (processConsumerAssignment, processClusterCreateConsumer,
+    /// processConsumerRemoval, processClusterDeleteConsumer): made, updated or removed here, and answered.
+    fn jsClusterConsumer(borrow mut this, c: borrow MetaChange) -> Result<void, RouterError> {
+        let account = this.jsAccountNamed(c.account.view()) ?? { return Ok(); };
+        let stream = this.streamIndex(account, c.stream.view()) ?? { return Ok(); };
+        let reply = if (this.metaRecovering) "".bytes() else c.reply.view();
+        let local = this.consumerIndex(stream, c.consumer.view());
+        if (c.op == META_REMOVE_CONSUMER) {
+            match (local) {
+                Some(i) => {
+                    this.jsConsumerDrop(stream, i)?;
+                    var out = Vector<u8>.create();
+                    let ok = apiHead(mut out, "consumer_delete_response").isOk() &&
+                        out.extend(",\"success\":true}".bytes()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return this.jsQuietSend(account, reply, out);
+                }
+                null => { return Ok(); }
+            }
+        }
+        let at = metaStreamAt(borrow this.metaStreams, c.account.view(), c.stream.view()) ?? { return Ok(); };
+        let k = this.jsAssignedConsumer(at, c.consumer.view()) ?? { return Ok(); };
+        if (!this.jsConsumerPlacedHere(at, k)?) {
+            match (local) {
+                Some(i) => { this.jsConsumerDrop(stream, i)?; }
+                null => {}
+            }
+            return Ok();
+        }
+        return this.jsClusterConsumerEnsure(account, stream, at, k, reply);
+    }
+
+    /// The consumer assignment (at, k) made true on the stream at `stream` here, then the create's answer to
+    /// `reply` (the consumer's info).
+    fn jsClusterConsumerEnsure(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        at: usize,
+        k: usize,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let doc = match (Json.parse(this.metaStreams[at].consumers[k].configJson())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let cfg = match (decodeConsumerCfg(borrow doc)) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        let createdText = this.metaStreams[at].consumers[k].createdJson();
+        let created = if (createdText.length >= 2) parseRfc3339(
+            createdText[1..createdText.length - 1],
+        ) ?? truncate<i64>(
+            nowNs(),
+        ) else truncate<i64>(nowNs());
+        let name = copyText(StringView.fromUtf8(this.metaStreams[at].consumers[k].name.view()) ?? "");
+        let rk = "consumer_create_response";
+        this.jsQuiet = reply.length == 0;
+        this.jsAnswerSystem = true;
+        let r = match (this.consumerIndex(stream, name.view().bytes())) {
+            null => this.jsClusterConsumerMake(account, stream, name, cfg, created, reply),
+            Some(i) => {
+                if (!sameConsumerCfg(borrow this.streams[stream].consumers[i].cfg, borrow cfg)) {
+                    this.jsConsumerUpdateTo(account, stream, i, cfg)?;
+                }
+                this.jsConsumerAnswerWith(account, reply, rk, stream, i, "".bytes())
+            }
+        };
+        this.jsQuiet = false;
+        this.jsAnswerSystem = false;
+        return r;
+    }
+
+    fn jsClusterConsumerMake(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        name: String,
+        cfg: ConsumerCfg,
+        created: i64,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let index = this.jsConsumerMake(stream, name, cfg, created)?;
+        // A push consumer's deliver subject: its interest asked of the router by the task, and watched.
+        if (!this.streams[stream].consumers[index].isPull()) {
+            let c = borrow this.streams[stream].consumers[index];
+            let hint = JsPushHint {
+                account: account,
+                subject: copyBytesOf(c.cfg.deliverSubject.view().bytes()),
+                queue: copyBytesOf(c.cfg.deliverGroup.view().bytes()),
+                interest: false,
+            };
+            if (!this.jsWatchQueue.push(hint).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.jsConsumerAnswerWith(account, reply, "consumer_create_response", stream, index, "".bytes())?;
+        return this.jsGather(account, stream, index);
+    }
+
+    /// A snapshot replaced the assignments: the consumers of the streams here made true, and the assigned ones no
+    /// longer assigned here dropped (a mirror's or a source's own consumers are not assigned and stay).
+    fn jsClusterConsumersReconcile(borrow mut this) -> Result<void, RouterError> {
+        var s: usize = 0;
+        while (s < this.streams.length) {
+            let account = this.streams[s].account;
+            let accountName = copyText(
+                if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "",
+            );
+            let streamName = copyText(this.streams[s].cfg.name.view());
+            match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName.view().bytes())) {
+                Some(at) => {
+                    for (k in 0..this.metaStreams[at].consumers.length) {
+                        if (this.jsConsumerPlacedHere(at, k)?) {
+                            this.jsClusterConsumerEnsure(account, s, at, k, "".bytes())?;
+                        }
+                    }
+                    var i: usize = 0;
+                    while (i < this.streams[s].consumers.length) {
+                        let c = borrow this.streams[s].consumers[i];
+                        let keep = c.cfg.direct || match (this.jsAssignedConsumer(at, c.name.view().bytes())) {
+                            Some(k) => this.jsConsumerPlacedHere(at, k)?,
+                            null => false,
+                        };
+                        if (keep) {
+                            i += 1;
+                        } else {
+                            this.jsConsumerDrop(s, i)?;
+                        }
+                    }
+                }
+                null => {}
+            }
+            s += 1;
+        }
+        return Ok();
+    }
+
+    /// deleteNotActive in a cluster: an inactive consumer the meta layer assigned asks the meta leader to remove it
+    /// (consumerAssignmentDelete, with its created time) and stays until the removal is applied, asking again after
+    /// a while; true when it asked (or is not this server's to delete alone).
+    fn jsAskConsumerDelete(borrow mut this, stream: usize, index: usize, now: i64) -> Result<bool, RouterError> {
+        if (!this.jsClustered || this.streams[stream].consumers[index].cfg.direct) {
+            return Ok(false);
+        }
+        let account = this.streams[stream].account;
+        let accountName = copyText(
+            if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "",
+        );
+        let streamName = copyText(this.streams[stream].cfg.name.view());
+        let name = copyText(this.streams[stream].consumers[index].name.view());
+        let at = match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName.view().bytes())) {
+            Some(a) => a,
+            null => { return Ok(false); }
+        };
+        let k = match (this.jsAssignedConsumer(at, name.view().bytes())) {
+            Some(k) => k,
+            null => { return Ok(false); }
+        };
+        var body = Vector<u8>.create();
+        let ok = body.extend("{\"account\":".bytes()).isOk() && jsonText(mut body, accountName.view().bytes()).isOk() &&
+            body.extend(",\"stream\":".bytes()).isOk() && jsonText(mut body, streamName.view().bytes()).isOk() &&
+            body.extend(",\"consumer\":".bytes()).isOk() && jsonText(mut body, name.view().bytes()).isOk() &&
+            body.extend(",\"created\":".bytes()).isOk() &&
+            body.extend(this.metaStreams[at].consumers[k].createdJson()).isOk() && body.push(125u8).isOk();
+        var subject = Vector<u8>.create();
+        if (!ok || !subject.extend(JSC_CONSUMER_DELETE.bytes()).isOk() ||
+            !this.out.push(Cmd.JsPublish(this.jsSystem, subject, body)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.streams[stream].consumers[index].deleteAt = now + CONSUMER_NOT_ACTIVE_RETRY;
+        return Ok(true);
+    }
+
+    /// handleClusterConsumerInfoRequest: the consumer's info (static metadata only) for the meta leader's list.
+    fn jsClusterConsumerInfo(borrow mut this, rest: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+        var dots = Vector<usize>.create();
+        for (i in 0..rest.length) {
+            if (rest[i] == 46u8 && !dots.push(i).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (dots.length != 2) {
+            return Ok();
+        }
+        let account = this.jsAccountNamed(rest[0..dots[0]]) ?? { return Ok(); };
+        let stream = this.streamIndex(account, rest[dots[0] + 1..dots[1]]) ?? { return Ok(); };
+        let index = this.consumerIndex(stream, rest[dots[1] + 1..rest.length]) ?? { return Ok(); };
+        var body = Vector<u8>.create();
+        this.jsConsumerInfoBody(mut body, stream, index, true)?;
         var out = Vector<u8>.create();
         let ok = out.push(123u8).isOk() && out.extend(body.view()[1..body.length]).isOk() && out.push(125u8).isOk();
         if (!ok) {

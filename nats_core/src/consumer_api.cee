@@ -115,6 +115,13 @@ impl JetStream {
             jsonNumber(mut out, redelivered).isOk() && out.extend(",\"num_waiting\":".bytes()).isOk() &&
             jsonNumber(mut out, waiting as u64).isOk() && out.extend(",\"num_pending\":".bytes()).isOk() &&
             jsonNumber(mut out, pending).isOk();
+        if (this.jsClustered) {
+            // clusterInfo of an R1 consumer: the cluster's name and this server as its leader.
+            ok = ok && out.extend(",\"cluster\":{\"name\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsClusterName.view().bytes()).isOk() &&
+                out.extend(",\"leader\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsServerName.view().bytes()).isOk() && out.push(125u8).isOk();
+        }
         if (!c.isPull() && c.active) {
             ok = ok && out.extend(",\"push_bound\":true".bytes()).isOk();
         }
@@ -399,35 +406,65 @@ impl JetStream {
                             Ok() => {}
                             Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
                         }
-                        let defaulted = cfg.durable.view().length() == 0 && cfg.inactiveThreshold <= 0;
-                        jsEphemeralThreshold(mut cfg);
-                        let moved = this.streams[stream].consumers[i].cfg.deliverSubject.view() !=
-                            cfg.deliverSubject.view();
-                        if (moved) {
-                            // updateDeliverSubject: the old subject's watch ends, the new one's is taken.
-                            let old = borrow this.streams[stream].consumers[i].cfg;
-                            var s = Vector<u8>.create();
-                            var q = Vector<u8>.create();
-                            if (!s.extend(old.deliverSubject.view().bytes()).isOk() ||
-                                !q.extend(old.deliverGroup.view().bytes()).isOk() ||
-                                !this.out.push(Cmd.JsUnwatch(account, s, q)).isOk()) {
-                                return Err(RouterError.NoMemory);
-                            }
-                        }
-                        this.streams[stream].consumers[i].cfg = cfg;
-                        this.streams[stream].consumers[i].defaultThreshold = defaulted;
-                        this.jsConsumerDiskMeta(stream, i, false)?;
-                        if (moved) {
-                            this.jsPushStarts(stream, i);
-                        }
-                        this.jsArmDeletion(stream, i);
+                        this.jsConsumerUpdateTo(account, stream, i, cfg)?;
                     }
                     return this.jsConsumerAnswerWith(account, reply, rk, stream, i, identity.view());
                 }
                 null => {}
             }
         }
-        if (req.action.view() == "update") {
+        return this.jsConsumerCreateNew(account, reply, rk, stream, cfg, req.action.view(), identity.view());
+    }
+
+    /// A consumer's configuration changed to one checked (updateConfig): its deliver subject's watch moved, its
+    /// metadata written, its inactivity timer set again.
+    fn jsConsumerUpdateTo(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        i: usize,
+        cfg0: ConsumerCfg,
+    ) -> Result<void, RouterError> {
+        var cfg = cfg0;
+        let defaulted = cfg.durable.view().length() == 0 && cfg.inactiveThreshold <= 0;
+        jsEphemeralThreshold(mut cfg);
+        let moved = this.streams[stream].consumers[i].cfg.deliverSubject.view() !=
+            cfg.deliverSubject.view();
+        if (moved) {
+            // updateDeliverSubject: the old subject's watch ends, the new one's is taken.
+            let old = borrow this.streams[stream].consumers[i].cfg;
+            var s = Vector<u8>.create();
+            var q = Vector<u8>.create();
+            if (!s.extend(old.deliverSubject.view().bytes()).isOk() ||
+                !q.extend(old.deliverGroup.view().bytes()).isOk() ||
+                !this.out.push(Cmd.JsUnwatch(account, s, q)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.streams[stream].consumers[i].cfg = cfg;
+        this.streams[stream].consumers[i].defaultThreshold = defaulted;
+        this.jsConsumerDiskMeta(stream, i, false)?;
+        if (moved) {
+            this.jsPushStarts(stream, i);
+        }
+        this.jsArmDeletion(stream, i);
+        return Ok();
+    }
+
+    /// A create's checks for a consumer not there yet (the limits, a work queue's rules, the name), then the
+    /// consumer made and the answer.
+    fn jsConsumerCreateNew(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        rk: StringView,
+        stream: usize,
+        cfg0: ConsumerCfg,
+        action: StringView,
+        identity: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var cfg = cfg0;
+        if (action == "update") {
             return this.jsFail(account, reply, rk, jsError(400, 10149, "consumer does not exist"), "");
         }
         // numLimitableConsumers: the mirrors' and sources' consumers do not count.
@@ -541,12 +578,29 @@ impl JetStream {
                 }
             }
         }
+        let index = this.jsConsumerMake(stream, name, cfg, truncate<i64>(nowNs()))?;
+        // The answer is the consumer as made (initialInfo); then its loop starts, and a push consumer with interest
+        // delivers what is there.
+        this.jsConsumerAnswerWith(account, reply, rk, stream, index, identity)?;
+        return this.jsGather(account, stream, index);
+    }
+
+    /// A consumer made with its name and checked configuration (addConsumerWithAssignment's): its starting
+    /// sequence, its pending count, its push and inactivity setup and its files; its index.
+    fn jsConsumerMake(
+        borrow mut this,
+        stream: usize,
+        name: String,
+        cfg0: ConsumerCfg,
+        created: i64,
+    ) -> Result<usize, RouterError> {
+        var cfg = cfg0;
         var lss = Vector<u64>.create();
         var lssResume: u64 = 0;
         let sseq = this.jsStartingSeq(stream, borrow cfg, mut lss, mut lssResume)?;
         let defaulted = cfg.durable.view().length() == 0 && cfg.inactiveThreshold <= 0;
         jsEphemeralThreshold(mut cfg);
-        let consumer = newJsConsumer(name, cfg, truncate<i64>(nowNs()), sseq, lss, lssResume, defaulted);
+        let consumer = newJsConsumer(name, cfg, created, sseq, lss, lssResume, defaulted);
         if (!this.streams[stream].consumers.push(consumer).isOk()) {
             return Err(RouterError.NoMemory);
         }
@@ -555,10 +609,7 @@ impl JetStream {
         this.jsPushStarts(stream, index);
         this.jsArmDeletion(stream, index);
         this.jsConsumerStarts(stream, index)?;
-        // The answer is the consumer as made (initialInfo); then its loop starts, and a push consumer with interest
-        // delivers what is there.
-        this.jsConsumerAnswerWith(account, reply, rk, stream, index, identity.view())?;
-        return this.jsGather(account, stream, index);
+        return Ok(index);
     }
 
     /// The answer with the stream's identity in a header, when there is one (sendAPIHdrResponse).
@@ -668,6 +719,11 @@ impl JetStream {
         }
         this.jsSend(account, reply, out, Counted.Request)?;
         // The waiting requests hear after the answer (the stream's queue sends them).
+        return this.jsConsumerDrop(stream, index);
+    }
+
+    /// A consumer deleted: its waiting requests told, its files gone, interest retention's cleanup.
+    fn jsConsumerDrop(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
         this.jsConsumerGone(stream, index)?;
         let gone = this.streams[stream].consumers.remove(index);
         return this.jsCleanupNoInterest(stream, gone.asflr);
@@ -978,6 +1034,10 @@ impl JetStream {
                 this.jsConsumerTimers(s, i, now)?;
                 let at = this.streams[s].consumers[i].deleteAt;
                 if (at > 0 && at <= now && !this.jsStillActive(s, i, now)?) {
+                    if (this.jsAskConsumerDelete(s, i, now)?) {
+                        i += 1;
+                        continue;
+                    }
                     this.jsConsumerGone(s, i)?;
                     let gone = this.streams[s].consumers.remove(i);
                     this.jsCleanupNoInterest(s, gone.asflr)?;
