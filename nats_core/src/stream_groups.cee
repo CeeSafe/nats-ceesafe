@@ -46,6 +46,14 @@ struct JsGroup {
     reqSubject: Vector<u8>;
     reqReply: Vector<u8>;
     reqClient: Vector<u8>;
+    /// The snapshot timer.
+    snapAt: i64;
+    /// What the log committed while a catch-up runs (PauseApply), applied after it.
+    held: Vector<RaftCommitted>;
+    catchup: GroupCatchup?;
+    /// The catch-ups this server sends as leader, and the sync subject it listens on while it leads.
+    serving: Vector<CatchupServe>;
+    syncSub: Vector<u8>;
 }
 
 /// A group to start once its directory has been read (on a worker thread, by the task).
@@ -381,6 +389,11 @@ impl JetStream {
             reqSubject: open.reqSubject,
             reqReply: open.reqReply,
             reqClient: open.reqClient,
+            snapAt: now + SNAP_INTERVAL + rnRandom(0, SNAP_JITTER),
+            held: Vector<RaftCommitted>.create(),
+            catchup: null,
+            serving: Vector<CatchupServe>.create(),
+            syncSub: Vector<u8>.create(),
         };
         if (!this.jsGroups.push(g).isOk()) {
             return Err(RouterError.NoMemory);
@@ -395,6 +408,28 @@ impl JetStream {
 
     /// A group stopped and its directory removed (the node's Delete): its subscriptions end.
     fn jsGroupDelete(borrow mut this, k: usize) -> Result<void, RouterError> {
+        // Its catch-ups' subscriptions end too.
+        var subs = Vector<Vector<u8>>.create();
+        match (borrow this.jsGroups[k].catchup) {
+            Some(c) => {
+                if (c.reply.length > 0 && !subs.push(copyBytesOf(c.reply.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        if (this.jsGroups[k].syncSub.length > 0 && !subs.push(copyBytesOf(this.jsGroups[k].syncSub.view())).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (s in this.jsGroups[k].serving.iter()) {
+            var wild = copyBytesOf(s.ack.view());
+            if (!wild.extend(".*".bytes()).isOk() || !subs.push(wild).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        for (s in subs.iter()) {
+            this.jsSysSub(s.view(), false)?;
+        }
         var g = this.jsGroups.remove(k);
         var cmds = Vector<Cmd>.create();
         match (g.node.close()) {
@@ -420,6 +455,9 @@ impl JetStream {
 
     /// A message on one of a group's subscriptions; false when it is none of theirs.
     fn jsGroupHandle(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        if (this.jsCatchupHandle(w)?) {
+            return Ok(true);
+        }
         let now = truncate<i64>(nowNs());
         for (k in 0..this.jsGroups.length) {
             let handled = match (this.jsGroups[k].node.handleMsg(w.via.view(), w.reply.view(), w.body.view(), now)) {
@@ -444,6 +482,11 @@ impl JetStream {
                 Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
                 Err(_) => {}
             }
+            this.jsCatchupTick(k, now)?;
+            if (now >= this.jsGroups[k].snapAt) {
+                this.jsGroups[k].snapAt = now + SNAP_INTERVAL + rnRandom(0, SNAP_JITTER);
+                this.jsGroupSnapshot(k, false)?;
+            }
             this.jsGroupDrain(k)?;
             k += 1;
         }
@@ -453,10 +496,11 @@ impl JetStream {
     /// The groups' next timer (0 for none).
     public fn jsGroupsNext(borrow this) -> i64 {
         var next: i64 = 0;
-        for (g in this.jsGroups.iter()) {
-            let d = g.node.nextDeadline();
-            if (d != 0 && (next == 0 || d < next)) {
-                next = d;
+        for (k in 0..this.jsGroups.length) {
+            for (d in [this.jsGroups[k].node.nextDeadline(), this.jsCatchupNext(k)]) {
+                if (d != 0 && (next == 0 || d < next)) {
+                    next = d;
+                }
             }
         }
         return next;
@@ -492,27 +536,37 @@ impl JetStream {
     /// What a group's node committed, applied to its stream (applyStreamEntries); a change of its leader acted on
     /// (processStreamLeaderChange); what the node did, moved to the task's queues.
     fn jsGroupDrain(borrow mut this, k: usize) -> Result<void, RouterError> {
-        let batch = replace(mut this.jsGroups[k].node.committed, Vector<RaftCommitted>.create());
-        var last: u64 = 0;
-        for (c in batch.iter()) {
-            for (e in c.entries.iter()) {
-                if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
-                    this.jsGroupApply(k, e.data.view())?;
-                }
-            }
-            last = c.index;
+        let clfs = this.jsGroups[k].clfs;
+        // What waited for a catch-up first (unless one still runs), then what the log committed since.
+        if (this.jsGroups[k].catchup.isNull() && this.jsGroups[k].held.length > 0) {
+            let held = replace(mut this.jsGroups[k].held, Vector<RaftCommitted>.create());
+            this.jsGroupApplyBatch(k, borrow held)?;
         }
-        if (last > 0) {
-            this.jsGroups[k].node.appliedTo(last);
+        let batch = replace(mut this.jsGroups[k].node.committed, Vector<RaftCommitted>.create());
+        this.jsGroupApplyBatch(k, borrow batch)?;
+        // monitorStream's thresholds: enough entries or bytes, or a failure counted.
+        let c = this.jsGroups[k].node.compactable();
+        if (!this.jsGroupRecovering &&
+            (c.entries >= SNAP_ENTRIES || c.bytes > SNAP_BYTES || this.jsGroups[k].clfs > clfs)) {
+            this.jsGroupSnapshot(k, false)?;
         }
         let leader = this.jsGroups[k].node.isLeader();
         if (leader != this.jsGroups[k].leader) {
             this.jsGroupLeaderChange(k, leader)?;
+            this.jsGroupSyncSub(k, leader)?;
+            if (leader && this.jsGroups[k].node.needSnapshot()) {
+                this.jsGroupSnapshot(k, false)?;
+            }
         }
         // Another server led first: the create was its to answer.
         if (!leader && !this.jsGroups[k].node.leaderless()) {
             this.jsGroups[k].responded = true;
         }
+        return this.jsGroupFlush(k);
+    }
+
+    /// The node's disk writes and messages, moved to the task's queues.
+    fn jsGroupFlush(borrow mut this, k: usize) -> Result<void, RouterError> {
         var ops = replace(mut this.jsGroups[k].node.ops, Vector<DiskOp>.create());
         while (ops.length > 0) {
             if (!this.diskOps.push(ops.remove(0)).isOk()) {
@@ -524,6 +578,65 @@ impl JetStream {
             if (!this.out.push(cmds.remove(0)).isOk()) {
                 return Err(RouterError.NoMemory);
             }
+        }
+        return Ok();
+    }
+
+    /// startClusterSubs and stopClusterSubs: the stream's sync subject while it leads.
+    fn jsGroupSyncSub(borrow mut this, k: usize, leader: bool) -> Result<void, RouterError> {
+        if (this.jsGroups[k].syncSub.length > 0) {
+            let old = replace(mut this.jsGroups[k].syncSub, Vector<u8>.create());
+            this.jsSysSub(old.view(), false)?;
+        }
+        if (leader) {
+            let sync = this.jsGroupSync(k);
+            if (sync.length > 0) {
+                this.jsSysSub(sync.view(), true)?;
+                this.jsGroups[k].syncSub = sync;
+            }
+        }
+        return Ok();
+    }
+
+    /// Committed entries applied in order, the applied index moved past each; a snapshot that starts a catch-up
+    /// holds what follows it (and later batches) until the catch-up is over.
+    fn jsGroupApplyBatch(borrow mut this, k: usize, batch: borrow Vector<RaftCommitted>) -> Result<void, RouterError> {
+        var last: u64 = 0;
+        for (c in batch.iter()) {
+            if (this.jsGroups[k].catchup.isSome()) {
+                this.jsGroupHold(k, c.index, c.entries.view())?;
+                continue;
+            }
+            var held = false;
+            for (j in 0..c.entries.length) {
+                let e = borrow c.entries[j];
+                if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
+                    this.jsGroupApply(k, e.data.view())?;
+                } else if (e.kind == ENTRY_SNAPSHOT && this.jsProcessSnapshot(k, c.index, e.data.view())?) {
+                    this.jsGroupHold(k, c.index, c.entries.view()[j + 1..c.entries.length])?;
+                    held = true;
+                    break;
+                }
+            }
+            if (!held) {
+                last = c.index;
+            }
+        }
+        if (last > 0) {
+            this.jsGroups[k].node.appliedTo(last);
+        }
+        return Ok();
+    }
+
+    fn jsGroupHold(borrow mut this, k: usize, index: u64, entries: Slice<RaftEntry>) -> Result<void, RouterError> {
+        var copy = Vector<RaftEntry>.create();
+        for (e in entries.iter()) {
+            if (!copy.push(RaftEntry { kind: e.kind, data: copyBytesOf(e.data.view()) }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!this.jsGroups[k].held.push(RaftCommitted { index: index, entries: copy }).isOk()) {
+            return Err(RouterError.NoMemory);
         }
         return Ok();
     }

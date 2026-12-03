@@ -1,0 +1,1098 @@
+import json.Json;
+import json.JsonValue;
+
+// A replicated stream's snapshots and catch-up (jetstream_cluster.go's stateSnapshot, processSnapshot,
+// calculateSyncRequest, processSnapshotDeletes, processCatchupMsg, handleClusterSyncRequest and runCatchup;
+// store.go's EncodedStreamState and DecodeStreamState; avl's SequenceSet encoding).
+
+/// streamStateMagic, and the versions: without and with the sources' state.
+const STREAM_STATE_MAGIC: u8 = 42;
+const STREAM_STATE_VERSION: u8 = 1;
+const STREAM_STATE_VERSION_SOURCES: u8 = 2;
+/// runLengthMagic and seqSetMagic: the deleted blocks' kinds.
+const RUN_LENGTH_MAGIC: u8 = 33;
+const SEQ_SET_MAGIC: u8 = 22;
+/// The sequence set's nodes: 32 buckets of 64 sequences.
+const SS_BUCKETS: usize = 32;
+const SS_ENTRIES: u64 = 2048;
+
+/// A run of deleted sequences (DeleteRange; a sequence set's are read as runs too).
+struct DeleteRun {
+    first: u64;
+    num: u64;
+}
+
+/// StreamReplicatedState: a stream's state as a snapshot carries it (the sources' state is read past, not kept).
+struct ReplicatedState {
+    msgs: u64;
+    bytes: u64;
+    firstSeq: u64;
+    lastSeq: u64;
+    failed: u64;
+    deleted: Vector<DeleteRun>;
+}
+
+fn scUvarint(out: borrow mut Vector<u8>, given: u64) -> Result<void, AllocError> {
+    var v = given;
+    while (v >= 128) {
+        out.push(truncate<u8>(v & 127) | 128u8)?;
+        v = v >> 7;
+    }
+    out.push(truncate<u8>(v))?;
+    return Ok();
+}
+
+/// binary.Uvarint at `at`, moved past it; null when short or too long.
+fn scReadUvarint(buf: Slice<u8>, at: borrow mut usize) -> u64? {
+    var v: u64 = 0;
+    var shift: u64 = 0;
+    while (at < buf.length) {
+        let b = buf[at];
+        at += 1;
+        if (shift >= 64 || (shift == 63 && b > 1u8)) {
+            return null;
+        }
+        v = v | ((b & 127u8) as u64) << shift;
+        if (b < 128u8) {
+            return v;
+        }
+        shift += 7;
+    }
+    return null;
+}
+
+fn scLe(buf: Slice<u8>, at: usize, n: usize) -> u64 {
+    var v: u64 = 0;
+    for (i in 0..n) {
+        v = v | (buf[at + i] as u64) << (truncate<u64>(i) * 8);
+    }
+    return v;
+}
+
+/// A sequence set's node: its base, buckets, children (indexes, or none) and height.
+struct SsNode {
+    base: u64;
+    bits: Vector<u64>;
+    l: usize?;
+    r: usize?;
+    h: i64;
+}
+
+fn ssH(nodes: borrow Vector<SsNode>, at: usize?) -> i64 => match (at) {
+    Some(i) => nodes[i].h,
+    null => 0,
+};
+
+/// maxH: the higher child's height.
+fn ssMaxH(nodes: borrow Vector<SsNode>, i: usize) -> i64 {
+    let l = ssH(nodes, nodes[i].l);
+    let r = ssH(nodes, nodes[i].r);
+    return if (l > r) l else r;
+}
+
+fn ssBalance(nodes: borrow Vector<SsNode>, at: usize?) -> i64 => match (at) {
+    Some(i) => ssH(nodes, nodes[i].l) - ssH(nodes, nodes[i].r),
+    null => 0,
+};
+
+fn ssRotateL(nodes: borrow mut Vector<SsNode>, n: usize) -> usize {
+    let r = nodes[n].r ?? { return n; };
+    nodes[n].r = nodes[r].l;
+    nodes[r].l = Some(n);
+    nodes[n].h = ssMaxH(nodes, n) + 1;
+    nodes[r].h = ssMaxH(nodes, r) + 1;
+    return r;
+}
+
+fn ssRotateR(nodes: borrow mut Vector<SsNode>, n: usize) -> usize {
+    let l = nodes[n].l ?? { return n; };
+    nodes[n].l = nodes[l].r;
+    nodes[l].r = Some(n);
+    nodes[n].h = ssMaxH(nodes, n) + 1;
+    nodes[l].h = ssMaxH(nodes, l) + 1;
+    return l;
+}
+
+/// node.insert for a sequence in a node not yet made (the node at `fresh`): placed, then the path rebalanced as
+/// the AVL tree does.
+fn ssInsert(nodes: borrow mut Vector<SsNode>, at: usize?, fresh: usize) -> usize {
+    let n = at ?? { return fresh; };
+    if (nodes[fresh].base < nodes[n].base) {
+        let l = nodes[n].l;
+        nodes[n].l = Some(ssInsert(nodes, l, fresh));
+    } else {
+        let r = nodes[n].r;
+        nodes[n].r = Some(ssInsert(nodes, r, fresh));
+    }
+    nodes[n].h = ssMaxH(nodes, n) + 1;
+    let bf = ssBalance(nodes, Some(n));
+    if (bf > 1) {
+        if (ssBalance(nodes, nodes[n].l) < 0) {
+            let l = nodes[n].l ?? { return n; };
+            nodes[n].l = Some(ssRotateL(nodes, l));
+        }
+        return ssRotateR(nodes, n);
+    } else if (bf < -1) {
+        if (ssBalance(nodes, nodes[n].r) > 0) {
+            let r = nodes[n].r ?? { return n; };
+            nodes[n].r = Some(ssRotateR(nodes, r));
+        }
+        return ssRotateL(nodes, n);
+    }
+    return n;
+}
+
+fn ssPreorder(nodes: borrow Vector<SsNode>, at: usize?, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    let i = at ?? { return Ok(); };
+    sgPut(mut out, nodes[i].base, 8)?;
+    for (b in nodes[i].bits.iter()) {
+        sgPut(mut out, b, 8)?;
+    }
+    sgPut(mut out, truncate<u64>(nodes[i].h), 2)?;
+    ssPreorder(nodes, nodes[i].l, mut out)?;
+    return ssPreorder(nodes, nodes[i].r, mut out);
+}
+
+/// SequenceSet.Encode (version 2) of the sequences, given in order: the tree they make inserted in that order,
+/// its nodes before their children.
+fn encodeSeqSet(seqs: Slice<u64>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    var nodes = Vector<SsNode>.create();
+    var root: usize? = null;
+    for (seq in seqs.iter()) {
+        let base = (seq / SS_ENTRIES) * SS_ENTRIES;
+        let last = nodes.length;
+        if (last == 0 || nodes[last - 1].base != base) {
+            var bits = Vector<u64>.create();
+            for (unused in 0..SS_BUCKETS) {
+                bits.push(0)?;
+            }
+            nodes.push(SsNode { base: base, bits: bits, l: null, r: null, h: 1 })?;
+            root = Some(ssInsert(mut nodes, root, nodes.length - 1));
+        }
+        let at = nodes.length - 1;
+        let off = seq - base;
+        let bucket = truncate<usize>(off / 64);
+        nodes[at].bits[bucket] = nodes[at].bits[bucket] | (1u64 << (off % 64));
+    }
+    out.push(SEQ_SET_MAGIC)?;
+    out.push(2u8)?;
+    sgPut(mut out, truncate<u64>(nodes.length), 4)?;
+    sgPut(mut out, truncate<u64>(seqs.length), 4)?;
+    return ssPreorder(borrow nodes, root, mut out);
+}
+
+/// avl.Decode at `at` (versions 1 and 2, 64 and 32 buckets), its sequences added to `runs`; null when corrupt.
+fn decodeSeqSet(buf: Slice<u8>, at: borrow mut usize, runs: borrow mut Vector<DeleteRun>) -> Result<bool, AllocError> {
+    if (buf.length - at < 10 || buf[at] != SEQ_SET_MAGIC) {
+        return Ok(false);
+    }
+    let buckets: usize = match (buf[at + 1]) {
+        1u8 => 64,
+        2u8 => 32,
+        _ => { return Ok(false); }
+    };
+    let nn = truncate<usize>(scLe(buf, at + 2, 4));
+    let nodeLen = (buckets + 1) * 8 + 2;
+    var i = at + 10;
+    if (nn > (buf.length - i) / nodeLen) {
+        return Ok(false);
+    }
+    var seqs = Vector<u64>.create();
+    for (unused in 0..nn) {
+        let base = scLe(buf, i, 8);
+        for (b in 0..buckets) {
+            var bits = scLe(buf, i + 8 + b * 8, 8);
+            var bit: u64 = 0;
+            while (bits != 0) {
+                if ((bits & 1) != 0) {
+                    seqs.push(base + truncate<u64>(b) * 64 + bit)?;
+                }
+                bits = bits >> 1;
+                bit += 1;
+            }
+        }
+        i += nodeLen;
+    }
+    at = i;
+    seqs.sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+    for (s in seqs.iter()) {
+        let n = runs.length;
+        if (n > 0 && runs[n - 1].first + runs[n - 1].num == s) {
+            runs[n - 1].num += 1;
+        } else {
+            runs.push(DeleteRun { first: s, num: 1 })?;
+        }
+    }
+    return Ok(true);
+}
+
+/// EncodedStreamState (the memory store's: the deleted sequences as one sequence set), with `failed` (clfs).
+fn encodeStreamState(st: borrow StreamState, failed: u64) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(STREAM_STATE_MAGIC)?;
+    out.push(STREAM_STATE_VERSION)?;
+    scUvarint(mut out, st.msgs)?;
+    scUvarint(mut out, st.bytes)?;
+    scUvarint(mut out, st.firstSeq)?;
+    scUvarint(mut out, st.lastSeq)?;
+    scUvarint(mut out, failed)?;
+    var numDeleted: u64 = 0;
+    if (st.lastSeq >= st.firstSeq && st.lastSeq - st.firstSeq + 1 > st.msgs) {
+        numDeleted = st.lastSeq - st.firstSeq + 1 - st.msgs;
+    }
+    if (st.deleted.length == 0) {
+        numDeleted = 0;
+    }
+    scUvarint(mut out, numDeleted)?;
+    if (numDeleted > 0) {
+        encodeSeqSet(st.deleted.view(), mut out)?;
+    }
+    return Ok(out);
+}
+
+/// DecodeStreamState: null when not one, or corrupt.
+fn decodeStreamState(buf: Slice<u8>) -> Result<ReplicatedState?, AllocError> {
+    if (buf.length < 2 || buf[0] != STREAM_STATE_MAGIC ||
+        (buf[1] != STREAM_STATE_VERSION && buf[1] != STREAM_STATE_VERSION_SOURCES)) {
+        return Ok(null);
+    }
+    var at: usize = 2;
+    let msgs = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    let bytes = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    let first = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    let last = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    let failed = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    if (buf[1] == STREAM_STATE_VERSION_SOURCES) {
+        let n = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+        for (unused in 0..n) {
+            let nl = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+            if (nl > truncate<u64>(buf.length - at)) {
+                return Ok(null);
+            }
+            at += truncate<usize>(nl);
+            let _ = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+            let il = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+            if (il > truncate<u64>(buf.length - at)) {
+                return Ok(null);
+            }
+            at += truncate<usize>(il);
+        }
+    }
+    var st = ReplicatedState {
+        msgs: msgs,
+        bytes: bytes,
+        firstSeq: first,
+        lastSeq: last,
+        failed: failed,
+        deleted: Vector<DeleteRun>.create(),
+    };
+    let numDeleted = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+    if (numDeleted > 0) {
+        while (at < buf.length) {
+            if (buf[at] == SEQ_SET_MAGIC) {
+                if (!decodeSeqSet(buf, mut at, mut st.deleted)?) {
+                    return Ok(null);
+                }
+            } else if (buf[at] == RUN_LENGTH_MAGIC) {
+                at += 1;
+                let f = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+                let n = scReadUvarint(buf, mut at) ?? { return Ok(null); };
+                st.deleted.push(DeleteRun { first: f, num: n })?;
+            } else {
+                return Ok(null);
+            }
+        }
+    }
+    return Ok(Some(st));
+}
+
+/// deleteRangeOp: a catch-up's run of deleted sequences, as JSON.
+const OP_DELETE_RANGE: u8 = 15;
+/// monitorStream's snapshot thresholds: entries and bytes applied since the last, and the timer (2 minutes and up
+/// to one more at random).
+const SNAP_ENTRIES: u64 = 65536;
+const SNAP_BYTES: u64 = 8388608;
+const SNAP_INTERVAL: i64 = 120000000000;
+const SNAP_JITTER: i64 = 60000000000;
+/// streamCatchupStartInterval, streamCatchupActivityInterval, the wait before asking again, and runCatchup's retry.
+const STREAM_CATCHUP_START: i64 = 5000000000;
+const STREAM_CATCHUP_ACTIVITY: i64 = 10000000000;
+const CATCHUP_MIN_RETRY: i64 = 2000000000;
+const CATCHUP_SEND_RETRY: i64 = 500000000;
+/// runCatchup's window: messages and bytes in flight, and what one step sends at most here.
+const CATCHUP_MAX_OUT_MSGS: i64 = 262144;
+const CATCHUP_MAX_OUT_BYTES: i64 = 67108864;
+const CATCHUP_STEP: u64 = 8192;
+
+/// A follower catching up its stream from the leader after a snapshot (processSnapshot): the inbox the messages
+/// come to, the last sequence to reach, the snapshot's index (min_applied), when it stalls, when the request went,
+/// when to ask again (0 not yet) and the leader's last reply subject.
+struct GroupCatchup {
+    reply: Vector<u8>;
+    target: u64;
+    index: u64;
+    deadline: i64;
+    sentAt: i64;
+    retryAt: i64;
+    lastReply: Vector<u8>;
+}
+
+/// A leader sending a follower what it asked for (runCatchup): the peer, where to send, the acks' subject prefix,
+/// the next and last sequences, whether runs of deletes go as one, what is in flight, when it stalls and when to
+/// send more.
+struct CatchupServe {
+    peer: Vector<u8>;
+    to: Vector<u8>;
+    ack: Vector<u8>;
+    next: u64;
+    last: u64;
+    drOk: bool;
+    outMsgs: i64;
+    outBytes: i64;
+    deadline: i64;
+    retryAt: i64;
+}
+
+/// encodeDeleteRange: the op and json.Encoder's DeleteRange (no tags: First and Num) with its newline.
+fn encodeDeleteRange(first: u64, num: u64) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(OP_DELETE_RANGE)?;
+    out.extend("{\"First\":".bytes())?;
+    jsonNumber(mut out, first)?;
+    out.extend(",\"Num\":".bytes())?;
+    jsonNumber(mut out, num)?;
+    out.extend("}\n".bytes())?;
+    return Ok(out);
+}
+
+/// A JSON number member of an object, or 0.
+fn scNumber(v: borrow JsonValue, key: StringView) -> u64 {
+    let o = v.asObject() ?? { return 0; };
+    for (i in 0..o.length()) {
+        if (jsLowerEq(o.keyAt(i), key)) {
+            return match (o.valueAt(i).asI64()) {
+                Some(n) => if (n > 0) truncate<u64>(n) else 0,
+                null => 0,
+            };
+        }
+    }
+    return 0;
+}
+
+fn scText(v: borrow JsonValue, key: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let o = v.asObject() ?? { return out; };
+    for (i in 0..o.length()) {
+        if (jsLowerEq(o.keyAt(i), key)) {
+            match (o.valueAt(i).asStr()) {
+                Some(s) => { let _ = out.extend(s.bytes()); }
+                null => {}
+            }
+        }
+    }
+    return out;
+}
+
+fn scBool(v: borrow JsonValue, key: StringView) -> bool {
+    let o = v.asObject() ?? { return false; };
+    for (i in 0..o.length()) {
+        if (jsLowerEq(o.keyAt(i), key)) {
+            return o.valueAt(i).asBool() ?? false;
+        }
+    }
+    return false;
+}
+
+impl JetStream {
+    /// The stream assignment's sync subject (sa.Sync), empty when it has none.
+    fn jsGroupSync(borrow this, k: usize) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        let account = this.jsGroups[k].account as usize;
+        if (account >= this.jsNames.length) {
+            return out;
+        }
+        let at = metaStreamAt(
+            borrow this.metaStreams,
+            this.jsNames[account].view().bytes(),
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return out; };
+        let raw = this.metaStreams[at].sync.view();
+        if (raw.length >= 2 && raw[0] == 34u8 && raw[raw.length - 1] == 34u8) {
+            let _ = out.extend(raw[1..raw.length - 1]);
+        }
+        return out;
+    }
+
+    fn jsSysSend(borrow mut this, subject: Slice<u8>, reply: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
+        let s = copyBytesOf(subject);
+        let r = copyBytesOf(reply);
+        if (!this.out.push(Cmd.JsSend(this.jsSystem, s, r, body)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn jsSysSub(borrow mut this, subject: Slice<u8>, on: bool) -> Result<void, RouterError> {
+        let s = copyBytesOf(subject);
+        let c = if (on) Cmd.JsSub(this.jsSystem, s) else Cmd.JsUnsub(this.jsSystem, s);
+        if (!this.out.push(c).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    // ---- Snapshots.
+
+    /// doSnapshot: the stream's state (and clfs) as the group's snapshot at what it applied; not while the log is
+    /// replayed or a catch-up runs. `force` is the shutdown's.
+    fn jsGroupSnapshot(borrow mut this, k: usize, force: bool) -> Result<void, RouterError> {
+        if (this.jsGroupRecovering || this.jsGroups[k].catchup.isSome()) {
+            return Ok();
+        }
+        let index = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(); };
+        let st = match (this.streams[index].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let data = match (encodeStreamState(borrow st, this.jsGroups[k].clfs)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.jsGroups[k].node.snapshotApplied(data, force)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok();
+    }
+
+    /// The server stopping: each group's snapshot, forced, and its writes queued.
+    public fn jsGroupsStop(borrow mut this) {
+        for (k in 0..this.jsGroups.length) {
+            let _ = this.jsGroupSnapshot(k, true);
+            var ops = replace(mut this.jsGroups[k].node.ops, Vector<DiskOp>.create());
+            while (ops.length > 0) {
+                let _ = this.diskOps.push(ops.remove(0));
+            }
+        }
+    }
+
+    /// processSnapshot: the stream cut to the snapshot's first sequence, the sequences it deleted removed, its
+    /// failures taken; when the stream ends before the snapshot does, a catch-up from the leader starts (true: the
+    /// log's later entries wait for it).
+    fn jsProcessSnapshot(borrow mut this, k: usize, index: u64, data: Slice<u8>) -> Result<bool, RouterError> {
+        let snap = match (decodeStreamState(data)) {
+            Ok(Some(s)) => s,
+            Ok(null) => { return Ok(false); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let at = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(false); };
+        let first = this.streams[at].store.indexState().firstSeq;
+        if (snap.firstSeq > first) {
+            match (this.streams[at].store.compact(snap.firstSeq)) {
+                Ok(_) => {}
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            this.jsStoreEvents(at)?;
+        }
+        // SyncDeleted: what the snapshot deleted and this stream still has.
+        let is = this.streams[at].store.indexState();
+        for (r in snap.deleted.iter()) {
+            var s = if (r.first > is.firstSeq) r.first else is.firstSeq;
+            let end = r.first + r.num;
+            while (s < end && s <= is.lastSeq) {
+                match (this.streams[at].store.removeMsg(s, false)) {
+                    Ok(_) => {}
+                    Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                s += 1;
+            }
+        }
+        this.jsStoreEvents(at)?;
+        this.jsGroups[k].clfs = snap.failed;
+        if (this.streams[at].store.lastSeqNow() >= snap.lastSeq) {
+            return Ok(false);
+        }
+        // PauseApply: a leader cannot pause, so it steps down first.
+        if (this.jsGroups[k].node.isLeader()) {
+            let none = Vector<Vector<u8>>.create();
+            match (this.jsGroups[k].node.stepDownTo("".bytes(), borrow none, truncate<i64>(nowNs()))) {
+                Ok(_) => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+        }
+        this.jsGroups[k].catchup = Some(GroupCatchup {
+            reply: Vector<u8>.create(),
+            target: snap.lastSeq,
+            index: index,
+            deadline: 0,
+            sentAt: 0,
+            retryAt: 0,
+            lastReply: Vector<u8>.create(),
+        });
+        this.jsCatchupRequest(k)?;
+        return Ok(true);
+    }
+
+    /// The catch-up's request (again): a new inbox, and the sequences after the stream's last to the snapshot's,
+    /// asked on the stream's sync subject; done at once when there is nothing left to ask for.
+    fn jsCatchupRequest(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let at = match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+            Some(i) => i,
+            null => { return this.jsCatchupDone(k); }
+        };
+        var old = Vector<u8>.create();
+        var target: u64 = 0;
+        var index: u64 = 0;
+        match (borrow this.jsGroups[k].catchup) {
+            Some(c) => {
+                old = copyBytesOf(c.reply.view());
+                target = c.target;
+                index = c.index;
+            }
+            null => { return Ok(); }
+        }
+        if (old.length > 0) {
+            this.jsSysSub(old.view(), false)?;
+        }
+        let last = this.streams[at].store.lastSeqNow();
+        if (last >= target) {
+            return this.jsCatchupDone(k);
+        }
+        let sync = this.jsGroupSync(k);
+        let reply = match (syncSubject("$JSC.R".bytes())) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.jsSysSub(reply.view(), true)?;
+        // streamSyncRequest: peer, first_seq, last_seq, delete_ranges, min_applied.
+        var body = Vector<u8>.create();
+        let ok = body.extend("{\"peer\":".bytes()).isOk() && jsonText(
+            mut body,
+            this.jsGroups[k].node.id.view(),
+        ).isOk() &&
+            body.extend(",\"first_seq\":".bytes()).isOk() && jsonNumber(mut body, last + 1).isOk() &&
+            body.extend(",\"last_seq\":".bytes()).isOk() && jsonNumber(mut body, target).isOk() &&
+            body.extend(",\"delete_ranges\":true,\"min_applied\":".bytes()).isOk() &&
+            jsonNumber(mut body, index).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        match (borrow mut this.jsGroups[k].catchup) {
+            Some(c) => {
+                c.reply = copyBytesOf(reply.view());
+                c.deadline = now + STREAM_CATCHUP_START;
+                c.sentAt = now;
+                c.retryAt = 0;
+            }
+            null => {}
+        }
+        if (sync.length > 0) {
+            this.jsSysSend(sync.view(), reply.view(), body)?;
+        }
+        return Ok();
+    }
+
+    /// The catch-up over: its inbox ended, and the entries that waited applied.
+    fn jsCatchupDone(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let reply = match (borrow this.jsGroups[k].catchup) {
+            Some(c) => copyBytesOf(c.reply.view()),
+            null => Vector<u8>.create(),
+        };
+        this.jsGroups[k].catchup = null;
+        if (reply.length > 0) {
+            this.jsSysSub(reply.view(), false)?;
+        }
+        return this.jsGroupDrain(k);
+    }
+
+    /// processCatchupMsg: a message stored at its sequence (with its time), a skip, or a run of deletes skipped.
+    /// Err(text) is what the leader is told.
+    fn jsCatchupMsg(borrow mut this, k: usize, msg: Slice<u8>) -> Result<Result<void, StringView>, RouterError> {
+        let at = match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(Err("stream has been stopped")); }
+        };
+        if (msg.length == 0) {
+            return Ok(Err("bad catchup msg"));
+        }
+        let now = truncate<i64>(nowNs());
+        let op = msg[0];
+        if (op == OP_DELETE_RANGE) {
+            let doc = match (Json.parse(msg[1..msg.length])) {
+                Ok(d) => d,
+                Err(_) => { return Ok(Err("bad catchup msg")); }
+            };
+            let first = scNumber(borrow doc, "First");
+            let num = scNumber(borrow doc, "Num");
+            if (num == 0 || first != this.streams[at].store.lastSeqNow() + 1) {
+                return Ok(Err("wrong sequence for skipped msg"));
+            }
+            this.jsSkipRange(at, first, first + num - 1, now)?;
+            return Ok(Ok());
+        }
+        var plain = Vector<u8>.create();
+        let body = if (op == OP_COMPRESSED_STREAM_MSG) {
+            match (s2DecodeBlock(msg[1..msg.length], 64 * 1024 * 1024, mut plain)) {
+                Ok() => {}
+                Err(_) => { return Ok(Err("bad catchup msg")); }
+            }
+            plain.view()
+        } else if (op == OP_STREAM_MSG) msg[1..msg.length] else { return Ok(Err("bad catchup msg")); };
+        let e = match (decodeStreamMsg(body)) {
+            Ok(Some(m)) => m,
+            Ok(null) => { return Ok(Err("bad catchup msg")); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (e.subject.length == 0 && e.ts == 0) {
+            if (e.lseq != this.streams[at].store.lastSeqNow() + 1) {
+                return Ok(Err("wrong sequence for skipped msg"));
+            }
+            this.jsSkipRange(at, e.lseq, e.lseq, now)?;
+            return Ok(Ok());
+        }
+        let ts = e.ts;
+        match (this.streams[at].store.storeRawMsg(e.subject.view(), e.hdr.view(), e.msg.view(), e.lseq, ts, false)) {
+            Ok() => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(err) => { return Ok(Err(storeErrorText(err))); }
+        }
+        var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+        let wrote = match (borrow mut this.streams[at].disk) {
+            Some(d) => d.appendMsg(mut ops, e.lseq, e.subject.view(), e.hdr.view(), e.msg.view(), ts),
+            null => Ok(),
+        };
+        this.diskOps = ops;
+        match (wrote) {
+            Err(DiskError.NoMemory) => { return Err(RouterError.NoMemory); }
+            _ => {}
+        }
+        this.jsStoreEvents(at)?;
+        this.jsSignal(at, e.lseq, e.subject.view());
+        this.jsTrackSource(at, e.hdr.view());
+        let ttl = messageTtl(e.hdr.view()) ?? 0;
+        this.jsTrackTtl(at, e.lseq, ts, ttl)?;
+        match (sliceHeader("Nats-Msg-Id".bytes(), e.hdr.view())) {
+            Some(id) => {
+                if (id.length > 0 && this.streams[at].cfg.duplicates > 0) {
+                    if (!this.streams[at].dedupe.push(
+                        DedupeEntry { id: copyBytesOf(id), seq: e.lseq, ts: ts },
+                    ).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok(Ok());
+    }
+
+    /// A message to a catch-up's inbox: an empty one ends a pass (done when the stream reached the snapshot's
+    /// last, else asked again, after two seconds since the request at least); others are stored and acknowledged,
+    /// or the leader told why not and the catch-up asked again.
+    fn jsCatchupInbox(borrow mut this, k: usize, w: borrow JsWork) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        var sentAt: i64 = 0;
+        var target: u64 = 0;
+        match (borrow mut this.jsGroups[k].catchup) {
+            Some(c) => {
+                c.deadline = now + STREAM_CATCHUP_ACTIVITY;
+                if (w.reply.length > 0) {
+                    c.lastReply = copyBytesOf(w.reply.view());
+                }
+                sentAt = c.sentAt;
+                target = c.target;
+            }
+            null => { return Ok(); }
+        }
+        let wait = if (now - sentAt < CATCHUP_MIN_RETRY) sentAt + CATCHUP_MIN_RETRY else now;
+        if (w.body.length == 0) {
+            let at = this.streamIndex(
+                this.jsGroups[k].account,
+                this.jsGroups[k].stream.view().bytes(),
+            ) ?? { return this.jsCatchupDone(k); };
+            if (this.streams[at].store.lastSeqNow() >= target) {
+                return this.jsCatchupDone(k);
+            }
+            this.jsCatchupRetryAt(k, wait);
+            return Ok();
+        }
+        match (this.jsCatchupMsg(k, w.body.view())?) {
+            Ok() => {
+                if (w.reply.length > 0) {
+                    this.jsSysSend(w.reply.view(), "".bytes(), Vector<u8>.create())?;
+                }
+            }
+            Err(text) => {
+                if (w.reply.length > 0) {
+                    this.jsSysSend(w.reply.view(), "".bytes(), copyBytesOf(text.bytes()))?;
+                }
+                this.jsCatchupRetryAt(k, wait);
+            }
+        }
+        return Ok();
+    }
+
+    fn jsCatchupRetryAt(borrow mut this, k: usize, at: i64) {
+        match (borrow mut this.jsGroups[k].catchup) {
+            Some(c) => {
+                c.retryAt = if (at == 0) 1 else at;
+            }
+            null => {}
+        }
+    }
+
+    // ---- The leader's side.
+
+    /// handleClusterSyncRequest and runCatchup's start: nothing when this server has not applied what the
+    /// follower's snapshot holds yet; a step down when it asks past this stream's end; else the peer's catch-up
+    /// (replacing one it had) and its first batch.
+    fn jsSyncRequest(borrow mut this, k: usize, w: borrow JsWork) -> Result<void, RouterError> {
+        let doc = match (Json.parse(w.body.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let peer = scText(borrow doc, "peer");
+        let first = scNumber(borrow doc, "first_seq");
+        let last = scNumber(borrow doc, "last_seq");
+        let drOk = scBool(borrow doc, "delete_ranges");
+        let minApplied = scNumber(borrow doc, "min_applied");
+        let index = this.jsGroups[k].node.pindex;
+        let applied = this.jsGroups[k].node.applied;
+        if (index >= minApplied && applied < minApplied) {
+            return Ok();
+        }
+        let at = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(); };
+        let now = truncate<i64>(nowNs());
+        if (this.streams[at].store.lastSeqNow() < last) {
+            let none = Vector<Vector<u8>>.create();
+            match (this.jsGroups[k].node.stepDownTo("".bytes(), borrow none, now)) {
+                Ok(_) => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            return this.jsGroupDrain(k);
+        }
+        // setCatchupPeer: one catch-up a peer.
+        var i: usize = 0;
+        while (i < this.jsGroups[k].serving.length) {
+            if (peer.length > 0 && this.jsGroups[k].serving[i].peer.view() == peer.view()) {
+                let s = this.jsGroups[k].serving.remove(i);
+                this.jsServeEnd(s.ack.view())?;
+            } else {
+                i += 1;
+            }
+        }
+        let ack = match (syncSubject("$JSC.ACK".bytes())) {
+            Ok(a) => a,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var wild = copyBytesOf(ack.view());
+        if (!wild.extend(".*".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSysSub(wild.view(), true)?;
+        let serve = CatchupServe {
+            peer: peer,
+            to: copyBytesOf(w.reply.view()),
+            ack: ack,
+            next: first,
+            last: last,
+            drOk: drOk,
+            outMsgs: 0,
+            outBytes: 0,
+            deadline: now + STREAM_CATCHUP_ACTIVITY,
+            retryAt: now + CATCHUP_SEND_RETRY,
+        };
+        if (!this.jsGroups[k].serving.push(serve).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let s = this.jsGroups[k].serving.length - 1;
+        if (!this.jsServeSend(k, s)?) {
+            let done = this.jsGroups[k].serving.remove(s);
+            this.jsServeEnd(done.ack.view())?;
+        }
+        return Ok();
+    }
+
+    fn jsServeEnd(borrow mut this, ack: Slice<u8>) -> Result<void, RouterError> {
+        var wild = copyBytesOf(ack);
+        if (!wild.extend(".*".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSysSub(wild.view(), false);
+    }
+
+    /// One catch-up message with its ack subject (the prefix and the message's length).
+    fn jsServeEm(borrow mut this, k: usize, s: usize, em: Vector<u8>) -> Result<void, RouterError> {
+        let l = em.length;
+        var reply = copyBytesOf(this.jsGroups[k].serving[s].ack.view());
+        let ok = reply.push(46u8).isOk() && jsonNumber(mut reply, truncate<u64>(l)).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let to = copyBytesOf(this.jsGroups[k].serving[s].to.view());
+        this.jsGroups[k].serving[s].outMsgs += 1;
+        this.jsGroups[k].serving[s].outBytes += truncate<i64>(l);
+        return this.jsSysSend(to.view(), reply.view(), em);
+    }
+
+    /// A run of deletes: one skip as a message, more as a delete range (no ack).
+    fn jsServeRun(borrow mut this, k: usize, s: usize, first: u64, num: u64) -> Result<void, RouterError> {
+        if (num == 0) {
+            return Ok();
+        }
+        if (num == 1) {
+            let em = match (encodeStreamMsg("".bytes(), "".bytes(), "".bytes(), "".bytes(), first, 0)) {
+                Ok(e) => e,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            return this.jsServeEm(k, s, em);
+        }
+        let dr = match (encodeDeleteRange(first, num)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let to = copyBytesOf(this.jsGroups[k].serving[s].to.view());
+        return this.jsSysSend(to.view(), "".bytes(), dr);
+    }
+
+    /// sendNextBatchAndContinue: what the window allows (and a step's worth at most), runs of deletes as ranges
+    /// when the follower takes them; at the last sequence (or past the stream's end) the empty message that ends
+    /// it. False when it is over.
+    fn jsServeSend(borrow mut this, k: usize, s: usize) -> Result<bool, RouterError> {
+        let at = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(false); };
+        let to = copyBytesOf(this.jsGroups[k].serving[s].to.view());
+        let last = this.jsGroups[k].serving[s].last;
+        let drOk = this.jsGroups[k].serving[s].drOk;
+        var seq = this.jsGroups[k].serving[s].next;
+        if (seq > last) {
+            this.jsSysSend(to.view(), "".bytes(), Vector<u8>.create())?;
+            return Ok(false);
+        }
+        var drFirst: u64 = 0;
+        var drNum: u64 = 0;
+        var sent: u64 = 0;
+        while (seq <= last && this.jsGroups[k].serving[s].outMsgs <= CATCHUP_MAX_OUT_MSGS &&
+            this.jsGroups[k].serving[s].outBytes <= CATCHUP_MAX_OUT_BYTES && sent < CATCHUP_STEP) {
+            let is = this.streams[at].store.indexState();
+            if (seq > is.lastSeq) {
+                // Past the stream's end: what is pending goes, then the end.
+                if (drOk && drNum > 0) {
+                    this.jsServeRun(k, s, drFirst, drNum)?;
+                }
+                this.jsSysSend(to.view(), "".bytes(), Vector<u8>.create())?;
+                return Ok(false);
+            }
+            if (drOk && seq < is.firstSeq) {
+                // Below the first: one run up to it.
+                let end = if (is.firstSeq - 1 < last) is.firstSeq - 1 else last;
+                if (drNum == 0) {
+                    drFirst = seq;
+                }
+                drNum += end - seq + 1;
+                seq = end;
+            } else {
+                match (this.streams[at].store.loadMsg(seq)) {
+                    Ok(sm) => {
+                        if (drOk && drNum > 0) {
+                            this.jsServeRun(k, s, drFirst, drNum)?;
+                            drNum = 0;
+                        }
+                        let em = match (encodeStreamMsg(
+                            sm.subject.view(),
+                            "".bytes(),
+                            sm.hdr.view(),
+                            sm.msg.view(),
+                            sm.seq,
+                            sm.ts,
+                        )) {
+                            Ok(e) => e,
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        };
+                        this.jsServeEm(k, s, em)?;
+                        sent += 1;
+                    }
+                    Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {
+                        if (drOk) {
+                            if (drNum == 0) {
+                                drFirst = seq;
+                            }
+                            drNum += 1;
+                        } else {
+                            this.jsServeRun(k, s, seq, 1)?;
+                            sent += 1;
+                        }
+                    }
+                }
+            }
+            if (seq == last) {
+                if (drOk && drNum > 0) {
+                    this.jsServeRun(k, s, drFirst, drNum)?;
+                }
+                this.jsSysSend(to.view(), "".bytes(), Vector<u8>.create())?;
+                return Ok(false);
+            }
+            seq += 1;
+        }
+        if (drOk && drNum > 0) {
+            this.jsServeRun(k, s, drFirst, drNum)?;
+        }
+        this.jsGroups[k].serving[s].next = seq;
+        return Ok(true);
+    }
+
+    /// An ack of a catch-up message (its length the subject's last token), or the follower's reason to stop.
+    fn jsServeAck(borrow mut this, k: usize, s: usize, w: borrow JsWork) -> Result<void, RouterError> {
+        if (w.body.length > 0) {
+            let done = this.jsGroups[k].serving.remove(s);
+            return this.jsServeEnd(done.ack.view());
+        }
+        let subject = w.subject.view();
+        var dot = subject.length;
+        while (dot > 0 && subject[dot - 1] != 46u8) {
+            dot -= 1;
+        }
+        let size = jsDecimal(subject[dot..subject.length]) ?? 0;
+        let now = truncate<i64>(nowNs());
+        this.jsGroups[k].serving[s].outMsgs -= 1;
+        this.jsGroups[k].serving[s].outBytes -= truncate<i64>(size);
+        this.jsGroups[k].serving[s].deadline = now + STREAM_CATCHUP_ACTIVITY;
+        // nextBatchC: more once the window has room for a batch (minBatchWait).
+        if (CATCHUP_MAX_OUT_MSGS - this.jsGroups[k].serving[s].outMsgs > 4096) {
+            if (!this.jsServeSend(k, s)?) {
+                let done = this.jsGroups[k].serving.remove(s);
+                return this.jsServeEnd(done.ack.view());
+            }
+        }
+        return Ok();
+    }
+
+    /// The catch-up subjects: a sync request to a stream this server leads, a follower's ack, or a message to a
+    /// catch-up's inbox; false when it is none of these.
+    fn jsCatchupHandle(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let ackPre = "$JSC.ACK.".bytes();
+        let rPre = "$JSC.R.".bytes();
+        let syncPre = "$JSC.SYNC.".bytes();
+        if (subject.length > ackPre.length && subject[0..ackPre.length] == ackPre) {
+            for (k in 0..this.jsGroups.length) {
+                for (s in 0..this.jsGroups[k].serving.length) {
+                    let a = this.jsGroups[k].serving[s].ack.view();
+                    if (subject.length > a.length + 1 && subject[0..a.length] == a && subject[a.length] == 46u8) {
+                        this.jsServeAck(k, s, w)?;
+                        return Ok(true);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        if (subject.length > rPre.length && subject[0..rPre.length] == rPre) {
+            for (k in 0..this.jsGroups.length) {
+                let mine = match (borrow this.jsGroups[k].catchup) {
+                    Some(c) => c.reply.view() == subject,
+                    null => false,
+                };
+                if (mine) {
+                    this.jsCatchupInbox(k, w)?;
+                    this.jsGroupFlush(k)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if (subject.length > syncPre.length && subject[0..syncPre.length] == syncPre) {
+            for (k in 0..this.jsGroups.length) {
+                if (this.jsGroups[k].leader && this.jsGroupSync(k).view() == subject) {
+                    this.jsSyncRequest(k, w)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    /// The catch-ups' timers: a stalled or due follower's asks again (a leader steps down first); a leader's sends
+    /// more, or gives up on a stalled one.
+    fn jsCatchupTick(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        var due = false;
+        var stalled = false;
+        match (borrow this.jsGroups[k].catchup) {
+            Some(c) => {
+                due = c.retryAt != 0 && now >= c.retryAt;
+                stalled = c.deadline != 0 && now >= c.deadline;
+            }
+            null => {}
+        }
+        if (stalled && this.jsGroups[k].node.isLeader()) {
+            let none = Vector<Vector<u8>>.create();
+            match (this.jsGroups[k].node.stepDownTo("".bytes(), borrow none, now)) {
+                Ok(_) => {}
+                Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+        }
+        if (due || stalled) {
+            this.jsCatchupRequest(k)?;
+        }
+        var s: usize = 0;
+        while (s < this.jsGroups[k].serving.length) {
+            if (now >= this.jsGroups[k].serving[s].deadline) {
+                let done = this.jsGroups[k].serving.remove(s);
+                this.jsServeEnd(done.ack.view())?;
+                continue;
+            }
+            if (now >= this.jsGroups[k].serving[s].retryAt) {
+                this.jsGroups[k].serving[s].retryAt = now + CATCHUP_SEND_RETRY;
+                if (!this.jsServeSend(k, s)?) {
+                    let done = this.jsGroups[k].serving.remove(s);
+                    this.jsServeEnd(done.ack.view())?;
+                    continue;
+                }
+            }
+            s += 1;
+        }
+        return Ok();
+    }
+
+    /// The catch-ups' and snapshots' next timer (0 for none).
+    fn jsCatchupNext(borrow this, k: usize) -> i64 {
+        var next = this.jsGroups[k].snapAt;
+        match (borrow this.jsGroups[k].catchup) {
+            Some(c) => {
+                for (d in [c.retryAt, c.deadline]) {
+                    if (d != 0 && (next == 0 || d < next)) {
+                        next = d;
+                    }
+                }
+            }
+            null => {}
+        }
+        for (s in this.jsGroups[k].serving.iter()) {
+            for (d in [s.retryAt, s.deadline]) {
+                if (d != 0 && (next == 0 || d < next)) {
+                    next = d;
+                }
+            }
+        }
+        return next;
+    }
+}
