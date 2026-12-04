@@ -362,10 +362,9 @@ impl JetStream {
     /// otherwise; after the assignment changed, the leadership changed, a peer was added or removed, or a learner
     /// was first heard from.
     fn jsMigrationWatch(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
-        if (this.jsGroups[k].consumer.view().length() > 0) {
-            return Ok();
-        }
-        if (this.jsGroups[k].node.isLeader() && this.jsGroupMigrating(k)?) {
+        let consumer = this.jsGroups[k].consumer.view().length() > 0;
+        let migrating = if (consumer) this.jcMigrating(k)? else this.jsGroupMigrating(k)?;
+        if (this.jsGroups[k].node.isLeader() && migrating) {
             match (borrow mut this.jsGroups[k].mig) {
                 Some(m) => { m.at = now + MIGRATE_FAST; }
                 null => {
@@ -429,6 +428,24 @@ impl JetStream {
         }
         if (!this.jsGroups[k].node.isLeader()) {
             return this.jsMigrationStop(k);
+        }
+        if (this.jsGroups[k].consumer.view().length() > 0) {
+            match (borrow mut this.jsGroups[k].mig) {
+                Some(m) => { m.at = now + MIGRATE_FALLBACK; }
+                null => {}
+            }
+            var cstatus = this.jcSwitchWriteMode(k, now)?;
+            this.jsGroupFlush(k)?;
+            if (cstatus == MIG_NONE) {
+                cstatus = this.jcRunMigration(k, now)?;
+            }
+            if (cstatus == MIG_META) {
+                match (borrow mut this.jsGroups[k].mig) {
+                    Some(m) => { m.at = now + MIGRATE_META_RETRY; }
+                    null => {}
+                }
+            }
+            return this.jsGroupFlush(k);
         }
         match (borrow mut this.jsGroups[k].mig) {
             Some(m) => {
@@ -933,10 +950,27 @@ impl JetStream {
             this.jsReconcile(k, borrow update)?;
             return Ok(MIG_META);
         }
-        // extendPeerSet: an assigned desired peer not yet a member is added, once it caught up as a learner.
+        // consumerHostedPeers: peers we can't drop yet, they still host a consumer.
+        var hosted = Vector<Vector<u8>>.create();
+        for (kc in 0..this.metaStreams[at].consumers.length) {
+            let cp = match (this.metaStreams[at].consumers[kc].peers()) {
+                Ok(p) => p,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (p in cp.iter()) {
+                if (!ssHas(borrow hosted, p.view()) && !hosted.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        // extendPeerSet: an assigned desired peer (or one still hosting a consumer) not yet a member is added, once
+        // it caught up as a learner.
         var candidates = Vector<Vector<u8>>.create();
         for (p in current.iter()) {
-            if (!ssHas(borrow actualPeers, p.view()) && ssHas(borrow d.peers, p.view()) &&
+            if (!ssHas(borrow actualPeers, p.view()) && (ssHas(
+                borrow d.peers,
+                p.view(),
+            ) || ssHas(borrow hosted, p.view())) &&
                 !candidates.push(copyBytesOf(p.view())).isOk()) {
                 return Err(RouterError.NoMemory);
             }
@@ -994,7 +1028,30 @@ impl JetStream {
             }
         }
         if (remaining.length > 0 && peersMatch) {
-            return this.jsShrinkPeerSet(k, me.view(), borrow actual, borrow remaining, borrow d, borrow catchups, now);
+            // A consumer still on a peer outside the desired set blocks the removal; the meta leader is nudged, it
+            // may need to remap it.
+            for (kc in 0..this.metaStreams[at].consumers.length) {
+                let cp = match (this.metaStreams[at].consumers[kc].peers()) {
+                    Ok(p) => p,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                for (p in cp.iter()) {
+                    if (!ssHas(borrow d.peers, p.view())) {
+                        this.jsReconcile(k, borrow update)?;
+                        return Ok(MIG_META);
+                    }
+                }
+            }
+            var removable = Vector<Vector<u8>>.create();
+            for (p in remaining.iter()) {
+                if (!ssHas(borrow hosted, p.view()) && !removable.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            if (removable.length == 0) {
+                return Ok(MIG_OTHER);
+            }
+            return this.jsShrinkPeerSet(k, me.view(), borrow actual, borrow removable, borrow d, borrow catchups, now);
         }
         if (peersMatch && current.length == 1 && replicas == 1 && !this.jsGroups[k].local) {
             // The meta layer can only settle an R1 assignment once we write locally.

@@ -111,8 +111,18 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         let me = this.jsPeerId();
-        if (peers.length < 2 || me.length == 0) {
+        if (me.length == 0) {
             return Ok(false);
+        }
+        // One being scaled has a group, also with a single peer.
+        if (peers.length < 2) {
+            let scaling = match (sgDesired(this.metaStreams[at].consumers[k].group.view())) {
+                Ok(d) => d.isSome(),
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (!scaling) {
+                return Ok(false);
+            }
         }
         for (p in peers.iter()) {
             if (p.view() == me.view()) {
@@ -146,6 +156,7 @@ impl JetStream {
         };
         let name = copyText(StringView.fromUtf8(this.metaStreams[at].consumers[k].name.view()) ?? "");
         var fresh = false;
+        var source = false;
         match (this.consumerIndex(stream, name.view().bytes())) {
             null => {
                 let createdText = this.metaStreams[at].consumers[k].createdJson();
@@ -170,14 +181,32 @@ impl JetStream {
                 fresh = true;
             }
             Some(i) => {
-                if (!this.streams[stream].consumers[i].group) {
+                // A group assigned anew (a remap): the old one goes.
+                match (this.jcGroupFor(stream, i)) {
+                    Some(g) => {
+                        if (this.jsGroups[g].name.view().bytes() !=
+                            this.metaStreams[at].consumers[k].groupName.view()) {
+                            this.jsGroupDelete(g)?;
+                        }
+                    }
+                    null => {}
+                }
+                let grouped = this.jcGroupFor(stream, i).isSome();
+                // One replica scaling up keeps leading with local updates until its group switches them to the
+                // log; one read back from disk follows its group.
+                if (!this.streams[stream].consumers[i].group && !grouped &&
+                    (this.streams[stream].consumers[i].follower || !this.jcScaling(at, k)?)) {
                     this.jcFollow(stream, i)?;
+                } else if (!this.streams[stream].consumers[i].group && !grouped) {
+                    source = true;
                 }
                 if (!sameConsumerCfg(borrow this.streams[stream].consumers[i].cfg, borrow cfg)) {
                     this.jsConsumerUpdateTo(account, stream, i, cfg)?;
                 }
-                // An update: the leader answers it now.
-                if (!this.streams[stream].consumers[i].follower && reply.length > 0) {
+                // An update: the leader answers it now (once: a scaling's re-proposals carry the same request).
+                if (!this.streams[stream].consumers[i].follower && reply.length > 0 &&
+                    this.streams[stream].consumers[i].answered.view() != reply) {
+                    this.streams[stream].consumers[i].answered = copyBytesOf(reply);
                     this.jsEntryRequest(subject, client)?;
                     let wasSystem = this.jsAnswerSystem;
                     this.jsAnswerSystem = true;
@@ -196,6 +225,22 @@ impl JetStream {
                 }
             }
         }
+        match (this.consumerIndex(stream, name.view().bytes())) {
+            Some(i) => {
+                match (this.jcGroupFor(stream, i)) {
+                    Some(g) => {
+                        // The assignment naming us a member lifts scale up.
+                        if (!this.jcScaleUpPeer(at, k)?) {
+                            this.jsGroups[g].node.setScaleUp(false, truncate<i64>(nowNs()));
+                        }
+                        return this.jsMigrationWatch(g, truncate<i64>(nowNs()));
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        let scaleUp = this.jcScaleUpPeer(at, k)?;
         return this.jcGroupWanted(
             account,
             at,
@@ -203,7 +248,39 @@ impl JetStream {
             if (fresh) subject else "".bytes(),
             if (fresh) reply else "".bytes(),
             client,
+            scaleUp,
+            source,
         );
+    }
+
+    /// Whether the consumer assignment (at, k) has a desired state.
+    fn jcScaling(borrow this, at: usize, k: usize) -> Result<bool, RouterError> =>
+        match (sgDesired(this.metaStreams[at].consumers[k].group.view())) {
+            Ok(d) => Ok(d.isSome()),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+
+    /// isScaleUpPeer for this server and the consumer assignment (at, k).
+    fn jcScaleUpPeer(borrow this, at: usize, k: usize) -> Result<bool, RouterError> {
+        let group = this.metaStreams[at].consumers[k].group.view();
+        let me = this.jsPeerId();
+        let desired = match (sgDesired(group)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (desired) {
+            Some(d) => {
+                if (d.hasMembers) {
+                    return Ok(!ssHas(borrow d.members, me.view()));
+                }
+            }
+            null => {}
+        }
+        let preferred = match (sgText(group, "preferred")) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return Ok(sgFlag(group, "scale_up") && preferred.view() != me.view());
     }
 
     /// A consumer read back from disk, now replicated: a follower until its group elects it (its subscriptions
@@ -227,6 +304,8 @@ impl JetStream {
         subject: Slice<u8>,
         reply: Slice<u8>,
         client: Slice<u8>,
+        scaleUp: bool,
+        local: bool,
     ) -> Result<void, RouterError> {
         let group = this.metaStreams[at].consumers[k].groupName.view();
         if (this.jsGroupNamed(group).isSome()) {
@@ -255,7 +334,8 @@ impl JetStream {
             Ok(p) => p,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        let answer = !this.metaRecovering && reply.length > 0;
+        // A scale up peer's group did not make the consumer: nothing to answer.
+        let answer = !this.metaRecovering && reply.length > 0 && !scaleUp;
         let open = JsGroupOpen {
             name: name,
             dir: dir,
@@ -268,8 +348,8 @@ impl JetStream {
             reqReply: if (answer) copyBytesOf(reply) else Vector<u8>.create(),
             reqClient: if (answer) copyBytesOf(client) else Vector<u8>.create(),
             consumer: consumer,
-            scaleUp: false,
-            local: false,
+            scaleUp: scaleUp,
+            local: local,
         };
         if (!this.jsGroupOpens.push(open).isOk()) {
             return Err(RouterError.NoMemory);
@@ -450,6 +530,11 @@ impl JetStream {
                     this.jcApply(k, e.data.view())?;
                 } else if (e.kind == ENTRY_SNAPSHOT && !this.jsGroups[k].leader) {
                     this.jcProcessSnapshot(k, e.data.view());
+                } else if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
+                    match (borrow mut this.jsGroups[k].mig) {
+                        Some(m) => { m.at = truncate<i64>(nowNs()) + MIGRATE_FAST; }
+                        null => {}
+                    }
                 }
             }
             last = c.index;
@@ -463,9 +548,16 @@ impl JetStream {
             }
         }
         let leader = this.jsGroups[k].node.isLeader();
+        let now = truncate<i64>(nowNs());
         if (leader != this.jsGroups[k].leader) {
             this.jcLeaderChange(k, leader)?;
+            if (k < this.jsGroups.length) {
+                this.jsMigrationLeaderChange(k, now)?;
+            }
+        } else if (this.jsGroups[k].node.nudge) {
+            this.jsMigrationWatch(k, now)?;
         }
+        this.jsGroups[k].node.nudge = false;
         if (!leader && !this.jsGroups[k].node.leaderless()) {
             this.jsGroups[k].responded = true;
         }
@@ -721,10 +813,20 @@ impl JetStream {
             jcForget(mut this.streams[at.stream].consumers[at.index]);
             return Ok();
         }
+        // One replica scaling up already leads, its updates local (setLeader is a no-op): only the advisory.
+        if (!this.streams[at.stream].consumers[at.index].group &&
+            !this.streams[at.stream].consumers[at.index].follower) {
+            this.jsGroups[k].responded = true;
+            if (!this.jsGroupRecovering) {
+                this.jcLeaderElected(k, at.stream, at.index)?;
+            }
+            return Ok();
+        }
         {
             let c = borrow mut this.streams[at.stream].consumers[at.index];
             c.follower = false;
             c.proposals.clear();
+            c.prOk = true;
         }
         let hasState = this.streams[at.stream].consumers[at.index].st.dCons != 0 ||
             this.streams[at.stream].consumers[at.index].st.dStream != 0;
@@ -785,6 +887,7 @@ impl JetStream {
             this.jsReqSubject.clear();
             this.jsReqInfo.clear();
             r?;
+            this.streams[at.stream].consumers[at.index].answered = copyBytesOf(reply.view());
             this.jsConsumerAction(at.stream, at.index, true)?;
         }
         return this.jsGather(account, at.stream, at.index);
