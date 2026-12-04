@@ -1,67 +1,89 @@
 # nats-ceesafe
 
-A NATS server written in pure CeeSafe. It is not called from Go. Go programs keep using nats-server, CeeSafe
-programs use nats-ceesafe, and the two are compatible over the NATS wire protocol.
+[![ci](https://github.com/CeeSafe/nats-ceesafe/actions/workflows/ci.yml/badge.svg)](https://github.com/CeeSafe/nats-ceesafe/actions/workflows/ci.yml)
 
-The starting point is 404 pure-logic units: parsers, codecs, scanners, formatters and validators. They were first
-ported from nats-server's Go (`~/dev/nats-server/ceesafe`, up to wave BY, 2026-11-30) and are grouped here into
-modules that follow nats-server's subsystems. The server itself is built in phases (see [PLAN.md](PLAN.md)). How
-much of nats-server the units cover is in [PORT_STATUS.md](PORT_STATUS.md).
+A [NATS](https://nats.io) server written in pure [CeeSafe](https://ceesafe.github.io/CeeSafe/), ported from
+[nats-server](https://github.com/nats-io/nats-server). It speaks the same wire protocol, reads the same
+configuration files and answers the same monitoring and JetStream API requests, so existing NATS clients (nats.go and
+the others) connect to it unchanged, and it can run in one cluster with nats-server.
+
+**Status: in development, not released.** Every feature listed as done below is checked against nats-server itself:
+the same sessions are run against both servers and every reply compared. What is not done yet is refused at startup,
+not silently ignored. The release plan is in [RELEASE.md](RELEASE.md); the work, step by step and with what was run
+for each step, is in [PLAN.md](PLAN.md).
+
+## What it does
+
+| Area | State |
+|---|---|
+| **Core NATS:** the client protocol, subjects and wildcards, queue groups, headers, request and reply, PING and PONG, slow consumers, `max_payload`, `max_pending` | done |
+| **Security:** users and passwords (bcrypt), tokens, nkeys, permissions, accounts with imports and exports, operator mode with JWTs (memory and directory resolvers, claims updates), TLS and verified client certificates | done |
+| **Operations:** the config file format, config reload, the monitoring endpoints (`/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz`; not yet `/routez`, `/leafz`, `/gatewayz`), the system account and its requests | done |
+| **Clustering:** routes, leaf nodes, gateways, mixed with nats-server nodes | done |
+| **JetStream on one server:** memory and file stores (compression, encryption at rest), streams, consumers (push and pull, every ack policy), direct get, subject transforms, republish, message TTLs, mirrors and sources, the KV and object stores | done |
+| **Clustered JetStream:** the meta group, replicated streams and consumers, leader stepdowns, scaling, peer removal, server removal and evacuation, in clusters mixed with nats-server | in progress, experimental |
+| **Not yet:** stream snapshots and restore, JetStream limits from JWTs, domains, MQTT, WebSocket, auth callout, subject mappings, message tracing, lame-duck mode | |
+
+RELEASE.md lists every known gap and kept difference.
+
+## Building
+
+You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.49 or later, OpenSSL 3 (`libssl-dev` on Debian and
+Ubuntu, `openssl@3` from Homebrew on macOS), and [CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs) checked out
+next to the directory that holds this repository:
+
+```sh
+mkdir nats && cd nats
+git clone https://github.com/CeeSafe/CeeSafeLibs.git
+mkdir apps && cd apps
+git clone https://github.com/CeeSafe/nats-ceesafe.git
+cd nats-ceesafe/server && ceesafec build -o out/nats-ceesafe
+```
+
+The packages name their dependencies by path (`../../../CeeSafeLibs` from each package); CI pins the CeeSafeLibs
+commit it builds with in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+## Running
+
+```sh
+server/out/nats-ceesafe                        # port 4222
+server/out/nats-ceesafe -c nats.conf           # a nats-server configuration file
+server/out/nats-ceesafe -js -sd /var/lib/nats  # JetStream, file store in the given directory
+server/out/nats-ceesafe -m 8222                # monitoring on port 8222
+```
+
+The other flags are nats-server's: `-a`, `-p`, `-n`, `--user`, `--pass`, `--auth`, `--tls*`, `--cluster`,
+`--routes`, `--cluster_name`. `--workers n` sets the number of worker threads. The server advertises protocol
+version 2.16.0 in its INFO, as the nats-server it follows does, so clients turn on the same features.
+
+## How it is checked
+
+- **Unit tests** in `nats_core/tests`, run also under `ceesafec test --sweep alloc`, which fails every allocation in
+  turn.
+- **Conformance** (`conformance/`): raw protocol sessions run against nats-server and nats-ceesafe side by side, with
+  every reply compared after server ids, nonces and times are normalised. Suites cover core, users, tokens,
+  permissions, accounts, imports, nkeys, TLS, limits, operator mode, resolvers and JetStream. CI runs them against
+  nats-server built from the commit the port follows.
+- **Stores** replay operation scripts recorded from nats-server's own memory and file stores, and read store
+  directories nats-server wrote (and the other way round).
+- **Clusters** of nats-server and nats-ceesafe nodes, mixed, with traces of what each server sends compared against
+  all-nats-server clusters, and nats.go programs run against both servers.
+
+The probe scripts for the last two live outside this repository, since it holds only CeeSafe.
 
 ## Layout
 
 ```text
-nats_core/                  library package: the server (sublist, parser, router, CONNECT, auth, accounts and imports, config, monitoring); tests/
-server/                     the nats-ceesafe executable (flags, then nats_core's Server.serve)
-conformance/                raw-protocol sessions against two servers, compared (PLAN.md, step 4)
-spikes/                     phase-0 experiments (PLAN.md)
-modules/<module>/
-  ceesafe.toml              library package "nats_<module>"
-  src/[<area>/]<unit>.cee   one unit; its struct is named after the unit (`gsl`, `net_host_port`, ...)
-app/                        unit benchmark CLI (package units_bench); compiles every module's src into one package
-modules.json                each unit's module, path and the nats-server Go file(s) it came from
+nats_core/      the server, a library package (protocol, routing, auth, config, monitoring, clustering, JetStream,
+                Raft); tests/ and tests/fixtures/
+server/         the nats-ceesafe executable
+conformance/    the conformance suites and their configs and certificates
+modules/, app/  the 404 pure-logic units the port started from (modules/README.md)
+spikes/         phase-0 experiments
 ```
 
-Only `.cee` sources and manifests are kept here. The C-ABI bridges, C headers, Go-recorded cases and the scripts
-that built this tree remain in `~/dev/nats-server/ceesafe`, which is not changed.
+## License
 
-## Modules
-
-| Module | Units | CeeSafe lines | Areas in `src/` |
-|---|---:|---:|---|
-| `accounts` | 11 | 1184 | - |
-| `auth` | 16 | 2181 | - |
-| `client` | 33 | 5732 | proxyproto |
-| `collections` | 4 | 1890 | - |
-| `config` | 70 | 7198 | lexer, options, reload |
-| `events` | 11 | 1384 | - |
-| `gateways` | 7 | 869 | - |
-| `jetstream` | 71 | 11049 | api, batching, cluster, consumer, core, stream |
-| `leafnodes` | 9 | 1186 | - |
-| `monitor` | 8 | 1458 | - |
-| `mqtt` | 31 | 4968 | - |
-| `msgtrace` | 9 | 1127 | - |
-| `raft` | 13 | 1996 | - |
-| `routes` | 11 | 1494 | - |
-| `server` | 26 | 3781 | - |
-| `store` | 36 | 5789 | archive, common, dirstore, filestore, memstore, scheduler |
-| `subjects` | 18 | 3156 | - |
-| `tls` | 8 | 814 | - |
-| `websocket` | 12 | 1843 | - |
-| **Total** | **404** | **59099** | |
-
-Units come from the Go file they were ported from, so `config` holds `conf/lex.go`, `server/opts.go` and
-`server/reload.go`; `collections` holds `gsl`, `stree`, `seqset` (AVL) and `thw` (timing wheel); and so on.
-
-## Commands
-
-These were run with ceesafec 0.95.30 on 2026-11-30:
-
-```sh
-cd modules/<module> && ceesafec check && ceesafec test   # 19 modules: no errors; 408 tests in total pass
-cd app && ceesafec check && ceesafec test                # no errors; 408 passed, 0 failed
-ceesafec fmt --check                                     # in app/ and in each module: no file listed
-```
-
-The modules don't depend on one another. `app/src/main.cee` reads non-public fields of some units, so instead of
-depending on the modules as packages it lists every module's `src` in `sources`.
+Apache License 2.0, as nats-server: see [LICENSE](LICENSE). nats-ceesafe is a modified port of nats-server
+(Copyright The NATS Authors); [NOTICE](NOTICE) says what it was ported from. It is not affiliated with or endorsed by
+the NATS project.

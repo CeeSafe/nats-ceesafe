@@ -56,7 +56,7 @@ These are the things that stand between this tree and something another person c
    manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
    dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
    per platform (pkg-config or a documented path).
-4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.49 now; README still says 0.95.30)
+4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.49 now, pinned in CI)
    in the README and the release notes.
 5. **The executable.** The package is named `nats_ceesafe`, so `ceesafec build` writes `out/nats_ceesafe`, and
    every script copies it to `out/nats-ceesafe`. Make the build produce the released name directly. Add
@@ -64,9 +64,10 @@ These are the things that stand between this tree and something another person c
    toolchain it was built with; `/varz` gets the same.
 6. **Platforms.** Everything so far ran on macOS (arm64). Build and run the gates on Linux x86-64 and arm64; for
    0.1, ship the platforms that pass.
-7. **The README for users.** Today it describes the 404 units. A release needs a user's README: what nats-ceesafe
-   is, how to build and run it, the supported features against nats-server's, the list above, and how it was
-   checked. The unit tables can move to `modules/README.md`.
+7. **The README for users.** Done 2026-12-04: what nats-ceesafe is, its state by area, building, running and how
+   it is checked; the unit tables moved to `modules/README.md`. CI (`.github/workflows/ci.yml`, macOS and Linux)
+   runs the unit tests, the alloc sweep, the ported units and the single-server conformance suites against
+   nats-server built from the commit the port follows.
 8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). Still to
    do: a `v0.1.0` tag on the release commit, and release notes on it.
 
