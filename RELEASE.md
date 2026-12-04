@@ -1,0 +1,122 @@
+# Release plan
+
+Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7q). Nothing has been released yet:
+the repository has no tags and no remote. This plan says what each release holds, what has to change in the
+repository before the first one, and what must pass before any release is cut. The decisions it needs from the
+owner are listed at the end.
+
+## Releases
+
+Each release is a phase boundary from [PLAN.md](PLAN.md), so its contents are already defined and checked by that
+phase's "done when". The version is nats-ceesafe's own. The INFO line keeps advertising `2.16.0`
+(`PROTOCOL_VERSION`), because clients turn features on by the server version they see.
+
+| Release | Holds | Cut when |
+|---|---|---|
+| **0.1.0, preview** | Phases 1 to 3 (core NATS, security and operations, routes, leaf nodes, gateways) and JetStream on one server (phase 4 steps 1 to 5: memory and file stores, compression, encryption, streams, consumers, direct get, transforms, TTLs, mirrors and sources, KV and object store). Clustered JetStream ships **marked experimental**. | The repository work below is done and the gates pass. Recommended: right after step 7q. |
+| **0.2.0** | Clustered JetStream complete: the rest of step 7 (reconcilePeerAssignments, the removed server's assets, ephemerals that lose all their peers, META.RESCUE) and step 8 (snapshots and restore, JetStream in operator mode, domains over leaf nodes). | Phase 4's done-when holds: nats.go's JetStream API gives the same results against both servers on one server and in a mixed cluster, and a stream directory moves between them. |
+| **0.3.0** | MQTT and WebSocket (phase 5). | Phase 5's done-when. |
+| **1.0.0** | Nothing new: the open items of phases 1 and 2 that a production user needs, performance, and time in service. | The 1.0 gates below pass. |
+
+**Why ship 0.1 with clustered JetStream inside, marked experimental,** rather than turning it off: it is checked
+step by step against nats-server in mixed clusters (7a to 7q), and the users who most want to try it are the ones
+running mixed clusters. What it lacks is known and listed below. It has not been soaked or crash-tested, which is
+what "experimental" says. If the owner prefers it off, it can be refused at startup as phase 2 refuses unsupported
+options; see the decisions.
+
+## What 0.1 does not do
+
+The release notes carry this list, taken from PLAN.md's "still open" sections. Anything a user can configure that
+is not supported must be **refused at startup**, never silently ignored. Phase 2's items already are; the gate
+checks the rest.
+- **Core:** lame-duck mode and signals (reload, stop); logging options; the match cache; `max_payload` above 64 MiB.
+- **Security:** subject mappings (config and JWT), auth callout, message tracing, latency tracking, `$n` references
+  in import subjects, the CACHE and URL resolvers, users with `src` or `times` restrictions; chained imports (one
+  hop only); after a claims update, a connected client's payload and subscription limits and a changed expiry stay
+  as they were.
+- **JetStream:** `max_memory` defaults to 256 MiB, because the server does not read the system's memory size
+  (nats-server takes 75% of it); stream snapshots and restore; JetStream limits from account JWTs; domains;
+  clustered JetStream as listed under 0.2.
+- **Not at all yet:** MQTT, WebSocket.
+- **Kept differences:** Go's error wording in a few JSON and JWT errors, statsz's memory and CPU figures, and the
+  order of a system answer against the PONG of the same read.
+
+## Repository work before 0.1
+
+These are the things that stand between this tree and something another person can build and use.
+
+1. **License and notices.** Decided 2026-12-04: the Apache License 2.0, as nats-server. `LICENSE` and `NOTICE`
+   (crediting nats-server and The NATS Authors, naming the commit ported from) are in the root. Still to do:
+   Apache-2.0 section 4 asks that modified files carry a notice of the change; a header line in each `.cee` file
+   that names its Go source is the simplest way (`modules.json` already maps every unit to its Go file). Check how
+   CeeSafeLibs' `tls` and `pkey`, which link OpenSSL 3 (Apache-2.0), are licensed, and carry their notices too.
+2. **The name.** NATS is a CNCF project and its name is a trademark. Check the CNCF and NATS trademark guidance
+   before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed.
+3. **Dependencies that build anywhere.** Every manifest points at `../../../CeeSafeLibs` by path, and `tls`'s
+   manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
+   dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
+   per platform (pkg-config or a documented path).
+4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.49 now; README still says 0.95.30)
+   in the README and the release notes.
+5. **The executable.** The package is named `nats_ceesafe`, so `ceesafec build` writes `out/nats_ceesafe`, and
+   every script copies it to `out/nats-ceesafe`. Make the build produce the released name directly. Add
+   `--version` (and `-v`), which prints nats-ceesafe's version, the protocol version it advertises, and the
+   toolchain it was built with; `/varz` gets the same.
+6. **Platforms.** Everything so far ran on macOS (arm64). Build and run the gates on Linux x86-64 and arm64; for
+   0.1, ship the platforms that pass.
+7. **The README for users.** Today it describes the 404 units. A release needs a user's README: what nats-ceesafe
+   is, how to build and run it, the supported features against nats-server's, the list above, and how it was
+   checked. The unit tables can move to `modules/README.md`.
+8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). Still to
+   do: a `v0.1.0` tag on the release commit, and release notes on it.
+
+## Gates
+
+**Every release.** Each runs on every platform shipped, with the binary built from the tagged commit.
+1. **Unit tests:** `ceesafec test --sweep alloc` in `nats_core`, in each module and in `app`; no failures.
+   `ceesafec fmt --check` lists no file.
+2. **Conformance:** every suite (`imp/full.sh`: core, auth, accounts, operator mode, TLS, limits, routes, leaf
+   nodes, gateways, JetStream), every case the same as nats-server's, **looped 10 times** (single passes have hidden
+   timing faults and nats-server's random delivery order before).
+3. **Clients:** the nats.go programs from each phase's done-when (core, the 10 security scenarios, the 15
+   topologies, the JetStream and KV and object store programs) give the same lines against both servers. The `nats`
+   CLI and `nsc` were never tried, because neither is installed here: install them and add a smoke run of each.
+4. **Clustered JetStream:** the step 7 regression (`f10/reg7q.sh`, or its successor), with no difference beyond
+   those recorded in PLAN.md.
+5. **Data across servers:** a file store directory (plain, compressed, encrypted) written by each server is read
+   by the other.
+6. **Refused, not ignored:** each unsupported option in the list above is refused at startup with a clear error.
+
+**Added for 1.0.**
+- **Performance:** phase 0's throughput comparison repeated on the release build, one core and several, with load
+  from another machine; the numbers recorded in the release notes against nats-server's on the same hardware.
+- **Soak:** a mixed three-server cluster under steady JetStream load for 24 hours, with servers killed and
+  restarted on a schedule, and every stream's contents checked at the end.
+- **Crash recovery:** the file store killed mid-write many times over; every restart recovers what was
+  acknowledged.
+- **Fuzzing:** the protocol parser, the config lexer, the JSON request decoding and the Raft and route decoders,
+  fed random and mutated input; no crash and no hang. CeeSafe rules out memory errors, not logic faults.
+- **Phase 1 and 2 open items** a production user needs: lame-duck mode and signals, logging options, the real
+  memory limit.
+
+The probe and comparison scripts the gates run live outside the repository
+(`~/dev/CeeSafeApps/nats-ceesafe-probes`), because this tree is pure CeeSafe. For anyone else to re-run the gates,
+they need a home of their own: a separate repository published next to this one.
+
+## Cutting a release
+
+1. Freeze: no new steps on the release branch; fixes only.
+2. Run every gate on every platform; record the results in the release notes (as PLAN.md's "What was run").
+3. Write the release notes: what it holds, the "does not do" list, the kept differences, the toolchain and the
+   dependency versions, and how it was checked.
+4. Tag `vX.Y.Z`, build the binaries from the tag, and publish them with SHA-256 checksums.
+5. After the release, the next phase continues on `main`.
+
+## Decisions for the owner
+
+1. **Clustered JetStream in 0.1:** shipped as experimental (recommended), or refused at startup until 0.2.
+2. **The name**, after the trademark check.
+3. **The license headers:** a header in every file, or the NOTICE alone (it points at `modules.json`).
+4. **Whether the probe scripts get a repository of their own.**
+5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.
+6. **Binaries or source only** for the preview releases.
