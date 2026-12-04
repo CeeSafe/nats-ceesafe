@@ -53,7 +53,7 @@ server/out/nats-ceesafe -m 8222                # monitoring on port 8222
 ```
 
 The other flags are nats-server's: `-a`, `-p`, `-n`, `--user`, `--pass`, `--auth`, `--tls*`, `--cluster`,
-`--routes`, `--cluster_name`. `--workers n` sets the number of worker threads. The server advertises protocol
+`--routes`, `--cluster_name`. `--workers n` sets the number of worker threads, and `-v` (`--version`) prints the version. The server advertises protocol
 version 2.16.0 in its INFO, as the nats-server it follows does, so clients turn on the same features.
 
 ## How it is checked

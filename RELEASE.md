@@ -58,10 +58,10 @@ These are the things that stand between this tree and something another person c
    per platform (pkg-config or a documented path).
 4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.49 now, pinned in CI)
    in the README and the release notes.
-5. **The executable.** The package is named `nats_ceesafe`, so `ceesafec build` writes `out/nats_ceesafe`, and
-   every script copies it to `out/nats-ceesafe`. Make the build produce the released name directly. Add
-   `--version` (and `-v`), which prints nats-ceesafe's version, the protocol version it advertises, and the
-   toolchain it was built with; `/varz` gets the same.
+5. **The executable.** The package is named `nats_ceesafe`, so a plain `ceesafec build` writes `out/nats_ceesafe`;
+   CI and the README build with `-o out/nats-ceesafe`, the released name. `-v` and `--version` print
+   `nats-ceesafe: v0.1.0 (NATS server 2.16.0)` (done 2026-12-04; CI checks the version against
+   `server/ceesafe.toml`). Still to do: the same in `/varz`.
 6. **Platforms.** Everything so far ran on macOS (arm64). Build and run the gates on Linux x86-64 and arm64; for
    0.1, ship the platforms that pass.
 7. **The README for users.** Done 2026-12-04: what nats-ceesafe is, its state by area, building, running and how
