@@ -936,12 +936,19 @@ impl JetStream {
             // An inactive consumer's member asks the meta leader to remove it.
             return this.jsMetaInactiveDelete(w.body.view());
         }
+        if (this.jsClustered && !w.api && w.interest < 0 && w.account == this.jsSystem &&
+            w.subject.view() == STREAM_RECONCILE.bytes()) {
+            // A migrating stream's leader asks the meta leader to move its assignment on.
+            return this.jsMetaReconcile(w.body.view());
+        }
         if (this.jsClustered) {
             // The meta group's messages; the API is the meta leader's for now (step 7 answers it here).
             if (w.account == this.jsSystem && w.interest < 0 && this.metaHandle(w)?) {
                 return Ok();
             }
-            if (w.account == this.jsSystem && w.interest < 0 && this.jsGroupHandle(w)?) {
+            if (w.account == this.jsSystem && w.interest < 0 && (this.jsPositionsAnswer(
+                w,
+            )? || this.jsGroupHandle(w)?)) {
                 return Ok();
             }
             if (w.api && w.interest < 0 && this.jsMetaWork(w)?) {
@@ -1259,6 +1266,11 @@ impl JetStream {
             if (!this.jsGroupClusterInfo(mut out, group ?? 0).isOk()) {
                 return Err(RouterError.NoMemory);
             }
+        } else if (this.jsClustered && this.jsUnstarted(index).isSome()) {
+            // A stream being scaled whose node has not started yet.
+            if (!this.jsUnstartedClusterInfo(mut out, this.jsUnstarted(index) ?? 0).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
         } else if (this.jsClustered) {
             // clusterInfo of an R1 stream (no Raft group): the cluster's name and this server as its leader.
             let ok2 = out.extend(",\"cluster\":{\"name\":".bytes()).isOk() &&
@@ -1551,7 +1563,7 @@ impl JetStream {
             Some(i) => i,
             null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
         };
-        let checked = match (jsUpdateCheck(borrow this.streams[index].cfg, cfg)) {
+        let checked = match (jsUpdateCheck(borrow this.streams[index].cfg, cfg, this.jsClustered)) {
             Ok(c) => c,
             Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
         };
@@ -1865,7 +1877,7 @@ impl JetStream {
         if (this.streams[index].cfg.denyPurge) {
             return this.jsFail(account, reply, kind, jsError(500, 10110, "stream purge not permitted"), tail);
         }
-        match (this.jsReplicated(index)) {
+        match (this.jsProposing(index)) {
             Some(k) => { return this.jsProposePurge(k, index, reply, opts.isSome(), seq, filter.view(), keep); }
             null => {}
         }
@@ -2010,7 +2022,7 @@ impl JetStream {
         if (this.streams[index].cfg.denyDelete) {
             return this.jsFail(account, reply, kind, jsError(500, 10057, "message delete not permitted"), "");
         }
-        match (this.jsReplicated(index)) {
+        match (this.jsProposing(index)) {
             Some(k) => { return this.jsProposeDelete(k, reply, seq, noErase); }
             null => {}
         }
@@ -2111,7 +2123,10 @@ impl JetStream {
                 if (!this.jsGroups[k].leader) {
                     return Ok();
                 }
-                return this.jsPropose(k, index, published, req.reply.view(), req.hdr.view(), req.body.view());
+                // Writes stay local while the stream scales from or to one replica.
+                if (!this.jsGroups[k].local) {
+                    return this.jsPropose(k, index, published, req.reply.view(), req.hdr.view(), req.body.view());
+                }
             }
             null => {}
         }
@@ -2526,12 +2541,12 @@ fn jsStoreConfig(cfg: borrow StreamCfg) -> StoreConfig => StoreConfig {
 };
 
 /// configUpdateCheck (the checks after checkStreamCfg): what an update may change, and a sealed stream's settings.
-fn jsUpdateCheck(old: borrow StreamCfg, new: StreamCfg) -> Result<StreamCfg, JsError> {
+fn jsUpdateCheck(old: borrow StreamCfg, new: StreamCfg, clustered: bool) -> Result<StreamCfg, JsError> {
     var cfg = new;
     if (cfg.name.view() != old.name.view()) {
         return Err(jsInvalidConfig("stream configuration name must match original"));
     }
-    if (cfg.replicas > 1) {
+    if (cfg.replicas > 1 && !clustered) {
         return Err(jsError(500, 10074, "replicas > 1 not supported in non-clustered mode"));
     }
     if (jsMemoryStorage(borrow cfg) != jsMemoryStorage(old)) {

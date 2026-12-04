@@ -38,7 +38,14 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         let me = this.jsPeerId();
-        return Ok(peers.length == 1 && me.length > 0 && peers[0].view() == me.view());
+        if (peers.length != 1 || me.length == 0 || peers[0].view() != me.view()) {
+            return Ok(false);
+        }
+        // One being scaled has a group, also with one peer.
+        return match (sgDesired(this.metaStreams[i].group.view())) {
+            Ok(d) => Ok(d.isNull()),
+            Err(_) => Err(RouterError.NoMemory),
+        };
     }
 
     /// The changes the meta group's entries made, acted on in order.
@@ -168,6 +175,29 @@ impl JetStream {
             }
             return Ok();
         }
+        // Scaled down to this server alone (its writes already local): the group goes, the stream leads as one
+        // replica.
+        match (this.jsGroupOf(account, c.stream.view())) {
+            Some(g) => {
+                this.jsGroupDelete(g)?;
+                match (local) {
+                    Some(k) => {
+                        if (!this.streams[k].subscribed) {
+                            var subjects = Vector<String>.create();
+                            for (s in this.streams[k].cfg.subjects.iter()) {
+                                if (!subjects.push(copyText(s.view())).isOk()) {
+                                    return Err(RouterError.NoMemory);
+                                }
+                            }
+                            this.jsSubscribe(account, borrow subjects, true)?;
+                            this.streams[k].subscribed = true;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
         return this.jsClusterEnsure(account, at, reply, c.op);
     }
 
@@ -214,13 +244,19 @@ impl JetStream {
                 this.jsQuiet = reply.length == 0;
                 let wasSystem = this.jsAnswerSystem;
                 this.jsAnswerSystem = true;
-                let r = if (sameStreamCfg(borrow this.streams[k].cfg, borrow cfg)) this.jsCreated(
-                    account,
-                    reply,
-                    k,
-                    kind,
-                    false,
-                ) else this.jsApplyUpdate(account, reply, k, cfg, kind);
+                let same = sameStreamCfg(borrow this.streams[k].cfg, borrow cfg);
+                // updateWithAdvisory: the leader advises of every update applied, also one that changes nothing
+                // the stream holds (a scaling's steps).
+                if (same && op == META_UPDATE_STREAM && !this.metaRecovering) {
+                    let advised = this.jsStreamAction(k, "modify", "UPDATED");
+                    if (advised.isErr()) {
+                        this.jsQuiet = false;
+                        this.jsAnswerSystem = wasSystem;
+                        return advised;
+                    }
+                }
+                let r = if (same) this.jsCreated(account, reply, k, kind, false)
+                    else this.jsApplyUpdate(account, reply, k, cfg, kind);
                 this.jsQuiet = false;
                 this.jsAnswerSystem = wasSystem;
                 return r;
@@ -239,10 +275,26 @@ impl JetStream {
         op: u8,
     ) -> Result<void, RouterError> {
         let name = copyBytesOf(this.metaStreams[at].name.view());
+        // A stream held here without a group is one replica scaling up: it leads until its group elects (the
+        // single node being promoted answers).
+        let held = this.streamIndex(account, name.view()).isSome();
+        var source = false;
         let leading = match (this.jsGroupOf(account, name.view())) {
             Some(g) => this.jsGroups[g].leader,
-            null => false,
+            null => {
+                source = held;
+                held
+            }
         };
+        // A group assigned anew (a remap): the old one goes.
+        match (this.jsGroupOf(account, name.view())) {
+            Some(g) => {
+                if (this.jsGroups[g].name.view().bytes() != this.metaStreams[at].groupName.view()) {
+                    this.jsGroupDelete(g)?;
+                }
+            }
+            null => {}
+        }
         let reply = match (borrow change) {
             Some(c) => if (leading && op == META_UPDATE_STREAM) copyBytesOf(c.reply.view()) else Vector<u8>.create(),
             null => Vector<u8>.create(),
@@ -267,7 +319,19 @@ impl JetStream {
             }
             null => {}
         }
-        return this.jsGroupWanted(account, at, borrow change);
+        match (this.jsGroupOf(account, name.view())) {
+            Some(g) => {
+                // The assignment naming us a member lifts scale up.
+                if (!this.jsScaleUpPeer(at)?) {
+                    this.jsGroups[g].node.setScaleUp(false, truncate<i64>(nowNs()));
+                }
+                this.jsMigrationWatch(g, truncate<i64>(nowNs()))?;
+                return Ok();
+            }
+            null => {}
+        }
+        let scaleUp = this.jsScaleUpPeer(at)?;
+        return this.jsGroupWanted(account, at, borrow change, scaleUp, source);
     }
 
     /// A stream held here dropped, with its info subscription (and its group, which only its leader's advisory
@@ -342,7 +406,7 @@ impl JetStream {
         let subject = w.subject.view();
         if (w.account == this.jsSystem && subject.length > JSC_STREAM_INFO.length() &&
             subject[0..JSC_STREAM_INFO.length()] == JSC_STREAM_INFO.bytes()) {
-            this.jsClusterStreamInfo(subject[JSC_STREAM_INFO.length()..subject.length], w.reply.view())?;
+            this.jsClusterStreamInfo(subject[JSC_STREAM_INFO.length()..subject.length], w.reply.view(), w.body.view())?;
             return Ok(true);
         }
         if (w.account == this.jsSystem && subject.length > JSC_CONSUMER_INFO.length() &&
@@ -403,7 +467,12 @@ impl JetStream {
     }
 
     /// handleClusterStreamInfoRequest: the stream's info (static metadata only) for the meta leader's list.
-    fn jsClusterStreamInfo(borrow mut this, rest: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+    fn jsClusterStreamInfo(
+        borrow mut this,
+        rest: Slice<u8>,
+        reply: Slice<u8>,
+        request: Slice<u8>,
+    ) -> Result<void, RouterError> {
         var dot: usize = 0;
         while (dot < rest.length && rest[dot] != 46u8) {
             dot += 1;
@@ -413,6 +482,10 @@ impl JetStream {
         }
         let account = this.jsAccountNamed(rest[0..dot]) ?? { return Ok(); };
         let index = this.streamIndex(account, rest[dot + 1..rest.length]) ?? { return Ok(); };
+        // A request for where the store is (clusterStreamInfoRequest's state): every member with a group answers.
+        if (request.length > 0 && sgFlag(request, "state")) {
+            return this.jsStreamStateAnswer(index, reply);
+        }
         if (this.jsFollower(index)) {
             return Ok();
         }

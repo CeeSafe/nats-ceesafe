@@ -62,6 +62,15 @@ struct JsGroup {
     jcReplies: Vector<JcReply>;
     prm: Vector<Vector<u8>>;
     lastSnap: i64;
+    /// A stream being scaled (phase 4 step 7l): writes stay local, as a single replica's, until the migration
+    /// switches them to the log (and back when it scales down to this server alone); the leader's migration, and
+    /// whether its positions' inbox is subscribed.
+    local: bool;
+    mig: JsMigration?;
+    migSubbed: bool;
+    /// A new leader's first snapshot waits for its first entry to be applied (NeedSnapshot as the leadership
+    /// change is acted on, once the leader's peer state committed).
+    leaderSnap: bool;
 }
 
 /// A group to start once its directory has been read (on a worker thread, by the task).
@@ -78,6 +87,9 @@ public struct JsGroupOpen {
     reqClient: Vector<u8>;
     /// The consumer, for a consumer's group.
     consumer: String;
+    /// A scale up peer (observes until added), and a stream whose writes stay local for now.
+    scaleUp: bool;
+    local: bool;
 }
 
 /// A stream message entry's fields (decodeStreamMsg).
@@ -242,6 +254,12 @@ impl JetStream {
     fn jsReplicated(borrow this, index: usize) -> usize? =>
         this.jsGroupOf(this.streams[index].account, this.streams[index].cfg.name.view().bytes());
 
+    /// The group whose leader proposes the stream's changes: a replicated stream's, unless its writes are local.
+    fn jsProposing(borrow this, index: usize) -> usize? {
+        let k = this.jsReplicated(index) ?? { return null; };
+        return if (this.jsGroups[k].local) null else Some(k);
+    }
+
     /// Whether the stream at `index` is replicated and this server does not lead it (a follower takes no publishes
     /// and answers no requests).
     fn jsFollower(borrow this, index: usize) -> bool => match (this.jsReplicated(index)) {
@@ -249,15 +267,25 @@ impl JetStream {
         null => false,
     };
 
-    /// Whether the assignment at `i` is a replicated stream with this server among its peers.
+    /// Whether the assignment at `i` is a replicated stream with this server among its peers (one being scaled is,
+    /// also with a single peer).
     fn jsMemberHere(borrow this, i: usize) -> Result<bool, RouterError> {
         let peers = match (this.metaStreams[i].peers()) {
             Ok(p) => p,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         let me = this.jsPeerId();
-        if (peers.length < 2 || me.length == 0) {
+        if (me.length == 0) {
             return Ok(false);
+        }
+        if (peers.length < 2) {
+            let scaling = match (sgDesired(this.metaStreams[i].group.view())) {
+                Ok(d) => d.isSome(),
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (!scaling) {
+                return Ok(false);
+            }
         }
         for (p in peers.iter()) {
             if (p.view() == me.view()) {
@@ -282,7 +310,14 @@ impl JetStream {
     /// The assignment at `at` asks for a group here: queued for the task to read its directory and start it
     /// (processClusterCreateStream's createRaftGroup), once. `c` is the change that asked, whose request the
     /// first leader answers (none when the log is being replayed).
-    fn jsGroupWanted(borrow mut this, account: u32, at: usize, c: borrow MetaChange?) -> Result<void, RouterError> {
+    fn jsGroupWanted(
+        borrow mut this,
+        account: u32,
+        at: usize,
+        c: borrow MetaChange?,
+        scaleUp: bool,
+        local: bool,
+    ) -> Result<void, RouterError> {
         let group = this.metaStreams[at].groupName.view();
         if (this.jsGroupNamed(group).isSome()) {
             return Ok();
@@ -321,10 +356,13 @@ impl JetStream {
             reqReply: Vector<u8>.create(),
             reqClient: Vector<u8>.create(),
             consumer: String.create(),
+            scaleUp: scaleUp,
+            local: local,
         };
         match (c) {
             Some(ch) => {
-                if (!this.metaRecovering && ch.reply.length > 0) {
+                // The first leader answers a create; an update was answered by the stream's leader.
+                if (!this.metaRecovering && ch.reply.length > 0 && ch.op == META_ASSIGN_STREAM) {
                     open.responded = false;
                     let ok = open.reqSubject.extend(ch.subject.view()).isOk() &&
                         open.reqReply.extend(ch.reply.view()).isOk() && open.reqClient.extend(ch.client.view()).isOk();
@@ -385,6 +423,11 @@ impl JetStream {
             Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
             Err(_) => { return Ok(); }
         };
+        // A stream's or consumer's membership is the meta layer's to manage; a scale up peer observes until added.
+        node.setManaged(true);
+        if (open.scaleUp) {
+            node.setScaleUp(true, now);
+        }
         if (open.preferred.view() == id.view() && node.term == 0) {
             node.campaignNow(now);
         }
@@ -413,6 +456,10 @@ impl JetStream {
             jcReplies: Vector<JcReply>.create(),
             prm: Vector<Vector<u8>>.create(),
             lastSnap: 0,
+            local: open.local,
+            mig: null,
+            migSubbed: false,
+            leaderSnap: false,
         };
         if (!this.jsGroups.push(g).isOk()) {
             return Err(RouterError.NoMemory);
@@ -502,6 +549,7 @@ impl JetStream {
                 Err(_) => {}
             }
             this.jsCatchupTick(k, now)?;
+            this.jsMigrationTick(k, now)?;
             if (now >= this.jsGroups[k].snapAt) {
                 if (this.jsGroups[k].consumer.view().length() > 0) {
                     this.jsGroups[k].snapAt = now + JC_COMPACT_INTERVAL + rnRandom(0, SNAP_JITTER);
@@ -521,7 +569,7 @@ impl JetStream {
     public fn jsGroupsNext(borrow this) -> i64 {
         var next: i64 = 0;
         for (k in 0..this.jsGroups.length) {
-            for (d in [this.jsGroups[k].node.nextDeadline(), this.jsCatchupNext(k)]) {
+            for (d in [this.jsGroups[k].node.nextDeadline(), this.jsCatchupNext(k), this.jsMigrationNext(k)]) {
                 if (d != 0 && (next == 0 || d < next)) {
                     next = d;
                 }
@@ -578,9 +626,19 @@ impl JetStream {
             this.jsGroupSnapshot(k, false)?;
         }
         let leader = this.jsGroups[k].node.isLeader();
+        let now = truncate<i64>(nowNs());
         if (leader != this.jsGroups[k].leader) {
             this.jsGroupLeaderChange(k, leader)?;
-            this.jsGroupSyncSub(k, leader)?;
+            this.jsGroupSyncSub(k, leader && !this.jsGroups[k].local)?;
+            this.jsGroups[k].leaderSnap = leader;
+            this.jsMigrationLeaderChange(k, now)?;
+        } else if (this.jsGroups[k].node.nudge) {
+            // A learner first heard from: it may be added now.
+            this.jsMigrationWatch(k, now)?;
+        }
+        this.jsGroups[k].node.nudge = false;
+        if (this.jsGroups[k].leaderSnap && this.jsGroups[k].node.applied > 0) {
+            this.jsGroups[k].leaderSnap = false;
             if (leader && this.jsGroups[k].node.needSnapshot()) {
                 this.jsGroupSnapshot(k, false)?;
             }
@@ -639,6 +697,12 @@ impl JetStream {
                 let e = borrow c.entries[j];
                 if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
                     this.jsGroupApply(k, e.data.view())?;
+                } else if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
+                    // While migrating, react quickly to peer add/remove entries.
+                    match (borrow mut this.jsGroups[k].mig) {
+                        Some(m) => { m.at = truncate<i64>(nowNs()) + MIGRATE_FAST; }
+                        null => {}
+                    }
                 } else if (e.kind == ENTRY_SNAPSHOT && this.jsProcessSnapshot(k, c.index, e.data.view())?) {
                     this.jsGroupHold(k, c.index, c.entries.view()[j + 1..c.entries.length])?;
                     held = true;
@@ -1163,6 +1227,10 @@ impl JetStream {
         if (replicas.view() != "null".bytes()) {
             out.extend(",\"replicas\":".bytes())?;
             out.extend(replicas.view())?;
+        }
+        match (this.jsGroupAssignment(k)) {
+            Some(at) => { this.jsDesiredJson(mut out, at)?; }
+            null => {}
         }
         out.push(125u8)?;
         return Ok();

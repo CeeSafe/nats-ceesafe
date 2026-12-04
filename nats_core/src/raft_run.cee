@@ -73,6 +73,11 @@ impl RaftNode {
             catchup: null,
             progress: Vector<RaftProgress>.create(),
             initializing: false,
+            managed: false,
+            scaleUp: false,
+            nudge: false,
+            observed: Vector<RaftLearner>.create(),
+            sterm: 0,
             lxfer: false,
             pleader: false,
             leaderSince: 0,
@@ -549,6 +554,23 @@ impl RaftNode {
 
     fn isPeer(borrow this, id: Slice<u8>) -> bool => this.peerAt(id).isSome();
 
+    fn learnerAt(borrow this, id: Slice<u8>) -> usize? {
+        for (i in 0..this.observed.length) {
+            if (this.observed[i].id.view() == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// setScaleUpLocked(false): the election timer restarts, skipping the observer's interval.
+    fn endScaleUp(borrow mut this, now: i64) {
+        if (this.scaleUp) {
+            this.scaleUp = false;
+            this.resetElection(now);
+        }
+    }
+
     fn recalcQuorum(borrow mut this) {
         this.qn = this.csz / 2 + 1;
     }
@@ -604,8 +626,17 @@ impl RaftNode {
 
     fn addPeer(borrow mut this, id: Slice<u8>) -> Result<void, RaftError> {
         this.unremove(id);
+        let learner = match (this.learnerAt(id)) {
+            Some(l) => Some(this.observed.remove(l)),
+            null => null,
+        };
         if (!this.isPeer(id)) {
-            if (!this.peers.push(rnEmptyPeer(rnDup(id)?)).isOk()) {
+            // A learner keeps its progress and last seen time as a member.
+            let peer = match (learner) {
+                Some(l) => RaftPeer { id: l.id, ts: l.ts, li: l.li, ci: l.ci },
+                null => rnEmptyPeer(rnDup(id)?),
+            };
+            if (!this.peers.push(peer).isOk()) {
                 return Err(RaftError.NoMemory);
             }
         }
@@ -614,8 +645,13 @@ impl RaftNode {
     }
 
     fn removePeer(borrow mut this, id: Slice<u8>, now: i64) -> Result<void, RaftError> {
-        if (!this.removed.push(RaftRemoved { id: rnDup(id)?, at: now }).isOk()) {
+        // Only an unmanaged group adds peers by itself, so only it remembers removals.
+        if (!this.managed && !this.removed.push(RaftRemoved { id: rnDup(id)?, at: now }).isOk()) {
             return Err(RaftError.NoMemory);
+        }
+        match (this.learnerAt(id)) {
+            Some(l) => { let _ = this.observed.remove(l); }
+            null => {}
         }
         match (this.peerAt(id)) {
             Some(i) => { let _ = this.peers.remove(i); }
@@ -633,6 +669,11 @@ impl RaftNode {
                 return Err(RaftError.NoMemory);
             }
             this.unremove(mc.peer.view());
+            // It may have been observed while removed: a member again.
+            match (this.learnerAt(mc.peer.view())) {
+                Some(l) => { let _ = this.observed.remove(l); }
+                null => {}
+            }
         } else {
             match (this.peerAt(mc.peer.view())) {
                 Some(i) => { let _ = this.peers.remove(i); }
@@ -760,6 +801,7 @@ impl RaftNode {
         let wasLeader = this.state == RAFT_LEADER;
         this.lxfer = false;
         this.leaderSince = 0;
+        this.observed = Vector<RaftLearner>.create();
         this.acks = Vector<RaftAck>.create();
         this.updateLeader(leader)?;
         if (wasLeader) {
@@ -782,8 +824,9 @@ impl RaftNode {
 
     /// switchToCandidate, then runAsCandidate's start: the term up, our vote persisted and asked of the others.
     fn switchToCandidate(borrow mut this, interest: i64, now: i64) -> Result<void, RaftError> {
-        if (this.applied < this.commit) {
-            this.resetElect(now, ELECT_MIN / 4);
+        if (this.scaleUp || this.applied < this.commit) {
+            // A transfer's target retries quickly, before the other followers campaign.
+            this.resetElect(now, if (this.lxfer) CAMPAIGN_MIN else ELECT_MIN / 4);
             return Ok();
         }
         let selfChange = match (borrow this.membChange) {
@@ -839,6 +882,7 @@ impl RaftNode {
             return Ok();
         }
         this.lxfer = false;
+        this.observed = Vector<RaftLearner>.create();
         let me = rnDup(this.id.view())?;
         this.updateLeader(me.view())?;
         this.state = RAFT_LEADER;
@@ -978,6 +1022,26 @@ impl RaftNode {
             }
             null => {}
         }
+        if (this.managed) {
+            // The meta layer assigns peers before they are members: when they are heard from is kept, so that the
+            // layer above adds those that are up.
+            for (i in 0..this.observed.length) {
+                if (this.observed[i].id.view() == peer) {
+                    this.observed[i].ts = now;
+                    return Ok();
+                }
+            }
+            // A learner must reach what we have on first contact to be caught up.
+            let l = RaftLearner { id: rnDup(peer)?, ts: now, li: 0, ci: this.pindex, fs: now };
+            if (!this.observed.push(l).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            // On first contact, a nudge to the layer above: this may unblock adding the peer.
+            if (this.state == RAFT_LEADER) {
+                this.nudge = true;
+            }
+            return Ok();
+        }
         if (this.state == RAFT_LEADER && !isRemoved && this.membChange.isNull()) {
             var entries = Vector<RaftEntry>.create();
             if (!entries.push(RaftEntry { kind: ENTRY_ADD_PEER, data: rnDup(peer)? }).isOk()) {
@@ -1096,7 +1160,18 @@ impl RaftNode {
                     this.peers[i].li = ar.index;
                 }
             }
-            null => {}
+            null => {
+                if (ar.term == this.term) {
+                    match (this.learnerAt(ar.peer.view())) {
+                        Some(l) => {
+                            if (ar.index > this.observed[l].li) {
+                                this.observed[l].li = ar.index;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
         }
         if (ar.index <= this.commit || ar.term != this.term || at.isNull()) {
             return Ok(false);
@@ -1234,7 +1309,15 @@ impl RaftNode {
                 this.peers[k].li = ar.index;
                 this.peers[k].ci = this.pindex;
             }
-            null => {}
+            null => {
+                match (this.learnerAt(ar.peer.view())) {
+                    Some(l) => {
+                        this.observed[l].li = ar.index;
+                        this.observed[l].ci = this.pindex;
+                    }
+                    null => {}
+                }
+            }
         }
         var start = ar.index + 1;
         let first = this.wal.indexState().firstSeq;
@@ -1539,6 +1622,10 @@ impl RaftNode {
             if (caughtUp) {
                 this.cancelCatchup()?;
                 catchingUp = false;
+                // Caught up as a member: a scale up peer was added.
+                if (this.isPeer(this.id.view())) {
+                    this.endScaleUp(now);
+                }
             } else if (isNew) {
                 if (this.catchupStalled(now)) {
                     let inbox = this.createCatchup(borrow ae, now)?;
@@ -1660,14 +1747,22 @@ impl RaftNode {
             let kind = ae.entries[k].kind;
             if (kind == ENTRY_LEADER_TRANSFER && isNew) {
                 if (ae.entries[k].data.view() == this.id.view()) {
-                    this.lxfer = true;
-                    this.resetElect(now, 0);
+                    if (!this.scaleUp) {
+                        this.lxfer = true;
+                        this.resetElect(now, 0);
+                    }
                 } else {
                     this.resetElect(now, ELECT_MIN / 4 + rnRandom(CAMPAIGN_MIN, CAMPAIGN_MAX));
                 }
             } else if (kind == ENTRY_PEER_STATE) {
                 match (decodePeerState(ae.entries[k].data.view())) {
-                    Ok(ps) => { this.processPeerState(borrow ps)?; }
+                    Ok(ps) => {
+                        this.processPeerState(borrow ps)?;
+                        // The leader's live membership naming us means we were added.
+                        if (isNew && this.isPeer(this.id.view())) {
+                            this.endScaleUp(now);
+                        }
+                    }
                     Err(_) => {}
                 }
             } else if (kind == ENTRY_ADD_PEER) {
@@ -1677,6 +1772,10 @@ impl RaftNode {
                         RaftMembChange { index: this.pindex, peer: rnDup(peer.view())?, removal: false, prev: null },
                     );
                     this.addPeer(peer.view())?;
+                    // Our own live add entry means we were added.
+                    if (isNew && peer.view() == this.id.view()) {
+                        this.endScaleUp(now);
+                    }
                 }
             } else if (kind == ENTRY_REMOVE_PEER) {
                 if (ae.entries[k].data.length == RAFT_ID_LEN) {
@@ -1845,6 +1944,7 @@ impl RaftNode {
             data: data,
         };
         this.installSnapshot(borrow snap)?;
+        this.sterm = this.term;
         return Ok(true);
     }
 
@@ -1991,4 +2091,160 @@ impl RaftNode {
     public fn peerIndex(borrow this, i: usize) -> u64 => this.peers[i].li;
     public fn quorum(borrow this) -> u32 => this.qn;
     public fn voteSubject(borrow this) -> Slice<u8> => this.vsubj.view();
+
+    // ---- Membership managed by the layer above (a stream's or consumer's group, phase 4 step 7l).
+
+    /// Managed: membership changes only by proposals; the peers heard from that are not members are learners.
+    public fn setManaged(borrow mut this, managed: bool) {
+        this.managed = managed;
+    }
+
+    /// SetScaleUp: a scale up peer observes (does not campaign) until the leader adds it.
+    public fn setScaleUp(borrow mut this, scaleUp: bool, now: i64) {
+        if (scaleUp) {
+            this.scaleUp = true;
+        } else {
+            this.endScaleUp(now);
+        }
+    }
+
+    /// ProposeAddPeer and ProposeRemovePeer, as the leader, one change at a time; false when not proposed.
+    public fn proposeAddPeer(borrow mut this, peer: Slice<u8>, now: i64) -> Result<bool, RaftError> {
+        if (this.state != RAFT_LEADER || this.membChange.isSome() || this.isPeer(peer)) {
+            return Ok(false);
+        }
+        var entries = Vector<RaftEntry>.create();
+        if (!entries.push(RaftEntry { kind: ENTRY_ADD_PEER, data: rnDup(peer)? }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        this.sendMembershipChange(entries, now)?;
+        return Ok(true);
+    }
+
+    public fn proposeRemovePeer(borrow mut this, peer: Slice<u8>, now: i64) -> Result<bool, RaftError> {
+        if (this.state != RAFT_LEADER || this.membChange.isSome() || !this.isPeer(peer) || this.peers.length < 2) {
+            return Ok(false);
+        }
+        var entries = Vector<RaftEntry>.create();
+        if (!entries.push(RaftEntry { kind: ENTRY_REMOVE_PEER, data: rnDup(peer)? }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        this.sendMembershipChange(entries, now)?;
+        return Ok(true);
+    }
+
+    /// MembershipChangeInProgress
+    public fn membershipChanging(borrow this) -> bool => this.membChange.isSome();
+
+    /// Whether `peer` is a member.
+    public fn hasPeer(borrow this, peer: Slice<u8>) -> bool => this.isPeer(peer);
+
+    /// LastHeardFromFollower: a member's or a learner's; 0 when never (the leader's knowledge).
+    public fn lastHeard(borrow this, peer: Slice<u8>) -> i64 {
+        match (this.peerAt(peer)) {
+            Some(i) => { return this.peers[i].ts; }
+            null => {}
+        }
+        return match (this.learnerAt(peer)) {
+            Some(l) => this.observed[l].ts,
+            null => 0,
+        };
+    }
+
+    /// LearnerProgress: the last index a learner has, and since when it is tracked; (0, 0) for none.
+    public fn learnerProgress(borrow this, peer: Slice<u8>) -> (u64, i64) {
+        if (this.isPeer(peer)) {
+            return (0, 0);
+        }
+        match (this.learnerAt(peer)) {
+            Some(l) => { return (this.observed[l].li, this.observed[l].fs); }
+            null => { return (0, 0); }
+        }
+    }
+
+    /// IsFollowerCaughtUp: not being caught up, it acknowledged what it must reach, and was heard from lately.
+    public fn followerCaughtUp(borrow this, peer: Slice<u8>, now: i64) -> bool {
+        if (peer == this.id.view()) {
+            return true;
+        }
+        for (p in this.progress.iter()) {
+            if (p.peer.view() == peer) {
+                return false;
+            }
+        }
+        var ts: i64 = 0;
+        var li: u64 = 0;
+        var ci: u64 = 0;
+        match (this.peerAt(peer)) {
+            Some(i) => {
+                ts = this.peers[i].ts;
+                li = this.peers[i].li;
+                ci = this.peers[i].ci;
+            }
+            null => {
+                match (this.learnerAt(peer)) {
+                    Some(l) => {
+                        ts = this.observed[l].ts;
+                        li = this.observed[l].li;
+                        ci = this.observed[l].ci;
+                    }
+                    null => { return false; }
+                }
+            }
+        }
+        return li > 0 && li >= ci && ts != 0 && now - ts <= HB_INTERVAL * 3;
+    }
+
+    /// Peers()'s Current for the member at `i`: ourselves; as leader, no lag behind the commit; the leader when
+    /// heard from lately; otherwise not known.
+    public fn peerCurrent(borrow this, i: usize, now: i64) -> bool {
+        let id = this.peers[i].id.view();
+        if (id == this.id.view()) {
+            return true;
+        }
+        if (this.state == RAFT_LEADER) {
+            return this.peers[i].li >= this.commit;
+        }
+        if (id == this.leader.view()) {
+            return now - this.peers[i].ts <= HB_INTERVAL * 3;
+        }
+        return false;
+    }
+
+    /// Peers()'s Lag for the member at `i`, as leader.
+    public fn peerLag(borrow this, i: usize) -> u64 {
+        if (this.state == RAFT_LEADER && this.commit > this.peers[i].li && this.peers[i].id.view() != this.id.view()) {
+            return this.commit - this.peers[i].li;
+        }
+        return 0;
+    }
+
+    /// SendSnapshot: `data` as an entry of the log, when this node leads in `term`.
+    public fn sendSnapshot(borrow mut this, term: u64, data: Vector<u8>, now: i64) -> Result<bool, RaftError> {
+        if (this.state != RAFT_LEADER || term != this.term) {
+            return Ok(false);
+        }
+        var entries = Vector<RaftEntry>.create();
+        if (!entries.push(RaftEntry { kind: ENTRY_SNAPSHOT, data: data }).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        this.sendAppendEntry(entries, now)?;
+        this.sterm = this.term;
+        return Ok(true);
+    }
+
+    /// SnapshotInCurrentTerm
+    public fn snapshotInCurrentTerm(borrow this) -> bool => this.sterm > 0 && this.sterm == this.term;
+
+    /// LogDrained: as the leader in `term`, everything proposed committed and applied; null when not leading.
+    public fn logDrained(borrow this, term: u64) -> bool? {
+        if (this.state != RAFT_LEADER || this.term != term) {
+            return null;
+        }
+        return Some(this.applied >= this.commit && this.commit >= this.pindex);
+    }
+
+    /// SendHeartbeat
+    public fn sendHeartbeat(borrow mut this, now: i64) -> Result<void, RaftError> =>
+        this.sendAppendEntry(Vector<RaftEntry>.create(), now);
 }

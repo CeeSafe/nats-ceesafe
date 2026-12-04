@@ -1,0 +1,1419 @@
+import json.Json;
+import json.JsonValue;
+
+// A replicated stream scaled up or down (PLAN.md, phase 4 step 7l; jetstream_cluster.go's desired state). The meta
+// leader records where a stream's group is to go as its assignment's desired group (desiredRaftGroup); the group's
+// leader moves it there a step at a time (monitorStream's migration timer: switchStreamWriteMode and
+// runStreamMigration): it asks the meta leader to record its leadership term, to grow the assignment's peers, to
+// take the peers it kept when scaling down, and to settle the assignment once its peers match
+// ($SYS.JSC.STREAM.ASSIGNMENT.RECONCILE); it adds the peers that caught up (EntryAddPeer) and removes the others
+// (EntryRemovePeer), one at a time; it asks the members where their stores are ($JSC.SI with {"state":true}). A
+// stream scaled up from one replica sends its state through the log first (SendSnapshot); one scaled down to one
+// takes its writes back from the log (switchStreamToLocal) before the assignment settles.
+
+/// The migration timer: fast after an event, slower as a fallback, slowest while waiting for the meta leader.
+const MIGRATE_FAST: i64 = 50000000;
+const MIGRATE_FALLBACK: i64 = 500000000;
+const MIGRATE_META_RETRY: i64 = 5000000000;
+/// migratePosAskInterval, migrateCatchupStall, migrateFirstPeerGrace
+const MIGRATE_POS_ASK: i64 = 2000000000;
+const MIGRATE_CATCHUP_STALL: i64 = 6000000000;
+const MIGRATE_FIRST_PEER_GRACE: i64 = 10000000000;
+/// withinLiveWindow: three heartbeats.
+const LIVE_WINDOW: i64 = 3000000000;
+/// streamAssignmentReconcileSubj
+const STREAM_RECONCILE: StringView = "$SYS.JSC.STREAM.ASSIGNMENT.RECONCILE";
+
+/// The migration's step, as DesiredClusterInfoStatus's type: waiting on the meta leader (retried slowly), or on
+/// something else (checked again soon).
+const MIG_NONE: u8 = 0;
+const MIG_META: u8 = 1;
+const MIG_OTHER: u8 = 2;
+
+/// A group's desired state (desiredRaftGroup), as much of it as its members act on.
+struct GroupDesired {
+    id: Vector<u8>;
+    term: u64;
+    peers: Vector<Vector<u8>>;
+    /// Members, and whether it has any (a desired state predating Members has none).
+    members: Vector<Vector<u8>>;
+    hasMembers: bool;
+    scaleDown: bool;
+}
+
+/// A member's answer to the leader's ask of where its store is (peerPositions): its last sequence.
+struct PeerSeq {
+    peer: Vector<u8>;
+    seq: u64;
+}
+
+/// A migrating group's leader's state: the timer (0: stopped), the positions' inbox (subscribed while set), when it
+/// last asked and whether it retried, the bar (our last sequence when first asked), the answers, and since when a
+/// desired peer behind it made progress.
+struct JsMigration {
+    at: i64;
+    reply: Vector<u8>;
+    asked: i64;
+    retried: bool;
+    bar: u64;
+    seqs: Vector<PeerSeq>;
+    progress: i64;
+}
+
+/// A member of the group's Raft membership as the leader sees it (Peer): its id, whether it is current, its lag and
+/// when it was last heard from.
+struct ActualPeer {
+    id: Vector<u8>;
+    current: bool;
+    lag: u64;
+    last: i64;
+}
+
+/// What the group's leader asks of the meta leader (desiredAssignmentUpdate), in its fields' order.
+struct ReconcileUpdate {
+    id: Vector<u8>;
+    term: u64;
+    scaleDownPeers: Vector<Vector<u8>>?;
+    metaPeers: Vector<Vector<u8>>?;
+    members: Vector<Vector<u8>>?;
+    peersMatch: bool;
+}
+
+fn ssList(v: borrow JsonValue?) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    match (v) {
+        Some(list) => {
+            for (i in 0..list.length()) {
+                match (list.at(i)) {
+                    Some(p) => {
+                        match (p.asStr()) {
+                            Some(s) => { out.push(copyBytesOf(s.bytes()))?; }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// The group's desired state; null when it has none.
+fn sgDesired(group: Slice<u8>) -> Result<GroupDesired?, AllocError> {
+    let doc = match (Json.parse(group)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(null); }
+    };
+    let d = doc.get("desired") ?? { return Ok(null); };
+    if (!d.isObject()) {
+        return Ok(null);
+    }
+    var id = Vector<u8>.create();
+    match (d.get("id")) {
+        Some(v) => {
+            match (v.asStr()) {
+                Some(s) => { id.extend(s.bytes())?; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    let term = match (d.get("term")) {
+        Some(v) => v.asU64() ?? 0,
+        null => 0,
+    };
+    let scaleDown = match (d.get("scale_down")) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+    let hasMembers = d.get("members").isSome();
+    return Ok(Some(GroupDesired {
+        id: id,
+        term: term,
+        peers: ssList(d.get("peers"))?,
+        members: ssList(d.get("members"))?,
+        hasMembers: hasMembers,
+        scaleDown: scaleDown,
+    }));
+}
+
+/// A top-level flag of the group (scale_up).
+fn sgFlag(group: Slice<u8>, key: StringView) -> bool {
+    let doc = match (Json.parse(group)) {
+        Ok(d) => d,
+        Err(_) => { return false; }
+    };
+    return match (doc.get(key)) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+}
+
+/// The configuration's num_replicas.
+fn sgReplicas(config: Slice<u8>) -> i64 {
+    let doc = match (Json.parse(config)) {
+        Ok(d) => d,
+        Err(_) => { return 1; }
+    };
+    return match (doc.get("num_replicas")) {
+        Some(v) => v.asI64() ?? 1,
+        null => 1,
+    };
+}
+
+fn ssHas(list: borrow Vector<Vector<u8>>, id: Slice<u8>) -> bool {
+    for (p in list.iter()) {
+        if (p.view() == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ssCopy(list: borrow Vector<Vector<u8>>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    for (p in list.iter()) {
+        out.push(copyBytesOf(p.view()))?;
+    }
+    return Ok(out);
+}
+
+/// Whether two peer sets hold the same peers (slices.Equal of sorted copies; peer sets have no duplicates).
+fn ssSameSet(a: borrow Vector<Vector<u8>>, b: borrow Vector<Vector<u8>>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (p in a.iter()) {
+        if (!ssHas(b, p.view())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Byte order (cmp.Compare of strings).
+fn ssLess(a: Slice<u8>, b: Slice<u8>) -> bool {
+    var i: usize = 0;
+    while (i < a.length && i < b.length) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    return a.length < b.length;
+}
+
+fn ssLive(now: i64, ts: i64) -> bool => ts != 0 && now - ts <= LIVE_WINDOW;
+
+fn ssJsonList(out: borrow mut Vector<u8>, list: borrow Vector<Vector<u8>>) -> Result<void, AllocError> {
+    out.push(91u8)?;
+    for (i in 0..list.length) {
+        if (i > 0) {
+            out.push(44u8)?;
+        }
+        jsonText(mut out, list[i].view())?;
+    }
+    out.push(93u8)?;
+    return Ok();
+}
+
+impl JsMigration {
+    fn create() -> JsMigration => JsMigration {
+        at: 0,
+        reply: Vector<u8>.create(),
+        asked: 0,
+        retried: false,
+        bar: 0,
+        seqs: Vector<PeerSeq>.create(),
+        progress: 0,
+    };
+
+    fn seqOf(borrow this, peer: Slice<u8>) -> u64? {
+        for (s in this.seqs.iter()) {
+            if (s.peer.view() == peer) {
+                return Some(s.seq);
+            }
+        }
+        return null;
+    }
+
+    /// isCaughtUp: the peer told us its store reached the bar.
+    fn caughtUp(borrow this, peer: Slice<u8>) -> bool => match (this.seqOf(peer)) {
+        Some(s) => s >= this.bar,
+        null => false,
+    };
+
+    /// isBehind: the peer told us its store is short of the bar.
+    fn behind(borrow this, peer: Slice<u8>) -> bool => match (this.seqOf(peer)) {
+        Some(s) => s < this.bar,
+        null => false,
+    };
+
+    /// record: an answer folded in; true when a peer we could not vouch for now is.
+    fn record(borrow mut this, peer: Slice<u8>, seq: u64, now: i64) -> Result<bool, AllocError> {
+        let was = this.caughtUp(peer);
+        var found = false;
+        for (i in 0..this.seqs.length) {
+            if (this.seqs[i].peer.view() == peer) {
+                // A peer that's behind storing more than before is making progress.
+                if (this.seqs[i].seq < this.bar && seq > this.seqs[i].seq) {
+                    this.progress = now;
+                }
+                this.seqs[i].seq = seq;
+                found = true;
+            }
+        }
+        if (!found) {
+            this.seqs.push(PeerSeq { peer: copyBytesOf(peer), seq: seq })?;
+        }
+        return Ok(!was && this.caughtUp(peer));
+    }
+}
+
+impl JetStream {
+    // ---- The assignment's view of a group.
+    /// The assignment of group `k`'s stream.
+    fn jsGroupAssignment(borrow this, k: usize) -> usize? {
+        let account = this.jsGroups[k].account as usize;
+        if (account >= this.jsNames.length) {
+            return null;
+        }
+        return metaStreamAt(
+            borrow this.metaStreams,
+            this.jsNames[account].view().bytes(),
+            this.jsGroups[k].stream.view().bytes(),
+        );
+    }
+
+    /// isScaleUpPeer for this server and the assignment at `at`: not among the desired state's members (or, for one
+    /// predating them, the assignment marked as scaling up and this server not its preferred peer).
+    fn jsScaleUpPeer(borrow this, at: usize) -> Result<bool, RouterError> {
+        let group = this.metaStreams[at].group.view();
+        let me = this.jsPeerId();
+        let desired = match (sgDesired(group)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (desired) {
+            Some(d) => {
+                if (d.hasMembers) {
+                    return Ok(!ssHas(borrow d.members, me.view()));
+                }
+            }
+            null => {}
+        }
+        let preferred = match (sgText(group, "preferred")) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return Ok(sgFlag(group, "scale_up") && preferred.view() != me.view());
+    }
+
+    /// The node's members, as Peers() gives them.
+    fn jsActualPeers(borrow this, k: usize, now: i64) -> Result<Vector<ActualPeer>, RouterError> {
+        var out = Vector<ActualPeer>.create();
+        let node = borrow this.jsGroups[k].node;
+        for (i in 0..node.peerCount()) {
+            let p = ActualPeer {
+                id: copyBytesOf(node.peerId(i)),
+                current: node.peerCurrent(i, now),
+                lag: node.peerLag(i),
+                last: node.peerSeen(i),
+            };
+            if (!out.push(p).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(out);
+    }
+
+    /// isMigrating: the assignment has a desired state, or more peers than replicas, or the node's membership
+    /// differs from the assignment's peers.
+    fn jsGroupMigrating(borrow this, k: usize) -> Result<bool, RouterError> {
+        let at = this.jsGroupAssignment(k) ?? { return Ok(false); };
+        let group = this.metaStreams[at].group.view();
+        let desired = match (sgDesired(group)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (desired.isSome()) {
+            return Ok(true);
+        }
+        let replicas = sgReplicas(this.metaStreams[at].configJson());
+        let peers = match (this.metaStreams[at].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let node = borrow this.jsGroups[k].node;
+        if (truncate<i64>(peers.length) > replicas || truncate<i64>(node.peerCount()) > replicas) {
+            return Ok(true);
+        }
+        for (p in peers.iter()) {
+            if (!node.hasPeer(p.view())) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// startMigrationMonitoring (fast) when the group's leader has a migration to drive, stopMigrationMonitoring
+    /// otherwise; after the assignment changed, the leadership changed, a peer was added or removed, or a learner
+    /// was first heard from.
+    fn jsMigrationWatch(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        if (this.jsGroups[k].consumer.view().length() > 0) {
+            return Ok();
+        }
+        if (this.jsGroups[k].node.isLeader() && this.jsGroupMigrating(k)?) {
+            match (borrow mut this.jsGroups[k].mig) {
+                Some(m) => { m.at = now + MIGRATE_FAST; }
+                null => {
+                    var m = JsMigration.create();
+                    m.at = now + MIGRATE_FAST;
+                    this.jsGroups[k].mig = Some(m);
+                }
+            }
+            return Ok();
+        }
+        return this.jsMigrationStop(k);
+    }
+
+    /// The migration's timer stopped and its positions' inbox unsubscribed.
+    fn jsMigrationStop(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let m = replace(mut this.jsGroups[k].mig, null) ?? { return Ok(); };
+        if (m.reply.length > 0 && this.jsGroups[k].migSubbed) {
+            this.jsSysSub(m.reply.view(), false)?;
+        }
+        this.jsGroups[k].migSubbed = false;
+        return Ok();
+    }
+
+    /// The assignment of the stream at `index` when it has a desired state but no group here yet.
+    fn jsUnstarted(borrow this, index: usize) -> usize? {
+        let account = this.streams[index].account as usize;
+        if (account >= this.jsNames.length) {
+            return null;
+        }
+        let at = metaStreamAt(
+            borrow this.metaStreams,
+            this.jsNames[account].view().bytes(),
+            this.streams[index].cfg.name.view().bytes(),
+        ) ?? { return null; };
+        return match (sgDesired(this.metaStreams[at].group.view())) {
+            Ok(d) => if (d.isSome()) Some(at) else null,
+            Err(_) => null,
+        };
+    }
+
+    /// A leadership change: the positions asked under the old one are forgotten.
+    fn jsMigrationLeaderChange(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        this.jsMigrationStop(k)?;
+        return this.jsMigrationWatch(k, now);
+    }
+
+    /// The migration timer's next deadline (0: none).
+    fn jsMigrationNext(borrow this, k: usize) -> i64 => match (borrow this.jsGroups[k].mig) {
+        Some(m) => m.at,
+        null => 0,
+    };
+
+    /// The migration timer fired: the write mode switched as needed, then a step of the migration.
+    fn jsMigrationTick(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        let due = match (borrow this.jsGroups[k].mig) {
+            Some(m) => m.at != 0 && now >= m.at,
+            null => false,
+        };
+        if (!due) {
+            return Ok();
+        }
+        if (!this.jsGroups[k].node.isLeader()) {
+            return this.jsMigrationStop(k);
+        }
+        match (borrow mut this.jsGroups[k].mig) {
+            Some(m) => {
+                m.at = now + MIGRATE_FALLBACK;
+                // listenForPositions
+                if (m.reply.length == 0) {
+                    var r = Vector<u8>.create();
+                    if (!r.extend("$JSC.R.".bytes()).isOk() || !randomDigits(mut r, 8).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    m.reply = r;
+                }
+            }
+            null => { return Ok(); }
+        }
+        let reply = match (borrow this.jsGroups[k].mig) {
+            Some(m) => copyBytesOf(m.reply.view()),
+            null => Vector<u8>.create(),
+        };
+        if (!this.jsGroups[k].migSubbed) {
+            this.jsSysSub(reply.view(), true)?;
+            this.jsGroups[k].migSubbed = true;
+        }
+        var status = this.jsSwitchWriteMode(k, now)?;
+        // What the switch put in the log goes out before any request to the meta leader.
+        this.jsGroupFlush(k)?;
+        if (status == MIG_NONE && k < this.jsGroups.length) {
+            status = this.jsRunMigration(k, now)?;
+        }
+        if (k < this.jsGroups.length && status == MIG_META) {
+            match (borrow mut this.jsGroups[k].mig) {
+                Some(m) => { m.at = now + MIGRATE_META_RETRY; }
+                null => {}
+            }
+        }
+        if (k < this.jsGroups.length) {
+            this.jsGroupFlush(k)?;
+        }
+        return Ok();
+    }
+
+    /// An answer on a migration's positions inbox; false when the subject is none of theirs.
+    fn jsPositionsAnswer(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        if (w.account != this.jsSystem) {
+            return Ok(false);
+        }
+        let now = truncate<i64>(nowNs());
+        for (k in 0..this.jsGroups.length) {
+            let mine = match (borrow this.jsGroups[k].mig) {
+                Some(m) => m.reply.length > 0 && m.reply.view() == w.subject.view(),
+                null => false,
+            };
+            if (!mine) {
+                continue;
+            }
+            let doc = match (Json.parse(w.body.view())) {
+                Ok(d) => d,
+                Err(_) => { return Ok(true); }
+            };
+            let peer = match (doc.get("peer")) {
+                Some(v) => copyBytesOf((v.asStr() ?? "").bytes()),
+                null => Vector<u8>.create(),
+            };
+            let last = match (doc.get("state")) {
+                Some(st) => match (st.get("last_seq")) {
+                    Some(v) => v.asU64(),
+                    null => null,
+                },
+                null => null,
+            };
+            if (peer.length == 0 || last.isNull()) {
+                return Ok(true);
+            }
+            let leader = this.jsGroups[k].node.isLeader();
+            match (borrow mut this.jsGroups[k].mig) {
+                Some(m) => {
+                    let update = match (m.record(peer.view(), last ?? 0, now)) {
+                        Ok(u) => u,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                    if (update && leader) {
+                        m.at = now + MIGRATE_FAST;
+                    }
+                }
+                null => {}
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    /// processClusterStreamStateRequest: a member with a group answers where its store is.
+    fn jsStreamStateAnswer(borrow mut this, index: usize, reply: Slice<u8>) -> Result<void, RouterError> {
+        let k = this.jsReplicated(index) ?? { return Ok(); };
+        let st = match (this.streams[index].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var stored: u64 = 0;
+        for (c in this.streams[index].consumers.iter()) {
+            if (!c.cfg.direct) {
+                stored += 1;
+            }
+        }
+        let none = Vector<SubjectState>.create();
+        var out = Vector<u8>.create();
+        let ok = out.extend("{\"peer\":".bytes()).isOk() &&
+            jsonText(mut out, this.jsGroups[k].node.id.view()).isOk() && out.extend(",\"state\":".bytes()).isOk() &&
+            writeStreamState(mut out, borrow st, stored, borrow none, false).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSysSend(reply, "".bytes(), out);
+    }
+
+    /// The request to the meta leader (streamAssignmentReconcile).
+    fn jsReconcile(borrow mut this, k: usize, u: borrow ReconcileUpdate) -> Result<void, RouterError> {
+        let account = this.jsGroups[k].account as usize;
+        let accountName = if (account < this.jsNames.length) copyBytesOf(this.jsNames[account].view().bytes())
+            else Vector<u8>.create();
+        var out = Vector<u8>.create();
+        var ok = out.extend("{\"account\":".bytes()).isOk() && jsonText(mut out, accountName.view()).isOk() &&
+            out.extend(",\"stream\":".bytes()).isOk() &&
+            jsonText(mut out, this.jsGroups[k].stream.view().bytes()).isOk();
+        if (u.id.length > 0) {
+            ok = ok && out.extend(",\"id\":".bytes()).isOk() && jsonText(mut out, u.id.view()).isOk();
+        }
+        ok = ok && out.extend(",\"term\":".bytes()).isOk() && jsonNumber(mut out, u.term).isOk();
+        match (borrow u.scaleDownPeers) {
+            Some(l) => {
+                if (l.length > 0) {
+                    ok = ok && out.extend(",\"scale_down_peers\":".bytes()).isOk() && ssJsonList(mut out, l).isOk();
+                }
+            }
+            null => {}
+        }
+        match (borrow u.metaPeers) {
+            Some(l) => {
+                if (l.length > 0) {
+                    ok = ok && out.extend(",\"meta_peers\":".bytes()).isOk() && ssJsonList(mut out, l).isOk();
+                }
+            }
+            null => {}
+        }
+        match (borrow u.members) {
+            Some(l) => {
+                if (l.length > 0) {
+                    ok = ok && out.extend(",\"members\":".bytes()).isOk() && ssJsonList(mut out, l).isOk();
+                }
+            }
+            null => {}
+        }
+        if (u.peersMatch) {
+            ok = ok && out.extend(",\"match\":true".bytes()).isOk();
+        }
+        ok = ok && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        // The meta leader may be this server, whose JetStream does not hear its own sends: handled here too.
+        let (_, metaLeader) = this.jsMetaRole();
+        if (metaLeader) {
+            let body = copyBytesOf(out.view());
+            this.jsSysSend(STREAM_RECONCILE.bytes(), "".bytes(), out)?;
+            return this.jsMetaReconcile(body.view());
+        }
+        return this.jsSysSend(STREAM_RECONCILE.bytes(), "".bytes(), out);
+    }
+
+    /// Whether a server is online, as statsz tells.
+    fn jsPeerOnline(borrow this, peer: Slice<u8>) -> bool {
+        for (n in this.jsNodes.iter()) {
+            if (n.node.view() == peer) {
+                return !n.offline;
+            }
+        }
+        return false;
+    }
+
+    /// sortScaleDownPeers: the candidates most preferable to keep first: the current leader, online members by
+    /// lag, caught up learners, offline members by lag, then the rest.
+    fn jsSortScaleDown(
+        borrow this,
+        k: usize,
+        leader: Slice<u8>,
+        actual: borrow Vector<ActualPeer>,
+        candidates: borrow Vector<Vector<u8>>,
+        now: i64,
+    ) -> Result<Vector<Vector<u8>>, RouterError> {
+        var tiers = Vector<u64>.create();
+        var lags = Vector<u64>.create();
+        for (c in candidates.iter()) {
+            var tier: u64 = 4;
+            var lag: u64 = 0;
+            if (leader.length > 0 && c.view() == leader) {
+                tier = 0;
+            } else {
+                var found = false;
+                for (p in actual.iter()) {
+                    if (p.id.view() == c.view()) {
+                        found = true;
+                        lag = p.lag;
+                        tier = if (this.jsPeerOnline(c.view())) 1 else 3;
+                    }
+                }
+                if (!found && this.jsGroups[k].node.followerCaughtUp(c.view(), now)) {
+                    tier = 2;
+                }
+            }
+            if (!tiers.push(tier).isOk() || !lags.push(lag).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // A stable insertion sort on (tier, lag).
+        var order = Vector<usize>.create();
+        for (i in 0..candidates.length) {
+            var at = order.length;
+            while (at > 0) {
+                let o = order[at - 1];
+                if (tiers[o] < tiers[i] || (tiers[o] == tiers[i] && lags[o] <= lags[i])) {
+                    break;
+                }
+                at -= 1;
+            }
+            if (!order.insert(at, i).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var out = Vector<Vector<u8>>.create();
+        for (j in 0..order.length) {
+            if (!out.push(copyBytesOf(candidates[order[j]].view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(out);
+    }
+
+    /// selectStepDownPreferred: the most preferable desired member to hand over to; empty when none.
+    fn jsStepDownPreferred(
+        borrow this,
+        k: usize,
+        me: Slice<u8>,
+        actual: borrow Vector<ActualPeer>,
+        desired: borrow Vector<Vector<u8>>,
+        now: i64,
+    ) -> Result<Vector<u8>, RouterError> {
+        var candidates = Vector<Vector<u8>>.create();
+        for (p in actual.iter()) {
+            if (p.id.view() != me && ssHas(desired, p.id.view()) && !candidates.push(copyBytesOf(p.id.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let sorted = this.jsSortScaleDown(k, "".bytes(), actual, borrow candidates, now)?;
+        if (sorted.length == 0) {
+            return Ok(Vector<u8>.create());
+        }
+        return Ok(copyBytesOf(sorted[0].view()));
+    }
+
+    /// A leader transfer to `preferred` (StepDown).
+    fn jsGroupStepDown(borrow mut this, k: usize, preferred: Slice<u8>, now: i64) -> Result<void, RouterError> {
+        let online = this.jsOnlinePeers()?;
+        match (this.jsGroups[k].node.stepDownTo(preferred, borrow online, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok();
+    }
+
+    /// The stream's state as a snapshot (stateSnapshot).
+    fn jsStateSnapshot(borrow mut this, k: usize) -> Result<Vector<u8>?, RouterError> {
+        let index = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(null); };
+        let st = match (this.streams[index].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return match (encodeStreamState(borrow st, this.jsGroups[k].clfs)) {
+            Ok(d) => Ok(Some(d)),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+    }
+
+    /// switchStreamWriteMode: a stream scaled up from one replica sends its state through the log and writes
+    /// through it from then on (switchStreamToReplicated); one scaled down to this server alone takes its writes
+    /// back once the log is drained (switchStreamToLocal). MIG_NONE when the migration may go on.
+    fn jsSwitchWriteMode(borrow mut this, k: usize, now: i64) -> Result<u8, RouterError> {
+        let term = this.jsGroups[k].node.term;
+        let at = this.jsGroupAssignment(k) ?? { return Ok(MIG_NONE); };
+        let me = this.jsPeerId();
+        let group = copyBytesOf(this.metaStreams[at].group.view());
+        let desired = match (sgDesired(group.view())) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let local = this.jsGroups[k].local;
+        let node = borrow this.jsGroups[k].node;
+        let actualOnlyMe = node.peerCount() == 1 && node.peerId(0) == me.view();
+        let d = match (desired) {
+            Some(d) => d,
+            null => {
+                // The desired state was dropped: back to replicated writes.
+                if (local) {
+                    this.jsSwitchToReplicated(k, term, true, now)?;
+                }
+                return Ok(MIG_NONE);
+            }
+        };
+        let replicas = sgReplicas(this.metaStreams[at].configJson());
+        // isR1ScaleUpSource
+        var growing = false;
+        if (actualOnlyMe) {
+            for (p in d.peers.iter()) {
+                if (p.view() != me.view()) {
+                    growing = true;
+                }
+            }
+        }
+        let peers = match (this.metaStreams[at].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let onlyPeer = peers.length == 1 && peers[0].view() == me.view() && actualOnlyMe;
+        let node2 = borrow this.jsGroups[k].node;
+        if ((growing && (local || !node2.snapshotInCurrentTerm())) || (!local && node2.needSnapshot())) {
+            let send = local || (growing && !node2.needSnapshot());
+            this.jsSwitchToReplicated(k, term, send, now)?;
+        } else if (!growing && replicas == 1 && onlyPeer && !node2.membershipChanging() && !local) {
+            if (!this.jsSwitchToLocal(k, term)?) {
+                return Ok(MIG_OTHER);
+            }
+        }
+        return Ok(MIG_NONE);
+    }
+
+    /// switchStreamToReplicated: the store's state snapshotted, sent through the log (or installed), and writes
+    /// go through the log; the sync subject is listened on.
+    fn jsSwitchToReplicated(borrow mut this, k: usize, term: u64, send: bool, now: i64) -> Result<void, RouterError> {
+        let snap = this.jsStateSnapshot(k)? ?? { return Ok(); };
+        let r = if (send) this.jsGroups[k].node.sendSnapshot(
+            term,
+            snap,
+            now,
+        ) else this.jsGroups[k].node.snapshotApplied(
+            snap,
+            true,
+        );
+        match (r) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => { return Ok(); }
+        }
+        this.jsGroups[k].local = false;
+        return this.jsGroupSyncSub(k, true);
+    }
+
+    /// switchStreamToLocal: once everything proposed is applied, the state snapshotted and writes made locally;
+    /// the stream leads as one replica (processStreamLeaderChange). False while the log is not drained.
+    fn jsSwitchToLocal(borrow mut this, k: usize, term: u64) -> Result<bool, RouterError> {
+        let drained = this.jsGroups[k].node.logDrained(term) ?? { return Ok(false); };
+        if (!drained) {
+            return Ok(false);
+        }
+        this.jsGroupSnapshot(k, true)?;
+        this.jsGroups[k].local = true;
+        this.jsGroupSyncSub(k, false)?;
+        let index = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(true); };
+        this.jsLeaderElected(k, index)?;
+        return Ok(true);
+    }
+
+    /// runStreamMigration (a stream without consumers): one step toward the desired peers.
+    fn jsRunMigration(borrow mut this, k: usize, now: i64) -> Result<u8, RouterError> {
+        if (!this.jsGroups[k].node.isLeader()) {
+            return Ok(MIG_NONE);
+        }
+        let me = copyBytesOf(this.jsGroups[k].node.id.view());
+        let term = this.jsGroups[k].node.term;
+        let at = this.jsGroupAssignment(k) ?? { return Ok(MIG_OTHER); };
+        let replicas = sgReplicas(this.metaStreams[at].configJson());
+        let current = match (this.metaStreams[at].peers()) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let desired = match (sgDesired(this.metaStreams[at].group.view())) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var update = ReconcileUpdate {
+            id: Vector<u8>.create(),
+            term: term,
+            scaleDownPeers: null,
+            metaPeers: null,
+            members: null,
+            peersMatch: false,
+        };
+        // desiredSnapshot: missing, or recorded under another term, the meta leader records it first.
+        let d = match (desired) {
+            Some(d) => d,
+            null => {
+                this.jsReconcile(k, borrow update)?;
+                return Ok(MIG_META);
+            }
+        };
+        update.id = copyBytesOf(d.id.view());
+        if (d.id.length == 0 || d.term != term) {
+            this.jsReconcile(k, borrow update)?;
+            return Ok(MIG_META);
+        }
+        if (this.jsGroups[k].node.membershipChanging()) {
+            return Ok(MIG_OTHER);
+        }
+        let actual = this.jsActualPeers(k, now)?;
+        var actualPeers = Vector<Vector<u8>>.create();
+        for (p in actual.iter()) {
+            if (!actualPeers.push(copyBytesOf(p.id.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // The peers being caught up on the stream (catchupPeers).
+        var catchups = Vector<Vector<u8>>.create();
+        for (s in this.jsGroups[k].serving.iter()) {
+            if (!catchups.push(copyBytesOf(s.peer.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // Ask the members where their stores are while a desired one can't be vouched for.
+        var ask = false;
+        for (p in actualPeers.iter()) {
+            let vouched = match (borrow this.jsGroups[k].mig) {
+                Some(m) => m.caughtUp(p.view()),
+                null => false,
+            };
+            if (p.view() != me.view() && ssHas(borrow d.peers, p.view()) && !vouched) {
+                ask = true;
+            }
+        }
+        if (ask) {
+            this.jsPositionsRequest(k, now)?;
+        }
+        // caughtUpPeers
+        var caughtUp = Vector<Vector<u8>>.create();
+        for (p in actualPeers.iter()) {
+            let vouched = match (borrow this.jsGroups[k].mig) {
+                Some(m) => m.caughtUp(p.view()),
+                null => false,
+            };
+            if (p.view() == me.view() ||
+                (!ssHas(borrow catchups, p.view()) && vouched &&
+                    this.jsGroups[k].node.followerCaughtUp(p.view(), now))) {
+                if (!caughtUp.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        // removeEvictedPeers: a member no longer in the assignment or the meta group goes first.
+        var metaPeers = Vector<Vector<u8>>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                for (i in 0..node.peerCount()) {
+                    if (!metaPeers.push(copyBytesOf(node.peerId(i))).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        var evicted = Vector<Vector<u8>>.create();
+        for (p in actualPeers.iter()) {
+            if ((!ssHas(borrow current, p.view()) || !ssHas(borrow metaPeers, p.view())) &&
+                !evicted.push(copyBytesOf(p.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (evicted.length > 0) {
+            let sorted = this.jsSortScaleDown(k, me.view(), borrow actual, borrow evicted, now)?;
+            let remove = copyBytesOf(sorted[sorted.length - 1].view());
+            if (remove.view() == me.view()) {
+                let preferred = this.jsStepDownPreferred(k, me.view(), borrow actual, borrow d.peers, now)?;
+                this.jsGroupStepDown(k, preferred.view(), now)?;
+            } else {
+                this.jsProposeRemovePeer(k, remove.view(), now)?;
+            }
+            return Ok(MIG_OTHER);
+        }
+        // A scale down: the leader picks the peers it keeps.
+        if (d.scaleDown) {
+            let sorted = this.jsSortScaleDown(k, me.view(), borrow actual, borrow d.peers, now)?;
+            var keep = Vector<Vector<u8>>.create();
+            for (p in sorted.iter()) {
+                if (truncate<i64>(keep.length) < replicas && !keep.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            update.scaleDownPeers = Some(keep);
+            this.jsReconcile(k, borrow update)?;
+            return Ok(MIG_META);
+        }
+        // extendPeerSet: an assigned desired peer not yet a member is added, once it caught up as a learner.
+        var candidates = Vector<Vector<u8>>.create();
+        for (p in current.iter()) {
+            if (!ssHas(borrow actualPeers, p.view()) && ssHas(borrow d.peers, p.view()) &&
+                !candidates.push(copyBytesOf(p.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (candidates.length > 0) {
+            return this.jsExtendPeerSet(k, me.view(), borrow actual, borrow candidates, now);
+        }
+        // The desired peers not yet in the assignment are added to it.
+        var missing = false;
+        for (p in d.peers.iter()) {
+            if (!ssHas(borrow current, p.view())) {
+                missing = true;
+            }
+        }
+        if (missing) {
+            var all = match (ssCopy(borrow current)) {
+                Ok(c) => c,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (p in d.peers.iter()) {
+                if (!ssHas(borrow all, p.view()) && !all.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            update.metaPeers = Some(all);
+            update.members = Some(caughtUp);
+            this.jsReconcile(k, borrow update)?;
+            return Ok(MIG_META);
+        }
+        let peersMatch = ssSameSet(borrow current, borrow actualPeers);
+        // New members are reported before handing off leadership or removing ourselves.
+        if (d.hasMembers) {
+            var news = false;
+            for (p in caughtUp.iter()) {
+                if (!ssHas(borrow d.members, p.view())) {
+                    news = true;
+                }
+            }
+            if (news) {
+                let all = match (ssCopy(borrow current)) {
+                    Ok(c) => c,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                update.metaPeers = Some(all);
+                update.members = Some(caughtUp);
+                this.jsReconcile(k, borrow update)?;
+                return Ok(MIG_META);
+            }
+        }
+        // The members not desired are removed, one at a time, the leader last.
+        var remaining = Vector<Vector<u8>>.create();
+        for (p in actualPeers.iter()) {
+            if (!ssHas(borrow d.peers, p.view()) && !remaining.push(copyBytesOf(p.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (remaining.length > 0 && peersMatch) {
+            return this.jsShrinkPeerSet(k, me.view(), borrow actual, borrow remaining, borrow d, borrow catchups, now);
+        }
+        if (peersMatch && current.length == 1 && replicas == 1 && !this.jsGroups[k].local) {
+            // The meta layer can only settle an R1 assignment once we write locally.
+            return Ok(MIG_OTHER);
+        }
+        update.metaPeers = Some(actualPeers);
+        update.members = Some(caughtUp);
+        update.peersMatch = peersMatch;
+        this.jsReconcile(k, borrow update)?;
+        return Ok(MIG_META);
+    }
+
+    /// The members' positions asked for, unless asked lately (peerPositions.request).
+    fn jsPositionsRequest(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        let index = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(); };
+        let last = match (this.streams[index].store.state()) {
+            Ok(s) => s.lastSeq,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var reply = Vector<u8>.create();
+        match (borrow mut this.jsGroups[k].mig) {
+            Some(m) => {
+                if (m.reply.length == 0) {
+                    return Ok();
+                }
+                if (m.asked == 0) {
+                    m.bar = last;
+                } else if (!m.retried) {
+                    // The first retry comes sooner, a fast catch up must not wait the full interval.
+                    if (now - m.asked < MIGRATE_POS_ASK / 5) {
+                        return Ok();
+                    }
+                    m.retried = true;
+                } else if (now - m.asked < MIGRATE_POS_ASK) {
+                    return Ok();
+                }
+                m.asked = now;
+                reply = copyBytesOf(m.reply.view());
+            }
+            null => { return Ok(); }
+        }
+        let account = this.jsGroups[k].account as usize;
+        var subject = Vector<u8>.create();
+        let ok = subject.extend(JSC_STREAM_INFO.bytes()).isOk() &&
+            subject.extend(
+                if (account < this.jsNames.length) this.jsNames[account].view().bytes() else "".bytes(),
+            ).isOk() &&
+            subject.push(46u8).isOk() && subject.extend(this.jsGroups[k].stream.view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        var body = Vector<u8>.create();
+        if (!body.extend("{\"state\":true}".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSysSend(subject.view(), reply.view(), body)?;
+        // This server's stream answers too (JetStream's own sends do not reach its subscriptions).
+        return this.jsStreamStateAnswer(index, reply.view());
+    }
+
+    fn jsProposeRemovePeer(borrow mut this, k: usize, peer: Slice<u8>, now: i64) -> Result<void, RouterError> {
+        match (this.jsGroups[k].node.proposeRemovePeer(peer, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok();
+    }
+
+    /// extendPeerSet with selectPeerToAdd: the caught up learner heard from most recently is added; while one
+    /// catches up, or none is heard from, a heartbeat; an unheard one only when the live members keep a quorum.
+    fn jsExtendPeerSet(
+        borrow mut this,
+        k: usize,
+        me: Slice<u8>,
+        actual: borrow Vector<ActualPeer>,
+        candidates: borrow Vector<Vector<u8>>,
+        now: i64,
+    ) -> Result<u8, RouterError> {
+        let soleMember = actual.length == 1 && actual[0].id.view() == me;
+        var add: Vector<u8>? = null;
+        var most: u64 = 0;
+        var last: i64 = 0;
+        var catchingUp = false;
+        for (c in candidates.iter()) {
+            let node = borrow this.jsGroups[k].node;
+            let ts = node.lastHeard(c.view());
+            if (!this.jsPeerOnline(c.view()) || !ssLive(now, ts)) {
+                continue;
+            }
+            let (index, since) = node.learnerProgress(c.view());
+            var up = node.followerCaughtUp(c.view(), now);
+            // As the only member, a learner may never catch up with our writes: it is added after a grace.
+            if (!up && soleMember) {
+                up = index > 0 && since != 0 && now - since >= MIGRATE_FIRST_PEER_GRACE;
+            }
+            if (!up) {
+                catchingUp = true;
+            } else if (add.isNull() || index > most || (index == most && ts > last)) {
+                add = Some(copyBytesOf(c.view()));
+                most = index;
+                last = ts;
+            }
+        }
+        match (add) {
+            Some(p) => {
+                match (this.jsGroups[k].node.proposeAddPeer(p.view(), now)) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                return Ok(MIG_OTHER);
+            }
+            null => {}
+        }
+        if (!catchingUp) {
+            // Only an unheard peer: added if the live members still form a quorum of the grown group.
+            var live: usize = 0;
+            for (p in actual.iter()) {
+                if (p.id.view() == me || (this.jsPeerOnline(p.id.view()) && ssLive(now, p.last))) {
+                    live += 1;
+                }
+            }
+            if (live >= (actual.length + 1) / 2 + 1) {
+                match (this.jsGroups[k].node.proposeAddPeer(candidates[0].view(), now)) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                return Ok(MIG_OTHER);
+            }
+        }
+        match (this.jsGroups[k].node.sendHeartbeat(now)) {
+            Ok() => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok(MIG_OTHER);
+    }
+
+    /// runStreamMigration's removal: once enough desired peers caught up, a member not desired is removed (the
+    /// leader hands over first when it is not desired, and removes itself last).
+    fn jsShrinkPeerSet(
+        borrow mut this,
+        k: usize,
+        me: Slice<u8>,
+        actual: borrow Vector<ActualPeer>,
+        remaining: borrow Vector<Vector<u8>>,
+        d: borrow GroupDesired,
+        catchups: borrow Vector<Vector<u8>>,
+        now: i64,
+    ) -> Result<u8, RouterError> {
+        let sorted = this.jsSortScaleDown(k, me, actual, remaining, now)?;
+        if (sorted.length == 0) {
+            return Ok(MIG_OTHER);
+        }
+        let remove = copyBytesOf(sorted[sorted.length - 1].view());
+        var currentDesired = Vector<Vector<u8>>.create();
+        var caughtUpDesired: usize = 0;
+        for (p in actual.iter()) {
+            if (!ssHas(borrow d.peers, p.id.view())) {
+                continue;
+            }
+            let vouched = match (borrow this.jsGroups[k].mig) {
+                Some(m) => m.caughtUp(p.id.view()),
+                null => false,
+            };
+            if (p.id.view() != me && (ssHas(catchups, p.id.view()) || !vouched ||
+                !this.jsGroups[k].node.followerCaughtUp(p.id.view(), now))) {
+                continue;
+            }
+            caughtUpDesired += 1;
+            if (p.current && !currentDesired.push(copyBytesOf(p.id.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (caughtUpDesired < d.peers.length / 2 + 1 || this.jsHoldForCatchup(
+            k,
+            me,
+            remove.view(),
+            actual,
+            d,
+            catchups,
+            now,
+        )) {
+            return Ok(MIG_OTHER);
+        }
+        // canRemovePeer: the group left must still commit.
+        var voters: usize = 0;
+        for (p in actual.iter()) {
+            if (p.id.view() != remove.view() && p.current && (p.id.view() == me || ssLive(now, p.last))) {
+                voters += 1;
+            }
+        }
+        if (voters < (actual.length - 1) / 2 + 1) {
+            return Ok(MIG_OTHER);
+        }
+        if (currentDesired.length > 0 && !ssHas(borrow d.peers, me)) {
+            let preferred = this.jsStepDownPreferred(k, me, actual, borrow currentDesired, now)?;
+            if (preferred.length > 0) {
+                this.jsGroupStepDown(k, preferred.view(), now)?;
+            }
+            return Ok(MIG_OTHER);
+        }
+        if (remove.view() != me) {
+            this.jsProposeRemovePeer(k, remove.view(), now)?;
+            return Ok(MIG_OTHER);
+        }
+        // stepDownCandidates: a successor holding the stream's data.
+        var candidates = Vector<Vector<u8>>.create();
+        for (p in actual.iter()) {
+            if (p.id.view() != me && p.current && ssHas(borrow d.peers, p.id.view()) &&
+                (!d.hasMembers || ssHas(borrow d.members, p.id.view())) &&
+                !candidates.push(copyBytesOf(p.id.view())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let preferred = this.jsStepDownPreferred(k, me, actual, borrow candidates, now)?;
+        if (preferred.length > 0) {
+            this.jsGroupStepDown(k, preferred.view(), now)?;
+        }
+        return Ok(MIG_OTHER);
+    }
+
+    /// holdForCatchup: removing a live member waits for live desired peers still catching up, while they keep
+    /// making progress.
+    fn jsHoldForCatchup(
+        borrow mut this,
+        k: usize,
+        me: Slice<u8>,
+        remove: Slice<u8>,
+        actual: borrow Vector<ActualPeer>,
+        d: borrow GroupDesired,
+        catchups: borrow Vector<Vector<u8>>,
+        now: i64,
+    ) -> bool {
+        var removeLive = false;
+        var behind = false;
+        for (p in actual.iter()) {
+            let live = p.id.view() == me || ssLive(now, p.last);
+            if (p.id.view() == remove) {
+                removeLive = live;
+            } else if (p.id.view() != me && live && ssHas(borrow d.peers, p.id.view())) {
+                let isBehind = match (borrow this.jsGroups[k].mig) {
+                    Some(m) => m.behind(p.id.view()),
+                    null => false,
+                };
+                if (ssHas(catchups, p.id.view()) || isBehind) {
+                    behind = true;
+                }
+            }
+        }
+        match (borrow mut this.jsGroups[k].mig) {
+            Some(m) => {
+                if (!removeLive || !behind) {
+                    m.progress = 0;
+                    return false;
+                }
+                if (m.progress == 0) {
+                    m.progress = now;
+                }
+                return now - m.progress < MIGRATE_CATCHUP_STALL;
+            }
+            null => { return false; }
+        }
+    }
+}
+
+impl JetStream {
+    // ---- What the cluster info shows of a desired state (clusterInfo's DesiredClusterInfo).
+    /// A peer of the desired state (DesiredPeerInfo): its name (or that it is unknown), offline when so.
+    fn jsDesiredPeer(
+        borrow this,
+        out: borrow mut Vector<u8>,
+        names: borrow Vector<NodeName>,
+        peer: Slice<u8>,
+    ) -> Result<void, AllocError> {
+        out.extend("{\"name\":".bytes())?;
+        var offline = true;
+        match (jzNodeIndex(names, peer)) {
+            Some(n) => {
+                jsonText(mut out, names[n].name.view().bytes())?;
+                offline = names[n].offline;
+            }
+            null => {
+                var unknown = Vector<u8>.create();
+                unknown.extend("Server name unknown at this time (peerID: ".bytes())?;
+                unknown.extend(peer)?;
+                unknown.push(41u8)?;
+                jsonText(mut out, unknown.view())?;
+            }
+        }
+        if (offline) {
+            out.extend(",\"offline\":true".bytes())?;
+        }
+        out.extend(",\"peer\":".bytes())?;
+        jsonText(mut out, peer)?;
+        out.push(125u8)?;
+        return Ok();
+    }
+
+    /// ,"desired":{...} for the assignment at `at` when it has a desired state: when it was made, the cluster, the
+    /// desired peers (not while scaling down: those are what the leader picks from), and what it can be rolled back
+    /// to.
+    fn jsDesiredJson(borrow this, out: borrow mut Vector<u8>, at: usize) -> Result<void, AllocError> {
+        let group = this.metaStreams[at].group.view();
+        let d = msRaw(group, "desired", "")?;
+        if (d.length == 0 || d.view() == "null".bytes()) {
+            return Ok();
+        }
+        let names = this.jsNodeNames()?;
+        out.extend(",\"desired\":{\"created\":".bytes())?;
+        out.extend(msRaw(d.view(), "created", "\"0001-01-01T00:00:00Z\"")?.view())?;
+        let cluster = msRaw(d.view(), "cluster", "")?;
+        if (cluster.length > 2) {
+            out.extend(",\"name\":".bytes())?;
+            out.extend(cluster.view())?;
+        }
+        let desired = sgDesired(group)?;
+        match (desired) {
+            Some(gd) => {
+                if (!gd.scaleDown && gd.peers.length > 0) {
+                    out.extend(",\"replicas\":[".bytes())?;
+                    for (i in 0..gd.peers.length) {
+                        if (i > 0) {
+                            out.push(44u8)?;
+                        }
+                        this.jsDesiredPeer(mut out, borrow names, gd.peers[i].view())?;
+                    }
+                    out.push(93u8)?;
+                }
+            }
+            null => {}
+        }
+        let origin = msRaw(d.view(), "origin", "")?;
+        if (origin.length > 0 && origin.view() != "null".bytes()) {
+            out.extend(",\"origin\":{\"replicas\":".bytes())?;
+            out.extend(msRaw(origin.view(), "replicas", "0")?.view())?;
+            let placement = msRaw(origin.view(), "placement", "")?;
+            if (placement.length > 0 && placement.view() != "null".bytes()) {
+                out.extend(",\"placement\":".bytes())?;
+                out.extend(placement.view())?;
+            }
+            let retention = msRaw(origin.view(), "retention", "")?;
+            if (retention.length > 0 && retention.view() != "null".bytes()) {
+                out.extend(",\"retention\":".bytes())?;
+                out.extend(retention.view())?;
+            }
+            out.push(125u8)?;
+        }
+        out.push(125u8)?;
+        return Ok();
+    }
+
+    /// clusterInfo of a stream with a desired state whose node is not running yet (nats-server makes it before it
+    /// answers; here it starts on the task): the group, the system account, the assignment's peers (this server
+    /// current), and the desired state; no leader.
+    fn jsUnstartedClusterInfo(borrow this, out: borrow mut Vector<u8>, at: usize) -> Result<void, AllocError> {
+        let names = this.jsNodeNames()?;
+        let me = this.jsPeerId();
+        out.extend(",\"cluster\":{\"name\":".bytes())?;
+        jsonText(mut out, this.jsClusterName.view().bytes())?;
+        out.extend(",\"raft_group\":".bytes())?;
+        jsonText(mut out, this.metaStreams[at].groupName.view())?;
+        // The node is made as the assignment is applied (before the answer): its system account, no leader yet.
+        out.extend(",\"system_account\":true,\"traffic_account\":".bytes())?;
+        jsonText(
+            mut out,
+            if ((this.jsSystem as usize) < this.jsNames.length) this.jsNames[this.jsSystem as usize].view().bytes()
+                else "".bytes(),
+        )?;
+        let peers = this.metaStreams[at].peers()?;
+        // Sorted by name.
+        var order = Vector<usize>.create();
+        var labels = Vector<Vector<u8>>.create();
+        for (i in 0..peers.length) {
+            let label = match (jzNodeIndex(borrow names, peers[i].view())) {
+                Some(n) => copyBytesOf(names[n].name.view().bytes()),
+                null => copyBytesOf(peers[i].view()),
+            };
+            labels.push(label)?;
+            var at2 = order.length;
+            while (at2 > 0 && ssLess(labels[i].view(), labels[order[at2 - 1]].view())) {
+                at2 -= 1;
+            }
+            order.insert(at2, i)?;
+        }
+        if (peers.length > 0) {
+            out.extend(",\"replicas\":[".bytes())?;
+            for (j in 0..order.length) {
+                let p = peers[order[j]].view();
+                if (j > 0) {
+                    out.push(44u8)?;
+                }
+                out.extend("{\"name\":".bytes())?;
+                var offline = true;
+                match (jzNodeIndex(borrow names, p)) {
+                    Some(n) => {
+                        jsonText(mut out, names[n].name.view().bytes())?;
+                        offline = names[n].offline;
+                    }
+                    null => { jsonText(mut out, p)?; }
+                }
+                let mine = p == me.view();
+                out.extend(if (mine) ",\"current\":true".bytes() else ",\"current\":false".bytes())?;
+                if (offline && !mine) {
+                    out.extend(",\"offline\":true".bytes())?;
+                }
+                out.extend(",\"active\":0,\"peer\":".bytes())?;
+                jsonText(mut out, p)?;
+                out.push(125u8)?;
+            }
+            out.push(93u8)?;
+        }
+        this.jsDesiredJson(mut out, at)?;
+        out.push(125u8)?;
+        return Ok();
+    }
+}
