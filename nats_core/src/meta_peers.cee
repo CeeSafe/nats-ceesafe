@@ -39,6 +39,21 @@ fn mpRequestPeer(body: Slice<u8>, goType: StringView) -> Result<String, JsError>
     return Ok(peer);
 }
 
+/// A raw JSON list of strings (a group's `excluded`).
+fn mpRawList(raw: Slice<u8>) -> Result<Vector<Vector<u8>>, AllocError> {
+    if (raw.length == 0) {
+        return Ok(Vector<Vector<u8>>.create());
+    }
+    var wrapped = Vector<u8>.create();
+    wrapped.extend("{\"l\":".bytes())?;
+    wrapped.extend(raw)?;
+    wrapped.push(125u8)?;
+    return match (Json.parse(wrapped.view())) {
+        Ok(d) => ssList(d.get("l")),
+        Err(_) => Ok(Vector<Vector<u8>>.create()),
+    };
+}
+
 /// A peer of the group, or of its desired state.
 fn mpIsMember(g: borrow MsGroup, id: Slice<u8>) -> bool {
     if (ssHas(borrow g.peers, id)) {
@@ -78,6 +93,56 @@ fn mpSameOrder(a: borrow Vector<Vector<u8>>, b: borrow Vector<Vector<u8>>) -> bo
         }
     }
     return true;
+}
+
+/// A SERVER.REMOVE answered once the removal commits (peerRemoveReply): the peer, and the request to answer.
+struct PeerRemoveReply {
+    peer: Vector<u8>;
+    account: u32;
+    system: bool;
+    reply: Vector<u8>;
+    subject: Vector<u8>;
+    body: Vector<u8>;
+    info: Vector<u8>;
+}
+
+/// JSApiMetaServerRemoveRequest and JSApiMetaServerEvacuateRequest: the server's name ("peer") and peer id
+/// ("peer_id"), decoded as unmarshalRequest decodes them.
+fn mpServerRequest(body: Slice<u8>, goType: StringView) -> Result<(String, String), JsError> {
+    if (!jsHasOptions(body)) {
+        return Err(jsInvalidJson(jsGoParseError(body).view()));
+    }
+    let known = ["peer", "peer_id"];
+    let doc = jsOptions(body, known[..], goType)? ?? { return Ok((String.create(), String.create())); };
+    let o = doc.asObject() ?? { return Ok((String.create(), String.create())); };
+    var server = String.create();
+    var peer = String.create();
+    for (i in 0..o.length()) {
+        let isId = jsLowerEq(o.keyAt(i), "peer_id");
+        let v = o.valueAt(i);
+        match (v.asStr()) {
+            Some(t) => {
+                if (isId) {
+                    peer = jsCopy(t);
+                } else {
+                    server = jsCopy(t);
+                }
+                continue;
+            }
+            null => {}
+        }
+        if (v.isNull()) {
+            continue;
+        }
+        var d = String.create();
+        let _ = d.append("json: cannot unmarshal ");
+        let _ = d.append(jsGoKind(v));
+        let _ = d.append(" into Go struct field ");
+        let _ = d.append(goType);
+        let _ = d.append(if (isId) ".peer_id of type string" else ".peer of type string");
+        return Err(jsInvalidJson(d.view()));
+    }
+    return Ok((server, peer));
 }
 
 impl JetStream {
@@ -185,7 +250,7 @@ impl JetStream {
             this.jsFail(account, reply, kind, jsError(400, 10040, "peer not a member"), "")?;
             return Ok(true);
         }
-        let ng = match (this.jsReassignPeer(at, borrow og, nodeName.view(), removing)) {
+        let ng = match (this.jsReassignPeer(at, borrow og, nodeName.view(), removing, true, false)) {
             Ok(g) => g,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
@@ -243,6 +308,8 @@ impl JetStream {
         og: borrow MsGroup,
         peer: Slice<u8>,
         remove: bool,
+        requireReplicas: bool,
+        exclude: bool,
     ) -> Result<MsGroup?, AllocError> {
         // A group already converging is driven by its desired peers.
         let basePeers = match (borrow og.desired) {
@@ -256,6 +323,19 @@ impl JetStream {
         let retain = mpWithout(borrow basePeers, peer)?;
         var skip = Vector<Vector<u8>>.create();
         skip.push(copyBytesOf(peer))?;
+        // Peers an operator took away stay out of placement until the group is healed; those no longer in the
+        // meta group are dropped.
+        var excluded = Vector<Vector<u8>>.create();
+        for (p in mpRawList(og.excluded.view())?.iter()) {
+            let still = match (borrow this.meta) {
+                Some(node) => node.hasPeer(p.view()),
+                null => false,
+            };
+            if (still) {
+                excluded.push(copyBytesOf(p.view()))?;
+                skip.push(copyBytesOf(p.view()))?;
+            }
+        }
         let cfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
             Ok(c) => c,
             Err(_) => { return Ok(null); }
@@ -322,7 +402,14 @@ impl JetStream {
             !ssHas(borrow d.peers, d.preferred.view())) {
             d.preferred.clear();
         }
+        // The excluded peers kept only while the group still misses peers.
+        let replicas = truncate<usize>(sgReplicas(this.metaStreams[at].configJson()));
+        let targetCount = if (d.scaleDown) ng.peers.length else d.peers.length;
+        let missing = targetCount < replicas;
         ng.excluded.clear();
+        if (missing && excluded.length > 0) {
+            ssJsonList(mut ng.excluded, borrow excluded)?;
+        }
         // Nothing changes: no migration proposed.
         if (mpSameOrder(borrow ng.peers, borrow og.peers) && mpSameOrder(borrow d.peers, borrow basePeers)) {
             return Ok(null);
@@ -335,10 +422,14 @@ impl JetStream {
             ng.scaleUp = false;
         }
         ng.desired = Some(d);
-        // All replicas are required.
-        let replicas = sgReplicas(this.metaStreams[at].configJson());
-        if (mpTargetCount(borrow ng) < truncate<usize>(replicas)) {
+        // All replicas required (an operator's peer removal), or the peer kept out (an evacuated server).
+        if (missing && requireReplicas) {
             return Ok(null);
+        }
+        if (missing && exclude && !ssHas(borrow excluded, peer)) {
+            excluded.push(copyBytesOf(peer))?;
+            ng.excluded.clear();
+            ssJsonList(mut ng.excluded, borrow excluded)?;
         }
         return Ok(Some(ng));
     }
@@ -499,5 +590,250 @@ impl JetStream {
         }
         ng.desired = Some(d);
         return Ok(Some(ng));
+    }
+
+    /// jsLeaderServerRemoveRequest and jsLeaderServerEvacuateRequest: the system account's request, answered by the
+    /// meta leader alone. A removal is proposed to the meta group and answered once it commits; an evacuation moves
+    /// every stream off the server at once, keeping it out of their placement while they miss peers.
+    fn jsMetaServerPeer(borrow mut this, w: borrow JsWork, removing: bool) -> Result<void, RouterError> {
+        let kind = if (removing) "meta_server_remove_response" else "meta_server_evacuate_response";
+        let goType = if (removing) "JSApiMetaServerRemoveRequest" else "JSApiMetaServerEvacuateRequest";
+        let account = w.account;
+        let reply = w.reply.view();
+        let (_, leader) = this.jsMetaRole();
+        if (!leader) {
+            return Ok();
+        }
+        if (directLevelTooHigh(w.hdr.view())) {
+            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), "");
+        }
+        if (jsEmptyRequest(w.body.view())) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let (server, peerId) = match (mpServerRequest(w.body.view(), goType)) {
+            Ok(r) => r,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        if (removing && this.jsPeerRemoves.length > 0) {
+            return this.jsFail(account, reply, kind, jsError(400, 10202, "cluster member change is in progress"), "");
+        }
+        // The meta group's peer: by id when one is given, else by its server's name.
+        var found = Vector<u8>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                for (i in 0..node.peerCount()) {
+                    let id = node.peerId(i);
+                    if (peerId.view().length() > 0) {
+                        if (id == peerId.view().bytes()) {
+                            found = copyBytesOf(id);
+                            break;
+                        }
+                        continue;
+                    }
+                    let named = match (this.jsNodeAt(id)) {
+                        Some(k) => this.jsNodes[k].name.view() == server.view(),
+                        null => false,
+                    };
+                    if (named) {
+                        found = copyBytesOf(id);
+                        break;
+                    }
+                }
+            }
+            null => { return Ok(); }
+        }
+        if (found.length == 0) {
+            return this.jsFail(account, reply, kind, jsError(400, 10044, "server is not a member of the cluster"), "");
+        }
+        if (removing) {
+            let now = truncate<i64>(nowNs());
+            let changing = match (borrow this.meta) {
+                Some(node) => node.membershipChanging(),
+                null => false,
+            };
+            let proposed = match (borrow mut this.meta) {
+                Some(node) => match (node.proposeRemovePeer(found.view(), now)) {
+                    Ok(p) => p,
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => false,
+                },
+                null => false,
+            };
+            if (!proposed) {
+                if (changing) {
+                    return this.jsFail(
+                        account,
+                        reply,
+                        kind,
+                        jsError(400, 10202, "cluster member change is in progress"),
+                        "",
+                    );
+                }
+                return this.jsFail(account, reply, kind, jsError(500, 10041, "peer not found"), "");
+            }
+            match (this.metaDrain()) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+            let pending = PeerRemoveReply {
+                peer: found,
+                account: account,
+                system: this.jsAnswerSystem,
+                reply: copyBytesOf(reply),
+                subject: copyBytesOf(w.subject.view()),
+                body: copyBytesOf(w.body.view()),
+                info: copyBytesOf(w.info.view()),
+            };
+            if (this.jsPeerRemoves.push(pending).isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok();
+        }
+        // Every stream on the server (or headed there) moved off it, consumers lazily.
+        var at: usize = 0;
+        while (at < this.metaStreams.length) {
+            let og = match (this.jsGroupForProposal(at)) {
+                Ok(g) => g,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            match (og) {
+                Some(g) => {
+                    if (mpIsMember(borrow g, found.view())) {
+                        this.jsMetaPeerOff(at, borrow g, found.view(), false)?;
+                    }
+                }
+                null => {}
+            }
+            at += 1;
+        }
+        var out = Vector<u8>.create();
+        if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// removePeerFromStreamLocked without requiring all replicas: the stream at `at` (its group `og`) moved off
+    /// `peer`, a removal with its consumers remapped, an evacuation keeping the peer out of placement.
+    fn jsMetaPeerOff(
+        borrow mut this,
+        at: usize,
+        og: borrow MsGroup,
+        peer: Slice<u8>,
+        remove: bool,
+    ) -> Result<void, RouterError> {
+        let ng = match (this.jsReassignPeer(at, og, peer, remove, false, !remove)) {
+            Ok(g) => g,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let g = ng ?? { return Ok(); };
+        var remaps = Vector<ConsumerRemap>.create();
+        if (remove) {
+            remaps = match (this.jsRemapConsumers(at, borrow g)) {
+                Ok(r) => r.consumers,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+        }
+        let group = match (mgEncode(borrow g)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let accountName = copyBytesOf(this.metaStreams[at].account.view());
+        let stream = copyBytesOf(this.metaStreams[at].name.view());
+        let info = copyBytesOf(this.metaStreams[at].rawClient.view());
+        let created = copyBytesOf(this.metaStreams[at].createdJson());
+        let cfg = copyBytesOf(this.metaStreams[at].configJson());
+        let sync = copyBytesOf(this.metaStreams[at].sync.view());
+        let subj = copyBytesOf(this.metaStreams[at].subject.view());
+        let rep = copyBytesOf(this.metaStreams[at].reply.view());
+        this.jsProposeStream(
+            META_ASSIGN_STREAM,
+            info.view(),
+            created.view(),
+            cfg.view(),
+            group.view(),
+            sync.view(),
+            subj.view(),
+            rep.view(),
+        )?;
+        match (metaStreamAt(borrow this.metaStreams, accountName.view(), stream.view())) {
+            Some(at2) => { this.jsProposeRemaps(at2, borrow remaps)?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// processRemovePeer and applyMetaEntries' answer: a server left the meta group. This server, if it is the
+    /// one, says so (the SERVER.REMOVED advisory) and disables JetStream; the meta leader moves the streams off it
+    /// and answers the SERVER.REMOVE that asked for it.
+    fn jsMetaPeerRemoved(borrow mut this, peer: Slice<u8>, leader: bool) -> Result<void, RouterError> {
+        let me = hashSize(this.jsServerName.view().bytes(), 8);
+        if (me.view() == peer) {
+            var body = Vector<u8>.create();
+            var ok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.server_removed").isOk() &&
+                jsonKey(mut body, "server", false).isOk() &&
+                jsonText(mut body, this.jsServerName.view().bytes()).isOk() &&
+                jsonKey(mut body, "server_id", false).isOk() &&
+                jsonText(mut body, this.jsServerId.view().bytes()).isOk() &&
+                jsonKey(mut body, "cluster", false).isOk() &&
+                jsonText(mut body, this.jsClusterName.view().bytes()).isOk();
+            ok = ok && this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+            var subject = Vector<u8>.create();
+            if (!ok || subject.extend("$JS.EVENT.ADVISORY.SERVER.REMOVED".bytes()).isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+            this.jsAdvise(this.jsSystem, subject, body)?;
+            this.jsDisabled = true;
+        }
+        if (!leader) {
+            return Ok();
+        }
+        var at: usize = 0;
+        while (at < this.metaStreams.length) {
+            let og = match (this.jsGroupForProposal(at)) {
+                Ok(g) => g,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            match (og) {
+                Some(g) => {
+                    if (mpIsMember(borrow g, peer)) {
+                        this.jsMetaPeerOff(at, borrow g, peer, true)?;
+                    }
+                }
+                null => {}
+            }
+            at += 1;
+        }
+        // The SERVER.REMOVE that asked for it, answered in its request's place.
+        var k: usize = 0;
+        while (k < this.jsPeerRemoves.length) {
+            if (this.jsPeerRemoves[k].peer.view() != peer) {
+                k += 1;
+                continue;
+            }
+            let pr = this.jsPeerRemoves.remove(k);
+            let savedSubject = replace(mut this.jsReqSubject, pr.subject);
+            let savedBody = replace(mut this.jsReqBody, pr.body);
+            let savedInfo = replace(mut this.jsReqInfo, pr.info);
+            let savedSystem = this.jsAnswerSystem;
+            let savedQuiet = this.jsQuiet;
+            this.jsAnswerSystem = pr.system;
+            this.jsQuiet = false;
+            var out = Vector<u8>.create();
+            let r = if (apiHead(mut out, "meta_server_remove_response").isOk() &&
+                out.extend(",\"success\":true}".bytes()).isOk()) this.jsSend(
+                pr.account,
+                pr.reply.view(),
+                out,
+                Counted.Request,
+            ) else Err(RouterError.NoMemory);
+            this.jsReqSubject = savedSubject;
+            this.jsReqBody = savedBody;
+            this.jsReqInfo = savedInfo;
+            this.jsAnswerSystem = savedSystem;
+            this.jsQuiet = savedQuiet;
+            r?;
+        }
+        return Ok();
     }
 }
