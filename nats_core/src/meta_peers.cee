@@ -1,0 +1,310 @@
+import json.Json;
+import json.JsonValue;
+
+// The meta leader's peer removal (PLAN.md, phase 4 step 7o): $JS.API.STREAM.PEER.REMOVE.<stream> and
+// $JS.API.STREAM.PEER.EVACUATE.<stream> (jsStreamRemapPeerRequest). The stream's group is given a desired state
+// without the peer and with a replacement where one can be placed (reassignStreamPeers); a removal drops the peer at
+// once and records it as removed, an evacuation lets the group migrate off it. The stream's leader then drives the
+// group there as it drives a scaling (stream_scale.cee).
+
+/// The peer a remove or evacuate request names, decoded as unmarshalRequest decodes it (unknown fields refused).
+fn mpRequestPeer(body: Slice<u8>, goType: StringView) -> Result<String, JsError> {
+    if (!jsHasOptions(body)) {
+        return Err(jsInvalidJson(jsGoParseError(body).view()));
+    }
+    let known = ["peer"];
+    let doc = jsOptions(body, known[..], goType)? ?? { return Ok(String.create()); };
+    let o = doc.asObject() ?? { return Ok(String.create()); };
+    var peer = String.create();
+    for (i in 0..o.length()) {
+        let v = o.valueAt(i);
+        match (v.asStr()) {
+            Some(s) => {
+                peer = jsCopy(s);
+                continue;
+            }
+            null => {}
+        }
+        if (v.isNull()) {
+            continue;
+        }
+        var d = String.create();
+        let _ = d.append("json: cannot unmarshal ");
+        let _ = d.append(jsGoKind(v));
+        let _ = d.append(" into Go struct field ");
+        let _ = d.append(goType);
+        let _ = d.append(".peer of type string");
+        return Err(jsInvalidJson(d.view()));
+    }
+    return Ok(peer);
+}
+
+/// A peer of the group, or of its desired state.
+fn mpIsMember(g: borrow MsGroup, id: Slice<u8>) -> bool {
+    if (ssHas(borrow g.peers, id)) {
+        return true;
+    }
+    return match (borrow g.desired) {
+        Some(d) => ssHas(borrow d.peers, id),
+        null => false,
+    };
+}
+
+/// raftGroup.targetPeers for an assignment with desired state: its desired peers unless scaling down.
+fn mpTargetCount(g: borrow MsGroup) -> usize => match (borrow g.desired) {
+    Some(d) => if (d.scaleDown) g.peers.length else d.peers.length,
+    null => g.peers.length,
+};
+
+/// `list` without the peers in `gone`.
+fn mpWithout(list: borrow Vector<Vector<u8>>, gone: Slice<u8>) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    for (p in list.iter()) {
+        if (p.view() != gone) {
+            out.push(copyBytesOf(p.view()))?;
+        }
+    }
+    return Ok(out);
+}
+
+/// Two lists with the same peers in the same order (slices.Equal).
+fn mpSameOrder(a: borrow Vector<Vector<u8>>, b: borrow Vector<Vector<u8>>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i].view() != b[i].view()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+impl JetStream {
+    /// The meta leader's STREAM.PEER.REMOVE and STREAM.PEER.EVACUATE (jsStreamRemapPeerRequest): true when the
+    /// subject is one of them.
+    fn jsMetaPeerWork(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let remove = "$JS.API.STREAM.PEER.REMOVE.";
+        let evacuate = "$JS.API.STREAM.PEER.EVACUATE.";
+        var removing = true;
+        var name = "".bytes();
+        if (subject.length > remove.length() && subject[0..remove.length()] == remove.bytes()) {
+            name = subject[remove.length()..subject.length];
+        } else if (subject.length > evacuate.length() && subject[0..evacuate.length()] == evacuate.bytes()) {
+            name = subject[evacuate.length()..subject.length];
+            removing = false;
+        } else {
+            return Ok(false);
+        }
+        let kind = if (removing) "stream_remove_peer_response" else "stream_evacuate_peer_response";
+        let goType = if (removing) "JSApiStreamRemovePeerRequest" else "JSApiStreamEvacuatePeerRequest";
+        let account = w.account;
+        let reply = w.reply.view();
+        let (leaderless, leader) = this.jsMetaRole();
+        if (leaderless) {
+            this.jsFail(account, reply, kind, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), "")?;
+            return Ok(true);
+        }
+        if (!leader) {
+            return Ok(true);
+        }
+        if (directLevelTooHigh(w.hdr.view())) {
+            this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), "")?;
+            return Ok(true);
+        }
+        if (!this.jsHas(account)) {
+            this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "")?;
+            return Ok(true);
+        }
+        if (jsEmptyRequest(w.body.view())) {
+            this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "")?;
+            return Ok(true);
+        }
+        let peer = match (mpRequestPeer(w.body.view(), goType)) {
+            Ok(p) => p,
+            Err(e) => {
+                this.jsFail(account, reply, kind, e, "")?;
+                return Ok(true);
+            }
+        };
+        if (peer.view().length() == 0) {
+            this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "")?;
+            return Ok(true);
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name) ?? {
+            this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "")?;
+            return Ok(true);
+        };
+        let og = match (this.jsGroupForProposal(at)) {
+            Ok(g) => g ?? { return Ok(true); },
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // A server name or a peer id (the name's hash first).
+        var nodeName = hashSize(peer.view().bytes(), 8);
+        if (!mpIsMember(borrow og, nodeName.view())) {
+            nodeName = copyBytesOf(peer.view().bytes());
+        }
+        if (!mpIsMember(borrow og, nodeName.view())) {
+            this.jsFail(account, reply, kind, jsError(400, 10040, "peer not a member"), "")?;
+            return Ok(true);
+        }
+        let ng = match (this.jsReassignPeer(at, borrow og, nodeName.view(), removing)) {
+            Ok(g) => g,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let g = ng ?? {
+            this.jsFail(account, reply, kind, jsError(503, 10075, "peer remap failed"), "")?;
+            return Ok(true);
+        };
+        // Its consumers remapped with it (an evacuation's lazily, by the stream's leader's requests).
+        var remaps = Vector<ConsumerRemap>.create();
+        if (removing) {
+            remaps = match (this.jsRemapConsumers(at, borrow g)) {
+                Ok(r) => r.consumers,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+        }
+        let group = match (mgEncode(borrow g)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let info = copyBytesOf(this.metaStreams[at].rawClient.view());
+        let created = copyBytesOf(this.metaStreams[at].createdJson());
+        let cfg = copyBytesOf(this.metaStreams[at].configJson());
+        let sync = copyBytesOf(this.metaStreams[at].sync.view());
+        let subj = copyBytesOf(this.metaStreams[at].subject.view());
+        let rep = copyBytesOf(this.metaStreams[at].reply.view());
+        let stream = copyBytesOf(name);
+        this.jsProposeStream(
+            META_ASSIGN_STREAM,
+            info.view(),
+            created.view(),
+            cfg.view(),
+            group.view(),
+            sync.view(),
+            subj.view(),
+            rep.view(),
+        )?;
+        match (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), stream.view())) {
+            Some(at2) => { this.jsProposeRemaps(at2, borrow remaps)?; }
+            null => {}
+        }
+        var out = Vector<u8>.create();
+        if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        return Ok(true);
+    }
+
+    /// removePeerFromStreamLocked's new group (remapStreamAssignment and reassignStreamPeers, with all replicas
+    /// required): the peer replaced where placement finds one, as the group's desired state; a removal drops it at
+    /// once and records it. Null when nothing changes, no desired peer is left, or the group would miss replicas.
+    fn jsReassignPeer(
+        borrow mut this,
+        at: usize,
+        og: borrow MsGroup,
+        peer: Slice<u8>,
+        remove: bool,
+    ) -> Result<MsGroup?, AllocError> {
+        // A group already converging is driven by its desired peers.
+        let basePeers = match (borrow og.desired) {
+            Some(d) => ssCopy(borrow d.peers)?,
+            null => ssCopy(borrow og.peers)?,
+        };
+        let baseCluster = match (borrow og.desired) {
+            Some(d) => copyBytesOf(d.cluster.view()),
+            null => copyBytesOf(og.cluster.view()),
+        };
+        let retain = mpWithout(borrow basePeers, peer)?;
+        var skip = Vector<Vector<u8>>.create();
+        skip.push(copyBytesOf(peer))?;
+        let cfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(null); }
+        };
+        let cluster = copyText(StringView.fromUtf8(baseCluster.view()) ?? "");
+        // All or nothing: walking down from the target, the first success is the largest group.
+        var newPeers: Vector<Vector<u8>>? = null;
+        var r = basePeers.length;
+        while (true) {
+            match (this.jsSelectPeersSkipping(r, cluster.view(), borrow cfg, borrow retain, borrow skip)?) {
+                Ok(p) => {
+                    newPeers = Some(p);
+                    break;
+                }
+                Err(_) => {}
+            }
+            if (r <= retain.length + 1) {
+                break;
+            }
+            r -= 1;
+        }
+        let target = match (newPeers) {
+            Some(p) => p,
+            null => ssCopy(borrow retain)?,
+        };
+        let name = copyBytesOf(og.name.view());
+        let pref = copyBytesOf(og.preferred.view());
+        var ng = mgWithDesired(og, name.view(), target, baseCluster.view(), pref.view(), truncate<i64>(nowNs()))?;
+        ng.cluster = copyBytesOf(baseCluster.view());
+        var d = ng.desired ?? { return Ok(null); };
+        ng.desired = null;
+        // How the group is meant to converge is kept.
+        match (borrow og.desired) {
+            Some(od) => { d.scaleDown = od.scaleDown; }
+            null => {}
+        }
+        if (remove) {
+            ng.peers = mpWithout(borrow ng.peers, peer)?;
+            d.peers = mpWithout(borrow d.peers, peer)?;
+            if (!ssHas(borrow d.peers, peer) && !ssHas(borrow d.removed, peer)) {
+                d.removed.push(copyBytesOf(peer))?;
+            }
+            let members = match (borrow d.members) {
+                Some(m) => {
+                    var left = mpWithout(m, peer)?;
+                    if (left.length == 0) {
+                        left = ssCopy(borrow ng.peers)?;
+                    }
+                    Some(left)
+                }
+                null => null,
+            };
+            d.members = members;
+        }
+        if (d.peers.length == 0) {
+            return Ok(null);
+        }
+        // No stale preferred carried into the remaining group.
+        if (ng.preferred.length > 0 && !ssHas(borrow ng.peers, ng.preferred.view()) &&
+            !ssHas(borrow d.peers, ng.preferred.view())) {
+            ng.preferred.clear();
+        }
+        if (d.preferred.length > 0 && !ssHas(borrow ng.peers, d.preferred.view()) &&
+            !ssHas(borrow d.peers, d.preferred.view())) {
+            d.preferred.clear();
+        }
+        ng.excluded.clear();
+        // Nothing changes: no migration proposed.
+        if (mpSameOrder(borrow ng.peers, borrow og.peers) && mpSameOrder(borrow d.peers, borrow basePeers)) {
+            return Ok(null);
+        }
+        // No peers left: straight to the desired set, whose peers start the group as members.
+        if (ng.peers.length == 0) {
+            ng.peers = ssCopy(borrow d.peers)?;
+            ng.cluster = copyBytesOf(d.cluster.view());
+            d.members = Some(ssCopy(borrow ng.peers)?);
+            ng.scaleUp = false;
+        }
+        ng.desired = Some(d);
+        // All replicas are required.
+        let replicas = sgReplicas(this.metaStreams[at].configJson());
+        if (mpTargetCount(borrow ng) < truncate<usize>(replicas)) {
+            return Ok(null);
+        }
+        return Ok(Some(ng));
+    }
+}

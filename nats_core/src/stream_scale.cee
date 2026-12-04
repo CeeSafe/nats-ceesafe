@@ -364,7 +364,8 @@ impl JetStream {
     fn jsMigrationWatch(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
         let consumer = this.jsGroups[k].consumer.view().length() > 0;
         let migrating = if (consumer) this.jcMigrating(k)? else this.jsGroupMigrating(k)?;
-        if (this.jsGroups[k].node.isLeader() && migrating) {
+        // A follower checks too: whether it is out of quorum and must drop peer-removed peers.
+        if (migrating) {
             match (borrow mut this.jsGroups[k].mig) {
                 Some(m) => { m.at = now + MIGRATE_FAST; }
                 null => {
@@ -376,6 +377,68 @@ impl JetStream {
             return Ok();
         }
         return this.jsMigrationStop(k);
+    }
+
+    /// checkEvictedPeers: a member of a group without a leader (but with a meta leader) whose assignment records
+    /// peer-removed peers drops those it still has as voters, when the others could not reach quorum without
+    /// them; the group can then elect again. True to check back.
+    fn jsCheckEvicted(borrow mut this, k: usize, now: i64) -> Result<bool, RouterError> {
+        let consumer = this.jsGroups[k].consumer.view().length() > 0;
+        let group = if (consumer) match (this.jcAssignment(k)) {
+            Some(a) => copyBytesOf(this.metaStreams[a.stream].consumers[a.index].group.view()),
+            null => { return Ok(true); },
+        } else match (this.jsGroupAssignment(k)) {
+            Some(at) => copyBytesOf(this.metaStreams[at].group.view()),
+            null => { return Ok(true); },
+        };
+        let g = match (mgDecode(group.view())) {
+            Ok(Some(g)) => g,
+            Ok(null) => { return Ok(true); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (this.metaRecovering || g.peers.length == 0) {
+            return Ok(true);
+        }
+        let d = match (borrow g.desired) {
+            Some(d) => d,
+            null => { return Ok(false); }
+        };
+        if (d.removed.length == 0) {
+            return Ok(false);
+        }
+        let metaLeaderless = match (borrow this.meta) {
+            Some(node) => node.leaderless(),
+            null => true,
+        };
+        if (!this.jsGroups[k].node.leaderless() || metaLeaderless) {
+            return Ok(true);
+        }
+        let me = this.jsPeerId();
+        let current = match (this.jsGroups[k].node.votingPeers()) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // No longer a member: not ours to change.
+        if (!ssHas(borrow current, me.view()) || !ssHas(borrow g.peers, me.view())) {
+            return Ok(false);
+        }
+        var evict = Vector<Vector<u8>>.create();
+        for (p in current.iter()) {
+            if (p.view() != me.view() && ssHas(borrow d.removed, p.view()) && !ssHas(borrow g.peers, p.view())) {
+                if (!evict.push(copyBytesOf(p.view())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        if (evict.length == 0) {
+            return Ok(false);
+        }
+        match (this.jsGroups[k].node.evictPeers(borrow evict, now)) {
+            Ok(_) => {}
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok(true);
     }
 
     /// The migration's timer stopped and its positions' inbox unsubscribed.
@@ -427,7 +490,15 @@ impl JetStream {
             return Ok();
         }
         if (!this.jsGroups[k].node.isLeader()) {
-            return this.jsMigrationStop(k);
+            // Not the leader: out of quorum and to shrink by the peer-removes?
+            if (!this.jsCheckEvicted(k, now)?) {
+                return this.jsMigrationStop(k);
+            }
+            match (borrow mut this.jsGroups[k].mig) {
+                Some(m) => { m.at = now + MIGRATE_FALLBACK; }
+                null => {}
+            }
+            return this.jsGroupFlush(k);
         }
         if (this.jsGroups[k].consumer.view().length() > 0) {
             match (borrow mut this.jsGroups[k].mig) {
@@ -792,10 +863,7 @@ impl JetStream {
             term,
             snap,
             now,
-        ) else this.jsGroups[k].node.snapshotApplied(
-            snap,
-            true,
-        );
+        ) else this.jsGroups[k].node.snapshotInstalled(snap);
         match (r) {
             Ok(_) => {}
             Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
