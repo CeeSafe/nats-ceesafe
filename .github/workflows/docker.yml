@@ -1,0 +1,151 @@
+# The Docker image, on a v* tag: built natively for linux/amd64 and linux/arm64 (no emulation), each pushed by digest,
+# then one multi-platform tag list made from the two. Docker Hub's credentials are the repository secrets
+# DOCKER_USERNAME and DOCKER_PASSWORD (an access token with read and write scope). A change to the image's files on
+# main, or a pull request's, builds the image for linux/amd64 without pushing it (the trial job).
+name: docker
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, .github/workflows/docker.yml]
+  pull_request:
+    paths: [Dockerfile, .dockerignore, .github/workflows/docker.yml]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: docker.io/vkuttyp/nats-ceesafe
+  # The compiler and CeeSafeLibs commit the image is built with; keep them the same as ci.yml's.
+  CEESAFE_VERSION: v0.95.49
+  CEESAFELIBS_COMMIT: 02964bcd891cc9314694df24bcb07eb40f5fb599
+
+jobs:
+  trial:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: CEESAFE_VERSION=${{ env.CEESAFE_VERSION }}
+          build-contexts: ceesafelibs=https://github.com/CeeSafe/CeeSafeLibs.git#${{ env.CEESAFELIBS_COMMIT }}
+          tags: nats-ceesafe:trial
+          load: true
+
+      - name: The image runs
+        run: |
+          docker run --rm nats-ceesafe:trial --version
+          docker run -d --name trial -p 4222:4222 -p 8222:8222 nats-ceesafe:trial
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8222/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8222/healthz
+          (printf 'CONNECT {}\r\nPING\r\n'; sleep 1) | nc 127.0.0.1 4222 | tee "$RUNNER_TEMP/reply.txt"
+          grep -q '^PONG' "$RUNNER_TEMP/reply.txt"
+          docker stop -t 10 trial
+          docker logs trial
+          [ "$(docker inspect -f '{{.State.ExitCode}}' trial)" = 0 ]
+
+  version:
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag agrees with the manifest
+        run: |
+          manifest=$(sed -n 's/^version = "\(.*\)"/\1/p' server/ceesafe.toml | head -1)
+          [ "${GITHUB_REF_NAME#v}" = "$manifest" ] \
+            || { echo "::error::tag $GITHUB_REF_NAME, server/ceesafe.toml says $manifest"; exit 1; }
+
+  build:
+    needs: version
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: CEESAFE_VERSION=${{ env.CEESAFE_VERSION }}
+          build-contexts: ceesafelibs=https://github.com/CeeSafe/CeeSafeLibs.git#${{ env.CEESAFELIBS_COMMIT }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: The digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+          echo "PLATFORM_PAIR=$(echo '${{ matrix.platform }}' | tr / -)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # v1.2.3 is tagged 1.2.3, 1.2 and latest (latest only for a release, not a pre-release such as v1.2.3-rc.1).
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: The multi-platform tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "${{ env.IMAGE }}:${{ steps.meta.outputs.version }}"

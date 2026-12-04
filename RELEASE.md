@@ -110,7 +110,11 @@ they need a home of their own: a separate repository published next to this one.
 2. Run every gate on every platform; record the results in the release notes (as PLAN.md's "What was run").
 3. Write the release notes: what it holds, the "does not do" list, the kept differences, the toolchain and the
    dependency versions, and how it was checked.
-4. Tag `vX.Y.Z`, build the binaries from the tag, and publish them with SHA-256 checksums.
+4. Set `server/ceesafe.toml`'s version (the `docker` workflow refuses a tag that disagrees), then tag `vX.Y.Z`.
+   The tag builds and pushes the Docker image, `vkuttyp/nats-ceesafe` for linux/amd64 and linux/arm64, tagged
+   `X.Y.Z`, `X.Y` and (not for a pre-release such as `v0.1.0-rc.1`) `latest`; Docker Hub's credentials are the
+   repository secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD`. Build the binaries from the tag and publish them with
+   SHA-256 checksums.
 5. After the release, the next phase continues on `main`.
 
 ## Decisions for the owner
@@ -120,4 +124,4 @@ they need a home of their own: a separate repository published next to this one.
 3. **The license headers:** a header in every file, or the NOTICE alone (it points at `modules.json`).
 4. **Whether the probe scripts get a repository of their own.**
 5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.
-6. **Binaries or source only** for the preview releases.
+6. **Binaries as well as the Docker image** for the preview releases, or the image only.

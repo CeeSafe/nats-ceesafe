@@ -56,6 +56,19 @@ The other flags are nats-server's: `-a`, `-p`, `-n`, `--user`, `--pass`, `--auth
 `--routes`, `--cluster_name`. `--workers n` sets the number of worker threads, and `-v` (`--version`) prints the version. The server advertises protocol
 version 2.16.0 in its INFO, as the nats-server it follows does, so clients turn on the same features.
 
+### Docker
+
+Released versions are published to Docker Hub for linux/amd64 and linux/arm64:
+
+```sh
+docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe
+```
+
+The image runs as a non-root user on distroless, with JetStream on (its file store in the `/data` volume) and
+monitoring on 8222. Arguments after the image name replace those flags, for example
+`-c /etc/nats/nats.conf` with a config file mounted there. To build it yourself, see the top of the
+[Dockerfile](Dockerfile).
+
 ## How it is checked
 
 - **Unit tests** in `nats_core/tests`, run also under `ceesafec test --sweep alloc`, which fails every allocation in
