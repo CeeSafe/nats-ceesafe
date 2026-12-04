@@ -3021,6 +3021,37 @@ the full suite (unchanged), sentries (peer-state order only), restart and stepdo
 server led the consumer first: the same since 7k, not looked into yet), the 7l scale traces and the consumer scale
 trace (placement and settling only, as in 7n), and the meta stepdown trace (which server leads only).
 
+**Step 7p, a consumer's peer removal** (2026-12-04; jetstream_api.go's jsConsumerRemapPeerRequest,
+jetstream_cluster.go's remapPeerFromConsumerLocked and remapConsumerAssignment). What nats-server 2.16 does, as a
+trace showed (an R3 stream with R1, R2 and R3 durables: the errors, an R1 consumer's only peer removed, then
+evacuated, an R2 consumer's follower removed, and a removal with no replacement):
+- **The meta leader** answers $JS.API.CONSUMER.PEER.REMOVE.<stream>.<consumer> and CONSUMER.PEER.EVACUATE (others
+  say nothing): the stream answers' errors, then no consumer 10014, a peer not in the consumer's group or its
+  desired state 10040, and 503 10075 when the stream has fewer than two target peers, nothing changes, or the
+  consumer would be left short of its replicas (the stream's for interest and work queue retention). The new group
+  is the consumer's with a desired state: the peers kept and one replacement, picked at random among the stream's
+  target peers it is not on (an online one first); a removal drops the peer at once from the peers and desired
+  peers, records it in `removed` and takes it out of the members; a group left with no peers jumps to the desired
+  ones, which start as members. It goes out as the consumer's assignment (op 1); the stream's is not touched.
+- **The consumer's leader** drives it as a scaling (7n and 7o: term, assignment grown, peers added, members
+  reported, the old peer removed, settled, a group of one renamed). A server without clustering answers 10010.
+- **Fixes on the way:** a stream delete proposed the stored group, not the one held in memory, so a meta leader
+  following the stream's group kept a preferred peer nats-server has dropped (setStreamAssignmentRecovering); the
+  directory move had left the tests' and the conformance suite's TLS fixture paths at ../../CeeSafeLibs.
+- **Not done yet:** SERVER.REMOVE and SERVER.EVACUATE, excluded peers; ephemeral consumers that lose all their peers.
+
+What was run, 2026-12-04: the trace (f10/cpeer.py) on ns,ns,ns against cs,cs,cs and, with this server leading the
+meta group, cs,ns,ns, ns,cs,ns and ns,ns,cs: the same answers, assignments, peer changes and settling, but for
+placement, the order of an answer and its assignment, and the delete's preferred peer when the meta leader also led
+the stream (kept, as nats-server's stream leader keeps it); the standalone answers against nats-server alone.
+Regressions: 165 package tests (alloc sweep: 0 failures in 12,019 runs); the 7c and 7e1 traces, the 7d and 7e
+traces, entries and centries (cs,ns,ns), the follow, lead, rolling, snapshot and oursnap scenarios (same), the full
+suite (unchanged, tls and tlsverify rerun after the fixture fix), sentries (peer-state order only), restart and
+stepdown (no difference), snap8 (min_applied only), centries (no difference), cfail9 (the stopped peer's lag, as in
+7o), the 7l scale traces and the consumer scale trace (as in 7o), the meta stepdown trace (which server leads only),
+and the 7o peer traces (pr and prl the same; prc only the stream group's preferred peer, which server leads, as in
+7o).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

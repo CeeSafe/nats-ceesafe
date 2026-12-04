@@ -87,18 +87,50 @@ impl JetStream {
         let subject = w.subject.view();
         let remove = "$JS.API.STREAM.PEER.REMOVE.";
         let evacuate = "$JS.API.STREAM.PEER.EVACUATE.";
+        let cremove = "$JS.API.CONSUMER.PEER.REMOVE.";
+        let cevacuate = "$JS.API.CONSUMER.PEER.EVACUATE.";
         var removing = true;
+        var consumer = false;
         var name = "".bytes();
+        var cname = "".bytes();
         if (subject.length > remove.length() && subject[0..remove.length()] == remove.bytes()) {
             name = subject[remove.length()..subject.length];
         } else if (subject.length > evacuate.length() && subject[0..evacuate.length()] == evacuate.bytes()) {
             name = subject[evacuate.length()..subject.length];
             removing = false;
+        } else if (subject.length > cremove.length() && subject[0..cremove.length()] == cremove.bytes()) {
+            name = subject[cremove.length()..subject.length];
+            consumer = true;
+        } else if (subject.length > cevacuate.length() && subject[0..cevacuate.length()] == cevacuate.bytes()) {
+            name = subject[cevacuate.length()..subject.length];
+            consumer = true;
+            removing = false;
         } else {
             return Ok(false);
         }
-        let kind = if (removing) "stream_remove_peer_response" else "stream_evacuate_peer_response";
-        let goType = if (removing) "JSApiStreamRemovePeerRequest" else "JSApiStreamEvacuatePeerRequest";
+        if (consumer) {
+            // Exactly <stream>.<consumer> ($JS.API.CONSUMER.PEER.REMOVE.*.*); anything else is no one's.
+            var dot: usize? = null;
+            for (i in 0..name.length) {
+                if (name[i] == 46u8) {
+                    if (dot.isSome()) {
+                        return Ok(true);
+                    }
+                    dot = Some(i);
+                }
+            }
+            let d = dot ?? { return Ok(true); };
+            if (d == 0 || d + 1 >= name.length) {
+                return Ok(true);
+            }
+            cname = name[d + 1..name.length];
+            name = name[0..d];
+        }
+        let kind = if (consumer) (if (removing) "consumer_remove_peer_response" else "consumer_evacuate_peer_response")
+            else if (removing) "stream_remove_peer_response" else "stream_evacuate_peer_response";
+        let goType = if (consumer) (if (removing) "JSApiConsumerRemovePeerRequest"
+            else "JSApiConsumerEvacuatePeerRequest")
+            else if (removing) "JSApiStreamRemovePeerRequest" else "JSApiStreamEvacuatePeerRequest";
         let account = w.account;
         let reply = w.reply.view();
         let (leaderless, leader) = this.jsMetaRole();
@@ -137,6 +169,9 @@ impl JetStream {
             this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), "")?;
             return Ok(true);
         };
+        if (consumer) {
+            return this.jsMetaConsumerPeer(w, kind, at, cname, peer.view().bytes(), removing);
+        }
         let og = match (this.jsGroupForProposal(at)) {
             Ok(g) => g ?? { return Ok(true); },
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -305,6 +340,164 @@ impl JetStream {
         if (mpTargetCount(borrow ng) < truncate<usize>(replicas)) {
             return Ok(null);
         }
+        return Ok(Some(ng));
+    }
+
+    /// jsConsumerRemapPeerRequest past the stream's lookup: the consumer's group with the peer replaced by another
+    /// of the stream's peers (remapPeerFromConsumerLocked), proposed as its assignment.
+    fn jsMetaConsumerPeer(
+        borrow mut this,
+        w: borrow JsWork,
+        kind: StringView,
+        at: usize,
+        cname: Slice<u8>,
+        peer: Slice<u8>,
+        removing: bool,
+    ) -> Result<bool, RouterError> {
+        let account = w.account;
+        let reply = w.reply.view();
+        let kc = msConsumerAt(borrow this.metaStreams[at], cname) ?? {
+            this.jsFail(account, reply, kind, jsError(404, 10014, "consumer not found"), "")?;
+            return Ok(true);
+        };
+        let cg = match (mgDecode(this.metaStreams[at].consumers[kc].group.view())) {
+            Ok(g) => g ?? { return Ok(true); },
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var nodeName = hashSize(peer, 8);
+        if (!mpIsMember(borrow cg, nodeName.view())) {
+            nodeName = copyBytesOf(peer);
+        }
+        if (!mpIsMember(borrow cg, nodeName.view())) {
+            this.jsFail(account, reply, kind, jsError(400, 10040, "peer not a member"), "")?;
+            return Ok(true);
+        }
+        let ng = match (this.jsRemapConsumerPeer(at, kc, borrow cg, nodeName.view(), removing)) {
+            Ok(g) => g,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let g = ng ?? {
+            this.jsFail(account, reply, kind, jsError(503, 10075, "peer remap failed"), "")?;
+            return Ok(true);
+        };
+        var remaps = Vector<ConsumerRemap>.create();
+        let group = match (mgEncode(borrow g)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (remaps.push(ConsumerRemap { k: kc, group: group }).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsProposeRemaps(at, borrow remaps)?;
+        var out = Vector<u8>.create();
+        if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        return Ok(true);
+    }
+
+    /// remapConsumerAssignment: the consumer's group (`og`) with the peer replaced by one of the stream's target
+    /// peers it is not on yet (an online one first), as its desired state; a removal drops the peer at once and
+    /// records it. Null when the stream has fewer than two peers, nothing changes, or the consumer would be short.
+    fn jsRemapConsumerPeer(
+        borrow this,
+        at: usize,
+        kc: usize,
+        og: borrow MsGroup,
+        peer: Slice<u8>,
+        remove: bool,
+    ) -> Result<MsGroup?, AllocError> {
+        let sg = mgDecode(this.metaStreams[at].group.view())? ?? { return Ok(null); };
+        let streamPeers = mgTargetPeers(borrow sg)?;
+        if (streamPeers.length < 2) {
+            return Ok(null);
+        }
+        let basePeers = match (borrow og.desired) {
+            Some(d) => ssCopy(borrow d.peers)?,
+            null => ssCopy(borrow og.peers)?,
+        };
+        let scaleDown = match (borrow og.desired) {
+            Some(d) => d.scaleDown,
+            null => false,
+        };
+        let replicas = truncate<usize>(mgConsumerReplicas(
+            this.metaStreams[at].consumers[kc].configJson(),
+            this.metaStreams[at].configJson(),
+        ));
+        var retain = mpWithout(borrow basePeers, peer)?;
+        var online = Vector<Vector<u8>>.create();
+        var offline = Vector<Vector<u8>>.create();
+        for (p in streamPeers.iter()) {
+            if (p.view() == peer || ssHas(borrow retain, p.view())) {
+                continue;
+            }
+            let off = match (this.jsNodeAt(p.view())) {
+                Some(k) => this.jsNodes[k].offline,
+                null => false,
+            };
+            if (off) {
+                offline.push(copyBytesOf(p.view()))?;
+            } else {
+                online.push(copyBytesOf(p.view()))?;
+            }
+        }
+        let candidates = if (online.length == 0) borrow offline else borrow online;
+        if (retain.length < basePeers.length && candidates.length > 0) {
+            let j = match (Random.below(candidates.length as u64)) {
+                Ok(x) => truncate<usize>(x),
+                Err(_) => 0,
+            };
+            retain.push(copyBytesOf(candidates[j].view()))?;
+        }
+        if (retain.length < replicas) {
+            return Ok(null);
+        }
+        let name = copyBytesOf(og.name.view());
+        let cluster = copyBytesOf(og.cluster.view());
+        let pref = copyBytesOf(og.preferred.view());
+        var ng = mgWithDesired(og, name.view(), retain, cluster.view(), pref.view(), truncate<i64>(nowNs()))?;
+        var d = ng.desired ?? { return Ok(null); };
+        ng.desired = null;
+        d.scaleDown = scaleDown;
+        if (remove) {
+            ng.peers = mpWithout(borrow ng.peers, peer)?;
+            d.peers = mpWithout(borrow d.peers, peer)?;
+            if (!ssHas(borrow d.removed, peer)) {
+                d.removed.push(copyBytesOf(peer))?;
+            }
+            let members = match (borrow d.members) {
+                Some(m) => {
+                    var left = mpWithout(m, peer)?;
+                    if (left.length == 0) {
+                        left = ssCopy(borrow ng.peers)?;
+                    }
+                    Some(left)
+                }
+                null => null,
+            };
+            d.members = members;
+        }
+        if (d.peers.length == 0) {
+            return Ok(null);
+        }
+        if (ng.preferred.length > 0 && !ssHas(borrow ng.peers, ng.preferred.view()) &&
+            !ssHas(borrow d.peers, ng.preferred.view())) {
+            ng.preferred.clear();
+        }
+        if (d.preferred.length > 0 && !ssHas(borrow ng.peers, d.preferred.view()) &&
+            !ssHas(borrow d.peers, d.preferred.view())) {
+            d.preferred.clear();
+        }
+        if (mpSameOrder(borrow ng.peers, borrow og.peers) && mpSameOrder(borrow d.peers, borrow basePeers)) {
+            return Ok(null);
+        }
+        if (ng.peers.length == 0) {
+            ng.peers = ssCopy(borrow d.peers)?;
+            d.members = Some(ssCopy(borrow ng.peers)?);
+            ng.scaleUp = false;
+        }
+        ng.desired = Some(d);
         return Ok(Some(ng));
     }
 }
