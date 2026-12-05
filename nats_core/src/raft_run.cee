@@ -66,6 +66,7 @@ impl RaftNode {
             vote: Vector<u8>.create(),
             csz: 0,
             qn: 0,
+            rescueUntil: 0,
             peers: Vector<RaftPeer>.create(),
             removed: Vector<RaftRemoved>.create(),
             acks: Vector<RaftAck>.create(),
@@ -571,8 +572,52 @@ impl RaftNode {
         }
     }
 
+    /// recalcQuorum: while a rescue is active its lowered quorum is kept, unless the natural quorum is no larger.
     fn recalcQuorum(borrow mut this) {
-        this.qn = this.csz / 2 + 1;
+        let qn = this.csz / 2 + 1;
+        if (this.rescueUntil != 0) {
+            if (qn > this.qn) {
+                return;
+            }
+            this.rescueUntil = 0;
+        }
+        this.qn = qn;
+    }
+
+    /// RescueQuorum: the quorum unsafely lowered to `qn` for RESCUE_TIMEOUT, so a group that lost too many peers to
+    /// elect a leader can; only on a voting member with a log that knows no leader. The quorum before and after.
+    public fn rescueQuorum(borrow mut this, qn: i64, now: i64) -> Result<(u32, u32), RescueError> {
+        let prev = this.qn;
+        if (this.state == RAFT_CLOSED) {
+            return Err(RescueError.Closed);
+        }
+        if (qn < 1 || qn > (prev as i64)) {
+            return Err(RescueError.BadQuorum);
+        }
+        if (this.leader.length > 0) {
+            return Err(RescueError.LeaderKnown);
+        }
+        if (this.scaleUp || this.peerAt(this.id.view()).isNull()) {
+            return Err(RescueError.NotVoting);
+        }
+        if (this.pindex == 0) {
+            return Err(RescueError.EmptyLog);
+        }
+        this.rescueUntil = now + RESCUE_TIMEOUT;
+        this.qn = truncate<u32>(qn);
+        this.resetElect(now, rnRandom(CAMPAIGN_MIN, CAMPAIGN_MAX));
+        return Ok((prev, this.qn));
+    }
+
+    /// InRescue.
+    public fn inRescue(borrow this) -> bool => this.rescueUntil != 0;
+
+    /// expireRescueLocked: the natural quorum back.
+    fn expireRescue(borrow mut this, now: i64) {
+        if (this.rescueUntil != 0 && now >= this.rescueUntil) {
+            this.rescueUntil = 0;
+            this.recalcQuorum();
+        }
     }
 
     /// processPeerState: the leader's peers and cluster size; the others are marked removed.
@@ -725,12 +770,16 @@ impl RaftNode {
                 next = p.deadline;
             }
         }
+        if (this.rescueUntil != 0 && this.rescueUntil < next) {
+            next = this.rescueUntil;
+        }
         return next;
     }
 
     /// The timers: the election (a campaign waits for the vote subject's interest, asked of the router), the
     /// leader's heartbeat and lost quorum checks, and stalled catch-ups.
     public fn tick(borrow mut this, now: i64) -> Result<void, RaftError> {
+        this.expireRescue(now);
         var i: usize = 0;
         while (i < this.progress.length) {
             if (now >= this.progress[i].deadline) {
@@ -978,7 +1027,8 @@ impl RaftNode {
         if (vr.granted && vr.term == this.term) {
             this.trackPeer(vr.peer.view(), now)?;
             if (this.shouldCountVoteFromPeer(vr.peer.view())) {
-                if (!vr.empty) {
+                // While a rescue is active, empty voters' grants count, if this node's log is not empty.
+                if (!vr.empty || (this.rescueUntil != 0 && this.pindex > 0)) {
                     if (!RaftNode.hasVote(
                         borrow this.votes,
                         vr.peer.view(),

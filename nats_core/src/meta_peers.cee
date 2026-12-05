@@ -145,6 +145,71 @@ fn mpServerRequest(body: Slice<u8>, goType: StringView) -> Result<(String, Strin
     return Ok((server, peer));
 }
 
+/// JSApiMetaRescueRequest's quorum_needed: 0 when absent or null; another kind, or a number that is not an int,
+/// Go's unmarshal error (the number as the request wrote it).
+fn mpRescueRequest(body: Slice<u8>) -> Result<i64, JsError> {
+    if (!jsHasOptions(body)) {
+        return Err(jsInvalidJson(jsGoParseError(body).view()));
+    }
+    let known = ["quorum_needed"];
+    let doc = jsOptions(body, known[..], "JSApiMetaRescueRequest")? ?? { return Ok(0); };
+    let o = doc.asObject() ?? { return Ok(0); };
+    var qn: i64 = 0;
+    for (i in 0..o.length()) {
+        let v = o.valueAt(i);
+        if (v.isNull()) {
+            continue;
+        }
+        match (v.asI64()) {
+            Some(n) => {
+                qn = n;
+                continue;
+            }
+            null => {}
+        }
+        var d = String.create();
+        let _ = d.append("json: cannot unmarshal ");
+        let _ = d.append(jsGoKind(v));
+        if (v.isNumber()) {
+            let _ = d.append(" ");
+            let _ = d.append(mpNumberText(body, o.keyAt(i)).view());
+        }
+        let _ = d.append(" into Go struct field JSApiMetaRescueRequest.quorum_needed of type int");
+        return Err(jsInvalidJson(d.view()));
+    }
+    return Ok(qn);
+}
+
+/// The number written for `key` in the request (the last such member), as its text.
+fn mpNumberText(body: Slice<u8>, key: StringView) -> String {
+    var out = String.create();
+    var i: usize = 0;
+    let k = key.bytes();
+    while (i + k.length + 2 <= body.length) {
+        if (body[i] == 34u8 && i + 1 + k.length < body.length && body[i + 1 + k.length] == 34u8 &&
+            body[i + 1..i + 1 + k.length].equalsIgnoreAsciiCase(k)) {
+            var j = i + k.length + 2;
+            while (j < body.length && (body[j] == 32u8 || body[j] == 9u8 || body[j] == 10u8 || body[j] == 13u8 ||
+                body[j] == 58u8)) {
+                j += 1;
+            }
+            let from = j;
+            while (j < body.length && ((body[j] >= 48u8 && body[j] <= 57u8) || body[j] == 45u8 || body[j] == 43u8 ||
+                body[j] == 46u8 || body[j] == 101u8 || body[j] == 69u8)) {
+                j += 1;
+            }
+            if (j > from) {
+                out = String.create();
+                let _ = out.append(StringView.fromUtf8(body[from..j]) ?? "");
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
 impl JetStream {
     /// The meta leader's STREAM.PEER.REMOVE and STREAM.PEER.EVACUATE (jsStreamRemapPeerRequest): true when the
     /// subject is one of them.
@@ -748,6 +813,86 @@ impl JetStream {
         }
         var out = Vector<u8>.create();
         if (!(apiHead(mut out, kind).isOk() && out.extend(",\"success\":true}".bytes()).isOk())) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// jsMetaRescueRequest: the system account's broadcast, every server with a meta group applying it to its own
+    /// node and answering: the quorum unsafely lowered (RescueQuorum) while no leader is known, and the META_RESCUE
+    /// advisory.
+    fn jsMetaRescue(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let kind = "meta_rescue_response";
+        let account = w.account;
+        let reply = w.reply.view();
+        if (this.meta.isNull()) {
+            return Ok();
+        }
+        var tail = Vector<u8>.create();
+        let ok = jsonKey(mut tail, "server", false).isOk() && jsonText(
+            mut tail,
+            this.jsServerName.view().bytes(),
+        ).isOk() &&
+            jsonKey(mut tail, "server_id", false).isOk() && jsonText(mut tail, this.jsServerId.view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let named = StringView.fromUtf8(tail.view()) ?? "";
+        if (directLevelTooHigh(w.hdr.view())) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(412, 10185, "JetStream minimum api level required"),
+                named,
+            );
+        }
+        if (jsEmptyRequest(w.body.view())) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), named);
+        }
+        let qn = match (mpRescueRequest(w.body.view())) {
+            Ok(n) => n,
+            Err(e) => { return this.jsFail(account, reply, kind, e, named); }
+        };
+        let now = truncate<i64>(nowNs());
+        let rescued = match (borrow mut this.meta) {
+            Some(node) => node.rescueQuorum(qn, now),
+            null => { return Ok(); }
+        };
+        let (prev, cur) = match (rescued) {
+            Ok(r) => r,
+            Err(e) => {
+                var d = String.create();
+                if (!(d.append("JetStream system rescue not applied: ").isOk() &&
+                    d.append(rescueErrorText(e)).isOk())) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.jsFail(account, reply, kind, jsError(400, 10224, d.view()), named);
+            }
+        };
+        // The advisory (JSMetaRescueAdvisory), then the answer.
+        var body = Vector<u8>.create();
+        var aok = JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.meta_rescue").isOk() &&
+            jsonKey(mut body, "server", false).isOk() &&
+            jsonText(mut body, this.jsServerName.view().bytes()).isOk() &&
+            jsonKey(mut body, "server_id", false).isOk() &&
+            jsonText(mut body, this.jsServerId.view().bytes()).isOk() &&
+            jsonKey(mut body, "prev_quorum", false).isOk() && jsonNumber(mut body, prev as u64).isOk() &&
+            jsonKey(mut body, "new_quorum", false).isOk() && jsonNumber(mut body, cur as u64).isOk() &&
+            jsonKey(mut body, "cluster", false).isOk() &&
+            jsonText(mut body, this.jsClusterName.view().bytes()).isOk();
+        aok = aok && this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+        var subject = Vector<u8>.create();
+        if (!aok || subject.extend("$JS.EVENT.ADVISORY.SERVER.META_RESCUE".bytes()).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsAdvise(this.jsSystem, subject, body)?;
+        var out = Vector<u8>.create();
+        let rok = apiHead(mut out, kind).isOk() && out.extend(tail.view()).isOk() &&
+            jsonKey(mut out, "prev_quorum", false).isOk() && jsonNumber(mut out, prev as u64).isOk() &&
+            jsonKey(mut out, "new_quorum", false).isOk() && jsonNumber(mut out, cur as u64).isOk() &&
+            out.push(125u8).isOk();
+        if (!rok) {
             return Err(RouterError.NoMemory);
         }
         return this.jsSend(account, reply, out, Counted.Request);
