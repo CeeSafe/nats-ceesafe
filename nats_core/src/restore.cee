@@ -55,6 +55,10 @@ struct RestoreServe {
     lseq: u64;
     /// The last chunk's reply, kept while a V1 restore's disk work goes on.
     endReply: Vector<u8>;
+    /// The stream is there already (a replicated stream's first leader fills its empty copy); a clustered
+    /// restore (the cluster told at its end).
+    into: bool;
+    group: bool;
 }
 
 /// The S2 stream's errors (klauspost/compress's ErrCorrupt, ErrCRC, ErrUnsupported).
@@ -395,20 +399,50 @@ impl JetStream {
         let tail = ",\"deliver_subject\":\"\"";
         let account = req.account;
         let reply = req.reply.view();
+        let cfg = match (this.restoreRequestCfg(req, name)?) {
+            Some(c) => c,
+            null => { return Ok(); }
+        };
+        if (this.streamIndex(account, name).isSome() || this.restoreIndex(account, name).isSome()) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(400, 10130, "stream name already in use, cannot restore"),
+                tail,
+            );
+        }
+        let info = copyBytesOf(if (this.jsReqInfo.length > 0) this.jsReqInfo.view() else "{}".bytes());
+        return this.restoreOpen(account, name, cfg, info, reply, false, false);
+    }
+
+    /// The restore request's checks (jsStreamRestoreRequest's, and checkStreamCfg's): the configuration, or null
+    /// when an error was answered.
+    fn restoreRequestCfg(borrow mut this, req: borrow JsWork, name: Slice<u8>) -> Result<StreamCfg?, RouterError> {
+        let kind = "stream_restore_response";
+        let tail = ",\"deliver_subject\":\"\"";
+        let account = req.account;
+        let reply = req.reply.view();
         let body = req.body.view();
         if (directLevelTooHigh(req.hdr.view())) {
-            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), tail);
+            this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), tail)?;
+            return Ok(null);
         }
         if (!this.jsHas(account)) {
-            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), tail);
+            this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), tail)?;
+            return Ok(null);
         }
         if (jsEmptyRequest(body)) {
-            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), tail);
+            this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), tail)?;
+            return Ok(null);
         }
         let known = ["config", "state"];
         match (jsOptions(body, known[..], "JSApiStreamRestoreRequest")) {
             Ok(_) => {}
-            Err(e) => { return this.jsFail(account, reply, kind, e, tail); }
+            Err(e) => {
+                this.jsFail(account, reply, kind, e, tail)?;
+                return Ok(null);
+            }
         }
         // The configuration: StreamConfig's decoder, its errors named as the request's field.
         let raw = match (msRaw(body, "config", "")) {
@@ -429,56 +463,68 @@ impl JetStream {
                     }
                     null => { let _ = d.append(text); }
                 }
-                return this.jsFail(
+                this.jsFail(
                     account,
                     reply,
                     kind,
                     JsError { code: e.code, errCode: e.errCode, description: d },
                     tail,
-                );
+                )?;
+                return Ok(null);
             }
         };
         if (given.name.view().length() == 0) {
             given.name = copyText(StringView.fromUtf8(name) ?? "");
         }
         if (given.name.view().bytes() != name) {
-            return this.jsFail(
+            this.jsFail(
                 account,
                 reply,
                 kind,
                 jsError(400, 10056, "stream name in subject does not match request"),
                 tail,
-            );
+            )?;
+            return Ok(null);
         }
         for (i in 0..name.length) {
             if (name[i] == 92u8 || name[i] == 47u8) {
-                return this.jsFail(
+                this.jsFail(
                     account,
                     reply,
                     kind,
                     jsError(400, 10128, "Stream name can not contain path separators"),
                     tail,
-                );
+                )?;
+                return Ok(null);
             }
         }
-        let cfg = match (checkStreamCfg(borrow given)) {
-            Ok(c) => c,
-            Err(e) => { return this.jsFail(account, reply, kind, e, tail); }
+        return match (checkStreamCfg(borrow given)) {
+            Ok(c) => Ok(Some(c)),
+            Err(e) => {
+                this.jsFail(account, reply, kind, e, tail)?;
+                Ok(null)
+            }
         };
-        if (this.streamIndex(account, name).isSome() || this.restoreIndex(account, name).isSome()) {
-            return this.jsFail(
-                account,
-                reply,
-                kind,
-                jsError(400, 10130, "stream name already in use, cannot restore"),
-                tail,
-            );
-        }
+    }
+
+    /// processStreamRestore's start: the restore_create advisory (the requester's client info), the chunks'
+    /// subject subscribed, and `reply` told it. `into`: the stream is there already (a replicated stream's empty
+    /// copy on its first leader), filled rather than made; `group`: a clustered restore, whose end is the
+    /// cluster's too (restoreClustered).
+    fn restoreOpen(
+        borrow mut this,
+        account: u32,
+        name: Slice<u8>,
+        cfg: StreamCfg,
+        info: Vector<u8>,
+        reply: Slice<u8>,
+        into: bool,
+        group: bool,
+    ) -> Result<void, RouterError> {
+        let kind = "stream_restore_response";
         let now = truncate<i64>(nowNs());
-        var info = Vector<u8>.create();
         var subject = Vector<u8>.create();
-        var ok = info.extend(if (this.jsReqInfo.length > 0) this.jsReqInfo.view() else "{}".bytes()).isOk() &&
-            subject.extend("$JS.SNAPSHOT.RESTORE.".bytes()).isOk() && subject.extend(name).isOk() &&
+        var ok = subject.extend("$JS.SNAPSHOT.RESTORE.".bytes()).isOk() && subject.extend(name).isOk() &&
             subject.push(46u8).isOk() && eventId(mut subject).isOk();
         // The restore_create advisory.
         var adv = Vector<u8>.create();
@@ -520,9 +566,15 @@ impl JetStream {
             lastSeq: 0,
             lseq: 0,
             endReply: Vector<u8>.create(),
+            into: into,
+            group: group,
         };
         if (!this.restores.push(serve).isOk()) {
             return Err(RouterError.NoMemory);
+        }
+        if (group) {
+            // The assignment's reply, answered from the member that restores (in the requester's account).
+            return this.jsQuietSend(account, reply, out);
         }
         return this.jsSend(account, reply, out, Counted.Request);
     }
@@ -797,27 +849,42 @@ impl JetStream {
         }
         let account = this.restores[k].account;
         let name = copyBytesOf(this.restores[k].stream.view());
-        if (this.streamIndex(account, name.view()).isSome()) {
+        let into = this.restores[k].into;
+        let held = this.streamIndex(account, name.view());
+        if (held.isSome() && !into) {
             return this.restoreFinish(k, jsError(400, 10130, "stream name already in use, cannot restore"));
         }
         let cfg = match (copyStreamCfg(borrow this.restores[k].cfg)) {
             Ok(c) => c,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        if (this.jsOverlaps(account, borrow cfg, null)) {
-            return this.restoreFinish(k, rsFailed("error adding stream: subjects overlap with an existing stream"));
-        }
-        let index = match (this.jsMakeStream(account, cfg, truncate<i64>(nowNs()), false)?) {
+        let replicated = cfg.replicas > 1;
+        let index = match (held) {
+            // A replicated stream's empty copy on its first leader.
             Some(i) => i,
             null => {
-                return this.restoreFinish(
-                    k,
-                    rsFailed("error adding stream: could not create storage directory for stream"),
-                );
+                if (this.jsOverlaps(account, borrow cfg, null)) {
+                    return this.restoreFinish(
+                        k,
+                        rsFailed("error adding stream: subjects overlap with an existing stream"),
+                    );
+                }
+                match (this.jsMakeStream(account, cfg, truncate<i64>(nowNs()), false)?) {
+                    Some(i) => i,
+                    null => {
+                        return this.restoreFinish(
+                            k,
+                            rsFailed("error adding stream: could not create storage directory for stream"),
+                        );
+                    }
+                }
             }
         };
         this.restores[k].made = true;
-        this.jsStreamAction(index, "create", "CREATED")?;
+        // addStream's advisory: in a cluster a replicated stream's comes from its leader once restored.
+        if (!this.restores[k].group || !replicated) {
+            this.jsStreamAction(index, "create", "CREATED")?;
+        }
         // Compact(FirstSeq): the stream starts there.
         match (this.streams[index].store.compact(first)) {
             Ok(_) => {}
@@ -1059,6 +1126,9 @@ impl JetStream {
     /// to `reply` (none without one), the subscription gone.
     fn restoreDone(borrow mut this, k: usize, reply: Slice<u8>) -> Result<void, RouterError> {
         let r = this.restores.remove(k);
+        if (r.group) {
+            this.restoreClustered(borrow r)?;
+        }
         if (!this.out.push(Cmd.JsUnsub(r.account, copyBytesOf(r.subject.view()))).isOk()) {
             return Err(RouterError.NoMemory);
         }
@@ -1772,3 +1842,192 @@ impl JetStream {
         return this.restoreFinish(k, null);
     }
 }
+
+impl JetStream {
+    /// A restore's assignment applied on a member, live (processClusterCreateStream with sa.Restore): a single
+    /// replica's peer restores at once; a replicated stream's members make it empty, and its preferred member
+    /// restores into it once it leads (the others clear the restore). False when the assignment is not one.
+    fn restoreAssigned(borrow mut this, account: u32, at: usize, c: borrow MetaChange) -> Result<bool, RouterError> {
+        if (c.op != META_ASSIGN_STREAM || this.metaRecovering || this.metaStreams[at].restore.length == 0 ||
+            this.metaStreams[at].responded) {
+            return Ok(false);
+        }
+        this.metaStreams[at].responded = true;
+        let name = copyBytesOf(this.metaStreams[at].name.view());
+        if (this.streamIndex(account, name.view()).isSome() || this.restoreIndex(account, name.view()).isSome()) {
+            return Ok(false);
+        }
+        var cfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(x) => x,
+            Err(_) => { return Ok(false); }
+        };
+        if (cfg.unsupported.view() == "placement") {
+            cfg.unsupported.clear();
+        }
+        let info = copyBytesOf(this.metaStreams[at].rawClient.view());
+        if (this.jsPlacedHere(at)?) {
+            this.restoreOpen(account, name.view(), cfg, info, c.reply.view(), false, true)?;
+            return Ok(true);
+        }
+        if (!this.jsMemberHere(at)?) {
+            return Ok(false);
+        }
+        let preferred = match (sgText(this.metaStreams[at].group.view(), "preferred")) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // The members' assignment without its reply: the restore answers it, not the first leader.
+        let change: MetaChange? = Some(MetaChange {
+            op: c.op,
+            account: copyBytesOf(c.account.view()),
+            stream: copyBytesOf(c.stream.view()),
+            consumer: copyBytesOf(c.consumer.view()),
+            subject: copyBytesOf(c.subject.view()),
+            reply: Vector<u8>.create(),
+            client: copyBytesOf(c.client.view()),
+        });
+        this.jsClusterReplica(account, at, change, c.op)?;
+        if (preferred.view() == this.jsPeerId().view()) {
+            let pending = RsPending {
+                account: account,
+                group: copyBytesOf(this.metaStreams[at].groupName.view()),
+                cfg: cfg,
+                info: info,
+                reply: copyBytesOf(c.reply.view()),
+            };
+            if (!this.restorePending.push(pending).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(true);
+    }
+
+    /// A stream group's new leader (monitorStream's isRestore): the restore it waits for started; true when there
+    /// was one (the leader's other work waits for its end).
+    fn restoreOnLeader(borrow mut this, k: usize) -> Result<bool, RouterError> {
+        var i: usize = 0;
+        while (i < this.restorePending.length) {
+            if (this.restorePending[i].group.view() == this.jsGroups[k].name.view().bytes()) {
+                break;
+            }
+            i += 1;
+        }
+        if (i == this.restorePending.length) {
+            return Ok(false);
+        }
+        let p = this.restorePending.remove(i);
+        let name = copyBytesOf(this.jsGroups[k].stream.view().bytes());
+        this.jsGroups[k].responded = true;
+        this.restoreOpen(p.account, name.view(), p.cfg, p.info, p.reply.view(), true, true)?;
+        return Ok(true);
+    }
+
+    /// A clustered restore's end (monitorStream's restoreDoneCh, or the single replica's): restored, the followers
+    /// told to catch up (a snapshot entry), the leader's work done, the consumers' assignments asked of the meta
+    /// leader (with their state for a group); failed, a replicated stream's group here goes (its other members
+    /// elect without it).
+    fn restoreClustered(borrow mut this, r: borrow RestoreServe) -> Result<void, RouterError> {
+        let account = r.account;
+        let name = copyText(StringView.fromUtf8(r.stream.view()) ?? "");
+        let g = this.jsGroupOf(account, name.view().bytes());
+        let index = match (this.streamIndex(account, name.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        if (r.err.isSome() || !r.made) {
+            match (g) {
+                Some(k) => { this.jsGroupDelete(k)?; }
+                null => {}
+            }
+            return Ok();
+        }
+        this.jsHoldInfoSub(account, name.view())?;
+        match (g) {
+            Some(k) => {
+                let st = match (this.streams[index].store.state()) {
+                    Ok(s) => s,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                let data = match (encodeStreamState(borrow st, this.jsGroups[k].clfs)) {
+                    Ok(d) => d,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                let term = this.jsGroups[k].node.term;
+                match (this.jsGroups[k].node.sendSnapshot(term, data, truncate<i64>(nowNs()))) {
+                    Ok(_) => {}
+                    Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {}
+                }
+                this.jsGroupFlush(k)?;
+                if (this.jsGroups[k].leader) {
+                    this.jsLeaderElected(k, index)?;
+                    this.jsStreamAction(index, "create", "CREATED")?;
+                }
+            }
+            null => {}
+        }
+        for (i in 0..this.streams[index].consumers.length) {
+            this.restoreAskConsumer(index, i, g.isSome())?;
+        }
+        return Ok();
+    }
+
+    /// requestConsumerAssignment: the meta leader asked to assign a consumer the restore made here
+    /// (consumerAssignmentCreate), with its state when its group spans other servers (S2-compressed, after the
+    /// byte 1).
+    fn restoreAskConsumer(borrow mut this, stream: usize, i: usize, withState: bool) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let accountName = copyText(
+            if ((account as usize) < this.jsNames.length) this.jsNames[account as usize].view() else "",
+        );
+        this.streams[stream].consumers[i].restored = true;
+        let c = borrow this.streams[stream].consumers[i];
+        var cfg = Vector<u8>.create();
+        var body = Vector<u8>.create();
+        let ok = writeConsumerCfg(mut cfg, borrow c.cfg, "", JS_API_LEVEL).isOk() &&
+            body.extend("{\"account\":".bytes()).isOk() && jsonText(mut body, accountName.view().bytes()).isOk() &&
+            body.extend(",\"stream\":".bytes()).isOk() &&
+            jsonText(mut body, this.streams[stream].cfg.name.view().bytes()).isOk() &&
+            body.extend(",\"consumer\":".bytes()).isOk() && jsonText(mut body, c.name.view().bytes()).isOk() &&
+            body.extend(",\"created\":".bytes()).isOk() && jsonTime(mut body, c.created).isOk() &&
+            body.extend(",\"config\":".bytes()).isOk() && body.extend(cfg.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        var out = Vector<u8>.create();
+        if (withState) {
+            let sok = body.extend(",\"state\":".bytes()).isOk() && snapConsumerState(
+                mut body,
+                borrow c.st,
+                0xFFFFFFFFFFFFFFFFu64,
+            ).isOk() &&
+                body.extend("}\n".bytes()).isOk() && out.push(1u8).isOk();
+            if (!sok) {
+                return Err(RouterError.NoMemory);
+            }
+            match (s2Stream(body.view(), true, mut out)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        } else if (!body.push(125u8).isOk() || !out.extend(body.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        // Published as the server's (the meta leader may be this server).
+        if (!this.out.push(Cmd.JsPublish(this.jsSystem, copyBytesOf(JSC_CONSUMER_CREATE.bytes()), out)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+}
+
+/// A replicated stream's restore waiting for this server (its preferred member) to lead its group.
+struct RsPending {
+    account: u32;
+    group: Vector<u8>;
+    cfg: StreamCfg;
+    info: Vector<u8>;
+    reply: Vector<u8>;
+}
+
+/// consumerAssignmentCreateSubj.
+const JSC_CONSUMER_CREATE: StringView = "$SYS.JSC.CONSUMER.ASSIGNMENT.CREATE";

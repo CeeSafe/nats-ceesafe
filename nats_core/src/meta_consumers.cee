@@ -260,6 +260,24 @@ impl JetStream {
         subject: Slice<u8>,
         reply: Slice<u8>,
     ) -> Result<void, RouterError> {
+        return this.jsProposeConsumerWith(op, info, created, name, stream, cfg, group, subject, reply, "".bytes());
+    }
+
+    /// As jsProposeConsumer, with a restore's consumer state (raw JSON; empty for none): such an assignment is
+    /// proposed S2-compressed (encodeAddConsumerAssignmentCompressed).
+    fn jsProposeConsumerWith(
+        borrow mut this,
+        op: u8,
+        info: Slice<u8>,
+        created: Slice<u8>,
+        name: Slice<u8>,
+        stream: Slice<u8>,
+        cfg: Slice<u8>,
+        group: Slice<u8>,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        state: Slice<u8>,
+    ) -> Result<void, RouterError> {
         var e = Vector<u8>.create();
         let client = match (maDrop(info, "jwt")) {
             Ok(c) => match (maDrop(c.view(), "issuer_key")) {
@@ -283,9 +301,23 @@ impl JetStream {
         if (reply.length > 0) {
             ok = ok && e.extend(",\"reply\":".bytes()).isOk() && jsonText(mut e, reply).isOk();
         }
+        if (state.length > 0) {
+            ok = ok && e.extend(",\"state\":".bytes()).isOk() && e.extend(state).isOk();
+        }
         ok = ok && e.extend("}\n".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
+        }
+        if (state.length > 0) {
+            var packed = Vector<u8>.create();
+            if (!packed.push(META_ASSIGN_COMPRESSED_CONSUMER).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            match (s2Stream(e.view()[1..e.length], true, mut packed)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+            e = packed;
         }
         let now = truncate<i64>(nowNs());
         match (borrow mut this.meta) {
@@ -895,5 +927,102 @@ impl JetStream {
             return Err(RouterError.NoMemory);
         }
         return Ok();
+    }
+}
+
+impl JetStream {
+    /// processConsumerAssignmentCreate (the meta leader's): a consumer a restore made on a member assigned, when
+    /// its stream is and it is not yet; its group placed among the stream's peers, the stream's cluster, a
+    /// preferred member; the request's state (if any) carried by the assignment, which is then compressed.
+    fn jsMetaConsumerAssignCreate(borrow mut this, msg: Slice<u8>) -> Result<void, RouterError> {
+        let (_, leader) = this.jsMetaRole();
+        if (!leader || msg.length == 0) {
+            return Ok();
+        }
+        var text = Vector<u8>.create();
+        if (msg[0] == 1u8) {
+            var reader = S2Reader.create();
+            match (reader.feed(msg[1..msg.length], mut text)) {
+                Ok() => {}
+                Err(S2Error.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { return Ok(); }
+            }
+        } else if (!text.extend(msg).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let doc = match (Json.parse(text.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let fields = doc.asObject() ?? { return Ok(); };
+        for (i in 0..fields.length()) {
+            let key = fields.keyAt(i);
+            let known = key == "account" || key == "stream" || key == "consumer" || key == "created" ||
+                key == "config" || key == "state";
+            if (!known) {
+                return Ok();
+            }
+        }
+        let r = mgStr(borrow doc, "account");
+        let r2 = mgStr(borrow doc, "stream");
+        let r3 = mgStr(borrow doc, "consumer");
+        if (!r.isOk() || !r2.isOk() || !r3.isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let account = r!;
+        let stream = r2!;
+        let consumer = r3!;
+        let rawCfg = match (msRaw(text.view(), "config", "")) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (consumer.length == 0 || rawCfg.length == 0 || rawCfg.view() == "null".bytes()) {
+            return Ok();
+        }
+        let at = metaStreamAt(borrow this.metaStreams, account.view(), stream.view()) ?? { return Ok(); };
+        if (this.jsAssignedConsumer(at, consumer.view()).isSome()) {
+            return Ok();
+        }
+        let cdoc = match (Json.parse(rawCfg.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let cfg = match (decodeConsumerCfg(borrow cdoc)) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        let scfg = match (decodeStreamCfg(this.metaStreams[at].configJson())) {
+            Ok(c) => c,
+            Err(_) => { return Ok(); }
+        };
+        let group = match (this.jsConsumerGroup(at, borrow cfg, borrow scfg)) {
+            Ok(Some(g)) => g,
+            Ok(null) => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let created = match (msRaw(text.view(), "created", META_ZERO_TIME)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var state = match (msRaw(text.view(), "state", "")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (state.view() == "null".bytes()) {
+            state.clear();
+        }
+        let client = copyBytesOf(this.metaStreams[at].rawClient.view());
+        return this.jsProposeConsumerWith(
+            META_ASSIGN_CONSUMER,
+            client.view(),
+            created.view(),
+            consumer.view(),
+            stream.view(),
+            rawCfg.view(),
+            group.view(),
+            "".bytes(),
+            "".bytes(),
+            state.view(),
+        );
     }
 }

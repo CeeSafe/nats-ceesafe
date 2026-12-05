@@ -50,7 +50,18 @@ struct SnapshotServe {
     sentFull: bool;
     streamed: bool;
     start: i64;
+    /// A replicated stream's consumers (its assignment's), their states asked one by one of their leaders
+    /// ($JSC.CI, sysRequest's 2 s each) before the archive goes on: the inbox, the names and configurations still
+    /// to come (the first asked), and when the one asked times out.
+    ciInbox: Vector<u8>;
+    ciAccount: Vector<u8>;
+    ciNames: Vector<Vector<u8>>;
+    ciCfgs: Vector<Vector<u8>>;
+    ciAt: i64;
 }
+
+/// sysRequest's wait for an answer.
+const SNAP_CI_TIMEOUT: i64 = 2000000000;
 
 /// The snapshot request's deliver subject, for its interest to be asked first (RegisterNotification).
 fn snapshotTarget(body: Slice<u8>) -> JsPushTarget? {
@@ -330,6 +341,47 @@ impl JetStream {
                 stored += 1;
             }
         }
+        // A replicated stream's consumers are its assignment's, their configurations as assigned (named).
+        var ciNames = Vector<Vector<u8>>.create();
+        var ciCfgs = Vector<Vector<u8>>.create();
+        var ciAccount = Vector<u8>.create();
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let assigned = if (this.jsClustered) metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name)
+            else null;
+        match (assigned) {
+            Some(at) => {
+                let order = match (this.jsAssignedConsumerOrder(at)) {
+                    Ok(o) => o,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                if (!ciAccount.extend(accountName.view().bytes()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                for (k in order.iter()) {
+                    let mc = borrow this.metaStreams[at].consumers[*k];
+                    let doc = match (Json.parse(mc.configJson())) {
+                        Ok(d) => d,
+                        Err(_) => { continue; }
+                    };
+                    var cfg = match (decodeConsumerCfg(borrow doc)) {
+                        Ok(c) => c,
+                        Err(_) => { continue; }
+                    };
+                    cfg.name = copyText(StringView.fromUtf8(mc.name.view()) ?? "");
+                    var text = Vector<u8>.create();
+                    if (writeConsumerCfg(mut text, borrow cfg, "", JS_API_LEVEL).isErr() ||
+                        !ciNames.push(copyBytesOf(mc.name.view())).isOk() || !ciCfgs.push(text).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                stored = ciNames.length as u64;
+            }
+            null => {}
+        }
+        if (!withConsumers) {
+            ciNames.clear();
+            ciCfgs.clear();
+        }
         var stateJson = Vector<u8>.create();
         var archived = Vector<u8>.create();
         let none = Vector<SubjectState>.create();
@@ -342,7 +394,7 @@ impl JetStream {
             archived.extend(ARCHIVE_MAGIC.bytes()).isOk() &&
             snapEntry(mut archived, "state.json".bytes(), now, 0, 0, fileState.length).isOk() &&
             archived.extend(fileState.view()).isOk();
-        if (withConsumers) {
+        if (withConsumers && assigned.isNull()) {
             for (c in this.streams[index].consumers.iter()) {
                 if (c.cfg.direct) {
                     continue;
@@ -411,9 +463,22 @@ impl JetStream {
             sentFull: false,
             streamed: false,
             start: now,
+            ciInbox: Vector<u8>.create(),
+            ciAccount: ciAccount,
+            ciNames: ciNames,
+            ciCfgs: ciCfgs,
+            ciAt: 0,
         };
         if (!this.snapshots.push(serve).isOk()) {
             return Err(RouterError.NoMemory);
+        }
+        if (this.snapshots[this.snapshots.length - 1].ciNames.length > 0) {
+            let inbox = match (this.jsInbox()) {
+                Ok(i) => i,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            this.snapshots[this.snapshots.length - 1].ciInbox = inbox;
+            this.snapshotAsk(this.snapshots.length - 1)?;
         }
         if (interest) {
             return this.snapshotPump(this.snapshots.length - 1);
@@ -505,6 +570,10 @@ impl JetStream {
     /// streamSnapshot's loop: while a slot is free, a full chunk with its ack subject; the shorter last one without,
     /// and the end.
     fn snapshotPump(borrow mut this, k: usize) -> Result<void, RouterError> {
+        // The consumers' states not all in yet.
+        if (this.snapshots[k].ciNames.length > 0) {
+            return Ok();
+        }
         while (this.snapshots[k].slots > 0) {
             this.snapshotFill(k)?;
             let size = this.snapshots[k].chunk;
@@ -587,6 +656,76 @@ impl JetStream {
         return this.jsAdvise(s.account, subject, adv);
     }
 
+    /// The next consumer's info asked of its leader ($JSC.CI.<account>.<stream>.<consumer>).
+    fn snapshotAsk(borrow mut this, k: usize) -> Result<void, RouterError> {
+        var subject = Vector<u8>.create();
+        let ok = subject.extend(JSC_CONSUMER_INFO.bytes()).isOk() &&
+            subject.extend(this.snapshots[k].ciAccount.view()).isOk() && subject.push(46u8).isOk() &&
+            subject.extend(this.snapshots[k].stream.view()).isOk() && subject.push(46u8).isOk() &&
+            subject.extend(this.snapshots[k].ciNames[0].view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let inbox = copyBytesOf(this.snapshots[k].ciInbox.view());
+        this.snapshots[k].ciAt = truncate<i64>(nowNs()) + SNAP_CI_TIMEOUT;
+        if (!this.out.push(Cmd.JsMsg(this.jsSystem, subject, inbox, -1, Vector<u8>.create(), Vector<u8>.create()))
+            .isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A consumer's info for a snapshot: its entry written (the configuration as assigned, the state from the
+    /// info: delivered and ack floor, delivered rolled back to the ack floor while acks are pending, as the info
+    /// has no pending state); the next asked, or the archive goes on. True when the subject was a snapshot's.
+    fn snapshotInfoReply(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        var at: usize? = null;
+        for (k in 0..this.snapshots.length) {
+            if (this.snapshots[k].ciInbox.length > 0 && this.snapshots[k].ciInbox.view() == w.subject.view()) {
+                at = Some(k);
+            }
+        }
+        let k = at ?? { return Ok(false); };
+        if (this.snapshots[k].ciNames.length == 0) {
+            return Ok(true);
+        }
+        let doc = match (Json.parse(w.body.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(true); }
+        };
+        let (dc0, ds0) = rsPair(rsMember(borrow doc, "delivered"));
+        let (ac, as_) = rsPair(rsMember(borrow doc, "ack_floor"));
+        let pending = scNumber(borrow doc, "num_ack_pending");
+        let dc = if (pending > 0) ac else dc0;
+        let ds = if (pending > 0) as_ else ds0;
+        let name = this.snapshots[k].ciNames.remove(0);
+        let cfg = this.snapshots[k].ciCfgs.remove(0);
+        var entry = Vector<u8>.create();
+        var named = Vector<u8>.create();
+        let ok = entry.extend("{\"config\":".bytes()).isOk() && entry.extend(cfg.view()).isOk() &&
+            entry.extend(",\"state\":{\"delivered\":{\"consumer_seq\":".bytes()).isOk() &&
+            jsonNumber(mut entry, dc).isOk() && entry.extend(",\"stream_seq\":".bytes()).isOk() &&
+            jsonNumber(mut entry, ds).isOk() &&
+            entry.extend("},\"ack_floor\":{\"consumer_seq\":".bytes()).isOk() && jsonNumber(mut entry, ac).isOk() &&
+            entry.extend(",\"stream_seq\":".bytes()).isOk() && jsonNumber(mut entry, as_).isOk() &&
+            entry.extend("}}}".bytes()).isOk() && named.extend("consumers/".bytes()).isOk() &&
+            named.extend(name.view()).isOk() &&
+            snapEntry(mut this.snapshots[k].raw, named.view(), truncate<i64>(nowNs()), 0, 0, entry.length).isOk() &&
+            this.snapshots[k].raw.extend(entry.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (this.snapshots[k].ciNames.length > 0) {
+            this.snapshotAsk(k)?;
+            return Ok(true);
+        }
+        this.snapshots[k].ciAt = 0;
+        if (this.snapshots[k].waitUntil == 0) {
+            this.snapshotPump(k)?;
+        }
+        return Ok(true);
+    }
+
     /// An ack of a snapshot chunk ($JS.SNAPSHOT.ACK.<stream>.<nuid>.<size>.<index>): a slot free again; true when it
     /// was one.
     fn snapshotAck(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
@@ -641,6 +780,20 @@ impl JetStream {
     fn snapshotDue(borrow mut this, now: i64) -> Result<void, RouterError> {
         var k: usize = 0;
         while (k < this.snapshots.length) {
+            if (this.snapshots[k].ciAt != 0 && now >= this.snapshots[k].ciAt) {
+                // sysRequest timed out: the snapshot fails.
+                var text = jsCopy("failed to get consumer state for '");
+                let ok = text.append(StringView.fromUtf8(this.snapshots[k].stream.view()) ?? "").isOk() &&
+                    text.append(" > ").isOk() &&
+                    text.append(StringView.fromUtf8(this.snapshots[k].ciNames[0].view()) ?? "").isOk() &&
+                    text.append("'").isOk();
+                var status = jsCopy("NATS/1.0 500 ");
+                if (!ok || !status.append(text.view()).isOk() || !status.append("\r\n\r\n").isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.snapshotDone(k, status.view(), text.view())?;
+                continue;
+            }
             if (this.snapshots[k].waitUntil != 0) {
                 if (now >= this.snapshots[k].waitUntil) {
                     this.snapshots[k].waitUntil = 0;
@@ -670,6 +823,9 @@ impl JetStream {
             let at = if (s.waitUntil != 0) s.waitUntil else if (s.slots == 0) s.ackAt else 0;
             if (at != 0 && (next == 0 || at < next)) {
                 next = at;
+            }
+            if (s.ciAt != 0 && (next == 0 || s.ciAt < next)) {
+                next = s.ciAt;
             }
         }
         return next;

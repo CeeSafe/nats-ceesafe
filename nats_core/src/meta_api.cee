@@ -117,6 +117,18 @@ impl JetStream {
         if (subject.length > info.length() && subject[0..info.length()] == info.bytes()) {
             return this.jsMetaStreamInfo(w, subject[info.length()..subject.length]);
         }
+        // jsStreamRestoreRequest: the meta leader's alone (no answer elsewhere, leaderless or not).
+        let restore = "$JS.API.STREAM.RESTORE.";
+        if (subject.length > restore.length() && subject[0..restore.length()] == restore.bytes()) {
+            let leads = match (borrow this.meta) {
+                Some(node) => node.isLeader(),
+                null => false,
+            };
+            if (leads) {
+                this.jsMetaStreamRestore(w, subject[restore.length()..subject.length])?;
+            }
+            return Ok(true);
+        }
         var name = "".bytes();
         let what = if (subject == "$JS.API.INFO".bytes()) MetaRequest.AccountInfo
             else if (subject == "$JS.API.STREAM.NAMES".bytes()) MetaRequest.StreamNames
@@ -253,6 +265,22 @@ impl JetStream {
         subject: Slice<u8>,
         reply: Slice<u8>,
     ) -> Result<void, RouterError> {
+        return this.jsProposeStreamWith(op, info, created, cfg, group, sync, subject, reply, "".bytes());
+    }
+
+    /// As jsProposeStream, with a restore's state (restore_state, raw JSON; empty for none).
+    fn jsProposeStreamWith(
+        borrow mut this,
+        op: u8,
+        info: Slice<u8>,
+        created: Slice<u8>,
+        cfg: Slice<u8>,
+        group: Slice<u8>,
+        sync: Slice<u8>,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        restore: Slice<u8>,
+    ) -> Result<void, RouterError> {
         var e = Vector<u8>.create();
         let client = match (maDrop(info, "jwt")) {
             Ok(c) => match (maDrop(c.view(), "issuer_key")) {
@@ -271,6 +299,9 @@ impl JetStream {
             e.extend(",\"subject\":".bytes()).isOk() && jsonText(mut e, subject).isOk();
         if (reply.length > 0) {
             ok = ok && e.extend(",\"reply\":".bytes()).isOk() && jsonText(mut e, reply).isOk();
+        }
+        if (restore.length > 0) {
+            ok = ok && e.extend(",\"restore_state\":".bytes()).isOk() && e.extend(restore).isOk();
         }
         ok = ok && e.extend("}\n".bytes()).isOk();
         if (!ok) {
@@ -404,6 +435,94 @@ impl JetStream {
             sync.view(),
             w.subject.view(),
             reply,
+        );
+    }
+
+    /// jsClusteredStreamRestoreRequest: the request checked as on one server, a stream assigned (or proposed) of
+    /// that name refused (10130), its group placed as a create's with a preferred peer and scale_up (so that only
+    /// the preferred campaigns at once), and the assignment proposed with the snapshot's state (restore_state).
+    fn jsMetaStreamRestore(borrow mut this, w: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_restore_response";
+        let tail = ",\"deliver_subject\":\"\"";
+        let account = w.account;
+        let reply = w.reply.view();
+        let cfg = match (this.restoreRequestCfg(w, name)?) {
+            Some(c) => c,
+            null => { return Ok(); }
+        };
+        let accountName = copyText(this.jsNames[account as usize].view());
+        if (metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), name).isSome()) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(400, 10130, "stream name already in use, cannot restore"),
+                tail,
+            );
+        }
+        let fromClient = match (maString(w.info.view(), "cluster")) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let cluster = copyText(
+            if (cfg.hasPlacement && cfg.placementCluster.view().length() > 0) cfg.placementCluster.view()
+                else (StringView.fromUtf8(fromClient.view()) ?? ""),
+        );
+        let r: usize = if (cfg.replicas > 1) truncate<usize>(cfg.replicas) else 1;
+        let none = Vector<Vector<u8>>.create();
+        let picked = match (this.jsSelectPeers(r, cluster.view(), borrow cfg, borrow none)) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let peers = match (picked) {
+            Ok(p) => p,
+            Err(pe) => {
+                let text = match (peerErrorText(borrow pe)) {
+                    Ok(t) => t,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                return this.jsFail(account, reply, kind, jsError(400, 10005, text.view()), tail);
+            }
+        };
+        var group = match (this.jsNewGroup(borrow peers, borrow cfg, cluster.view())) {
+            Ok(g) => g,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // ScaleUp: the members other than the preferred one do not campaign first.
+        let _ = group.pop();
+        var sync = Vector<u8>.create();
+        var created = Vector<u8>.create();
+        var cfgJson = Vector<u8>.create();
+        let ok = group.extend(",\"scale_up\":true}".bytes()).isOk() && sync.extend("\"$JSC.SYNC.".bytes()).isOk() &&
+            plRandom(mut sync, 8).isOk() && sync.push(34u8).isOk() &&
+            jsonTime(mut created, truncate<i64>(nowNs())).isOk() &&
+            writeStreamCfg(mut cfgJson, borrow cfg, "", JS_API_LEVEL).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        // The request's state (a zero StreamState when it has none).
+        var state = match (msRaw(w.body.view(), "state", "")) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (state.length == 0 || state.view() == "null".bytes()) {
+            state.clear();
+            let zero =
+                "{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0}";
+            if (!state.extend(zero.bytes()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return this.jsProposeStreamWith(
+            META_ASSIGN_STREAM,
+            w.info.view(),
+            created.view(),
+            cfgJson.view(),
+            group.view(),
+            sync.view(),
+            w.subject.view(),
+            reply,
+            state.view(),
         );
     }
 
