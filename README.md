@@ -101,5 +101,5 @@ Apache License 2.0, as nats-server: see [LICENSE](LICENSE). nats-ceesafe is a mo
 (Copyright The NATS Authors); [NOTICE](NOTICE) says what it was ported from. It is not affiliated with or endorsed by
 the NATS project.
 
-CeeSafe is a trademark of Murshisoft LLP, India. NATS is a trademark of its owners and is used here only to say
+CeeSafe is developed by Murshisoft LLP, India. NATS is a trademark of its owners and is used here only to say
 which protocol this server speaks.
