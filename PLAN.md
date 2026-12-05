@@ -1723,7 +1723,7 @@ dependency order. Each step has an oracle outside the code under test:
 | 5. Stream features: direct get, rollups, per-subject discard, mirrors and sources, subject transforms, republish, message TTLs; the KV and object store uses through nats.go | Rollups and per-subject discard came with steps 1 and 2b. 5a **done** 2026-12-02 (direct get: by sequence, last and next by subject, batches, multi last, as of a time); 5b **done** 2026-12-02 (subject transforms with every mapping function, republish); 5c **done** 2026-12-02 (max_age, per-message TTLs, subject delete markers); 5d **done** 2026-12-02 (mirrors and sources on one server, memory and file); 5e **done** 2026-12-02 (KV and object store through nats.go, no server changes). Step 5 **done** | `direct.cee`, `transform.cee`, `republish.cee`, `ttl.cee`, `sourcing_cfg.cee`, `sourcing.cee` |
 | 6. Raft: the wire protocol and its state (terms, votes, append entries, snapshots, catch-up), checked as a member of a nats-server group | 6a **done** 2026-12-02 (the encodings and state files against nats-server's own; clustered JetStream's groundwork); 6b **done** 2026-12-02 (a member of nats-server's meta group: follower, candidate and leader, catch-ups both ways, snapshots installed); 6c **done** 2026-12-02 (statsz's `jetstream` section, /jsz, /raftz and $SYS RAFTZ with the meta group; the meta layer's own snapshots move to step 7, which holds the state they carry) | `raft.cee`, `raft_node.cee`, `raft_run.cee`, `meta.cee`, `jsz.cee` |
 | 7. Clustered JetStream: the meta group, replicated streams and consumers, leader moves, peer removal, in mixed clusters | 7a **done** 2026-12-03 (the meta layer's assignments and its snapshots, read and written as nats-server does); 7b **done** 2026-12-03 (R1 streams placed on this server: made, updated, deleted and answered from the assignments; server_tags and placement); 7c **done** 2026-12-03 (R1 consumers on them, inactivity through the meta leader, JetStream deliveries across routes); 7d **done** 2026-12-03 (JetStream's advisories, alone and clustered: API audits, stream and consumer actions, naks, terms, max deliveries, ack samples); 7e **done** 2026-12-03 (the API through the system account: each account's import, the requester in Nats-Request-Info, answers through `_R_.`; this server's clients reach a nats-server meta leader); 7f **done** 2026-12-03 (the meta leader's stream API: creates, updates and deletes proposed, peers placed from statsz, names, list, account info and the leaderless answers); 7g **done** 2026-12-03 (the meta leader's consumer API: creates, updates and deletes proposed, inactive consumers removed, names, list, info, the leaderless answers; the API decoder's JSON errors); 7h **done** 2026-12-03 (replicated streams: a member's Raft group, the log applied, the leader's proposals, answers and advisories); 7i **done** 2026-12-03 (STREAM.LEADER.STEPDOWN: the leadership handed to a preferred or picked peer); 7j **done** 2026-12-03 (a stream group's snapshots, as nats-server encodes them, and the `$JSC.SYNC` catch-up both ways); 7k **done** 2026-12-04 (replicated consumers: a member's group, deliveries, acks and pull requests replicated, snapshots, CONSUMER.LEADER.STEPDOWN, leaders handed over at shutdown); 7l **done** 2026-12-04 (a stream scaled up and down through the desired state, as meta leader, stream leader and member); 7m **done** 2026-12-04 (META.LEADER.STEPDOWN); 7n **done** 2026-12-04 (a scaled stream's consumers remapped and migrated); 7o **done** 2026-12-04 (STREAM.PEER.REMOVE and EVACUATE, a leaderless group's eviction, the removed leader's handoff); 7p **done** 2026-12-04 (CONSUMER.PEER.REMOVE and EVACUATE); 7q **done** 2026-12-04 (SERVER.REMOVE and SERVER.EVACUATE, the SERVER.REMOVED advisory, JetStream disabled on the removed server); 7r **done** 2026-12-05 (missing and stale peers reconciled by the meta leader, on a leader change and a joined peer's first statsz; ephemerals that lose all their peers deleted); 7s **done** 2026-12-05 (the removed server's meta state deleted); 7t **done** 2026-12-05 (META.RESCUE) | 7a: `meta_state.cee`, `meta.cee` (doSnapshot), `raft_run.cee` (`snapshotApplied`), `jetstream_api.cee` (the snapshot on stopping); 7b: `cluster_streams.cee`, `jetstream.cee` (placement), `options.cee` (server_tags), `router.cee` (processNewServer); 7c: `cluster_streams.cee` (consumers), `consumer_api.cee`, `router.cee` (`@` replies); 7d: `advisories.cee`, `router.cee` (`requestInfo`), `pull.cee`, `consumer_api.cee` (decStreamPending's terms); 7e: `router.cee` (`jsServiceRequest`, `withHeader`), `jetstream_api.cee` (`setJetStream`, `toJetStream`); 7f: `meta_api.cee`, `placement.cee`, `raft_run.cee` (`propose`), `router.cee` (statsz to JetStream); 7g: `meta_consumers.cee`, `consumer_api.cee` (`jsConsumerReqCheck`), `jetstream.cee` (`goJsonScan`); 7h: `stream_groups.cee`, `cluster_streams.cee` (`jsClusterReplica`), `raft_run.cee` (`campaignNow`, `close`), `jetstream_api.cee` (the clustered apply's checks); 7i: `stream_groups.cee` (`jsStreamStepdown`), `raft_run.cee` (`stepDownTo`); 7j: `stream_catchup.cee`, `stream_groups.cee` (`jsGroupApplyBatch`), `raft_run.cee` (`compactable`); 7k: `consumer_groups.cee`, `pull.cee` (proposals, held deliveries, `jsSignalPullConsumers`), `raft_run.cee` (`proposeMulti`), `stream_catchup.cee` (`jsStepdownAll`); 7l: `stream_scale.cee`, `meta_scale.cee`, `raft_run.cee` (managed groups, learners, scale up), `placement.cee` (existing peers), `cluster_streams.cee` (members of a scaled stream); 7m: `meta_scale.cee` (`jsMetaStepdown`), `jetstream_api.cee` (the request let through); 7n: `consumer_scale.cee`, `meta_scale.cee` (remaps in the reconcile), `stream_scale.cee` (hosted peers), `consumer_groups.cee` (members of a scaled consumer); 7o: `meta_peers.cee`, `raft_run.cee` (`evictPeers`, `snapshotInstalled`), `placement.cee` (skipped peers), `stream_scale.cee` (`jsCheckEvicted`), `cluster_streams.cee` (the handoff, drops without advisories); 7p: `meta_peers.cee` (`jsMetaConsumerPeer`, `jsRemapConsumerPeer`), `meta_api.cee` (the delete's group); 7q: `meta_peers.cee` (`jsMetaServerPeer`, `jsMetaPeerOff`, `jsMetaPeerRemoved`, exclusions in `jsReassignPeer`), `meta.cee` (removals applied), `jetstream_api.cee` (`jsMetaDirective`, JetStream disabled); 7r: `meta_peers.cee` (`jsReconcilePeers`, `jsReassignPeers`, `jsMetaPeerAdded`, `jsPeerStatsz`, `jsMetaLeaderChange`), `consumer_scale.cee` (deleted ephemerals, `mgConsumerReplicas`), `meta.cee` (added peers, leader changes), `placement.cee` (a selectable statsz); 7s: `meta.cee` (`metaDelete`); 7t: `meta_peers.cee` (`jsMetaRescue`), `raft_run.cee` (`rescueQuorum`, the rescued quorum and votes), `jsz.cee` (`rescue`) |
-| 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | 8a **done** 2026-12-05 (STREAM.SNAPSHOT on one server: the V2 archive, S2 compressed, in acked chunks); 8b **done** 2026-12-05 (STREAM.RESTORE of a V2 snapshot on one server) | 8a: `snapshot.cee`, `s2.cee` (`s2StreamId`, `s2Chunk`), `pull.cee` (the deliver subject's interest); 8b: `restore.cee`, `jetstream_api.cee` (`jsMakeStream`, `jsActivateStream`) |
+| 8. The rest: snapshots and restore, JetStream in operator mode (JWT limits), domains over leaf nodes | 8a **done** 2026-12-05 (STREAM.SNAPSHOT on one server: the V2 archive, S2 compressed, in acked chunks); 8b **done** 2026-12-05 (STREAM.RESTORE of a V2 snapshot on one server); 8c **done** 2026-12-05 (V1 snapshots, nats-server 2.12's tar) | 8a: `snapshot.cee`, `s2.cee` (`s2StreamId`, `s2Chunk`), `pull.cee` (the deliver subject's interest); 8b: `restore.cee`, `jetstream_api.cee` (`jsMakeStream`, `jsActivateStream`); 8c: `restore.cee` (the tar, `restoreV1Disk`), `jetstream_api.cee` (`jsApplyCfg`, `jsRebuildDedupe`), `filestore.cee` (`splitStreamMeta`) |
 
 **Done when:** nats.go's JetStream API (publishing, pull and push consumers, KV, object store) gives the same
 results against both servers, on one server and in a mixed cluster; and a stream directory moves between them.
@@ -3220,8 +3220,8 @@ stream_backup.go's RestoreStreamV2, the archive package's Reader):
   showed after a restart of a restored stream); a consumer's first pending check after its state is read is 0.5
   to 1.5 s away, or the ack wait when shorter (applyState), at recovery as well as after a restore (the port used
   the ack wait).
-- **Not done yet:** the older snapshot form (V1, a tar of the file store's directory; refused here with `restore
-  failed: snapshot format not supported`), the clustered restore, the account's limits, max_payload's check.
+- **Not done yet:** the older snapshot form (V1: step 8c), the clustered restore, the account's limits,
+  max_payload's check.
 
 What was run, 2026-12-05: f11/rest.py on one server, ns and cs: the request's errors; S (as snap.py makes it)
 snapshotted, deleted and restored in 1000-byte chunks, its messages, consumers and info, a publish after it and
@@ -3233,6 +3233,51 @@ replies, a stall; then a restart, and the restored file streams again. The trace
 restores the other's snapshot alike. f11/eph.py: restored ephemeral consumers (with and without pending acks,
 pull and push) are deleted at the same times (within the threshold's jitter). Unit tests 169 passed (two new:
 the S2 stream read back, the archive's entries), the alloc sweep 0 failures in 12132 runs, fmt clean.
+Regressions (f11/reg8b.sh, as f10/reg7r.sh): the follow, lead, rolling, snapshot and oursnap scenarios (same), the
+full suite (unchanged), and the cluster traces differing only where they did in 7r, in placement, order and which
+server leads (restart8's create answered by a nats-server meta leader, so its `_nats.ver`; snap8's min_applied).
+
+**Step 8c, V1 restores** (2026-12-05; stream.go's RestoreStream, Go's archive/tar Reader): a snapshot that does not
+start with the V2 archive's magic is the older form, nats-server 2.12's and before: an S2-compressed tar of the
+stream's file store directory (meta.inf, meta.sum, msgs/, obs/<consumer>/{meta.inf, meta.sum, o.dat}).
+- **The tar** is read whole at the input's end (`rsTarEntries`): USTAR headers with their checksum (unsigned or
+  signed), PAX `path` and `size` records, GNU long names; `unexpected EOF` for an entry or its padding cut short,
+  `archive/tar: invalid tar header` for a bad one. An entry that is not a regular file, or whose name leaves the
+  directory once cleaned, fails with `unexpected content (account=<name>)`, entry by entry as Go checks them.
+- **The disk work** runs on the JetStream task's worker thread (the task may not block): the files written under
+  `<store>/jetstream/<account>/__snapshots__/snap-<n>`, meta.inf read (`open ...: no such file or directory`, its
+  JSON's errors), its name checked (`stream names do not match`), a stream of that name refused (10130), the
+  directory moved to the stream's place (an old one there removed first) and read back as at start; the snapshot
+  directory is removed afterwards. The chunk that ends the input is answered once that work is done.
+- **The stream** is adopted as stored (recovery's `jsAdoptStream`), then, when the request's configuration differs
+  from the stored one (reflect.DeepEqual), updated to it as an API update would be (`jsApplyCfg`, split out of
+  `jsApplyUpdate`): limits apply once to what was stored. Advisories as Go sends them: STREAM.CREATED, then
+  STREAM.UPDATED when it changed, then CONSUMER.CREATED for each consumer. The consumers are read from their files
+  (an ephemeral stays one). A memory stream gets no messages but its consumers (their state not kept), and its
+  files are removed (left, they would come back as a file stream at the next start).
+- **A consumer without its meta.inf or meta.sum** (in name order, as os.ReadDir): the stream and the consumers
+  before it are made and announced, then the stream goes without advisories (mset.stop(true, false)) and the
+  answer is `error restoring consumer ["X"]: stat <path>: no such file or directory`.
+- **Found on the way:** rebuildDedupe was missing at start: a stream read back now remembers its last message's id
+  and the ids stored within the duplicate window (`jsRebuildDedupe`, in `jsAdoptStream`), so a duplicate published
+  right after a restart (or a V1 restore) is caught as nats-server catches it. Replaying the stored records with
+  the request's limits applied record by record removed too much (before the deletes were applied), which is why
+  the request's configuration is applied as an update after the read.
+- **Not done:** a V1 snapshot into an encrypted store (refused: `snapshots of the older form are not taken by an
+  encrypted store`); the clustered restore, the account's limits and max_payload's check, as for V2.
+
+What was run, 2026-12-05: f11/v1.py: snapshots S (headers, deletes, a pull consumer with an ack floor and a pending
+ack, a push consumer, an ephemeral), S without consumers and T (a TTL and a message id) made by nats-server
+v2.12.9 (built from its tag), then on one server, ns and cs: S restored (messages, consumers and info, a publish
+after it, the pending ack redelivered), S as X, S without consumers with another configuration (subjects,
+max_msgs 3, a description), S as a memory stream, half of S's snapshot, T (then a duplicate of its message id), S
+again, a restart and all of it again. f11/v1x.py: crafted tars (a link entry, a path out of the directory, no
+meta.inf, meta.inf not JSON, a consumer without meta.sum, a tar cut inside an entry). f11/rest.py (V2) again. The
+traces are identical. Unit tests 170 passed (one new: the tar read, its errors and the path check), the alloc
+sweep 0 failures in 12155 runs, fmt clean. Regressions (f11/reg8c.sh, as 8b's, on this build, as the start
+changed): the scenarios the same, the full suite unchanged, the cluster traces differing in placement, order and
+leaders only (the step-to sentries trace once found n1 already leading, so its stepdown was refused and the terms
+after it are one lower).
 
 ## Later phases
 

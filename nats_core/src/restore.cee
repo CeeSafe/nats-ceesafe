@@ -23,6 +23,10 @@ const RS_STATE: u8 = 1;
 const RS_CONSUMER: u8 = 2;
 const RS_MESSAGE: u8 = 3;
 const RS_ENDED: u8 = 4;
+/// The older form (a tar of the file store's directory): read whole at the end of the input, then written out and
+/// read back on the task's worker thread.
+const RS_V1: u8 = 5;
+const RS_V1_WAIT: u8 = 6;
 
 /// A restore under way: the stream's account, name and checked configuration, the chunks' subject, the requester
 /// (forAdvisory), when it began, the bytes taken, when it stalls; the compressed bytes not yet decoded, whether the
@@ -49,6 +53,8 @@ struct RestoreServe {
     firstSeq: u64;
     lastSeq: u64;
     lseq: u64;
+    /// The last chunk's reply, kept while a V1 restore's disk work goes on.
+    endReply: Vector<u8>;
 }
 
 /// The S2 stream's errors (klauspost/compress's ErrCorrupt, ErrCRC, ErrUnsupported).
@@ -513,6 +519,7 @@ impl JetStream {
             firstSeq: 0,
             lastSeq: 0,
             lseq: 0,
+            endReply: Vector<u8>.create(),
         };
         if (!this.restores.push(serve).isOk()) {
             return Err(RouterError.NoMemory);
@@ -558,14 +565,18 @@ impl JetStream {
             return Ok(true);
         }
         if (w.body.length == 0) {
-            // The input's end: what is left read, then the outcome.
+            // The input's end: what is left read, then the outcome (a V1 restore's once its disk work is done).
             this.restoreEnd(k, "", false)?;
+            if (this.restores[k].phase == RS_V1_WAIT) {
+                this.restores[k].endReply = copyBytesOf(w.reply.view());
+                return Ok(true);
+            }
             this.restoreDone(k, w.reply.view())?;
             return Ok(true);
         }
         this.restores[k].total += w.body.length as u64;
         this.restores[k].stallAt = truncate<i64>(nowNs()) + RESTORE_STALL;
-        if (this.restores[k].phase != RS_ENDED) {
+        if (this.restores[k].phase != RS_ENDED && this.restores[k].phase != RS_V1_WAIT) {
             if (!this.restores[k].packed.extend(w.body.view()).isOk()) {
                 return Err(RouterError.NoMemory);
             }
@@ -624,11 +635,17 @@ impl JetStream {
                 return Ok();
             }
             if (this.restores[k].raw.view()[0..8] != ARCHIVE_MAGIC.bytes()) {
-                // The older form (a tar of the stream's directory): not taken yet.
-                return this.restoreFinish(k, rsFailed("snapshot format not supported"));
+                this.restores[k].phase = RS_V1;
+            } else {
+                this.restores[k].phase = RS_STATE;
+                this.restores[k].at = 8;
             }
-            this.restores[k].at = 8;
-            this.restores[k].phase = RS_STATE;
+        }
+        if (this.restores[k].phase == RS_V1) {
+            if (!eof) {
+                return Ok();
+            }
+            return this.restoreV1(k);
         }
         loop {
             if (this.restores[k].phase == RS_ENDED) {
@@ -1098,7 +1115,7 @@ impl JetStream {
     fn restoreDue(borrow mut this, now: i64) -> Result<void, RouterError> {
         var k: usize = 0;
         while (k < this.restores.length) {
-            if (now < this.restores[k].stallAt) {
+            if (now < this.restores[k].stallAt || this.restores[k].phase == RS_V1_WAIT) {
                 k += 1;
                 continue;
             }
@@ -1119,10 +1136,639 @@ impl JetStream {
     fn jsNextRestore(borrow this) -> i64 {
         var next: i64 = 0;
         for (r in this.restores.iter()) {
-            if (next == 0 || r.stallAt < next) {
+            if (r.phase != RS_V1_WAIT && (next == 0 || r.stallAt < next)) {
                 next = r.stallAt;
             }
         }
         return next;
+    }
+}
+
+/// A tar entry (archive/tar's Reader): its name (a PAX path or a GNU long name applied), its type and where its
+/// bytes are.
+struct RsTarEntry {
+    name: Vector<u8>;
+    kind: u8;
+    start: usize;
+    size: usize;
+}
+
+/// An octal field (or base-256 when its first byte's high bit is set); null when it is neither.
+fn rsTarNumber(f: Slice<u8>) -> u64? {
+    if (f.length > 0 && (f[0] & 0x80) != 0) {
+        var n: u64 = (f[0] & 0x7F) as u64;
+        for (i in 1..f.length) {
+            if (n > 0x00FFFFFFFFFFFFFF) {
+                return null;
+            }
+            n = (n << 8) | (f[i] as u64);
+        }
+        return n;
+    }
+    var n: u64 = 0;
+    var seen = false;
+    for (i in 0..f.length) {
+        let c = f[i];
+        if (c == 0u8 || c == 32u8) {
+            if (seen) {
+                break;
+            }
+            continue;
+        }
+        if (c < 48u8 || c > 55u8) {
+            return null;
+        }
+        seen = true;
+        n = (n << 3) | ((c - 48u8) as u64);
+    }
+    return n;
+}
+
+/// A NUL-terminated field.
+fn rsTarText(f: Slice<u8>) -> Slice<u8> {
+    for (i in 0..f.length) {
+        if (f[i] == 0u8) {
+            return f[0..i];
+        }
+    }
+    return f;
+}
+
+/// The tar's entries onto `out` (those read before an error too): the end at a zero block or the input's end between entries; "unexpected EOF" for one cut
+/// short, "archive/tar: invalid tar header" for a header whose checksum or numbers do not hold.
+/// archive/tar's errors: io.ErrUnexpectedEOF and ErrHeader.
+enum RsTar {
+    Cut,
+    Header,
+}
+
+fn rsTarText2(e: RsTar) -> StringView => match (e) {
+    RsTar.Cut => "unexpected EOF",
+    RsTar.Header => "archive/tar: invalid tar header",
+};
+
+fn rsTarEntries(b: Slice<u8>, out: borrow mut Vector<RsTarEntry>) -> Result<void, RsTar> {
+    var at: usize = 0;
+    var longName: Vector<u8>? = null;
+    var paxPath: Vector<u8>? = null;
+    var paxSize: u64? = null;
+    loop {
+        if (at == b.length) {
+            return Ok();
+        }
+        if (b.length - at < 512) {
+            return Err(RsTar.Cut);
+        }
+        let h = b[at..at + 512];
+        var zero = true;
+        for (i in 0..512) {
+            if (h[i] != 0u8) {
+                zero = false;
+                break;
+            }
+        }
+        if (zero) {
+            return Ok();
+        }
+        // The checksum: the header's bytes summed with its own field as spaces (unsigned, or signed as some
+        // writers did).
+        var unsigned: i64 = 0;
+        var signed: i64 = 0;
+        for (i in 0..512) {
+            let c: u8 = if (i >= 148 && i < 156) 32u8 else h[i];
+            unsigned += c as i64;
+            signed += if (c >= 128u8) (c as i64) - 256 else c as i64;
+        }
+        let sum = rsTarNumber(h[148..156]) ?? { return Err(RsTar.Header); };
+        if (truncate<i64>(sum) != unsigned && truncate<i64>(sum) != signed) {
+            return Err(RsTar.Header);
+        }
+        let kind = h[156];
+        var size = rsTarNumber(h[124..136]) ?? { return Err(RsTar.Header); };
+        match (paxSize) {
+            Some(n) => { size = n; }
+            null => {}
+        }
+        let start = at + 512;
+        if (size > (b.length - start) as u64) {
+            return Err(RsTar.Cut);
+        }
+        let n = size as usize;
+        let padded = (n + 511) / 512 * 512;
+        if (padded > b.length - start) {
+            return Err(RsTar.Cut);
+        }
+        let next = start + padded;
+        let data = b[start..start + n];
+        if (kind == 120u8 || kind == 103u8) {
+            // PAX headers: "<length> <key>=<value>\n" records; a global one applies to nothing here.
+            if (kind == 120u8) {
+                var p: usize = 0;
+                while (p < data.length) {
+                    var sp = p;
+                    while (sp < data.length && data[sp] != 32u8) {
+                        sp += 1;
+                    }
+                    let len = match (parseU64(data[p..sp])) {
+                        Some(l) => l as usize,
+                        null => { return Err(RsTar.Header); }
+                    };
+                    if (len == 0 || p + len > data.length || sp >= p + len) {
+                        return Err(RsTar.Header);
+                    }
+                    let rec = data[sp + 1..p + len - 1];
+                    var eq: usize = 0;
+                    while (eq < rec.length && rec[eq] != 61u8) {
+                        eq += 1;
+                    }
+                    if (eq < rec.length) {
+                        let key = rec[0..eq];
+                        let value = rec[eq + 1..rec.length];
+                        if (key == "path".bytes()) {
+                            var v = Vector<u8>.create();
+                            if (!v.extend(value).isOk()) {
+                                return Err(RsTar.Header);
+                            }
+                            paxPath = v;
+                        } else if (key == "size".bytes()) {
+                            paxSize = parseU64(value) ?? { return Err(RsTar.Header); };
+                        }
+                    }
+                    p += len;
+                }
+            }
+            at = next;
+            continue;
+        }
+        if (kind == 76u8) {
+            // A GNU long name for the next entry.
+            var v = Vector<u8>.create();
+            if (!v.extend(rsTarText(data)).isOk()) {
+                return Err(RsTar.Header);
+            }
+            longName = v;
+            at = next;
+            continue;
+        }
+        var name = Vector<u8>.create();
+        let ustar = h[257..263] == "ustar\0".bytes() && h[263..265] == "00".bytes();
+        let prefix = rsTarText(h[345..500]);
+        var ok = true;
+        match (replace(mut paxPath, null)) {
+            Some(p) => { ok = name.extend(p.view()).isOk(); }
+            null => {
+                match (replace(mut longName, null)) {
+                    Some(l) => { ok = name.extend(l.view()).isOk(); }
+                    null => {
+                        if (ustar && prefix.length > 0) {
+                            ok = name.extend(prefix).isOk() && name.push(47u8).isOk();
+                        }
+                        ok = ok && name.extend(rsTarText(h[0..100])).isOk();
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            return Err(RsTar.Header);
+        }
+        paxSize = null;
+        // TypeRegA: a regular file unless its name ends with a slash.
+        var k = kind;
+        if (k == 0u8) {
+            k = if (name.length > 0 && name[name.length - 1] == 47u8) 53u8 else 48u8;
+        }
+        if (!out.push(RsTarEntry { name: name, kind: k, start: start, size: n }).isOk()) {
+            return Err(RsTar.Header);
+        }
+        at = next;
+    }
+}
+
+/// filepath.Clean of a tar name, kept within the directory it goes to: null when it would leave it or be it.
+fn rsTarPath(name: Slice<u8>) -> Vector<u8>? {
+    var parts = Vector<Slice<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..name.length + 1) {
+        if (i == name.length || name[i] == 47u8) {
+            let part = name[start..i];
+            start = i + 1;
+            if (part.length == 0 || part == ".".bytes()) {
+                continue;
+            }
+            if (part == "..".bytes()) {
+                if (parts.length == 0) {
+                    return null;
+                }
+                let _ = parts.pop();
+                continue;
+            }
+            if (!parts.push(part).isOk()) {
+                return null;
+            }
+        }
+    }
+    if (parts.length == 0) {
+        return null;
+    }
+    var out = Vector<u8>.create();
+    for (i in 0..parts.length) {
+        if (i > 0 && !out.push(47u8).isOk()) {
+            return null;
+        }
+        if (!out.extend(parts[i]).isOk()) {
+            return null;
+        }
+    }
+    return out;
+}
+
+/// A V1 restore's disk work, done on a worker thread: the files to write (by their cleaned names), where (the
+/// snapshot's directory, then the stream's), the stream's name, whether a stream of that name is there, and
+/// whether the new one keeps its messages in memory.
+struct RsV1Job {
+    account: u32;
+    stream: Vector<u8>;
+    accName: String;
+    sdir: String;
+    ndir: String;
+    files: Vector<RsV1File>;
+    exists: bool;
+    memory: bool;
+}
+
+struct RsV1File {
+    path: Vector<u8>;
+    bytes: Vector<u8>;
+}
+
+/// What the disk work found: an error, or meta.inf and the stream's files read back (a file stream's) and its
+/// consumers.
+struct RsV1Out {
+    err: JsError?;
+    /// A consumer without its files: the stream is made, those before it too, then it all goes with this error.
+    late: JsError?;
+    lateName: Vector<u8>;
+    meta: Vector<u8>;
+    rec: RecoveredStream?;
+    consumers: Vector<FoundConsumer>;
+}
+
+fn rsV1Error(err: JsError) -> RsV1Out => RsV1Out {
+    err: err,
+    late: null,
+    lateName: Vector<u8>.create(),
+    meta: Vector<u8>.create(),
+    rec: null,
+    consumers: Vector<FoundConsumer>.create(),
+};
+
+/// RestoreStream's work on disk (blocking): the files written under the snapshots directory, meta.inf read and its
+/// name checked, the directory moved to the stream's place (an old one there gone first), and read back. The
+/// snapshot's directory is gone afterwards.
+fn restoreV1Disk(job: borrow RsV1Job) -> RsV1Out {
+    let out = rsV1Write(job);
+    let _ = fsRemoveAll(job.sdir.view());
+    return out;
+}
+
+fn rsV1Write(job: borrow RsV1Job) -> RsV1Out {
+    if (fsMakeDirs(job.sdir.view()).isErr()) {
+        return rsV1Error(rsFailed("could not create snapshots directory"));
+    }
+    for (f in job.files.iter()) {
+        var path = copyText(job.sdir.view());
+        if (!path.append("/").isOk() || !path.append(StringView.fromUtf8(f.path.view()) ?? "").isOk()) {
+            return rsV1Error(jsNoMemory());
+        }
+        let p = path.view();
+        match (p.lastIndexOf("/")) {
+            Some(slash) => { let _ = fsMakeDirs(p.slice(0, slash)); }
+            null => {}
+        }
+        if (fsWriteFile(p, f.bytes.view()).isErr()) {
+            var d = jsCopy("open ");
+            let _ = d.append(p);
+            let _ = d.append(": could not be written");
+            return rsV1Error(rsFailed(d.view()));
+        }
+    }
+    // meta.inf: FileStreamInfo, its name the request's.
+    let inf = match (fsJoin(job.sdir.view(), "meta.inf")) {
+        Ok(x) => x,
+        Err(_) => { return rsV1Error(jsNoMemory()); }
+    };
+    let meta = match (fsReadFile(inf.view())) {
+        Ok(m) => m,
+        Err(_) => {
+            var d = jsCopy("open ");
+            let _ = d.append(inf.view());
+            let _ = d.append(": no such file or directory");
+            return rsV1Error(rsFailed(d.view()));
+        }
+    };
+    let syntax = goJsonError(meta.view(), "unexpected end of JSON input");
+    if (syntax.view().length() > 0) {
+        return rsV1Error(rsFailed(syntax.view()));
+    }
+    let doc = match (Json.parse(meta.view())) {
+        Ok(d) => d,
+        Err(_) => { return rsV1Error(rsFailed("unexpected end of JSON input")); }
+    };
+    let storedName = match (rsMember(borrow doc, "name")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    if (storedName.bytes() != job.stream.view()) {
+        return rsV1Error(rsFailed("stream names do not match"));
+    }
+    if (job.exists) {
+        return rsV1Error(jsError(400, 10130, "stream name already in use, cannot restore"));
+    }
+    // Into the stream's place, an old directory gone first.
+    let _ = fsRemoveAll(job.ndir.view());
+    match (job.ndir.view().lastIndexOf("/")) {
+        Some(slash) => { let _ = fsMakeDirs(job.ndir.view().slice(0, slash)); }
+        null => {}
+    }
+    if (File.rename(job.sdir.view(), job.ndir.view()).isErr()) {
+        return rsV1Error(rsFailed("could not move the snapshot into place"));
+    }
+    // Each consumer (by name, as os.ReadDir gives them) has its meta.inf and meta.sum.
+    var lateName = Vector<u8>.create();
+    let late = rsV1ConsumerFiles(job.ndir.view(), mut lateName);
+    let name = StringView.fromUtf8(job.stream.view()) ?? "";
+    let none: StoreCrypt? = null;
+    let consumers = match (findConsumers(job.ndir.view(), name, job.accName.view(), borrow none)) {
+        Ok(c) => c,
+        Err(_) => Vector<FoundConsumer>.create(),
+    };
+    var out = RsV1Out { err: null, late: late, lateName: lateName, meta: meta, rec: null, consumers: consumers };
+    if (job.memory) {
+        // A memory stream keeps no files: left there, they would come back as a file stream at the next start.
+        let _ = fsRemoveAll(job.ndir.view());
+    } else {
+        match (recoverStreamDir(job.ndir.view(), name, job.accName.view(), borrow none)) {
+            Ok(r) => { out.rec = r; }
+            Err(_) => {
+                let _ = fsRemoveAll(job.ndir.view());
+                return rsV1Error(rsFailed("could not read the stream's files"));
+            }
+        }
+    }
+    return out;
+}
+
+/// RestoreStream's consumer checks: the first consumer directory without its meta.inf or meta.sum, as an error
+/// ("error restoring consumer [%q]: stat <path>: no such file or directory"), its name in `bad`.
+fn rsV1ConsumerFiles(ndir: StringView, bad: borrow mut Vector<u8>) -> JsError? {
+    let obs = match (fsJoin(ndir, "obs")) {
+        Ok(o) => o,
+        Err(_) => { return Some(jsNoMemory()); }
+    };
+    var names = match (Directory.list(obs.view())) {
+        Ok(n) => n,
+        Err(_) => { return null; }
+    };
+    // Sorted by name (insertion; a snapshot holds few).
+    for (i in 1..names.length) {
+        var j = i;
+        while (j > 0 && rsBefore(names[j].view().bytes(), names[j - 1].view().bytes())) {
+            names.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    for (i in 0..names.length) {
+        for (file in ["meta.inf", "meta.sum"]) {
+            var path = copyText(obs.view());
+            let ok = path.append("/").isOk() && path.append(names[i].view()).isOk() && path.append("/").isOk() &&
+                path.append(file).isOk();
+            if (!ok) {
+                return Some(jsNoMemory());
+            }
+            match (File.kind(path.view())) {
+                Ok(Some(_)) => {}
+                _ => {
+                    var d = jsCopy("error restoring consumer [");
+                    let built = rsQuoted(mut d, names[i].view().bytes()).isOk() && d.append("]: stat ").isOk() &&
+                        d.append(path.view()).isOk() && d.append(": no such file or directory").isOk();
+                    if (!built) {
+                        return Some(jsNoMemory());
+                    }
+                    if (!bad.extend(names[i].view().bytes()).isOk()) {
+                        return Some(jsNoMemory());
+                    }
+                    return Some(rsFailed(d.view()));
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Bytewise order.
+fn rsBefore(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return a.length < b.length;
+}
+
+impl JetStream {
+    /// RestoreStream (V1), its first part: the tar read and its entries checked (regular files, within the
+    /// directory), then the disk work queued for the task's worker thread.
+    fn restoreV1(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let account = this.restores[k].account;
+        let accName = copyText(this.jsNames[account as usize].view());
+        let raw = replace(mut this.restores[k].raw, Vector<u8>.create());
+        if (this.jsCrypt.isSome()) {
+            return this.restoreFinish(k, rsFailed("snapshots of the older form are not taken by an encrypted store"));
+        }
+        var entries = Vector<RsTarEntry>.create();
+        let stopped = rsTarEntries(raw.view(), mut entries);
+        var unexpected = jsCopy("unexpected content (account=");
+        if (!unexpected.append(accName.view()).isOk() || !unexpected.append(")").isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var files = Vector<RsV1File>.create();
+        for (e in entries.iter()) {
+            if (e.kind != 48u8) {
+                return this.restoreFinish(k, rsFailed(unexpected.view()));
+            }
+            let rel = rsTarPath(e.name.view()) ?? { return this.restoreFinish(k, rsFailed(unexpected.view())); };
+            var bytes = Vector<u8>.create();
+            if (!bytes.extend(raw.view()[e.start..e.start + e.size]).isOk() ||
+                !files.push(RsV1File { path: rel, bytes: bytes }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (stopped) {
+            Ok() => {}
+            Err(e) => { return this.restoreFinish(k, rsFailed(rsTarText2(e))); }
+        }
+        var sdir = String.create();
+        let root = this.jsStoreRoot.view();
+        let made = sdir.append(root).isOk() && (root.endsWith("/") || sdir.append("/").isOk()) &&
+            sdir.append("jetstream/").isOk() && sdir.append(accName.view()).isOk() &&
+            sdir.append("/__snapshots__/snap-").isOk();
+        // os.MkdirTemp's name: a random 32-bit number.
+        let n = match (Random.below(4294967296)) {
+            Ok(v) => v,
+            Err(_) => 0,
+        };
+        var digits = Vector<u8>.create();
+        if (!made || appendDecimal(mut digits, n).isErr() || !sdir.append(
+            StringView.fromUtf8(digits.view()) ?? "",
+        ).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let name = copyText(StringView.fromUtf8(this.restores[k].stream.view()) ?? "");
+        let ndir = match (streamDirFor(root, accName.view(), name.view())) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let job = RsV1Job {
+            account: account,
+            stream: copyBytesOf(this.restores[k].stream.view()),
+            accName: accName,
+            sdir: sdir,
+            ndir: ndir,
+            files: files,
+            exists: this.streamIndex(account, name.view().bytes()).isSome(),
+            memory: jsMemoryStorage(borrow this.restores[k].cfg),
+        };
+        if (!this.restoreJobs.push(job).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.restores[k].phase = RS_V1_WAIT;
+        return Ok();
+    }
+
+    /// The next V1 restore's disk work, for the task's worker thread.
+    fn restoreJobNext(borrow mut this) -> RsV1Job? {
+        if (this.restoreJobs.length == 0) {
+            return null;
+        }
+        return Some(this.restoreJobs.remove(0));
+    }
+
+    /// RestoreStream (V1) after its disk work: the stream made from its files with the request's configuration (or
+    /// a memory stream, the files left unread), an update told when the stored configuration differs, each
+    /// consumer made from its files (created anew); then the outcome.
+    fn restoreJobDone(borrow mut this, job: RsV1Job, out: RsV1Out) -> Result<void, RouterError> {
+        let k = this.restoreIndex(job.account, job.stream.view()) ?? { return Ok(); };
+        let result = this.restoreV1Adopt(k, job, out);
+        match (result) {
+            Ok() => {}
+            Err(e) => { return Err(e); }
+        }
+        let reply = copyBytesOf(this.restores[k].endReply.view());
+        return this.restoreDone(k, reply.view());
+    }
+
+    fn restoreV1Adopt(borrow mut this, k: usize, job: RsV1Job, out: RsV1Out) -> Result<void, RouterError> {
+        match (out.err) {
+            Some(e) => { return this.restoreFinish(k, e); }
+            null => {}
+        }
+        let account = job.account;
+        let name = copyText(StringView.fromUtf8(job.stream.view()) ?? "");
+        let cfg = match (copyStreamCfg(borrow this.restores[k].cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // The stored configuration against the request's (reflect.DeepEqual): an update when they differ.
+        var stored = Vector<u8>.create();
+        var plain = Vector<u8>.create();
+        let created = match (splitStreamMeta(out.meta.view(), mut plain)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (decodeStreamCfg(plain.view())) {
+            Ok(c) => {
+                if (writeStreamCfg(mut stored, borrow c, "", JS_API_LEVEL).isErr()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            Err(_) => {}
+        }
+        var mine = Vector<u8>.create();
+        if (writeStreamCfg(mut mine, borrow cfg, "", JS_API_LEVEL).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        let changed = mine.view() != stored.view();
+        // The consumers made before one without its files.
+        var consumers = Vector<FoundConsumer>.create();
+        var all = out.consumers;
+        while (all.length > 0) {
+            let fc = all.remove(0);
+            if (out.late.isSome() && !rsBefore(fc.name.view().bytes(), out.lateName.view())) {
+                continue;
+            }
+            if (!consumers.push(fc).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (this.jsOverlaps(account, borrow cfg, null)) {
+            return this.restoreFinish(k, rsFailed("subjects overlap with an existing stream"));
+        }
+        var index: usize = 0;
+        match (out.rec) {
+            Some(rec) => {
+                // Read back as stored, then the request's configuration applied as an update (mset.update).
+                let found = FoundStream {
+                    account: account,
+                    dir: copyText(job.ndir.view()),
+                    name: copyText(name.view()),
+                    rec: rec,
+                    consumers: consumers,
+                };
+                this.jsAdoptStream(found)?;
+                index = match (this.streamIndex(account, name.view().bytes())) {
+                    Some(i) => i,
+                    null => { return this.restoreFinish(k, rsFailed("could not read the stream's files")); }
+                };
+                if (changed) {
+                    this.jsApplyCfg(account, index, cfg)?;
+                }
+            }
+            null => {
+                // A memory stream: the files are not read, and its consumers start afresh.
+                let when = if (created != 0) created else truncate<i64>(nowNs());
+                index = match (this.jsMakeStream(account, cfg, when, true)?) {
+                    Some(i) => i,
+                    null => { return this.restoreFinish(k, rsFailed("could not create the stream")); }
+                };
+                var list = consumers;
+                while (list.length > 0) {
+                    var fc = list.remove(0);
+                    fc.state.clear();
+                    fc.key = null;
+                    this.jsAdoptConsumer(index, fc)?;
+                }
+            }
+        }
+        this.jsStreamAction(index, "create", "CREATED")?;
+        if (changed) {
+            this.jsStreamAction(index, "modify", "UPDATED")?;
+        }
+        for (i in 0..this.streams[index].consumers.length) {
+            this.jsConsumerAction(index, i, true)?;
+        }
+        match (out.late) {
+            Some(e) => {
+                // mset.stop(true, false): the stream and its files gone, without advisories.
+                let quiet = this.jsNoAdvisory;
+                this.jsNoAdvisory = true;
+                let dropped = this.jsDropStream(account, index);
+                this.jsNoAdvisory = quiet;
+                dropped?;
+                return this.restoreFinish(k, e);
+            }
+            null => {}
+        }
+        return this.restoreFinish(k, null);
     }
 }

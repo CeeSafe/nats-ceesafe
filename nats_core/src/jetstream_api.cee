@@ -300,6 +300,8 @@ public struct JetStream {
     snapshots: Vector<SnapshotServe>;
     /// Restores under way ($JS.API.STREAM.RESTORE).
     restores: Vector<RestoreServe>;
+    /// V1 restores' disk work, for the task's worker thread.
+    restoreJobs: Vector<RsV1Job>;
 }
 
 const OUT_STORED: u8 = 0;
@@ -614,6 +616,22 @@ public async fn jetStreamTask(
             }
             null => {}
         }
+        // V1 restores' disk work (RestoreStream's files written, moved and read back), on a worker thread.
+        loop {
+            let job = match (state.restoreJobNext()) {
+                Some(j) => j,
+                null => { break; }
+            };
+            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+            if (ops.length > 0) {
+                let _ = await Async.blocking(() => runDiskOps(borrow ops));
+            }
+            let out = await Async.blocking(() => restoreV1Disk(borrow job));
+            match (state.restoreJobDone(job, out)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
         // Push consumers made from the meta group's assignments: their deliver subjects' interest asked and watched.
         // Replicated streams' groups to start: each directory read on a worker thread (createRaftGroup's
         // readPeerState and the log), then the node started.
@@ -893,6 +911,7 @@ impl JetStream {
             jsDisabled: false,
             snapshots: Vector<SnapshotServe>.create(),
             restores: Vector<RestoreServe>.create(),
+            restoreJobs: Vector<RsV1Job>.create(),
         };
         for (a in 0..names.length) {
             var on = false;
@@ -1701,6 +1720,13 @@ impl JetStream {
         checked: StreamCfg,
         kind: StringView,
     ) -> Result<void, RouterError> {
+        this.jsApplyCfg(account, index, checked)?;
+        this.jsStreamAction(index, "modify", "UPDATED")?;
+        return this.jsCreated(account, reply, index, kind, false);
+    }
+
+    /// A stream's configuration changed to one checked (the update's work, without its advisory and answer).
+    fn jsApplyCfg(borrow mut this, account: u32, index: usize, checked: StreamCfg) -> Result<void, RouterError> {
         // The subjects that went and came.
         let old = match (copyStreamCfg(borrow this.streams[index].cfg)) {
             Ok(c) => c,
@@ -1741,9 +1767,7 @@ impl JetStream {
             this.jsRecoverTtls(index)?;
         }
         this.jsNextExpiry(index);
-        this.jsSyncUpdate(index, borrow old)?;
-        this.jsStreamAction(index, "modify", "UPDATED")?;
-        return this.jsCreated(account, reply, index, kind, false);
+        return this.jsSyncUpdate(index, borrow old);
     }
 
     /// STREAM.INFO.<name>, with deleted_details, subjects_filter and its offset.
@@ -2587,6 +2611,55 @@ impl JetStream {
         return this.jsGatherAll(index);
     }
 
+    /// rebuildDedupe: the last message's id, and the ids of the messages stored within the duplicate window.
+    fn jsRebuildDedupe(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let last = this.streams[index].store.lastSeqNow();
+        if (last > 0) {
+            match (this.streams[index].store.loadMsg(last)) {
+                Ok(sm) => {
+                    this.streams[index].lastMsgId = match (sliceHeader("Nats-Msg-Id".bytes(), sm.hdr.view())) {
+                        Some(id) => copyBytesOf(id),
+                        null => Vector<u8>.create(),
+                    };
+                }
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+        }
+        let window = this.streams[index].cfg.duplicates;
+        if (window <= 0) {
+            return Ok();
+        }
+        let now = truncate<i64>(nowNs());
+        var seq = this.streams[index].store.getSeqFromTime(now - window);
+        if (seq == 0) {
+            return Ok();
+        }
+        while (seq <= last) {
+            var next: u64 = 0;
+            let sm = match (this.streams[index].store.loadNextMsg(">".bytes(), seq, mut next)) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { break; }
+            };
+            if (next > last) {
+                break;
+            }
+            seq = next + 1;
+            match (sliceHeader("Nats-Msg-Id".bytes(), sm.hdr.view())) {
+                Some(id) => {
+                    if (id.length > 0 && !this.streams[index].dedupe.push(
+                        DedupeEntry { id: copyBytesOf(id), seq: sm.seq, ts: sm.ts },
+                    ).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
     /// checkMsgId within the window: the sequence a message id was stored at, if it is still remembered (ids older
     /// than the window are forgotten, as purgeMsgIds does).
     fn jsDuplicate(borrow mut this, index: usize, id: Slice<u8>, window: i64, now: i64) -> Result<u64?, RouterError> {
@@ -2877,6 +2950,7 @@ impl JetStream {
             this.jsRecoverTtls(index)?;
         }
         this.jsNextExpiry(index);
+        this.jsRebuildDedupe(index)?;
         while (consumers.length > 0) {
             let fc = consumers.remove(0);
             this.jsAdoptConsumer(index, fc)?;
