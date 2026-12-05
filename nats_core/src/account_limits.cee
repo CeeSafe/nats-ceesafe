@@ -1,0 +1,354 @@
+// An account's JetStream limits (PLAN.md, phase 4 step 8e): the limits of the tier a stream is in (jetstream.go's
+// selectLimits), what the account's streams use and reserve of them, and the checks a stream's create or update
+// (checkLimits, checkBytesLimits, countStreams, tieredReservation), a consumer's create and a message make
+// (wouldExceedLimits). Usage is counted from the streams' stores when asked: the server has their bytes at hand,
+// and a publish already looks at every stream for its subject.
+
+/// A tier of an account's limits: "" for limits on all the account's streams, else R1, R3 and so on for the
+/// streams with that many replicas.
+public struct JsTier {
+    public name: String;
+    public limits: JsLimits;
+}
+
+/// What selectLimits found: the limits, and whether they are the account's flat ones (the "" tier) rather than a
+/// replica count's.
+struct JsSelected {
+    limits: JsLimits;
+    flat: bool;
+}
+
+/// A stream's replicas as its tier counts them (tierName: 0 is R1).
+fn tierReplicas(r: i64) -> i64 => if (r < 1) 1 else r;
+
+/// Whether `name` is tierName(replicas): R and the count.
+fn tierNamed(name: StringView, replicas: i64) -> bool {
+    var t = String.create();
+    if (!t.append("R").isOk() || !t.appendNumber(truncate<u64>(tierReplicas(replicas))).isOk()) {
+        return false;
+    }
+    return t.view() == name;
+}
+
+fn satAdd(a: i64, b: i64) -> i64 {
+    if (b > 0 && a > I64_MAX - b) {
+        return I64_MAX;
+    }
+    if (b < 0 && a < I64_MIN - b) {
+        return I64_MIN;
+    }
+    return a + b;
+}
+
+fn satMul(a: i64, b: i64) -> i64 {
+    if (a > 0 && b > 0 && a > I64_MAX / b) {
+        return I64_MAX;
+    }
+    return a * b;
+}
+
+const I64_MAX: i64 = 9223372036854775807;
+const I64_MIN: i64 = -9223372036854775807 - 1;
+
+/// accountReservation: what a stream's max_bytes counts against the account's limit; flat limits count every
+/// replica, a tier's already have them in.
+fn accountReservation(flat: bool, replicas: i64, bytes: i64) -> i64 {
+    if (bytes <= 0) {
+        return 0;
+    }
+    if (flat && replicas > 1) {
+        return satMul(replicas, bytes);
+    }
+    return bytes;
+}
+
+fn memoryStorage(s: Storage) -> bool => match (s) {
+    Storage.Memory => true,
+    Storage.File => false,
+};
+
+impl JetStream {
+    /// selectLimits: the account's flat limits, else its tier's for `replicas`; null when it has neither.
+    fn jsSelectLimits(borrow this, account: u32, replicas: i64) -> JsSelected? {
+        if ((account as usize) >= this.jsTiers.length) {
+            return null;
+        }
+        let tiers = borrow this.jsTiers[account as usize];
+        for (i in 0..tiers.length) {
+            if (tiers[i].name.view().length() == 0) {
+                return Some(JsSelected { limits: tiers[i].limits, flat: true });
+            }
+        }
+        for (i in 0..tiers.length) {
+            if (tierNamed(tiers[i].name.view(), replicas)) {
+                return Some(JsSelected { limits: tiers[i].limits, flat: false });
+            }
+        }
+        return null;
+    }
+
+    /// The limits a consumer's defaults and checks use: its tier's (its replicas, else its stream's), or the
+    /// error when the account has none for it.
+    fn jsConsumerLimits(borrow this, account: u32, replicas: i64, streamReplicas: i64) -> Result<JsLimits, JsError> {
+        return match (this.jsSelectLimits(account, if (replicas == 0) streamReplicas else replicas)) {
+            Some(s) => Ok(s.limits),
+            null => Err(jsNoLimits()),
+        };
+    }
+
+    /// countStreams: the account's other streams (not `cfg`'s name) in the tier.
+    fn jsCountStreams(borrow this, account: u32, flat: bool, cfg: borrow StreamCfg) -> i64 {
+        var n: i64 = 0;
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            if (s.account != account || s.cfg.name.view() == cfg.name.view()) {
+                continue;
+            }
+            if (flat || tierReplicas(s.cfg.replicas) == tierReplicas(cfg.replicas)) {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// tieredReservation: what the account's other streams in the tier with `cfg`'s storage reserve (none when the
+    /// request did not say its storage, as nats-server's unset storage type matches no stream's).
+    fn jsTieredReservation(borrow this, account: u32, flat: bool, cfg: borrow StreamCfg, storageSet: bool) -> i64 {
+        if (!storageSet) {
+            return 0;
+        }
+        var r: i64 = 0;
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            if (s.account != account || s.cfg.name.view() == cfg.name.view()) {
+                continue;
+            }
+            if ((flat || tierReplicas(s.cfg.replicas) == tierReplicas(cfg.replicas)) && s.cfg.maxBytes > 0 &&
+                memoryStorage(s.cfg.storage) == memoryStorage(cfg.storage)) {
+                r = satAdd(r, accountReservation(flat, s.cfg.replicas, s.cfg.maxBytes));
+            }
+        }
+        return r;
+    }
+
+    /// js.memReserved or js.storeReserved: what this server's streams' max_bytes reserve.
+    fn jsServerReserved(borrow this, memory: bool) -> i64 {
+        var r: i64 = 0;
+        for (i in 0..this.streams.length) {
+            let c = borrow this.streams[i].cfg;
+            if (c.maxBytes > 0 && memoryStorage(c.storage) == memory) {
+                r = satAdd(r, c.maxBytes);
+            }
+        }
+        return r;
+    }
+
+    /// js.memUsed or js.storeUsed: what this server's streams hold.
+    fn jsServerUsed(borrow this, memory: bool) -> i64 {
+        var u: u64 = 0;
+        for (i in 0..this.streams.length) {
+            if (memoryStorage(this.streams[i].cfg.storage) == memory) {
+                u += this.streams[i].store.bytesNow();
+            }
+        }
+        return checkedTruncate<i64>(u) ?? I64_MAX;
+    }
+
+    /// js.limitsExceeded: whether the server's streams of the storage already hold more than its limit.
+    fn jsServerFull(borrow this, memory: bool) -> bool {
+        let max = if (memory) this.jsMaxMemory else this.jsMaxStore;
+        return max > 0 && this.jsServerUsed(memory) > max;
+    }
+
+    /// A tier's usage: what the account's streams in it (all of them for flat limits) hold of the storage.
+    fn jsTierUsed(borrow this, account: u32, flat: bool, replicas: i64, memory: bool) -> i64 {
+        var u: u64 = 0;
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            if (s.account == account && memoryStorage(s.cfg.storage) == memory &&
+                (flat || tierReplicas(s.cfg.replicas) == tierReplicas(replicas))) {
+                u += s.store.bytesNow();
+            }
+        }
+        return checkedTruncate<i64>(u) ?? I64_MAX;
+    }
+
+    /// checkLimits (checkAllLimits when `checkServer`): the stream's max_consumers against the account's, then
+    /// checkBytesLimits for its max_bytes (`storage` null: the request did not say, and nothing is checked).
+    fn jsCheckLimits(
+        borrow this,
+        sel: borrow JsSelected,
+        cfg: borrow StreamCfg,
+        storage: Storage?,
+        checkServer: bool,
+        currentRes: i64,
+    ) -> Result<void, JsError> {
+        let l = borrow sel.limits;
+        if (cfg.maxConsumers > 0 && l.maxConsumers > 0 && cfg.maxConsumers > l.maxConsumers) {
+            return Err(jsError(400, 10026, "maximum consumers limit reached"));
+        }
+        let st = match (storage) {
+            Some(s) => s,
+            null => { return Ok(); }
+        };
+        let addBytes = if (cfg.maxBytes < 0) 1 else cfg.maxBytes;
+        let accountBytes = accountReservation(sel.flat, cfg.replicas, addBytes);
+        if (memoryStorage(st)) {
+            if (l.maxMemory >= 0 && (currentRes > l.maxMemory || accountBytes > l.maxMemory - currentRes)) {
+                return Err(jsError(500, 10028, "insufficient memory resources available"));
+            }
+            let reserved = this.jsServerReserved(true);
+            if (checkServer && (reserved > this.jsMaxMemory || addBytes > this.jsMaxMemory - reserved)) {
+                return Err(jsError(500, 10028, "insufficient memory resources available"));
+            }
+        } else {
+            if (l.maxStore >= 0 && (currentRes > l.maxStore || accountBytes > l.maxStore - currentRes)) {
+                return Err(jsError(500, 10047, "insufficient storage resources available"));
+            }
+            let reserved = this.jsServerReserved(false);
+            if (checkServer && this.jsMaxStore > 0 &&
+                (reserved > this.jsMaxStore || addBytes > this.jsMaxStore - reserved)) {
+                return Err(jsError(500, 10047, "insufficient storage resources available"));
+            }
+        }
+        return Ok();
+    }
+
+    /// jsNonClusteredStreamLimitsCheck, on the configuration as the request gave it: the account's limits for its
+    /// replicas, its streams in the tier, then checkAllLimits.
+    fn jsStreamLimitsFirst(borrow this, account: u32, given: borrow StreamCfg) -> Result<void, JsError> {
+        let sel = match (this.jsSelectLimits(account, given.replicas)) {
+            Some(s) => s,
+            null => { return Err(jsNoLimits()); }
+        };
+        if (sel.limits.maxStreams > 0 && this.jsCountStreams(account, sel.flat, given) >= sel.limits.maxStreams) {
+            return Err(jsError(400, 10027, "maximum number of streams reached"));
+        }
+        let reserved = this.jsTieredReservation(account, sel.flat, given, given.storageSet);
+        let storage: Storage? = if (given.storageSet) Some(given.storage) else null;
+        return this.jsCheckLimits(borrow sel, given, storage, true, reserved);
+    }
+
+    /// addStream's checkAllLimits, for a new stream's checked configuration.
+    fn jsStreamLimitsAdd(borrow this, account: u32, cfg: borrow StreamCfg) -> Result<void, JsError> {
+        let sel = match (this.jsSelectLimits(account, cfg.replicas)) {
+            Some(s) => s,
+            null => { return Err(jsNoLimits()); }
+        };
+        let reserved = this.jsTieredReservation(account, sel.flat, cfg, true);
+        return this.jsCheckLimits(borrow sel, cfg, Some(cfg.storage), true, reserved);
+    }
+
+    /// The limits an update checks (jsa.configUpdateCheck's): only what max_bytes grows by is added, with what the
+    /// stream reserved before counted with the others'.
+    fn jsStreamLimitsUpdate(
+        borrow this,
+        account: u32,
+        old: borrow StreamCfg,
+        cfg: borrow StreamCfg,
+    ) -> Result<void, JsError> {
+        let oldBytes = if (old.maxBytes > 0) old.maxBytes else 0;
+        let newBytes = if (cfg.maxBytes > 0) cfg.maxBytes else 0;
+        let diff = if (newBytes > oldBytes) newBytes - oldBytes else 0;
+        let sel = match (this.jsSelectLimits(account, cfg.replicas)) {
+            Some(s) => s,
+            null => {
+                match (if (old.replicas != cfg.replicas) this.jsSelectLimits(account, old.replicas) else null) {
+                    Some(s) => s,
+                    null => { return Err(jsNoLimits()); }
+                }
+            }
+        };
+        var reserved = this.jsTieredReservation(account, sel.flat, cfg, true);
+        reserved = satAdd(reserved, accountReservation(sel.flat, cfg.replicas, cfg.maxBytes - diff));
+        var probe = match (copyStreamCfg(cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(jsNoMemory()); }
+        };
+        probe.maxBytes = diff;
+        return this.jsCheckLimits(borrow sel, borrow probe, Some(cfg.storage), true, reserved);
+    }
+
+    /// wouldExceedLimits for a message of `size` bytes (as the stream's storage counts it) to the stream at
+    /// `index`: the error, or null when it fits.
+    fn jsMessageExceeds(borrow this, index: usize, size: u64) -> JsError? {
+        let s = borrow this.streams[index];
+        let sel = match (this.jsSelectLimits(s.account, s.cfg.replicas)) {
+            Some(x) => x,
+            null => { return Some(jsNoLimits()); }
+        };
+        let memory = memoryStorage(s.cfg.storage);
+        let max = if (memory) sel.limits.maxMemory else sel.limits.maxStore;
+        if (max < 0) {
+            return null;
+        }
+        let r = tierReplicas(s.cfg.replicas);
+        let lr = if (sel.flat) 1 else r;
+        let used = this.jsTierUsed(s.account, sel.flat, s.cfg.replicas, memory);
+        let add = satMul(checkedTruncate<i64>(size) ?? I64_MAX, r);
+        if (satAdd(used, add) > satMul(max, lr)) {
+            return Some(jsError(400, 10002, "resource limits exceeded for account"));
+        }
+        return null;
+    }
+
+    /// sufficientResources, as a single server enables its accounts' JetStream: each account's limits' memory and
+    /// store (its tiers' added) must fit in what the server has after the accounts before it. The first that does
+    /// not is the error that stops JetStream (enableJetStreamAccounts').
+    public fn checkAccountResources(borrow this) -> Result<void, JsError> {
+        if (this.jsClustered) {
+            return Ok();
+        }
+        var memReserved: i64 = 0;
+        var storeReserved: i64 = 0;
+        for (a in 0..this.jsAccounts.length) {
+            if (!this.jsAccounts[a]) {
+                continue;
+            }
+            var mem: i64 = 0;
+            var store: i64 = 0;
+            for (t in 0..this.jsTiers[a].length) {
+                let l = borrow this.jsTiers[a][t].limits;
+                if (l.maxMemory > 0) {
+                    mem = satAdd(mem, l.maxMemory);
+                }
+                if (l.maxStore > 0) {
+                    store = satAdd(store, l.maxStore);
+                }
+            }
+            let storePending = this.jsMaxStore <= 0;
+            if (satAdd(memReserved, mem) > this.jsMaxMemory) {
+                return Err(jsError(500, 10028, "insufficient memory resources available"));
+            }
+            if (!storePending && satAdd(storeReserved, store) > this.jsMaxStore) {
+                return Err(jsError(500, 10047, "insufficient storage resources available"));
+            }
+            memReserved = satAdd(memReserved, mem);
+            storeReserved = satAdd(storeReserved, store);
+        }
+        return Ok();
+    }
+}
+
+/// JetStreamAccountLimits' JSON.
+fn writeAccountLimits(out: borrow mut Vector<u8>, l: borrow JsLimits) -> Result<void, AllocError> {
+    out.extend("{\"max_memory\":".bytes())?;
+    jsonInt(mut out, l.maxMemory)?;
+    out.extend(",\"max_storage\":".bytes())?;
+    jsonInt(mut out, l.maxStore)?;
+    out.extend(",\"max_streams\":".bytes())?;
+    jsonInt(mut out, l.maxStreams)?;
+    out.extend(",\"max_consumers\":".bytes())?;
+    jsonInt(mut out, l.maxConsumers)?;
+    out.extend(",\"max_ack_pending\":".bytes())?;
+    jsonInt(mut out, l.maxAckPending)?;
+    out.extend(",\"memory_max_stream_bytes\":".bytes())?;
+    jsonInt(mut out, l.memoryMaxStreamBytes)?;
+    out.extend(",\"storage_max_stream_bytes\":".bytes())?;
+    jsonInt(mut out, l.storeMaxStreamBytes)?;
+    out.extend(if (l.maxBytesRequired) ",\"max_bytes_required\":true}".bytes()
+        else ",\"max_bytes_required\":false}".bytes())?;
+    return Ok();
+}
+
+fn jsNoLimits() -> JsError => jsError(400, 10120, "no JetStream default or applicable tiered limit present");

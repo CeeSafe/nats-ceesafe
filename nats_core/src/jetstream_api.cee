@@ -222,6 +222,8 @@ struct JsPushHint {
 /// the commands for the router that the work so far made.
 public struct JetStream {
     jsAccounts: Vector<bool>;
+    /// Each account's limits, by tier ("" for all of them, else R1, R3 and so on; account_limits.cee).
+    jsTiers: Vector<Vector<JsTier>>;
     streams: Vector<JsStream>;
     jsApiTotal: Vector<u64>;
     jsApiErrors: Vector<u64>;
@@ -859,6 +861,7 @@ impl JetStream {
     public fn create(
         names: borrow Vector<String>,
         accounts: borrow Vector<String>,
+        limits: borrow Vector<JsLimits>,
         system: u32,
         serverId: StringView,
         domain: StringView,
@@ -872,6 +875,7 @@ impl JetStream {
             jsApiErrors: Vector<u64>.create(),
             jsServerId: jsDup(serverId)?,
             jsAccountHash: Vector<Vector<u8>>.create(),
+            jsTiers: Vector<Vector<JsTier>>.create(),
             jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
             pushHint: null,
             jsStoreRoot: jsDup(storeRoot)?,
@@ -920,15 +924,23 @@ impl JetStream {
         };
         for (a in 0..names.length) {
             var on = false;
+            var tiers = Vector<JsTier>.create();
             for (k in 0..accounts.length) {
                 if (accounts[k].view() == names[a].view()) {
                     on = true;
+                    tiers.clear();
+                    tiers.push(JsTier {
+                        name: String.create(),
+                        limits: if (k < limits.length) limits[k] else dynamicJsLimits(),
+                    })?;
                 }
             }
             if (accounts.length == 0 && names[a].view() == "$G") {
                 on = true;
+                tiers.push(JsTier { name: String.create(), limits: dynamicJsLimits() })?;
             }
             js.jsAccounts.push(on && truncate<u32>(a) != system)?;
+            js.jsTiers.push(tiers)?;
             js.jsApiTotal.push(0)?;
             js.jsApiErrors.push(0)?;
             js.jsAccountHash.push(hashSize(names[a].view().bytes(), 8))?;
@@ -1262,22 +1274,37 @@ impl JetStream {
             return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
         }
         var memory: u64 = 0;
+        var storage: u64 = 0;
         var streams: u64 = 0;
         var consumers: u64 = 0;
+        var reservedMemory: u64 = 0;
+        var reservedStore: u64 = 0;
         for (i in 0..this.streams.length) {
             if (this.streams[i].account == account) {
                 streams += 1;
-                memory += this.streams[i].store.bytesNow();
+                let c = borrow this.streams[i].cfg;
+                let r = truncate<u64>(accountReservation(true, c.replicas, c.maxBytes));
+                if (jsMemoryStorage(c)) {
+                    memory += this.streams[i].store.bytesNow();
+                    reservedMemory += r;
+                } else {
+                    storage += this.streams[i].store.bytesNow();
+                    reservedStore += r;
+                }
                 consumers += this.streams[i].consumers.length as u64;
             }
         }
+        let limits = match (this.jsSelectLimits(account, 1)) {
+            Some(s) if (s.flat) => s.limits,
+            _ => dynamicJsLimits(),
+        };
         // Clustered: the streams and consumers the meta group assigned, and what their max_bytes reserve
         // (reservedStorage, times the replicas).
-        var reservedMemory: u64 = 0;
-        var reservedStore: u64 = 0;
         if (this.jsClustered) {
             streams = 0;
             consumers = 0;
+            reservedMemory = 0;
+            reservedStore = 0;
             let name = copyText(this.jsNames[account as usize].view());
             for (i in 0..this.metaStreams.length) {
                 if (this.metaStreams[i].account.view() != name.view().bytes()) {
@@ -1303,14 +1330,14 @@ impl JetStream {
         }
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"memory\":".bytes()).isOk() &&
-            jsonNumber(mut out, memory).isOk() && out.extend(",\"storage\":0,\"reserved_memory\":".bytes()).isOk() &&
+            jsonNumber(mut out, memory).isOk() && out.extend(",\"storage\":".bytes()).isOk() &&
+            jsonNumber(mut out, storage).isOk() && out.extend(",\"reserved_memory\":".bytes()).isOk() &&
             jsonNumber(mut out, reservedMemory).isOk() && out.extend(",\"reserved_storage\":".bytes()).isOk() &&
             jsonNumber(mut out, reservedStore).isOk() && out.extend(",\"streams\":".bytes()).isOk() &&
             jsonNumber(mut out, streams).isOk() && out.extend(",\"consumers\":".bytes()).isOk() &&
             jsonNumber(mut out, consumers).isOk() &&
-            out.extend(
-                ",\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false},\"api\":{\"level\":".bytes(),
-            ).isOk() &&
+            out.extend(",\"limits\":".bytes()).isOk() && writeAccountLimits(mut out, borrow limits).isOk() &&
+            out.extend(",\"api\":{\"level\":".bytes()).isOk() &&
             jsonNumber(mut out, JS_API_LEVEL).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
             jsonNumber(mut out, this.jsApiTotal[account as usize]).isOk() &&
             out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(
@@ -1443,9 +1470,12 @@ impl JetStream {
             if (given.mirrorDirect && !given.hasMirror) {
                 return Err(jsError(500, 10052, "stream has no mirror but does have mirror direct"));
             }
-            return checkStreamCfgIn(borrow given, borrow others);
+            if (!this.jsClustered) {
+                this.jsStreamLimitsFirst(account, borrow given)?;
+            }
+            return this.jsCheckCfgFor(account, borrow given, borrow others);
         }
-        var cfg = checkStreamCfgIn(borrow given, borrow others)?;
+        var cfg = this.jsCheckCfgFor(account, borrow given, borrow others)?;
         if (cfg.name.view().bytes() != name) {
             return Err(jsError(400, 10056, "stream name in subject does not match request"));
         }
@@ -1453,6 +1483,25 @@ impl JetStream {
             return Err(jsNoMemory());
         }
         return Ok(cfg);
+    }
+
+    /// checkStreamCfg with the account's maxBytesLimits for the stream's tier.
+    fn jsCheckCfgFor(
+        borrow this,
+        account: u32,
+        given: borrow StreamCfg,
+        others: borrow Vector<StreamCfg>,
+    ) -> Result<StreamCfg, JsError> {
+        return match (this.jsSelectLimits(account, given.replicas)) {
+            Some(sel) => checkStreamCfgFor(
+                given,
+                others,
+                sel.limits.maxBytesRequired,
+                if (jsMemoryStorage(given)) sel.limits.memoryMaxStreamBytes
+                    else sel.limits.storeMaxStreamBytes,
+            ),
+            null => checkStreamCfgIn(given, others),
+        };
     }
 
     /// Whether `cfg`'s subjects overlap another stream's in the account (other than `except`).
@@ -1546,6 +1595,10 @@ impl JetStream {
                 return this.jsCreated(account, reply, i, kind, true);
             }
             null => {}
+        }
+        match (this.jsStreamLimitsAdd(account, borrow cfg)) {
+            Ok(_) => {}
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
         }
         if (this.jsOverlaps(account, borrow cfg, null)) {
             return this.jsFail(
@@ -1712,6 +1765,12 @@ impl JetStream {
             Ok(c) => c,
             Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
         };
+        if (!this.jsClustered) {
+            match (this.jsStreamLimitsUpdate(account, borrow this.streams[index].cfg, borrow checked)) {
+                Ok(_) => {}
+                Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+            }
+        }
         if (this.jsOverlaps(account, borrow checked, index)) {
             return this.jsFail(
                 account,
@@ -2486,6 +2545,16 @@ impl JetStream {
                 }
             }
         }
+        // A stream with no group of its own: this server's limits are checked here (a group's leader checks before
+        // proposing).
+        let standalone = match (this.jsReplicated(index)) {
+            Some(_) => false,
+            null => true,
+        };
+        let memory = jsMemoryStorage(borrow this.streams[index].cfg);
+        if (standalone && !this.jsApplying && this.jsServerFull(memory)) {
+            return this.jsPubFail(account, reply, index, jsError(503, 10023, "insufficient resources"));
+        }
         let interestOnly = match (this.streams[index].cfg.retention) {
             Retention.Interest => true,
             _ => false,
@@ -2542,6 +2611,13 @@ impl JetStream {
                 Ok(s) => s,
                 Err(_) => 0,
             };
+        }
+        if (standalone && !this.jsApplying) {
+            let size = if (memory) memStoreMsgSize(subject, hdr, msg) else fileStoreMsgSize(subject, hdr, msg);
+            match (this.jsMessageExceeds(index, size)) {
+                Some(e) => { return this.jsPubFail(account, reply, index, e); }
+                null => {}
+            }
         }
         // The message's TTL; with subject delete markers, at least theirs (but with one message per subject).
         var ttl = match (messageTtl(hdr)) {
