@@ -224,6 +224,12 @@ public struct JetStream {
     jsAccounts: Vector<bool>;
     /// Each account's limits, by tier ("" for all of them, else R1, R3 and so on; account_limits.cee).
     jsTiers: Vector<Vector<JsTier>>;
+    /// In a cluster, each account's usage on the other servers, the tiers its usage has had, what this server last
+    /// sent of it, and when the next usageTick is (account_limits.cee).
+    jsRemote: Vector<RemoteUsage>;
+    jsUsageTiers: Vector<Vector<String>>;
+    jsUsageSent: Vector<UsageSent>;
+    jsUsageAt: i64;
     streams: Vector<JsStream>;
     jsApiTotal: Vector<u64>;
     jsApiErrors: Vector<u64>;
@@ -540,6 +546,11 @@ public async fn jetStreamTask(
                 }
                 Err(_) => { return Err(ServeError.NoMemory); }
             }
+        }
+        // The accounts' usage, to the other servers.
+        match (state.usageDue(truncate<i64>(nowNs()))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
         }
         // The meta group's timers; a campaign first asks the router how many hear the vote subject
         // (SufficientInterest).
@@ -876,6 +887,10 @@ impl JetStream {
             jsServerId: jsDup(serverId)?,
             jsAccountHash: Vector<Vector<u8>>.create(),
             jsTiers: Vector<Vector<JsTier>>.create(),
+            jsRemote: Vector<RemoteUsage>.create(),
+            jsUsageTiers: Vector<Vector<String>>.create(),
+            jsUsageSent: Vector<UsageSent>.create(),
+            jsUsageAt: 0,
             jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
             pushHint: null,
             jsStoreRoot: jsDup(storeRoot)?,
@@ -941,6 +956,8 @@ impl JetStream {
             }
             js.jsAccounts.push(on && truncate<u32>(a) != system)?;
             js.jsTiers.push(tiers)?;
+            js.jsUsageTiers.push(Vector<String>.create())?;
+            js.jsUsageSent.push(UsageSent { at: 0, mem: 0, store: 0, api: 0, errors: 0 })?;
             js.jsApiTotal.push(0)?;
             js.jsApiErrors.push(0)?;
             js.jsAccountHash.push(hashSize(names[a].view().bytes(), 8))?;
@@ -1024,6 +1041,13 @@ impl JetStream {
         if (this.jsClustered && !w.api && w.interest < 0 && w.account == this.jsSystem &&
             w.subject.view() == CONSUMER_RECONCILE.bytes()) {
             return this.jsMetaConsumerReconcile(w.body.view());
+        }
+        if (this.jsClustered && !w.api && w.interest < 0 && w.account == this.jsSystem &&
+            w.subject.view().startsWith(JSC_ARU.bytes())) {
+            return match (this.jsRemoteUsage(w.subject.view(), w.body.view())) {
+                Ok() => Ok(),
+                Err(_) => Err(RouterError.NoMemory),
+            };
         }
         if (this.jsClustered && !w.api && w.interest < 0 && w.account == this.jsSystem &&
             w.subject.view() == JSC_CONSUMER_CREATE.bytes()) {
@@ -1328,6 +1352,16 @@ impl JetStream {
                 }
             }
         }
+        // Clustered: the usage is the cluster's (storageTotals, with what the other servers said), and so are the
+        // API's counts.
+        var apiTotal = this.jsApiTotal[account as usize];
+        var apiErrors = this.jsApiErrors[account as usize];
+        if (this.jsClustered) {
+            memory += truncate<u64>(this.jsRemoteTotal(account, true));
+            storage += truncate<u64>(this.jsRemoteTotal(account, false));
+            apiTotal += this.jsRemoteApi(account, false);
+            apiErrors += this.jsRemoteApi(account, true);
+        }
         var out = Vector<u8>.create();
         let ok = apiHead(mut out, kind).isOk() && out.extend(",\"memory\":".bytes()).isOk() &&
             jsonNumber(mut out, memory).isOk() && out.extend(",\"storage\":".bytes()).isOk() &&
@@ -1339,11 +1373,8 @@ impl JetStream {
             out.extend(",\"limits\":".bytes()).isOk() && writeAccountLimits(mut out, borrow limits).isOk() &&
             out.extend(",\"api\":{\"level\":".bytes()).isOk() &&
             jsonNumber(mut out, JS_API_LEVEL).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
-            jsonNumber(mut out, this.jsApiTotal[account as usize]).isOk() &&
-            out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(
-            mut out,
-            this.jsApiErrors[account as usize],
-        ).isOk() &&
+            jsonNumber(mut out, apiTotal).isOk() &&
+            out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(mut out, apiErrors).isOk() &&
             out.extend("}}".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
@@ -1729,12 +1760,25 @@ impl JetStream {
         kind: StringView,
         created: bool,
     ) -> Result<void, RouterError> {
+        return this.jsCreatedWith(account, reply, index, kind, created, false);
+    }
+
+    /// jsCreated, with the stream's cluster info when `withCluster`.
+    fn jsCreatedWith(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        index: usize,
+        kind: StringView,
+        created: bool,
+        withCluster: bool,
+    ) -> Result<void, RouterError> {
         var out = Vector<u8>.create();
         if (!apiHead(mut out, kind).isOk()) {
             return Err(RouterError.NoMemory);
         }
         let none = Vector<SubjectState>.create();
-        this.jsStreamInfoBody(mut out, index, false, false, borrow none, false)?;
+        this.jsStreamInfoBody(mut out, index, withCluster, false, borrow none, false)?;
         if (!out.extend(if (created) ",\"did_create\":true}".bytes() else "}".bytes()).isOk()) {
             return Err(RouterError.NoMemory);
         }

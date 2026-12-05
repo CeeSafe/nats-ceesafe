@@ -18,6 +18,16 @@ struct JsSelected {
     flat: bool;
 }
 
+/// The usage tier a stream counts in: "" under flat limits, else R and its replicas.
+fn tierKey(flat: bool, replicas: i64) -> String {
+    var t = String.create();
+    if (!flat) {
+        let _ = t.append("R");
+        let _ = t.appendNumber(truncate<u64>(tierReplicas(replicas)));
+    }
+    return t;
+}
+
 /// A stream's replicas as its tier counts them (tierName: 0 is R1).
 fn tierReplicas(r: i64) -> i64 => if (r < 1) 1 else r;
 
@@ -96,8 +106,12 @@ impl JetStream {
         };
     }
 
-    /// countStreams: the account's other streams (not `cfg`'s name) in the tier.
+    /// countStreams: the account's other streams (not `cfg`'s name) in the tier; in a cluster, the meta group's
+    /// assignments (tieredStreamAndReservationCount).
     fn jsCountStreams(borrow this, account: u32, flat: bool, cfg: borrow StreamCfg) -> i64 {
+        if (this.jsClustered) {
+            return this.jsAssignedTier(account, flat, cfg, false);
+        }
         var n: i64 = 0;
         for (i in 0..this.streams.length) {
             let s = borrow this.streams[i];
@@ -112,10 +126,14 @@ impl JetStream {
     }
 
     /// tieredReservation: what the account's other streams in the tier with `cfg`'s storage reserve (none when the
-    /// request did not say its storage, as nats-server's unset storage type matches no stream's).
+    /// request did not say its storage, as nats-server's unset storage type matches no stream's); in a cluster,
+    /// the meta group's assignments'.
     fn jsTieredReservation(borrow this, account: u32, flat: bool, cfg: borrow StreamCfg, storageSet: bool) -> i64 {
         if (!storageSet) {
             return 0;
+        }
+        if (this.jsClustered) {
+            return this.jsAssignedTier(account, flat, cfg, true);
         }
         var r: i64 = 0;
         for (i in 0..this.streams.length) {
@@ -129,6 +147,32 @@ impl JetStream {
             }
         }
         return r;
+    }
+
+    /// tieredStreamAndReservationCount: the account's other assigned streams in the tier (`reserved` false), or
+    /// what those with `cfg`'s storage reserve.
+    fn jsAssignedTier(borrow this, account: u32, flat: bool, cfg: borrow StreamCfg, reserved: bool) -> i64 {
+        let name = this.jsNames[account as usize].view().bytes();
+        var n: i64 = 0;
+        for (i in 0..this.metaStreams.length) {
+            let m = borrow this.metaStreams[i];
+            if (m.account.view() != name || m.name.view() == cfg.name.view().bytes()) {
+                continue;
+            }
+            let c = match (decodeStreamCfg(m.configJson())) {
+                Ok(c) => c,
+                Err(_) => { continue; }
+            };
+            if (!flat && tierReplicas(c.replicas) != tierReplicas(cfg.replicas)) {
+                continue;
+            }
+            if (!reserved) {
+                n += 1;
+            } else if (c.maxBytes > 0 && memoryStorage(c.storage) == memoryStorage(cfg.storage)) {
+                n = satAdd(n, accountReservation(flat, c.replicas, c.maxBytes));
+            }
+        }
+        return n;
     }
 
     /// js.memReserved or js.storeReserved: what this server's streams' max_bytes reserve.
@@ -170,7 +214,9 @@ impl JetStream {
                 u += s.store.bytesNow();
             }
         }
-        return checkedTruncate<i64>(u) ?? I64_MAX;
+        let local = checkedTruncate<i64>(u) ?? I64_MAX;
+        let key = tierKey(flat, replicas);
+        return satAdd(local, this.jsRemoteTier(account, key.view(), memory));
     }
 
     /// checkLimits (checkAllLimits when `checkServer`): the stream's max_consumers against the account's, then
@@ -227,6 +273,20 @@ impl JetStream {
         let reserved = this.jsTieredReservation(account, sel.flat, given, given.storageSet);
         let storage: Storage? = if (given.storageSet) Some(given.storage) else null;
         return this.jsCheckLimits(borrow sel, given, storage, true, reserved);
+    }
+
+    /// jsClusteredStreamLimitsCheck, on the meta leader: the account's limits for the stream's replicas, its
+    /// assigned streams in the tier, then checkAccountLimits (not the server's: the stream is placed elsewhere).
+    fn jsClusteredLimits(borrow this, account: u32, cfg: borrow StreamCfg) -> Result<void, JsError> {
+        let sel = match (this.jsSelectLimits(account, cfg.replicas)) {
+            Some(s) => s,
+            null => { return Err(jsNoLimits()); }
+        };
+        if (sel.limits.maxStreams > 0 && this.jsCountStreams(account, sel.flat, cfg) >= sel.limits.maxStreams) {
+            return Err(jsError(400, 10027, "maximum number of streams reached"));
+        }
+        let reserved = this.jsTieredReservation(account, sel.flat, cfg, true);
+        return this.jsCheckLimits(borrow sel, cfg, Some(cfg.storage), false, reserved);
     }
 
     /// addStream's checkAllLimits, for a new stream's checked configuration.
@@ -352,3 +412,336 @@ fn writeAccountLimits(out: borrow mut Vector<u8>, l: borrow JsLimits) -> Result<
 }
 
 fn jsNoLimits() -> JsError => jsError(400, 10120, "no JetStream default or applicable tiered limit present");
+
+/// What another server last said an account uses there ($JSC.ARU.<account>.<node>): each tier's memory and
+/// store, and its API requests and errors (jsAccount's rusage).
+public struct RemoteUsage {
+    account: u32;
+    node: Vector<u8>;
+    tiers: Vector<TierUse>;
+    api: u64;
+    errors: u64;
+}
+
+public struct TierUse {
+    public name: String;
+    public mem: i64;
+    public store: i64;
+}
+
+/// What this server last sent of an account's usage, and when.
+public struct UsageSent {
+    at: i64;
+    mem: i64;
+    store: i64;
+    api: u64;
+    errors: u64;
+}
+
+/// usageTick and minUsageUpdateWindow.
+const USAGE_TICK: i64 = 1500000000;
+const USAGE_WINDOW: i64 = 250000000;
+const JSC_ARU: StringView = "$JSC.ARU.";
+
+fn rdU64(b: Slice<u8>, at: usize) -> u64 {
+    var v: u64 = 0;
+    var sh: u64 = 0;
+    var i: usize = at;
+    while (sh < 64) {
+        v = v | ((b[i] as u64) << sh);
+        sh += 8;
+        i += 1;
+    }
+    return v;
+}
+
+fn putU64(out: borrow mut Vector<u8>, v: u64) -> Result<void, AllocError> {
+    var sh: u64 = 0;
+    while (sh < 64) {
+        out.push(truncate<u8>((v >> sh) & 255))?;
+        sh += 8;
+    }
+    return Ok();
+}
+
+impl JetStream {
+    /// What the other servers said the account's tier `name` uses of the storage.
+    fn jsRemoteTier(borrow this, account: u32, name: StringView, memory: bool) -> i64 {
+        var u: i64 = 0;
+        for (i in 0..this.jsRemote.length) {
+            let r = borrow this.jsRemote[i];
+            if (r.account != account) {
+                continue;
+            }
+            for (t in 0..r.tiers.length) {
+                if (r.tiers[t].name.view() == name) {
+                    u = satAdd(u, if (memory) r.tiers[t].mem else r.tiers[t].store);
+                }
+            }
+        }
+        return u;
+    }
+
+    /// What the other servers said the account uses of the storage in all its tiers.
+    fn jsRemoteTotal(borrow this, account: u32, memory: bool) -> i64 {
+        var u: i64 = 0;
+        for (i in 0..this.jsRemote.length) {
+            let r = borrow this.jsRemote[i];
+            if (r.account == account) {
+                for (t in 0..r.tiers.length) {
+                    u = satAdd(u, if (memory) r.tiers[t].mem else r.tiers[t].store);
+                }
+            }
+        }
+        return u;
+    }
+
+    /// The other servers' API requests (`errors` false) or errors for the account.
+    fn jsRemoteApi(borrow this, account: u32, errors: bool) -> u64 {
+        var n: u64 = 0;
+        for (i in 0..this.jsRemote.length) {
+            if (this.jsRemote[i].account == account) {
+                n += if (errors) this.jsRemote[i].errors else this.jsRemote[i].api;
+            }
+        }
+        return n;
+    }
+
+    /// What this server's streams of the account hold in tier `name` ("" is all of them).
+    fn jsLocalTier(borrow this, account: u32, name: StringView, memory: bool) -> i64 {
+        var u: u64 = 0;
+        for (i in 0..this.streams.length) {
+            let s = borrow this.streams[i];
+            if (s.account != account || memoryStorage(s.cfg.storage) != memory) {
+                continue;
+            }
+            if (name.length() == 0 || tierNamed(name, s.cfg.replicas)) {
+                u += s.store.bytesNow();
+            }
+        }
+        return checkedTruncate<i64>(u) ?? I64_MAX;
+    }
+
+    /// The tiers the account's usage has had (jsa.usage's keys): its streams' here, kept once seen.
+    fn jsUsageNote(borrow mut this, account: u32) -> Result<void, AllocError> {
+        let a = account as usize;
+        for (i in 0..this.streams.length) {
+            if (this.streams[i].account != account) {
+                continue;
+            }
+            let flat = match (this.jsSelectLimits(account, this.streams[i].cfg.replicas)) {
+                Some(s) => s.flat,
+                null => { continue; }
+            };
+            let key = tierKey(flat, this.streams[i].cfg.replicas);
+            this.jsUsageTier(a, key.view())?;
+        }
+        return Ok();
+    }
+
+    fn jsUsageTier(borrow mut this, a: usize, name: StringView) -> Result<void, AllocError> {
+        for (t in 0..this.jsUsageTiers[a].length) {
+            if (this.jsUsageTiers[a][t].view() == name) {
+                return Ok();
+            }
+        }
+        var n = String.create();
+        n.append(name)?;
+        this.jsUsageTiers[a].push(n)?;
+        return Ok();
+    }
+
+    /// sendClusterUsageUpdate for each account, in a cluster: every usageTick, and sooner when its usage here
+    /// changed and minUsageUpdateWindow has passed since the last.
+    public fn usageDue(borrow mut this, now: i64) -> Result<void, AllocError> {
+        if (!this.jsClustered || this.meta.isNull()) {
+            return Ok();
+        }
+        let tick = now >= this.jsUsageAt;
+        if (tick) {
+            this.jsUsageAt = now + USAGE_TICK;
+        }
+        for (a in 0..this.jsAccounts.length) {
+            if (!this.jsAccounts[a]) {
+                continue;
+            }
+            let account = truncate<u32>(a);
+            let mem = this.jsLocalTier(account, "", true);
+            let store = this.jsLocalTier(account, "", false);
+            let last = borrow this.jsUsageSent[a];
+            let changed = mem != last.mem || store != last.store || this.jsApiTotal[a] != last.api ||
+                this.jsApiErrors[a] != last.errors;
+            if (tick || (changed && now - last.at >= USAGE_WINDOW)) {
+                this.jsUsageSend(account, now, mem, store)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// One account's usage here, by tier (the first record with the API counts and how many more follow), to
+    /// $JSC.ARU.<account>.<node>.
+    fn jsUsageSend(borrow mut this, account: u32, now: i64, mem: i64, store: i64) -> Result<void, AllocError> {
+        let a = account as usize;
+        this.jsUsageNote(account)?;
+        this.jsUsageSent[a] = UsageSent {
+            at: now,
+            mem: mem,
+            store: store,
+            api: this.jsApiTotal[a],
+            errors: this.jsApiErrors[a],
+        };
+        let n = this.jsUsageTiers[a].length;
+        if (n == 0) {
+            return Ok();
+        }
+        var tiers = Vector<TierUse>.create();
+        for (t in 0..n) {
+            let name = copyText(this.jsUsageTiers[a][t].view());
+            let m = this.jsLocalTier(account, name.view(), true);
+            let st = this.jsLocalTier(account, name.view(), false);
+            tiers.push(TierUse { name: name, mem: m, store: st })?;
+        }
+        let body = encodeUsage(borrow tiers, this.jsApiTotal[a], this.jsApiErrors[a])?;
+        var subject = Vector<u8>.create();
+        subject.extend(JSC_ARU.bytes())?;
+        subject.extend(this.jsNames[a].view().bytes())?;
+        subject.push(46u8)?;
+        subject.extend(this.jsPeerId().view())?;
+        this.out.push(Cmd.JsSend(this.jsSystem, subject, Vector<u8>.create(), body))?;
+        return Ok();
+    }
+
+    /// remoteUpdateUsage: another server's usage of an account, kept in place of what it last said. A server not
+    /// in the meta group is not added.
+    fn jsRemoteUsage(borrow mut this, subject: Slice<u8>, body: Slice<u8>) -> Result<void, AllocError> {
+        let p = JSC_ARU.bytes();
+        if (subject.length <= p.length || body.length < 32) {
+            return Ok();
+        }
+        let rest = subject[p.length..subject.length];
+        var dot = rest.length;
+        while (dot > 0 && rest[dot - 1] != 46u8) {
+            dot -= 1;
+        }
+        if (dot <= 1 || dot >= rest.length) {
+            return Ok();
+        }
+        let node = rest[dot..rest.length];
+        let account = match (this.jsAccountNamed(rest[0..dot - 1])) {
+            Some(x) => x,
+            null => { return Ok(); }
+        };
+        if (!this.jsHas(account) || node == this.jsPeerId().view()) {
+            return Ok();
+        }
+        var at: usize? = null;
+        for (i in 0..this.jsRemote.length) {
+            if (this.jsRemote[i].account == account && this.jsRemote[i].node.view() == node) {
+                at = Some(i);
+            }
+        }
+        if (at.isNull()) {
+            let member = match (borrow this.meta) {
+                Some(m) => m.hasPeer(node),
+                null => true,
+            };
+            if (!member) {
+                return Ok();
+            }
+            this.jsRemote.push(RemoteUsage {
+                account: account,
+                node: copyBytesOf(node),
+                tiers: Vector<TierUse>.create(),
+                api: 0,
+                errors: 0,
+            })?;
+            at = Some(this.jsRemote.length - 1);
+        }
+        let i = at ?? 0;
+        let got = match (decodeUsage(body)?) {
+            Some(u) => u,
+            null => { return Ok(); }
+        };
+        let tiers = got.tiers;
+        let api = got.api;
+        let errors = got.errors;
+        for (t in 0..tiers.length) {
+            this.jsUsageTier(account as usize, tiers[t].name.view())?;
+        }
+        this.jsRemote[i].tiers = tiers;
+        this.jsRemote[i].api = api;
+        this.jsRemote[i].errors = errors;
+        return Ok();
+    }
+}
+
+/// A usage update's content: its tiers, and the API's requests and errors.
+public struct UsageUpdate {
+    public tiers: Vector<TierUse>;
+    public api: u64;
+    public errors: u64;
+}
+
+/// sendClusterUsageUpdate's body (little-endian): the first tier's memory and store, the API's counts, how many
+/// tiers follow and the first's name, then each other tier's memory, store and name.
+public fn encodeUsage(tiers: borrow Vector<TierUse>, api: u64, errors: u64) -> Result<Vector<u8>, AllocError> {
+    var body = Vector<u8>.create();
+    for (t in 0..tiers.length) {
+        putU64(mut body, truncate<u64>(tiers[t].mem))?;
+        putU64(mut body, truncate<u64>(tiers[t].store))?;
+        if (t == 0) {
+            putU64(mut body, api)?;
+            putU64(mut body, errors)?;
+            let more = truncate<u32>(tiers.length - 1);
+            var sh: u32 = 0;
+            while (sh < 32) {
+                body.push(truncate<u8>((more >> sh) & 255))?;
+                sh += 8;
+            }
+        }
+        putU64(mut body, tiers[t].name.view().length() as u64)?;
+        body.extend(tiers[t].name.view().bytes())?;
+    }
+    return Ok(body);
+}
+
+/// remoteUpdateUsage's decoding: null for one too short or corrupt (an old server's 32 bytes are the "" tier).
+public fn decodeUsage(body: Slice<u8>) -> Result<UsageUpdate?, AllocError> {
+    if (body.length < 32) {
+        return Ok(null);
+    }
+    var tiers = Vector<TierUse>.create();
+    var mem = truncate<i64>(rdU64(body, 0));
+    var store = truncate<i64>(rdU64(body, 8));
+    let api = rdU64(body, 16);
+    let errors = rdU64(body, 24);
+    var more: u32 = 0;
+    var name = String.create();
+    var off: usize = 32;
+    if (body.length >= 44) {
+        more = (body[32] as u32) | ((body[33] as u32) << 8) | ((body[34] as u32) << 16) | ((body[35] as u32) << 24);
+        let len = rdU64(body, 36);
+        if (len > (body.length - 44) as u64) {
+            return Ok(null);
+        }
+        let l = truncate<usize>(len);
+        name.append(StringView.fromUtf8(body[44..44 + l]) ?? "")?;
+        off = 44 + l;
+    }
+    tiers.push(TierUse { name: name, mem: mem, store: store })?;
+    while (more > 0 && body.length - off >= 24) {
+        mem = truncate<i64>(rdU64(body, off));
+        store = truncate<i64>(rdU64(body, off + 8));
+        let len = rdU64(body, off + 16);
+        if (len > (body.length - off - 24) as u64) {
+            return Ok(null);
+        }
+        let l = truncate<usize>(len);
+        var n = String.create();
+        n.append(StringView.fromUtf8(body[off + 24..off + 24 + l]) ?? "")?;
+        off = off + 24 + l;
+        tiers.push(TierUse { name: n, mem: mem, store: store })?;
+        more -= 1;
+    }
+    return Ok(Some(UsageUpdate { tiers: tiers, api: api, errors: errors }));
+}
