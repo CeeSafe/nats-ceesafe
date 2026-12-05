@@ -311,6 +311,25 @@ impl JetStream {
         requireReplicas: bool,
         exclude: bool,
     ) -> Result<MsGroup?, AllocError> {
+        var peers = Vector<Vector<u8>>.create();
+        peers.push(copyBytesOf(peer))?;
+        let none = Vector<Vector<u8>>.create();
+        return this.jsReassignPeers(at, og, borrow peers, remove, requireReplicas, exclude, 0, borrow none);
+    }
+
+    /// reassignStreamPeers: `peers` replaced in the group (dropped at once when `remove`), the group grown toward
+    /// `minReplicas`, the `ignore` peers kept out of placement (but kept where the group has them already).
+    fn jsReassignPeers(
+        borrow mut this,
+        at: usize,
+        og: borrow MsGroup,
+        peers: borrow Vector<Vector<u8>>,
+        remove: bool,
+        requireReplicas: bool,
+        exclude: bool,
+        minReplicas: usize,
+        ignore: borrow Vector<Vector<u8>>,
+    ) -> Result<MsGroup?, AllocError> {
         // A group already converging is driven by its desired peers.
         let basePeers = match (borrow og.desired) {
             Some(d) => ssCopy(borrow d.peers)?,
@@ -320,9 +339,16 @@ impl JetStream {
             Some(d) => copyBytesOf(d.cluster.view()),
             null => copyBytesOf(og.cluster.view()),
         };
-        let retain = mpWithout(borrow basePeers, peer)?;
-        var skip = Vector<Vector<u8>>.create();
-        skip.push(copyBytesOf(peer))?;
+        var retain = Vector<Vector<u8>>.create();
+        for (p in basePeers.iter()) {
+            if (!ssHas(peers, p.view())) {
+                retain.push(copyBytesOf(p.view()))?;
+            }
+        }
+        var skip = ssCopy(peers)?;
+        for (p in ignore.iter()) {
+            skip.push(copyBytesOf(p.view()))?;
+        }
         // Peers an operator took away stay out of placement until the group is healed; those no longer in the
         // meta group are dropped.
         var excluded = Vector<Vector<u8>>.create();
@@ -343,7 +369,7 @@ impl JetStream {
         let cluster = copyText(StringView.fromUtf8(baseCluster.view()) ?? "");
         // All or nothing: walking down from the target, the first success is the largest group.
         var newPeers: Vector<Vector<u8>>? = null;
-        var r = basePeers.length;
+        var r = if (basePeers.length > minReplicas) basePeers.length else minReplicas;
         while (true) {
             match (this.jsSelectPeersSkipping(r, cluster.view(), borrow cfg, borrow retain, borrow skip)?) {
                 Ok(p) => {
@@ -373,14 +399,24 @@ impl JetStream {
             null => {}
         }
         if (remove) {
-            ng.peers = mpWithout(borrow ng.peers, peer)?;
-            d.peers = mpWithout(borrow d.peers, peer)?;
-            if (!ssHas(borrow d.peers, peer) && !ssHas(borrow d.removed, peer)) {
-                d.removed.push(copyBytesOf(peer))?;
+            var members = match (borrow d.members) {
+                Some(m) => Some(ssCopy(m)?),
+                null => null,
+            };
+            for (peer in peers.iter()) {
+                ng.peers = mpWithout(borrow ng.peers, peer.view())?;
+                d.peers = mpWithout(borrow d.peers, peer.view())?;
+                if (!ssHas(borrow d.removed, peer.view())) {
+                    d.removed.push(copyBytesOf(peer.view()))?;
+                }
+                members = match (borrow members) {
+                    Some(m) => Some(mpWithout(m, peer.view())?),
+                    null => null,
+                };
             }
-            let members = match (borrow d.members) {
+            let members2 = match (borrow members) {
                 Some(m) => {
-                    var left = mpWithout(m, peer)?;
+                    var left = ssCopy(m)?;
                     if (left.length == 0) {
                         left = ssCopy(borrow ng.peers)?;
                     }
@@ -388,7 +424,7 @@ impl JetStream {
                 }
                 null => null,
             };
-            d.members = members;
+            d.members = members2;
         }
         if (d.peers.length == 0) {
             return Ok(null);
@@ -426,8 +462,12 @@ impl JetStream {
         if (missing && requireReplicas) {
             return Ok(null);
         }
-        if (missing && exclude && !ssHas(borrow excluded, peer)) {
-            excluded.push(copyBytesOf(peer))?;
+        if (missing && exclude) {
+            for (peer in peers.iter()) {
+                if (!ssHas(borrow excluded, peer.view())) {
+                    excluded.push(copyBytesOf(peer.view()))?;
+                }
+            }
             ng.excluded.clear();
             ssJsonList(mut ng.excluded, borrow excluded)?;
         }
@@ -476,7 +516,7 @@ impl JetStream {
             Ok(e) => e,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        if (remaps.push(ConsumerRemap { k: kc, group: group }).isErr()) {
+        if (remaps.push(ConsumerRemap { k: kc, group: group, delete: false }).isErr()) {
             return Err(RouterError.NoMemory);
         }
         this.jsProposeRemaps(at, borrow remaps)?;
@@ -767,6 +807,15 @@ impl JetStream {
     /// one, says so (the SERVER.REMOVED advisory) and disables JetStream; the meta leader moves the streams off it
     /// and answers the SERVER.REMOVE that asked for it.
     fn jsMetaPeerRemoved(borrow mut this, peer: Slice<u8>, leader: bool) -> Result<void, RouterError> {
+        // Leaving the meta group: no statsz waited on.
+        var w: usize = 0;
+        while (w < this.metaNewPeers.length) {
+            if (this.metaNewPeers[w].view() == peer) {
+                let _ = this.metaNewPeers.remove(w);
+            } else {
+                w += 1;
+            }
+        }
         let me = hashSize(this.jsServerName.view().bytes(), 8);
         if (me.view() == peer) {
             var body = Vector<u8>.create();
@@ -835,5 +884,217 @@ impl JetStream {
             r?;
         }
         return Ok();
+    }
+
+    /// reconcilePeerAssignments (the meta leader's): each stream whose peers left the meta group, or that has fewer
+    /// than its replicas, given a group placed around the peers it keeps (those gone removed at once), then its
+    /// consumers remapped onto it. With `only`, the new peers that may be placed on; the others are kept out.
+    fn jsReconcilePeers(borrow mut this, only: borrow Vector<Vector<u8>>) -> Result<void, RouterError> {
+        var metaPeers = Vector<Vector<u8>>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                if (!node.isLeader()) {
+                    return Ok();
+                }
+                for (i in 0..node.peerCount()) {
+                    if (metaPeers.push(copyBytesOf(node.peerId(i))).isErr()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => { return Ok(); }
+        }
+        var ignore = Vector<Vector<u8>>.create();
+        if (only.length > 0) {
+            var eligible = false;
+            for (p in metaPeers.iter()) {
+                if (ssHas(only, p.view())) {
+                    eligible = true;
+                } else if (ignore.push(copyBytesOf(p.view())).isErr()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            // None has joined the meta group yet.
+            if (!eligible) {
+                return Ok();
+            }
+        }
+        var at: usize = 0;
+        while (at < this.metaStreams.length) {
+            let found = match (this.jsGroupForProposal(at)) {
+                Ok(g) => g,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let og = found ?? {
+                at += 1;
+                continue;
+            };
+            let r = this.jsReconcileStream(at, borrow og, borrow metaPeers, borrow ignore);
+            if (r.isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+            at += 1;
+        }
+        return Ok();
+    }
+
+    /// One stream of reconcilePeerAssignments: its stale peers (gone from the meta group) removed and its missing
+    /// ones placed, proposed as an assignment; then its consumers remapped (and ephemerals that lost all their
+    /// peers deleted) onto the group it now has.
+    fn jsReconcileStream(
+        borrow mut this,
+        at: usize,
+        og: borrow MsGroup,
+        metaPeers: borrow Vector<Vector<u8>>,
+        ignore: borrow Vector<Vector<u8>>,
+    ) -> Result<void, RouterError> {
+        var stale = Vector<Vector<u8>>.create();
+        for (p in og.peers.iter()) {
+            if (!ssHas(metaPeers, p.view()) && stale.push(copyBytesOf(p.view())).isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (borrow og.desired) {
+            Some(d) => {
+                for (p in d.peers.iter()) {
+                    if (!ssHas(metaPeers, p.view()) && !ssHas(borrow stale, p.view()) &&
+                        stale.push(copyBytesOf(p.view())).isErr()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        let replicas = truncate<usize>(sgReplicas(this.metaStreams[at].configJson()));
+        var g = match (mgCopy(og)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (stale.length > 0 || mpTargetCount(og) < replicas) {
+            let ng = match (this.jsReassignPeers(at, og, borrow stale, true, false, false, replicas, ignore)) {
+                Ok(n) => n,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            match (ng) {
+                Some(n) => {
+                    this.jsProposeGroup(at, borrow n)?;
+                    g = n;
+                }
+                null => {}
+            }
+        }
+        let remaps = match (this.jsRemapConsumers(at, borrow g)) {
+            Ok(r) => r.consumers,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return this.jsProposeRemaps(at, borrow remaps);
+    }
+
+    /// The stream at `at` proposed with group `g` (encodeAddStreamAssignment).
+    fn jsProposeGroup(borrow mut this, at: usize, g: borrow MsGroup) -> Result<void, RouterError> {
+        let group = match (mgEncode(g)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let info = copyBytesOf(this.metaStreams[at].rawClient.view());
+        let created = copyBytesOf(this.metaStreams[at].createdJson());
+        let cfg = copyBytesOf(this.metaStreams[at].configJson());
+        let sync = copyBytesOf(this.metaStreams[at].sync.view());
+        let subj = copyBytesOf(this.metaStreams[at].subject.view());
+        let rep = copyBytesOf(this.metaStreams[at].reply.view());
+        return this.jsProposeStream(
+            META_ASSIGN_STREAM,
+            info.view(),
+            created.view(),
+            cfg.view(),
+            group.view(),
+            sync.view(),
+            subj.view(),
+            rep.view(),
+        );
+    }
+
+    /// processAddPeer: a peer joined the meta group; the leader reconciles once it can place on it (its first
+    /// selectable statsz, at once if it has had one).
+    fn jsMetaPeerAdded(borrow mut this, peer: Slice<u8>) -> Result<void, RouterError> {
+        let leader = match (borrow this.meta) {
+            Some(node) => node.isLeader(),
+            null => false,
+        };
+        if (!leader) {
+            return Ok();
+        }
+        if (!ssHas(borrow this.metaNewPeers, peer) && this.metaNewPeers.push(copyBytesOf(peer)).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (this.jsPeerSelectable(peer)) {
+            return this.jsPeerStatsz(peer);
+        }
+        return Ok();
+    }
+
+    /// processPeerStatsz: a peer's statsz made it selectable; one the leader waits on is reconciled for.
+    fn jsPeerStatsz(borrow mut this, peer: Slice<u8>) -> Result<void, RouterError> {
+        let leader = match (borrow this.meta) {
+            Some(node) => node.isLeader(),
+            null => false,
+        };
+        if (!leader) {
+            return Ok();
+        }
+        var found = false;
+        var k: usize = 0;
+        while (k < this.metaNewPeers.length) {
+            if (this.metaNewPeers[k].view() == peer) {
+                let _ = this.metaNewPeers.remove(k);
+                found = true;
+            } else {
+                k += 1;
+            }
+        }
+        if (!found) {
+            return Ok();
+        }
+        var only = Vector<Vector<u8>>.create();
+        if (only.push(copyBytesOf(peer)).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsReconcilePeers(borrow only);
+    }
+
+    /// seedNewPeers and processLeaderChange's reconcile: a new leader waits on the meta peers it has no
+    /// selectable statsz from, and reconciles every stream; one that stopped leading waits on none.
+    fn jsMetaLeaderChange(borrow mut this, leader: bool) -> Result<void, RouterError> {
+        this.metaNewPeers.clear();
+        if (!leader) {
+            return Ok();
+        }
+        var waiting = Vector<Vector<u8>>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                for (i in 0..node.peerCount()) {
+                    let p = node.peerId(i);
+                    if (!this.jsPeerSelectable(p) && waiting.push(copyBytesOf(p)).isErr()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => { return Ok(); }
+        }
+        this.metaNewPeers = waiting;
+        let none = Vector<Vector<u8>>.create();
+        return this.jsReconcilePeers(borrow none);
+    }
+
+    /// peerSelectable: this server, or a node whose statsz carried JetStream's config and stats.
+    fn jsPeerSelectable(borrow this, peer: Slice<u8>) -> bool {
+        let me = hashSize(this.jsServerName.view().bytes(), 8);
+        if (me.view() == peer) {
+            return true;
+        }
+        return match (this.jsNodeAt(peer)) {
+            Some(i) => this.jsNodes[i].selectable,
+            null => false,
+        };
     }
 }

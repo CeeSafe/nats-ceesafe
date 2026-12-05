@@ -13,10 +13,23 @@ import json.JsonValue;
 /// consumerAssignmentReconcileSubj
 const CONSUMER_RECONCILE: StringView = "$SYS.JSC.CONSUMER.ASSIGNMENT.RECONCILE";
 
-/// A consumer assignment remapped by the meta leader: its index in the stream's assignment and its new group.
+/// A consumer assignment remapped by the meta leader: its index in the stream's assignment and its new group, or
+/// (`delete`) an ephemeral that lost all its peers, removed with the group it has.
 struct ConsumerRemap {
     k: usize;
     group: Vector<u8>;
+    delete: bool;
+}
+
+/// isDurableConsumer: the config names a durable.
+fn mgDurable(consumerCfg: Slice<u8>) -> bool {
+    return match (Json.parse(consumerCfg)) {
+        Ok(d) => match (d.get("durable_name")) {
+            Some(v) => (v.asStr() ?? "").length() > 0,
+            null => false,
+        },
+        Err(_) => false,
+    };
 }
 
 /// remapConsumerAssignments' result: the consumers to propose after the stream, and whether all have converged.
@@ -59,15 +72,16 @@ fn mgMembersQuorum(d: borrow MsDesired, peers: borrow Vector<Vector<u8>>) -> boo
     return members >= d.peers.length / 2 + 1;
 }
 
-/// The consumer's replicas (ConsumerConfig.replicas, the stream's when 0; always the stream's for interest and
-/// work queue retention).
+/// The consumer's replicas (targetReplicas: always the stream's for interest and work queue retention; else
+/// ConsumerConfig.replicas, the stream's when 0 or more than the stream has, but 1 for an old-school ephemeral).
 fn mgConsumerReplicas(consumerCfg: Slice<u8>, streamCfg: Slice<u8>) -> i64 {
     let sr = sgReplicas(streamCfg);
     let retention = match (msRaw(streamCfg, "retention", "")) {
         Ok(r) => r,
         Err(_) => Vector<u8>.create(),
     };
-    if (retention.length > 0 && retention.view() != "\"limits\"".bytes()) {
+    let limits = retention.length == 0 || retention.view() == "\"limits\"".bytes();
+    if (!limits) {
         return sr;
     }
     let r = match (Json.parse(consumerCfg)) {
@@ -77,7 +91,10 @@ fn mgConsumerReplicas(consumerCfg: Slice<u8>, streamCfg: Slice<u8>) -> i64 {
         },
         Err(_) => 0,
     };
-    return if (r > 0) r else sr;
+    if (r == 0 && !mgDurable(consumerCfg)) {
+        return 1;
+    }
+    return if (r > 0 && r <= sr) r else sr;
 }
 
 fn mgConsumerName(n: usize, memory: bool) -> Result<Vector<u8>, AllocError> {
@@ -93,10 +110,11 @@ fn mgConsumerName(n: usize, memory: bool) -> Result<Vector<u8>, AllocError> {
 
 impl JetStream {
     // ---- The meta leader.
-    /// remapConsumerAssignments (durable consumers; ephemerals left alone): the consumers of the stream at `at`
-    /// (its group `sg`, the one about to be proposed) that need new peers, each with a desired group.
+    /// remapConsumerAssignments: the consumers of the stream at `at` (its group `sg`, the one about to be proposed)
+    /// that need new peers, each with a desired group, then the ephemerals that lost all their peers, deleted.
     fn jsRemapConsumers(borrow this, at: usize, sg: borrow MsGroup) -> Result<RemapResult, AllocError> {
         var out = RemapResult { consumers: Vector<ConsumerRemap>.create(), done: true };
+        var deleted = Vector<ConsumerRemap>.create();
         let targetPeers = mgTargetPeers(sg)?;
         let holdMoves = match (borrow sg.desired) {
             Some(d) => !d.scaleDown && d.members.isSome() && !mgMembersQuorum(d, borrow sg.peers),
@@ -265,6 +283,10 @@ impl JetStream {
                 }
                 null => {}
             }
+            if (ng.peers.length == 0 && !mgDurable(ca.configJson())) {
+                deleted.push(ConsumerRemap { k: kc, group: copyBytesOf(ca.group.view()), delete: true })?;
+                continue;
+            }
             if (ng.peers.length == 0) {
                 // A durable jumps to the desired peers; nobody is left to add them, so they start as members.
                 ng.peers = ssCopy(borrow newPeers)?;
@@ -274,7 +296,10 @@ impl JetStream {
                 }
                 ng.scaleUp = false;
             }
-            out.consumers.push(ConsumerRemap { k: kc, group: mgEncode(borrow ng)? })?;
+            out.consumers.push(ConsumerRemap { k: kc, group: mgEncode(borrow ng)?, delete: false })?;
+        }
+        while (deleted.length > 0) {
+            out.consumers.push(deleted.remove(0))?;
         }
         if (out.consumers.length > 0) {
             out.done = false;
@@ -282,7 +307,8 @@ impl JetStream {
         return Ok(out);
     }
 
-    /// The remapped consumers proposed (encodeAddConsumerAssignment), after the stream.
+    /// The remapped consumers proposed (encodeAddConsumerAssignment), after the stream, then the deleted ones
+    /// (encodeDeleteConsumerAssignment).
     fn jsProposeRemaps(borrow mut this, at: usize, remaps: borrow Vector<ConsumerRemap>) -> Result<void, RouterError> {
         let stream = copyBytesOf(this.metaStreams[at].name.view());
         for (r in remaps.iter()) {
@@ -297,7 +323,7 @@ impl JetStream {
             let subject = copyBytesOf(ca.subject.view());
             let reply = copyBytesOf(ca.reply.view());
             this.jsProposeConsumer(
-                META_ASSIGN_CONSUMER,
+                if (r.delete) META_REMOVE_CONSUMER else META_ASSIGN_CONSUMER,
                 info.view(),
                 created.view(),
                 name.view(),
@@ -404,7 +430,7 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         var remaps = Vector<ConsumerRemap>.create();
-        if (!remaps.push(ConsumerRemap { k: kc, group: group }).isOk()) {
+        if (!remaps.push(ConsumerRemap { k: kc, group: group, delete: false }).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return this.jsProposeRemaps(at, borrow remaps);
