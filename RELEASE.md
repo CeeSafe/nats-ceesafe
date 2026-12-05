@@ -51,7 +51,10 @@ These are the things that stand between this tree and something another person c
    that names its Go source is the simplest way (`modules.json` already maps every unit to its Go file). Check how
    CeeSafeLibs' `tls` and `pkey`, which link OpenSSL 3 (Apache-2.0), are licensed, and carry their notices too.
 2. **The name.** NATS is a CNCF project and its name is a trademark. Check the CNCF and NATS trademark guidance
-   before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed.
+   before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed. Asked
+   2026-12-05: Veeran Puthumkara (Murshisoft LLP) wrote to trademarks@linuxfoundation.org asking whether
+   "nats-ceesafe" is acceptable for the repository, the binary and the Docker image, and if not, whether a name of
+   our own described as "compatible with NATS" is. Waiting for their answer.
 3. **Dependencies that build anywhere.** Every manifest points at `../../../CeeSafeLibs` by path, and `tls`'s
    manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
    dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
@@ -120,7 +123,7 @@ they need a home of their own: a separate repository published next to this one.
 ## Decisions for the owner
 
 1. **Clustered JetStream in 0.1:** shipped as experimental (recommended), or refused at startup until 0.2.
-2. **The name**, after the trademark check.
+2. **The name**, after the trademark check (asked the Linux Foundation 2026-12-05; waiting for the answer).
 3. **The license headers:** a header in every file, or the NOTICE alone (it points at `modules.json`).
 4. **Whether the probe scripts get a repository of their own.**
 5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.
