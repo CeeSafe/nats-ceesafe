@@ -7,7 +7,7 @@ A [NATS](https://nats.io) server written in pure [CeeSafe](https://ceesafe.githu
 configuration files and answers the same monitoring and JetStream API requests, so existing NATS clients (nats.go and
 the others) connect to it unchanged, and it can run in one cluster with nats-server.
 
-**Status: in development, not released.** Every feature listed as done below is checked against nats-server itself:
+**Status: preview.** [0.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.1.0) is the first release, for trying out and testing, not for production. Every feature listed as done below is checked against nats-server itself:
 the same sessions are run against both servers and every reply compared. What is not done yet is refused at startup,
 not silently ignored. The release plan is in [RELEASE.md](RELEASE.md); the work, step by step and with what was run
 for each step, is in [PLAN.md](PLAN.md).

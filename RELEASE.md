@@ -1,7 +1,7 @@
 # Release plan
 
-Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7q). Nothing has been released yet:
-the repository has no tags and no remote. This plan says what each release holds, what has to change in the
+Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7q). 0.1.0 was released on
+2026-12-05 (tag `v0.1.0`, image `vkuttyp/nats-ceesafe:0.1.0`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -68,8 +68,8 @@ These are the things that stand between this tree and something another person c
    it is checked; the unit tables moved to `modules/README.md`. CI (`.github/workflows/ci.yml`, macOS and Linux)
    runs the unit tests, the alloc sweep, the ported units and the single-server conformance suites against
    nats-server built from the commit the port follows.
-8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). Still to
-   do: a `v0.1.0` tag on the release commit, and release notes on it.
+8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). `v0.1.0`
+   was tagged on 2026-12-05, with release notes on its GitHub release.
 
 ## Gates
 
