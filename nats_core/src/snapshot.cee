@@ -1,0 +1,677 @@
+// Stream snapshots (PLAN.md, phase 4 step 8a): $JS.API.STREAM.SNAPSHOT, as nats-server 4d4596372 makes them
+// (jetstream_api.go's jsStreamSnapshotRequest and streamSnapshot, stream_backup.go's streamSnapshotV2, the archive
+// package's format).
+//
+// The snapshot is the archive (NATSARC1): state.json (the stream's state), each consumer's configuration and state
+// (consumers/<name>), each message (its subject, time, sequence and the header and payload's lengths, then the
+// two), and an empty entry that ends it. An entry is its name's length, the time (zigzag), the sequence, the header
+// and payload lengths as varints, then the name and the bytes. The archive goes out S2 compressed (the stream
+// identifier, then a chunk per block of 1 MiB, as Go's writer cuts it), in chunks of chunk_size bytes to the deliver
+// subject; each full chunk's reply is an ack subject, and at most window_size bytes of chunks wait for their acks.
+// The last chunk (shorter) has no reply, and an empty message ends it: with a 204 status once a full chunk went,
+// with a 408 when the acks stop or the receiver goes. The archive is made as the chunks go, from the store.
+
+import json.Json;
+import json.JsonValue;
+
+/// archive.MagicBytes: the archive's first bytes.
+const ARCHIVE_MAGIC: StringView = "NATSARC1";
+/// defaultSnapshotChunkSize, defaultSnapshotWindowSize, snapshotAckTimeout, and how long a deliver subject without
+/// interest is waited for.
+const SNAP_CHUNK: i64 = 131072;
+const SNAP_WINDOW: i64 = 8388608;
+const SNAP_ACK_TIMEOUT: i64 = 5000000000;
+const SNAP_INTEREST_WAIT: i64 = 2000000000;
+/// How many messages one turn adds to the archive at most (the rest when the chunks need them).
+const SNAP_STEP: u64 = 4096;
+
+/// A snapshot being sent: the stream's account and name, where the chunks go, the acks' subject prefix, the
+/// requester (forAdvisory), the chunk size, the free slots and their number, the next chunk's index; the messages
+/// still to archive (next to last), whether the archive is complete, its bytes not yet compressed (raw) and the
+/// compressed ones not yet sent (packed); whether it waits for interest (until), when the acks are due, whether a
+/// full chunk went, whether the S2 stream's identifier is out, and when it began.
+struct SnapshotServe {
+    account: u32;
+    stream: Vector<u8>;
+    deliver: Vector<u8>;
+    ack: Vector<u8>;
+    info: Vector<u8>;
+    chunk: usize;
+    slots: usize;
+    maxSlots: usize;
+    index: u64;
+    next: u64;
+    last: u64;
+    archived: bool;
+    raw: Vector<u8>;
+    packed: Vector<u8>;
+    waitUntil: i64;
+    ackAt: i64;
+    sentFull: bool;
+    streamed: bool;
+    start: i64;
+}
+
+/// The snapshot request's deliver subject, for its interest to be asked first (RegisterNotification).
+fn snapshotTarget(body: Slice<u8>) -> JsPushTarget? {
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    let o = doc.asObject() ?? { return null; };
+    var target = JsPushTarget { subject: Vector<u8>.create(), queue: Vector<u8>.create() };
+    for (i in 0..o.length()) {
+        if (jsLowerEq(o.keyAt(i), "deliver_subject")) {
+            target.subject = Vector<u8>.create();
+            let _ = target.subject.extend((o.valueAt(i).asStr() ?? "").bytes());
+        }
+    }
+    if (target.subject.length == 0) {
+        return null;
+    }
+    return target;
+}
+
+/// binary.PutUvarint.
+fn snapUvarint(out: borrow mut Vector<u8>, given: u64) -> Result<void, AllocError> {
+    var v = given;
+    while (v >= 0x80) {
+        out.push(truncate<u8>(v) | 0x80)?;
+        v >>= 7;
+    }
+    return out.push(truncate<u8>(v));
+}
+
+/// An archive entry's header (archive.Writer's WriteHeader): the name's length, the time (zigzag), the sequence,
+/// the header and payload lengths, the name.
+fn snapEntry(
+    out: borrow mut Vector<u8>,
+    name: Slice<u8>,
+    ts: i64,
+    seq: u64,
+    hdr: usize,
+    payload: usize,
+) -> Result<void, AllocError> {
+    snapUvarint(out, name.length as u64)?;
+    let zz = if (ts < 0) (truncate<u64>(0 - (ts + 1)) << 1) | 1 else truncate<u64>(ts) << 1;
+    snapUvarint(out, zz)?;
+    snapUvarint(out, seq)?;
+    snapUvarint(out, hdr as u64)?;
+    snapUvarint(out, payload as u64)?;
+    return out.extend(name);
+}
+
+/// A SequencePair's JSON.
+fn snapPair(out: borrow mut Vector<u8>, cons: u64, stream: u64) -> Result<void, AllocError> {
+    out.extend("{\"consumer_seq\":".bytes())?;
+    jsonNumber(mut out, cons)?;
+    out.extend(",\"stream_seq\":".bytes())?;
+    jsonNumber(mut out, stream)?;
+    return out.push(125u8);
+}
+
+/// Whether `a`'s decimal sorts before `b`'s (json.Marshal sorts a map's integer keys as their text).
+fn snapKeyLess(a: u64, b: u64) -> bool {
+    var x = Vector<u8>.create();
+    var y = Vector<u8>.create();
+    let _ = jsonNumber(mut x, a);
+    let _ = jsonNumber(mut y, b);
+    return x.view().compare(y.view()) < 0;
+}
+
+/// The indexes of `n` keys in json.Marshal's order.
+fn snapKeyOrder(keys: Slice<u64>) -> Result<Vector<usize>, AllocError> {
+    var order = Vector<usize>.create();
+    for (i in 0..keys.length) {
+        var at: usize = 0;
+        while (at < order.length && snapKeyLess(keys[order[at]], keys[i])) {
+            at += 1;
+        }
+        order.insert(at, i)?;
+    }
+    return Ok(order);
+}
+
+/// ConsumerState's JSON, bounded by the snapshot's last sequence (streamSnapshotV2's writeConsumerMsg): delivered,
+/// ack floor, pending ({"<stream seq>":{"Sequence":<delivery seq>,"Timestamp":<ns>}}) and redelivered, the maps in
+/// json.Marshal's key order and left out when empty.
+fn snapConsumerState(out: borrow mut Vector<u8>, st: borrow JsConsumerStore, last: u64) -> Result<void, AllocError> {
+    out.extend("{\"delivered\":".bytes())?;
+    snapPair(out, st.dCons, if (st.dStream < last) st.dStream else last)?;
+    out.extend(",\"ack_floor\":".bytes())?;
+    snapPair(out, st.afCons, if (st.afStream < last) st.afStream else last)?;
+    var keys = Vector<u64>.create();
+    for (p in st.pending.iter()) {
+        if (p.sseq <= last) {
+            keys.push(p.sseq)?;
+        }
+    }
+    if (keys.length > 0) {
+        out.extend(",\"pending\":{".bytes())?;
+        let order = snapKeyOrder(keys.view())?;
+        for (k in 0..order.length) {
+            let seq = keys[order[k]];
+            for (p in st.pending.iter()) {
+                if (p.sseq != seq) {
+                    continue;
+                }
+                if (k > 0) {
+                    out.push(44u8)?;
+                }
+                out.push(34u8)?;
+                jsonNumber(mut out, seq)?;
+                out.extend("\":{\"Sequence\":".bytes())?;
+                jsonNumber(mut out, p.dseq)?;
+                out.extend(",\"Timestamp\":".bytes())?;
+                jsonInt(mut out, p.ts)?;
+                out.push(125u8)?;
+            }
+        }
+        out.push(125u8)?;
+    }
+    var rkeys = Vector<u64>.create();
+    for (r in st.rdc.iter()) {
+        if (r.sseq <= last) {
+            rkeys.push(r.sseq)?;
+        }
+    }
+    if (rkeys.length > 0) {
+        out.extend(",\"redelivered\":{".bytes())?;
+        let order = snapKeyOrder(rkeys.view())?;
+        for (k in 0..order.length) {
+            let seq = rkeys[order[k]];
+            if (k > 0) {
+                out.push(44u8)?;
+            }
+            out.push(34u8)?;
+            jsonNumber(mut out, seq)?;
+            out.extend("\":".bytes())?;
+            jsonNumber(mut out, jcGet(borrow st.rdc, seq))?;
+        }
+        out.push(125u8)?;
+    }
+    return out.push(125u8);
+}
+
+/// A signed integer's JSON.
+fn jsonInt(out: borrow mut Vector<u8>, v: i64) -> Result<void, AllocError> {
+    if (v < 0) {
+        out.push(45u8)?;
+        return jsonNumber(mut out, truncate<u64>(0 - (v + 1)) + 1);
+    }
+    return jsonNumber(mut out, truncate<u64>(v));
+}
+
+/// A snapshot request's integer option: Go's unmarshal error for another kind, or a number that is not an int.
+fn snapIntOpt(doc: borrow JsonValue?, body: Slice<u8>, key: StringView) -> Result<i64, JsError> {
+    let v = jsOpt(doc, key) ?? { return Ok(0); };
+    if (v.isNull()) {
+        return Ok(0);
+    }
+    match (v.asI64()) {
+        Some(n) => { return Ok(n); }
+        null => {}
+    }
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal ");
+    let _ = d.append(jsGoKind(v));
+    if (v.isNumber()) {
+        let _ = d.append(" ");
+        let _ = d.append(mpNumberText(body, key).view());
+    }
+    let _ = d.append(" into Go struct field JSApiStreamSnapshotRequest.");
+    let _ = d.append(key);
+    let _ = d.append(" of type int");
+    return Err(jsInvalidJson(d.view()));
+}
+
+/// A snapshot request's other options: Go's unmarshal error for a value of the wrong kind.
+fn snapKindOpt(doc: borrow JsonValue?, key: StringView, string: bool) -> Result<void, JsError> {
+    let v = jsOpt(doc, key) ?? { return Ok(); };
+    if (v.isNull() || (string && v.isString()) || (!string && v.isBool())) {
+        return Ok();
+    }
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal ");
+    let _ = d.append(jsGoKind(v));
+    let _ = d.append(" into Go struct field JSApiStreamSnapshotRequest.");
+    let _ = d.append(key);
+    let _ = d.append(if (string) " of type string" else " of type bool");
+    return Err(jsInvalidJson(d.view()));
+}
+
+impl JetStream {
+    /// jsStreamSnapshotRequest: the stream's configuration and state answered, the snapshot_create advisory, then
+    /// the snapshot sent once its deliver subject has interest (or two seconds on).
+    fn jsStreamSnapshot(borrow mut this, req: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_snapshot_response";
+        let account = req.account;
+        let reply = req.reply.view();
+        let body = req.body.view();
+        if (directLevelTooHigh(req.hdr.view())) {
+            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), "");
+        }
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        if (jsEmptyRequest(body)) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), "");
+        }
+        let index = match (this.streamIndex(account, name)) {
+            Some(i) => i,
+            null => { return this.jsFail(account, reply, kind, jsError(404, 10059, "stream not found"), ""); }
+        };
+        let known = ["deliver_subject", "no_consumers", "chunk_size", "window_size", "jsck"];
+        let opts = match (jsOptions(body, known[..], "JSApiStreamSnapshotRequest")) {
+            Ok(o) => o,
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        };
+        var chunk: i64 = 0;
+        var window: i64 = 0;
+        let checked = snapKindOpt(borrow opts, "deliver_subject", true).isOk() &&
+            snapKindOpt(borrow opts, "no_consumers", false).isOk() && snapKindOpt(borrow opts, "jsck", false).isOk();
+        if (!checked) {
+            let keys = ["deliver_subject", "no_consumers", "jsck"];
+            for (k in 0..keys.length) {
+                match (snapKindOpt(borrow opts, keys[k], k == 0)) {
+                    Ok() => {}
+                    Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+                }
+            }
+        }
+        match (snapIntOpt(borrow opts, body, "chunk_size")) {
+            Ok(n) => { chunk = n; }
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        }
+        match (snapIntOpt(borrow opts, body, "window_size")) {
+            Ok(n) => { window = n; }
+            Err(e) => { return this.jsFail(account, reply, kind, e, ""); }
+        }
+        let deliver = match (jsOptText(borrow opts, "deliver_subject")) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (!jsRepublishable(deliver.view())) {
+            return this.jsFail(account, reply, kind, jsError(400, 10015, "deliver subject not valid"), "");
+        }
+        let withConsumers = !jsOptBool(borrow opts, "no_consumers");
+        // The interest the router gave for the deliver subject (asked before this request), watched from now on.
+        var interest = false;
+        match (replace(mut this.pushHint, null)) {
+            Some(h) => {
+                if (h.account == account && h.subject.view() == deliver.view() && h.queue.length == 0) {
+                    interest = h.interest;
+                } else {
+                    this.pushHint = h;
+                }
+            }
+            null => {}
+        }
+        // streamSnapshot's clamps.
+        if (chunk == 0) {
+            chunk = SNAP_CHUNK;
+        }
+        if (window == 0) {
+            window = SNAP_WINDOW;
+        }
+        chunk = if (chunk < 1024) 1024 else if (chunk > 1048576) 1048576 else chunk;
+        window = if (window < 1024) 1024 else if (window > 33554432) 33554432 else window;
+        if (window < chunk) {
+            window = chunk;
+        }
+        let st = match (this.streams[index].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // The store's consumers (FastState's Consumers): direct consumers have none.
+        var stored: u64 = 0;
+        for (c in this.streams[index].consumers.iter()) {
+            if (!c.cfg.direct) {
+                stored += 1;
+            }
+        }
+        var stateJson = Vector<u8>.create();
+        var archived = Vector<u8>.create();
+        let none = Vector<SubjectState>.create();
+        let now = truncate<i64>(nowNs());
+        var ok = writeStreamState(mut stateJson, borrow st, stored, borrow none, false).isOk();
+        // state.json (its consumer count 0 without consumers), then the consumers.
+        var fileState = Vector<u8>.create();
+        ok = ok && writeStreamState(mut fileState, borrow st, if (withConsumers) stored else 0, borrow none, false)
+            .isOk() &&
+            archived.extend(ARCHIVE_MAGIC.bytes()).isOk() &&
+            snapEntry(mut archived, "state.json".bytes(), now, 0, 0, fileState.length).isOk() &&
+            archived.extend(fileState.view()).isOk();
+        if (withConsumers) {
+            for (c in this.streams[index].consumers.iter()) {
+                if (c.cfg.direct) {
+                    continue;
+                }
+                var entry = Vector<u8>.create();
+                var named = Vector<u8>.create();
+                ok = ok && entry.extend("{\"config\":".bytes()).isOk() &&
+                    writeConsumerCfg(mut entry, borrow c.cfg, "", JS_API_LEVEL).isOk() &&
+                    entry.extend(",\"state\":".bytes()).isOk() &&
+                    snapConsumerState(mut entry, borrow c.st, st.lastSeq).isOk() && entry.push(125u8).isOk() &&
+                    named.extend("consumers/".bytes()).isOk() && named.extend(c.name.view().bytes()).isOk() &&
+                    snapEntry(mut archived, named.view(), now, 0, 0, entry.length).isOk() &&
+                    archived.extend(entry.view()).isOk();
+            }
+        }
+        // The answer: the stream's configuration (as stored) and state.
+        var out = Vector<u8>.create();
+        ok = ok && apiHead(mut out, kind).isOk() && out.extend(",\"config\":".bytes()).isOk() &&
+            writeStreamCfg(mut out, borrow this.streams[index].cfg, "", JS_API_LEVEL).isOk() &&
+            out.extend(",\"state\":".bytes()).isOk() && out.extend(stateJson.view()).isOk() && out.push(125u8).isOk();
+        var ack = Vector<u8>.create();
+        ok = ok && ack.extend("$JS.SNAPSHOT.ACK.".bytes()).isOk() && ack.extend(name).isOk() && ack.push(46u8).isOk() &&
+            eventId(mut ack).isOk();
+        var info = Vector<u8>.create();
+        ok = ok && info.extend(if (this.jsReqInfo.length > 0) this.jsReqInfo.view() else "{}".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        // The snapshot_create advisory.
+        var adv = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let aok = JetStream.jsEventHead(mut adv, "io.nats.jetstream.advisory.v1.snapshot_create").isOk() &&
+            jsonKey(mut adv, "stream", false).isOk() && jsonText(mut adv, name).isOk() &&
+            jsonKey(mut adv, "state", false).isOk() && adv.extend(stateJson.view()).isOk() &&
+            jsonKey(mut adv, "client", false).isOk() && adv.extend(info.view()).isOk() &&
+            this.jsDomainField(mut adv).isOk() && adv.push(125u8).isOk() &&
+            subject.extend("$JS.EVENT.ADVISORY.STREAM.SNAPSHOT_CREATE.".bytes()).isOk() && subject.extend(name).isOk();
+        if (!aok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsAdvise(account, subject, adv)?;
+        // The acks' subscription, in the stream's account.
+        var acks = copyBytesOf(ack.view());
+        if (!acks.extend(".>".bytes()).isOk() || !this.out.push(Cmd.JsSub(account, acks)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let first = if (st.firstSeq == 0) 1 else st.firstSeq;
+        let serve = SnapshotServe {
+            account: account,
+            stream: copyBytesOf(name),
+            deliver: deliver,
+            ack: ack,
+            info: info,
+            chunk: truncate<usize>(chunk),
+            slots: truncate<usize>(window / chunk),
+            maxSlots: truncate<usize>(window / chunk),
+            index: 1,
+            next: first,
+            last: st.lastSeq,
+            archived: false,
+            raw: archived,
+            packed: Vector<u8>.create(),
+            waitUntil: if (interest) 0 else now + SNAP_INTEREST_WAIT,
+            ackAt: now + SNAP_ACK_TIMEOUT,
+            sentFull: false,
+            streamed: false,
+            start: now,
+        };
+        if (!this.snapshots.push(serve).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (interest) {
+            return this.snapshotPump(this.snapshots.length - 1);
+        }
+        return Ok();
+    }
+
+    /// The archive grown by messages (a step's worth) or ended, and what fills a block compressed: until a chunk is
+    /// ready or nothing is left.
+    fn snapshotFill(borrow mut this, k: usize) -> Result<void, RouterError> {
+        while (this.snapshots[k].packed.length < this.snapshots[k].chunk &&
+            !(this.snapshots[k].archived && this.snapshots[k].raw.length == 0)) {
+            if (!this.snapshots[k].archived && this.snapshots[k].raw.length < S2_WRITER_BLOCK) {
+                this.snapshotMessages(k)?;
+                continue;
+            }
+            // A block's worth (or the rest, once the archive is complete) compressed.
+            let raw = replace(mut this.snapshots[k].raw, Vector<u8>.create());
+            let cut = if (raw.length > S2_WRITER_BLOCK) S2_WRITER_BLOCK else raw.length;
+            var packed = replace(mut this.snapshots[k].packed, Vector<u8>.create());
+            if (!this.snapshots[k].streamed) {
+                this.snapshots[k].streamed = true;
+                if (s2StreamId(mut packed).isErr()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            if (s2Chunk(raw.view()[0..cut], true, mut packed).isErr()) {
+                return Err(RouterError.NoMemory);
+            }
+            var rest = Vector<u8>.create();
+            if (!rest.extend(raw.view()[cut..raw.length]).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            this.snapshots[k].raw = rest;
+            this.snapshots[k].packed = packed;
+        }
+        return Ok();
+    }
+
+    /// Messages added to the archive: a step's worth, or until a block is full; at the last sequence (or the
+    /// stream gone), the entry that ends it.
+    fn snapshotMessages(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let index = match (this.streamIndex(this.snapshots[k].account, this.snapshots[k].stream.view())) {
+            Some(i) => i,
+            null => {
+                return this.snapshotEnd(k);
+            }
+        };
+        var n: u64 = 0;
+        while (n < SNAP_STEP && this.snapshots[k].raw.length < S2_WRITER_BLOCK) {
+            let seq = this.snapshots[k].next;
+            if (seq > this.snapshots[k].last || this.snapshots[k].last == 0) {
+                return this.snapshotEnd(k);
+            }
+            var skip: u64 = 0;
+            match (this.streams[index].store.loadNextMsg(">".bytes(), seq, mut skip)) {
+                Ok(sm) => {
+                    // Concurrent publishes past the snapshot's range are not in it.
+                    if (sm.seq > this.snapshots[k].last) {
+                        return this.snapshotEnd(k);
+                    }
+                    let raw = borrow mut this.snapshots[k].raw;
+                    let ok = snapEntry(mut raw, sm.subject.view(), sm.ts, sm.seq, sm.hdr.length, sm.msg.length)
+                        .isOk() && raw.extend(sm.hdr.view()).isOk() && raw.extend(sm.msg.view()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.snapshots[k].next = sm.seq + 1;
+                }
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {
+                    return this.snapshotEnd(k);
+                }
+            }
+            n += 1;
+        }
+        return Ok();
+    }
+
+    /// The end of backup sentinel: an entry of all zeros.
+    fn snapshotEnd(borrow mut this, k: usize) -> Result<void, RouterError> {
+        if (snapEntry(mut this.snapshots[k].raw, "".bytes(), 0, 0, 0, 0).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.snapshots[k].archived = true;
+        return Ok();
+    }
+
+    /// streamSnapshot's loop: while a slot is free, a full chunk with its ack subject; the shorter last one without,
+    /// and the end.
+    fn snapshotPump(borrow mut this, k: usize) -> Result<void, RouterError> {
+        while (this.snapshots[k].slots > 0) {
+            this.snapshotFill(k)?;
+            let size = this.snapshots[k].chunk;
+            this.snapshots[k].slots -= 1;
+            let account = this.snapshots[k].account;
+            let to = copyBytesOf(this.snapshots[k].deliver.view());
+            if (this.snapshots[k].packed.length >= size) {
+                let packed = replace(mut this.snapshots[k].packed, Vector<u8>.create());
+                var chunk = Vector<u8>.create();
+                var rest = Vector<u8>.create();
+                var reply = copyBytesOf(this.snapshots[k].ack.view());
+                let ok = chunk.extend(packed.view()[0..size]).isOk() &&
+                    rest.extend(packed.view()[size..packed.length]).isOk() && reply.push(46u8).isOk() &&
+                    jsonNumber(mut reply, size as u64).isOk() && reply.push(46u8).isOk() &&
+                    jsonNumber(mut reply, this.snapshots[k].index).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.snapshots[k].packed = rest;
+                this.snapshots[k].index += 1;
+                this.snapshots[k].sentFull = true;
+                this.snapshots[k].ackAt = truncate<i64>(nowNs()) + SNAP_ACK_TIMEOUT;
+                if (!this.out.push(Cmd.JsMsg(account, to, reply, -1, chunk, Vector<u8>.create())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                continue;
+            }
+            // The last of it: what is left, without a reply, then the end.
+            let packed = replace(mut this.snapshots[k].packed, Vector<u8>.create());
+            if (packed.length > 0) {
+                if (!this.out.push(Cmd.JsMsg(account, to, Vector<u8>.create(), -1, packed, Vector<u8>.create()))
+                    .isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            let status = if (this.snapshots[k].sentFull) "NATS/1.0 204\r\n\r\n" else "";
+            return this.snapshotDone(k, status, "");
+        }
+        return Ok();
+    }
+
+    /// The end message (its status header, if any), the snapshot_complete advisory (with the error), and the
+    /// snapshot's subscription and watch gone.
+    fn snapshotDone(borrow mut this, k: usize, status: StringView, err: StringView) -> Result<void, RouterError> {
+        let s = this.snapshots.remove(k);
+        var hdr = Vector<u8>.create();
+        if (!hdr.extend(status.bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let hlen: i64 = if (hdr.length > 0) truncate<i64>(hdr.length) else -1;
+        var acks = copyBytesOf(s.ack.view());
+        let ok = acks.extend(".>".bytes()).isOk() &&
+            this.out.push(Cmd.JsMsg(
+                s.account, copyBytesOf(s.deliver.view()), Vector<u8>.create(), hlen, hdr,
+                Vector<u8>.create(),
+            )).isOk() &&
+            this.out.push(Cmd.JsUnsub(s.account, acks)).isOk() &&
+            this.out.push(Cmd.JsUnwatch(s.account, copyBytesOf(s.deliver.view()), Vector<u8>.create())).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        let end = truncate<i64>(nowNs());
+        var adv = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        var aok = JetStream.jsEventHead(mut adv, "io.nats.jetstream.advisory.v1.snapshot_complete").isOk() &&
+            jsonKey(mut adv, "stream", false).isOk() && jsonText(mut adv, s.stream.view()).isOk() &&
+            jsonKey(mut adv, "start", false).isOk() && jsonTime(mut adv, s.start).isOk() &&
+            jsonKey(mut adv, "end", false).isOk() && jsonTime(mut adv, end).isOk() &&
+            jsonKey(mut adv, "client", false).isOk() && adv.extend(s.info.view()).isOk() &&
+            this.jsDomainField(mut adv).isOk();
+        if (err.length() > 0) {
+            aok = aok && jsonKey(mut adv, "error", false).isOk() && jsonText(mut adv, err.bytes()).isOk();
+        }
+        aok = aok && adv.push(125u8).isOk() &&
+            subject.extend("$JS.EVENT.ADVISORY.STREAM.SNAPSHOT_COMPLETE.".bytes()).isOk() &&
+            subject.extend(s.stream.view()).isOk();
+        if (!aok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(s.account, subject, adv);
+    }
+
+    /// An ack of a snapshot chunk ($JS.SNAPSHOT.ACK.<stream>.<nuid>.<size>.<index>): a slot free again; true when it
+    /// was one.
+    fn snapshotAck(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let pre = "$JS.SNAPSHOT.ACK.".bytes();
+        if (subject.length <= pre.length || subject[0..pre.length] != pre) {
+            return Ok(false);
+        }
+        for (k in 0..this.snapshots.length) {
+            let a = this.snapshots[k].ack.view();
+            if (this.snapshots[k].account == w.account && subject.length > a.length + 1 &&
+                subject[0..a.length] == a && subject[a.length] == 46u8) {
+                if (this.snapshots[k].slots < this.snapshots[k].maxSlots) {
+                    this.snapshots[k].slots += 1;
+                }
+                if (this.snapshots[k].waitUntil == 0) {
+                    this.snapshotPump(k)?;
+                }
+                return Ok(true);
+            }
+        }
+        return Ok(true);
+    }
+
+    /// A deliver subject's interest changed: a snapshot waiting for it starts; one under way stops (the receiver
+    /// appears to have gone away).
+    fn snapshotInterest(borrow mut this, account: u32, subject: Slice<u8>) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.snapshots.length) {
+            if (this.snapshots[k].account != account || this.snapshots[k].deliver.view() != subject) {
+                k += 1;
+                continue;
+            }
+            if (this.snapshots[k].waitUntil != 0) {
+                this.snapshots[k].waitUntil = 0;
+                this.snapshots[k].ackAt = truncate<i64>(nowNs()) + SNAP_ACK_TIMEOUT;
+                let before = this.snapshots.length;
+                this.snapshotPump(k)?;
+                if (this.snapshots.length < before) {
+                    continue;
+                }
+                k += 1;
+                continue;
+            }
+            this.snapshotDone(k, "NATS/1.0 408 No Interest\r\n\r\n", "no interest")?;
+        }
+        return Ok();
+    }
+
+    /// The snapshots' timers: the wait for interest over (sent regardless), and acks that stopped coming while no
+    /// slot is free (408 No Flow Response).
+    fn snapshotDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.snapshots.length) {
+            if (this.snapshots[k].waitUntil != 0) {
+                if (now >= this.snapshots[k].waitUntil) {
+                    this.snapshots[k].waitUntil = 0;
+                    this.snapshots[k].ackAt = now + SNAP_ACK_TIMEOUT;
+                    let before = this.snapshots.length;
+                    this.snapshotPump(k)?;
+                    if (this.snapshots.length < before) {
+                        continue;
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            if (this.snapshots[k].slots == 0 && now >= this.snapshots[k].ackAt) {
+                this.snapshotDone(k, "NATS/1.0 408 No Flow Response\r\n\r\n", "no flow response")?;
+                continue;
+            }
+            k += 1;
+        }
+        return Ok();
+    }
+
+    /// The snapshots' next timer (0 for none).
+    fn jsNextSnapshot(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (s in this.snapshots.iter()) {
+            let at = if (s.waitUntil != 0) s.waitUntil else if (s.slots == 0) s.ackAt else 0;
+            if (at != 0 && (next == 0 || at < next)) {
+                next = at;
+            }
+        }
+        return next;
+    }
+}
