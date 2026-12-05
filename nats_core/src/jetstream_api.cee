@@ -298,6 +298,8 @@ public struct JetStream {
     jsDisabled: bool;
     /// The stream snapshots being sent (snapshot.cee).
     snapshots: Vector<SnapshotServe>;
+    /// Restores under way ($JS.API.STREAM.RESTORE).
+    restores: Vector<RestoreServe>;
 }
 
 const OUT_STORED: u8 = 0;
@@ -890,6 +892,7 @@ impl JetStream {
             jsPeerRemoves: Vector<PeerRemoveReply>.create(),
             jsDisabled: false,
             snapshots: Vector<SnapshotServe>.create(),
+            restores: Vector<RestoreServe>.create(),
         };
         for (a in 0..names.length) {
             var on = false;
@@ -1016,6 +1019,9 @@ impl JetStream {
             return this.jsApi(w);
         }
         if (this.snapshotAck(w)?) {
+            return Ok();
+        }
+        if (this.restoreChunk(w)?) {
             return Ok();
         }
         if (this.jsSyncWork(w)?) {
@@ -1176,6 +1182,9 @@ impl JetStream {
             }
             if (op == "SNAPSHOT".bytes()) {
                 return this.jsStreamSnapshot(req, name);
+            }
+            if (op == "RESTORE".bytes() && !this.jsClustered) {
+                return this.jsStreamRestore(req, name);
             }
         }
         if (tokens.length == 5 && tokens[0] == "CONSUMER".bytes() && tokens[1] == "LEADER".bytes() &&
@@ -1528,6 +1537,31 @@ impl JetStream {
         created: i64,
         kind: StringView,
     ) -> Result<void, RouterError> {
+        let index = match (this.jsMakeStream(account, cfg, created, true)?) {
+            Some(i) => i,
+            null => {
+                return this.jsFail(
+                    account,
+                    reply,
+                    kind,
+                    jsError(500, 10049, "could not create storage directory for stream"),
+                    "",
+                );
+            }
+        };
+        this.jsStreamAction(index, "create", "CREATED")?;
+        return this.jsCreated(account, reply, index, kind, true);
+    }
+
+    /// A stream made (addStream): its store (and directory, for a file stream), and unless it is being restored
+    /// its subscriptions and its mirror's or sources' syncs; its index, null when its directory could not be made.
+    fn jsMakeStream(
+        borrow mut this,
+        account: u32,
+        cfg: StreamCfg,
+        created: i64,
+        active: bool,
+    ) -> Result<usize?, RouterError> {
         var store = MemStore.create(jsStoreConfig(borrow cfg));
         var disk: StreamDisk? = null;
         if (!jsMemoryStorage(borrow cfg)) {
@@ -1536,26 +1570,14 @@ impl JetStream {
             match (this.jsCreateDisk(account, borrow cfg, created)) {
                 Ok(d) => { disk = d; }
                 Err(DiskError.NoMemory) => { return Err(RouterError.NoMemory); }
-                Err(_) => {
-                    return this.jsFail(
-                        account,
-                        reply,
-                        kind,
-                        jsError(500, 10049, "could not create storage directory for stream"),
-                        "",
-                    );
-                }
+                Err(_) => { return Ok(null); }
             }
-        }
-        this.jsSubscribe(account, borrow cfg.subjects, true)?;
-        if (cfg.allowDirect) {
-            this.jsDirectSubs(account, cfg.name.view(), true)?;
         }
         let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
             infoSub: false,
-            subscribed: !this.jsFollowing,
+            subscribed: false,
             cfg: cfg,
             created: created,
             store: store,
@@ -1575,10 +1597,42 @@ impl JetStream {
             return Err(RouterError.NoMemory);
         }
         let index = this.streams.length - 1;
+        if (active) {
+            this.jsActivateStream(index)?;
+        }
+        return Ok(index);
+    }
+
+    /// A stream set working (setLeader; a restored one's completeRestore): its subjects and direct gets
+    /// subscribed, its mirror or sources synced, and its consumers (a restore's) working too.
+    fn jsActivateStream(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let subjects = match (copyTexts(borrow this.streams[index].cfg.subjects)) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.jsSubscribe(account, borrow subjects, true)?;
+        if (this.streams[index].cfg.allowDirect) {
+            let name = copyText(this.streams[index].cfg.name.view());
+            this.jsDirectSubs(account, name.view(), true)?;
+        }
+        this.streams[index].subscribed = !this.jsFollowing;
         this.jsSeedSourceState(index)?;
         this.jsSyncStart(index)?;
-        this.jsStreamAction(index, "create", "CREATED")?;
-        return this.jsCreated(account, reply, index, kind, true);
+        let now = truncate<i64>(nowNs());
+        for (i in 0..this.streams[index].consumers.length) {
+            {
+                let c = borrow mut this.streams[index].consumers[i];
+                if (c.pending.length > 0) {
+                    c.ptmrAt = now + jcPendingDelay(c);
+                }
+            }
+            this.jsRecount(index, i)?;
+            this.jsPushStarts(index, i);
+            this.jsArmDeletion(index, i);
+            this.jsAckSubs(index, i, true)?;
+        }
+        return Ok();
     }
 
     /// A create's or an update's answer: the stream's info (and did_create for a create).
@@ -2736,13 +2790,11 @@ impl JetStream {
         var consumers = found.consumers;
         let dir = found.dir.view();
         let name = found.name.view();
+        // As stored: recoverStream sets no metadata of its own.
         var given = match (decodeStreamCfg(rec.meta.view())) {
             Ok(c) => c,
             Err(_) => { return Ok(); }
         };
-        if (setStaticMetadata(mut given).isErr()) {
-            return Err(RouterError.NoMemory);
-        }
         // A clustered stream carries its placement (the meta leader's to act on).
         if (this.jsClustered && given.unsupported.view() == "placement") {
             given.unsupported.clear();
@@ -2878,8 +2930,8 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
-        if (c.pending.length > 0 && c.cfg.ackWait > 0) {
-            c.ptmrAt = truncate<i64>(nowNs()) + c.ackWaitFor(0);
+        if (c.pending.length > 0) {
+            c.ptmrAt = truncate<i64>(nowNs()) + jcPendingDelay(borrow c);
         }
         c.st = st;
         // Encrypted now but not on disk, or under the other cipher or the previous key: written again with a new

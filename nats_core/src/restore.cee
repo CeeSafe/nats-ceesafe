@@ -1,0 +1,1128 @@
+// Stream restores (PLAN.md, phase 4 step 8b): $JS.API.STREAM.RESTORE, as nats-server 4d4596372 takes them
+// (jetstream_api.go's jsStreamRestoreRequest and processStreamRestore, stream_backup.go's RestoreStreamV2).
+//
+// The request names the stream's configuration; the answer names the subject the snapshot goes to
+// ($JS.SNAPSHOT.RESTORE.<stream>.<nuid>), in chunks, each with a reply (acknowledged with an empty message) and an
+// empty one at the end, whose reply gets the outcome: the stream's info, or the error. The chunks are taken as they
+// come: the S2 stream decoded, the archive read entry by entry (state.json, then the consumers, then the messages, to
+// the entry that ends it). The stream is made once state.json is read, and works (subscribed, its consumers too) as
+// soon as the archive ends or fails; what it holds by then stays. Five seconds without a chunk stops the restore.
+
+import json.Json;
+import json.JsonValue;
+
+/// processStreamRestore's activityInterval.
+const RESTORE_STALL: i64 = 5000000000;
+/// archive's maxNameLen.
+const ARCHIVE_MAX_NAME: u64 = 1048576;
+
+/// What the restore reads next: the S2 stream's first bytes (to tell the format), state.json, a consumer, a message;
+/// or nothing more (it ended).
+const RS_DETECT: u8 = 0;
+const RS_STATE: u8 = 1;
+const RS_CONSUMER: u8 = 2;
+const RS_MESSAGE: u8 = 3;
+const RS_ENDED: u8 = 4;
+
+/// A restore under way: the stream's account, name and checked configuration, the chunks' subject, the requester
+/// (forAdvisory), when it began, the bytes taken, when it stalls; the compressed bytes not yet decoded, whether the
+/// S2 stream's identifier was read, the archive's bytes and how far they were read; what comes next, the error once
+/// it failed, whether the stream was made, the consumers still to come, the sequences state.json gave and the last
+/// one stored.
+struct RestoreServe {
+    account: u32;
+    stream: Vector<u8>;
+    cfg: StreamCfg;
+    subject: Vector<u8>;
+    info: Vector<u8>;
+    start: i64;
+    total: u64;
+    stallAt: i64;
+    packed: Vector<u8>;
+    idSeen: bool;
+    raw: Vector<u8>;
+    at: usize;
+    phase: u8;
+    err: JsError?;
+    made: bool;
+    consumers: u64;
+    firstSeq: u64;
+    lastSeq: u64;
+    lseq: u64;
+}
+
+/// The S2 stream's errors (klauspost/compress's ErrCorrupt, ErrCRC, ErrUnsupported).
+enum RsS2 {
+    Corrupt,
+    Crc,
+    Unsupported,
+    NoMemory,
+}
+
+fn rsS2Text(e: RsS2) -> StringView => match (e) {
+    RsS2.Corrupt => "s2: corrupt input",
+    RsS2.Crc => "s2: corrupt input, crc mismatch",
+    RsS2.Unsupported => "s2: unsupported input",
+    RsS2.NoMemory => "s2: out of memory",
+};
+
+/// The S2 stream's complete chunks decoded onto `raw` (s2.Reader): the stream identifier first, data chunks
+/// (compressed or not) checked against their checksums, padding and skippable chunks passed over. At the end of
+/// the input (eof), a chunk cut short is corrupt.
+fn rsUnframe(
+    packed: borrow mut Vector<u8>,
+    idSeen: borrow mut bool,
+    raw: borrow mut Vector<u8>,
+    eof: bool,
+) -> Result<void, RsS2> {
+    var at: usize = 0;
+    var failed: RsS2? = null;
+    while (packed.length - at >= 4) {
+        let kind = packed[at];
+        let length = (packed[at + 1] as usize) | ((packed[at + 2] as usize) << 8) | ((packed[at + 3] as usize) << 16);
+        if (packed.length - at - 4 < length) {
+            break;
+        }
+        let body = packed.view()[at + 4..at + 4 + length];
+        at += 4 + length;
+        if (!idSeen && kind != 0xFF) {
+            failed = RsS2.Corrupt;
+            break;
+        }
+        if (kind == 0xFF) {
+            if (length != 6) {
+                failed = RsS2.Corrupt;
+                break;
+            }
+            if (body != "S2sTwO".bytes() && body != "sNaPpY".bytes()) {
+                failed = RsS2.Unsupported;
+                break;
+            }
+            idSeen = true;
+            continue;
+        }
+        if (kind == 0x00 || kind == 0x01) {
+            if (length < 4) {
+                failed = RsS2.Corrupt;
+                break;
+            }
+            let sum = (body[0] as u32) | ((body[1] as u32) << 8) | ((body[2] as u32) << 16) | ((body[3] as u32) << 24);
+            let from = raw.length;
+            if (kind == 0x00) {
+                match (s2DecodeBlock(body[4..body.length], S2_MAX_BLOCK, raw)) {
+                    Ok() => {}
+                    Err(S2Error.NoMemory) => {
+                        failed = RsS2.NoMemory;
+                        break;
+                    }
+                    Err(_) => {
+                        failed = RsS2.Corrupt;
+                        break;
+                    }
+                }
+            } else {
+                if (length - 4 > S2_MAX_BLOCK) {
+                    failed = RsS2.Corrupt;
+                    break;
+                }
+                if (!raw.extend(body[4..body.length]).isOk()) {
+                    failed = RsS2.NoMemory;
+                    break;
+                }
+            }
+            if (s2Checksum(raw.view()[from..raw.length]) != sum) {
+                failed = RsS2.Crc;
+                break;
+            }
+            continue;
+        }
+        if (kind < 0x80) {
+            failed = RsS2.Unsupported;
+            break;
+        }
+        // Padding and skippable chunks.
+    }
+    match (failed) {
+        Some(e) => { return Err(e); }
+        null => {}
+    }
+    var rest = Vector<u8>.create();
+    if (!rest.extend(packed.view()[at..packed.length]).isOk()) {
+        return Err(RsS2.NoMemory);
+    }
+    packed = rest;
+    if (eof && packed.length > 0) {
+        return Err(RsS2.Corrupt);
+    }
+    return Ok();
+}
+
+/// A uvarint at `at` (binary.ReadUvarint): its value and length; 0 for the length when the bytes stop first, and
+/// null for one that overflows.
+fn rsUvarint(b: Slice<u8>, at: usize) -> (u64, usize)? {
+    var value: u64 = 0;
+    var shift: u64 = 0;
+    var i: usize = 0;
+    while (at + i < b.length) {
+        let c = b[at + i];
+        if (i == 9 && c > 1) {
+            return null;
+        }
+        value = value | (((c & 0x7F) as u64) << shift);
+        i += 1;
+        if (c < 0x80) {
+            return (value, i);
+        }
+        if (i == 10) {
+            return null;
+        }
+        shift += 7;
+    }
+    return (0u64, 0usize);
+}
+
+/// An archive entry's header (archive.Reader's Next): its name, time, sequence, header and payload sizes, and where
+/// its bytes start.
+struct RsEntry {
+    nameStart: usize;
+    nameEnd: usize;
+    ts: i64;
+    seq: u64;
+    hdr: u64;
+    payload: u64;
+    data: usize;
+}
+
+/// The next entry's header at `at`: null while its bytes have not all come; at the end of the input an error (EOF
+/// where the archive simply stops, archive: invalid archive stream where an entry is cut short), as for one that
+/// does not hold together.
+fn rsEntry(b: Slice<u8>, at: usize, eof: bool) -> Result<RsEntry?, StringView> {
+    var fields: [u64; 5] = [0, 0, 0, 0, 0];
+    var p = at;
+    for (f in 0..5) {
+        match (rsUvarint(b, p)) {
+            Some((v, n)) => {
+                if (n == 0) {
+                    if (!eof) {
+                        return Ok(null);
+                    }
+                    return Err(if (f == 0 && p == b.length) "EOF" else "archive: invalid archive stream");
+                }
+                fields[f] = v;
+                p += n;
+            }
+            null => { return Err("archive: invalid archive stream"); }
+        }
+    }
+    let big: u64 = 9223372036854775807;
+    if (fields[0] > ARCHIVE_MAX_NAME || fields[3] > big || fields[4] > big || fields[3] + fields[4] > big) {
+        return Err("archive: invalid archive stream");
+    }
+    let nameLen = fields[0] as usize;
+    if (b.length - p < nameLen) {
+        if (!eof) {
+            return Ok(null);
+        }
+        return Err("archive: invalid archive stream");
+    }
+    let zz = fields[1];
+    let ts: i64 = if ((zz & 1) != 0) -1 - truncate<i64>(zz >> 1) else truncate<i64>(zz >> 1);
+    return Ok(RsEntry {
+        nameStart: p,
+        nameEnd: p + nameLen,
+        ts: ts,
+        seq: fields[2],
+        hdr: fields[3],
+        payload: fields[4],
+        data: p + nameLen,
+    });
+}
+
+/// "restore failed: <what>" (NewJSStreamRestoreError).
+fn rsFailed(what: StringView) -> JsError => jsErrorWith(500, 10062, "restore failed: ", what);
+
+/// fmt's %q of a name.
+fn rsQuoted(out: borrow mut String, name: Slice<u8>) -> Result<void, AllocError> {
+    var q = Vector<u8>.create();
+    jsonText(mut q, name)?;
+    return out.append(StringView.fromUtf8(q.view()) ?? "\"\"");
+}
+
+/// A state.json field read as Go's decoder reads it into StreamState: absent or null is 0; another kind is its
+/// unmarshal error.
+fn rsStateField(o: borrow JsonValue, key: StringView, goType: StringView) -> Result<i64, String> {
+    let obj = o.asObject() ?? { return Ok(0); };
+    for (i in 0..obj.length()) {
+        if (!jsLowerEq(obj.keyAt(i), key)) {
+            continue;
+        }
+        let v = obj.valueAt(i);
+        if (v.isNull()) {
+            return Ok(0);
+        }
+        match (v.asI64()) {
+            Some(n) => {
+                if (n >= 0 || goType == "int") {
+                    return Ok(n);
+                }
+            }
+            null => {}
+        }
+        var d = jsCopy("error in state.json: json: cannot unmarshal ");
+        let _ = d.append(if (v.isNumber()) "number" else jsGoKind(v));
+        let _ = d.append(" into Go struct field StreamState.");
+        let _ = d.append(key);
+        let _ = d.append(" of type ");
+        let _ = d.append(goType);
+        return Err(d);
+    }
+    return Ok(0);
+}
+
+/// The value at `key` in an object (any case), if there.
+fn rsMember(o: borrow JsonValue, key: StringView) -> borrow(o) JsonValue? {
+    let obj = o.asObject() ?? { return null; };
+    for (i in 0..obj.length()) {
+        if (jsLowerEq(obj.keyAt(i), key)) {
+            return obj.valueAt(i);
+        }
+    }
+    return null;
+}
+
+/// A SequencePair's two numbers.
+fn rsPair(v: borrow JsonValue?) -> (u64, u64) {
+    let p = v ?? { return (0, 0); };
+    return (scNumber(p, "consumer_seq"), scNumber(p, "stream_seq"));
+}
+
+/// ConsumerState's JSON (delivered, ack_floor, pending and redelivered by stream sequence) as the store's state.
+fn rsConsumerState(v: borrow JsonValue) -> Result<JsConsumerStore, AllocError> {
+    var st = emptyConsumerStore();
+    let (dc, ds) = rsPair(rsMember(v, "delivered"));
+    let (ac, as_) = rsPair(rsMember(v, "ack_floor"));
+    st.dCons = dc;
+    st.dStream = ds;
+    st.afCons = ac;
+    st.afStream = as_;
+    match (rsMember(v, "pending")) {
+        Some(p) => {
+            match (p.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        let sseq = parseU64(o.keyAt(i).bytes()) ?? 0;
+                        let e = o.valueAt(i);
+                        let ts = match (rsMember(e, "timestamp")) {
+                            Some(t) => t.asI64() ?? 0,
+                            null => 0,
+                        };
+                        st.pending.push(JsPending { sseq: sseq, dseq: scNumber(e, "sequence"), ts: ts })?;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    match (rsMember(v, "redelivered")) {
+        Some(r) => {
+            match (r.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        let sseq = parseU64(o.keyAt(i).bytes()) ?? 0;
+                        let n = match (o.valueAt(i).asI64()) {
+                            Some(x) => if (x > 0) truncate<u64>(x) else 0,
+                            null => 0,
+                        };
+                        st.rdc.push(JsCount { sseq: sseq, n: n })?;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    // Kept in stream order, as the store keeps them.
+    var i: usize = 1;
+    while (i < st.pending.length) {
+        var j = i;
+        while (j > 0 && st.pending[j - 1].sseq > st.pending[j].sseq) {
+            let x = st.pending.remove(j);
+            st.pending.insert(j - 1, x)?;
+            j -= 1;
+        }
+        i += 1;
+    }
+    i = 1;
+    while (i < st.rdc.length) {
+        var j = i;
+        while (j > 0 && st.rdc[j - 1].sseq > st.rdc[j].sseq) {
+            let x = st.rdc.remove(j);
+            st.rdc.insert(j - 1, x)?;
+            j -= 1;
+        }
+        i += 1;
+    }
+    return Ok(st);
+}
+
+/// A decimal's value.
+fn parseU64(b: Slice<u8>) -> u64? {
+    if (b.length == 0 || b.length > 20) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (i in 0..b.length) {
+        if (b[i] < 48u8 || b[i] > 57u8) {
+            return null;
+        }
+        n = n.wrappingMul(10).wrappingAdd((b[i] - 48u8) as u64);
+    }
+    return n;
+}
+
+impl JetStream {
+    /// jsStreamRestoreRequest (one server): the request checked, the restore_create advisory, the chunks' subject
+    /// subscribed and answered.
+    fn jsStreamRestore(borrow mut this, req: borrow JsWork, name: Slice<u8>) -> Result<void, RouterError> {
+        let kind = "stream_restore_response";
+        let tail = ",\"deliver_subject\":\"\"";
+        let account = req.account;
+        let reply = req.reply.view();
+        let body = req.body.view();
+        if (directLevelTooHigh(req.hdr.view())) {
+            return this.jsFail(account, reply, kind, jsError(412, 10185, "JetStream minimum api level required"), tail);
+        }
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), tail);
+        }
+        if (jsEmptyRequest(body)) {
+            return this.jsFail(account, reply, kind, jsError(400, 10003, "bad request"), tail);
+        }
+        let known = ["config", "state"];
+        match (jsOptions(body, known[..], "JSApiStreamRestoreRequest")) {
+            Ok(_) => {}
+            Err(e) => { return this.jsFail(account, reply, kind, e, tail); }
+        }
+        // The configuration: StreamConfig's decoder, its errors named as the request's field.
+        let raw = match (msRaw(body, "config", "")) {
+            Ok(r) => r,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var given = match (decodeStreamCfg(raw.view())) {
+            Ok(c) => c,
+            Err(e) => {
+                var d = String.create();
+                let text = e.description.view();
+                let from = "StreamConfigRequest.";
+                match (text.indexOf(from)) {
+                    Some(at) => {
+                        let _ = d.append(text.slice(0, at));
+                        let _ = d.append("JSApiStreamRestoreRequest.config.");
+                        let _ = d.append(text.slice(at + from.length(), text.length()));
+                    }
+                    null => { let _ = d.append(text); }
+                }
+                return this.jsFail(
+                    account,
+                    reply,
+                    kind,
+                    JsError { code: e.code, errCode: e.errCode, description: d },
+                    tail,
+                );
+            }
+        };
+        if (given.name.view().length() == 0) {
+            given.name = copyText(StringView.fromUtf8(name) ?? "");
+        }
+        if (given.name.view().bytes() != name) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(400, 10056, "stream name in subject does not match request"),
+                tail,
+            );
+        }
+        for (i in 0..name.length) {
+            if (name[i] == 92u8 || name[i] == 47u8) {
+                return this.jsFail(
+                    account,
+                    reply,
+                    kind,
+                    jsError(400, 10128, "Stream name can not contain path separators"),
+                    tail,
+                );
+            }
+        }
+        let cfg = match (checkStreamCfg(borrow given)) {
+            Ok(c) => c,
+            Err(e) => { return this.jsFail(account, reply, kind, e, tail); }
+        };
+        if (this.streamIndex(account, name).isSome() || this.restoreIndex(account, name).isSome()) {
+            return this.jsFail(
+                account,
+                reply,
+                kind,
+                jsError(400, 10130, "stream name already in use, cannot restore"),
+                tail,
+            );
+        }
+        let now = truncate<i64>(nowNs());
+        var info = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        var ok = info.extend(if (this.jsReqInfo.length > 0) this.jsReqInfo.view() else "{}".bytes()).isOk() &&
+            subject.extend("$JS.SNAPSHOT.RESTORE.".bytes()).isOk() && subject.extend(name).isOk() &&
+            subject.push(46u8).isOk() && eventId(mut subject).isOk();
+        // The restore_create advisory.
+        var adv = Vector<u8>.create();
+        var advSubject = Vector<u8>.create();
+        ok = ok && JetStream.jsEventHead(mut adv, "io.nats.jetstream.advisory.v1.restore_create").isOk() &&
+            jsonKey(mut adv, "stream", false).isOk() && jsonText(mut adv, name).isOk() &&
+            jsonKey(mut adv, "client", false).isOk() && adv.extend(info.view()).isOk() &&
+            this.jsDomainField(mut adv).isOk() && adv.push(125u8).isOk() &&
+            advSubject.extend("$JS.EVENT.ADVISORY.STREAM.RESTORE_CREATE.".bytes()).isOk() &&
+            advSubject.extend(name).isOk();
+        var out = Vector<u8>.create();
+        ok = ok && apiHead(mut out, kind).isOk() && out.extend(",\"deliver_subject\":".bytes()).isOk() &&
+            jsonText(mut out, subject.view()).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsAdvise(account, advSubject, adv)?;
+        if (!this.out.push(Cmd.JsSub(account, copyBytesOf(subject.view()))).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let serve = RestoreServe {
+            account: account,
+            stream: copyBytesOf(name),
+            cfg: cfg,
+            subject: subject,
+            info: info,
+            start: now,
+            total: 0,
+            stallAt: now + RESTORE_STALL,
+            packed: Vector<u8>.create(),
+            idSeen: false,
+            raw: Vector<u8>.create(),
+            at: 0,
+            phase: RS_DETECT,
+            err: null,
+            made: false,
+            consumers: 0,
+            firstSeq: 0,
+            lastSeq: 0,
+            lseq: 0,
+        };
+        if (!this.restores.push(serve).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// The restore of a stream under way, by its account and name.
+    fn restoreIndex(borrow this, account: u32, name: Slice<u8>) -> usize? {
+        for (k in 0..this.restores.length) {
+            if (this.restores[k].account == account && this.restores[k].stream.view() == name) {
+                return k;
+            }
+        }
+        return null;
+    }
+
+    /// A message to a restore's subject (processChunk): true when it was one. A chunk is taken and acknowledged; one
+    /// without a reply stops the restore; the empty one ends the input, and its reply gets the outcome.
+    fn restoreChunk(borrow mut this, w: borrow JsWork) -> Result<bool, RouterError> {
+        let subject = w.subject.view();
+        let pre = "$JS.SNAPSHOT.RESTORE.".bytes();
+        if (subject.length <= pre.length || subject[0..pre.length] != pre) {
+            return Ok(false);
+        }
+        var found: usize? = null;
+        for (k in 0..this.restores.length) {
+            if (this.restores[k].account == w.account && this.restores[k].subject.view() == subject) {
+                found = k;
+            }
+        }
+        let k = found ?? { return Ok(true); };
+        if (w.reply.length == 0) {
+            var d = jsCopy("restore for stream '");
+            let ok = d.append(this.jsNames[w.account as usize].view()).isOk() && d.append(" > ").isOk() &&
+                d.append(StringView.fromUtf8(this.restores[k].stream.view()) ?? "").isOk() &&
+                d.append("' requires reply subject for each chunk").isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.restoreEnd(k, d.view(), true)?;
+            this.restoreDone(k, "".bytes())?;
+            return Ok(true);
+        }
+        if (w.body.length == 0) {
+            // The input's end: what is left read, then the outcome.
+            this.restoreEnd(k, "", false)?;
+            this.restoreDone(k, w.reply.view())?;
+            return Ok(true);
+        }
+        this.restores[k].total += w.body.length as u64;
+        this.restores[k].stallAt = truncate<i64>(nowNs()) + RESTORE_STALL;
+        if (this.restores[k].phase != RS_ENDED) {
+            if (!this.restores[k].packed.extend(w.body.view()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            this.restoreRead(k, false)?;
+        }
+        this.jsSend(w.account, w.reply.view(), Vector<u8>.create(), Counted.Uncounted)?;
+        return Ok(true);
+    }
+
+    /// The input stopped (its end, or `err` given: no reply, or stalled): what is left read to the end; an error
+    /// of the input's own comes first.
+    fn restoreEnd(borrow mut this, k: usize, err: StringView, input: bool) -> Result<void, RouterError> {
+        if (input) {
+            if (this.restores[k].phase != RS_ENDED) {
+                this.restoreFinish(k, rsFailed(err))?;
+            } else {
+                this.restores[k].err = rsFailed(err);
+            }
+            return Ok();
+        }
+        if (this.restores[k].phase != RS_ENDED) {
+            this.restoreRead(k, true)?;
+        }
+        return Ok();
+    }
+
+    /// The chunks taken so far decoded and read: the format told apart, then the archive's entries as far as they
+    /// have come (to its end, at `eof`).
+    fn restoreRead(borrow mut this, k: usize, eof: bool) -> Result<void, RouterError> {
+        {
+            let r = borrow mut this.restores[k];
+            match (rsUnframe(mut r.packed, mut r.idSeen, mut r.raw, eof)) {
+                Ok() => {}
+                Err(RsS2.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(e) => {
+                    // What decoded before the error is still read (a reader hands out each block as it comes).
+                    this.restoreEntries(k, false)?;
+                    if (this.restores[k].phase != RS_ENDED) {
+                        this.restoreFinish(k, rsFailed(rsS2Text(e)))?;
+                    }
+                    return Ok();
+                }
+            }
+        }
+        return this.restoreEntries(k, eof);
+    }
+
+    /// The archive's entries read as far as they have come.
+    fn restoreEntries(borrow mut this, k: usize, eof: bool) -> Result<void, RouterError> {
+        if (this.restores[k].phase == RS_DETECT) {
+            let have = this.restores[k].raw.length;
+            if (have < 8) {
+                if (eof) {
+                    return this.restoreFinish(k, rsFailed(if (have == 0) "EOF" else "unexpected EOF"));
+                }
+                return Ok();
+            }
+            if (this.restores[k].raw.view()[0..8] != ARCHIVE_MAGIC.bytes()) {
+                // The older form (a tar of the stream's directory): not taken yet.
+                return this.restoreFinish(k, rsFailed("snapshot format not supported"));
+            }
+            this.restores[k].at = 8;
+            this.restores[k].phase = RS_STATE;
+        }
+        loop {
+            if (this.restores[k].phase == RS_ENDED) {
+                return Ok();
+            }
+            let at = this.restores[k].at;
+            let e = match (rsEntry(this.restores[k].raw.view(), at, eof)) {
+                Ok(Some(e)) => e,
+                Ok(null) => { break; }
+                Err(text) => { return this.restoreFinish(k, rsFailed(text)); }
+            };
+            let size = e.hdr + e.payload;
+            let have = (this.restores[k].raw.length - e.data) as u64;
+            let phase = this.restores[k].phase;
+            if (phase == RS_MESSAGE) {
+                // The header's own checks come before its bytes are read.
+                match (this.restoreMessageCheck(k, borrow e)?) {
+                    Some(err) => { return this.restoreFinish(k, err); }
+                    null => {}
+                }
+                if (e.seq == 0) {
+                    this.restores[k].at = e.data;
+                    return this.restoreComplete(k);
+                }
+            }
+            if (have < size) {
+                if (!eof) {
+                    break;
+                }
+                let what = if (phase == RS_STATE) {
+                    rsFailed("error in state.json: archive: invalid archive stream")
+                } else if (phase == RS_CONSUMER) {
+                    this.restoreConsumerText(
+                        k,
+                        borrow e,
+                        "failed to decode consumer ",
+                        " state: archive: invalid archive stream",
+                    )
+                } else {
+                    this.restoreSeqText(e.seq, "failed to read message sequence ", ": archive: invalid archive stream")
+                };
+                return this.restoreFinish(k, what);
+            }
+            let end = e.data + truncate<usize>(size);
+            this.restores[k].at = end;
+            if (phase == RS_STATE) {
+                this.restoreState(k, borrow e)?;
+            } else if (phase == RS_CONSUMER) {
+                this.restoreConsumer(k, borrow e)?;
+            } else {
+                this.restoreMessage(k, borrow e)?;
+            }
+            // What was read is let go of now and then.
+            if (this.restores[k].at > 1048576 && this.restores[k].phase != RS_ENDED) {
+                let r = borrow mut this.restores[k];
+                var rest = Vector<u8>.create();
+                if (!rest.extend(r.raw.view()[r.at..r.raw.length]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                r.raw = rest;
+                r.at = 0;
+            }
+        }
+        return Ok();
+    }
+
+    /// "<prefix><seq><suffix>", failed.
+    fn restoreSeqText(borrow this, seq: u64, prefix: StringView, suffix: StringView) -> JsError {
+        var n = Vector<u8>.create();
+        let _ = jsonNumber(mut n, seq);
+        var d = jsCopy(prefix);
+        let _ = d.append(StringView.fromUtf8(n.view()) ?? "");
+        let _ = d.append(suffix);
+        return rsFailed(d.view());
+    }
+
+    /// "<prefix>%q<suffix>" of the consumer an entry names, failed.
+    fn restoreConsumerText(
+        borrow this,
+        k: usize,
+        e: borrow RsEntry,
+        prefix: StringView,
+        suffix: StringView,
+    ) -> JsError {
+        let raw = this.restores[k].raw.view();
+        var name = raw[e.nameStart..e.nameEnd];
+        let pre = "consumers/".bytes();
+        if (name.length >= pre.length && name[0..pre.length] == pre) {
+            name = name[pre.length..name.length];
+        }
+        var d = jsCopy(prefix);
+        let _ = rsQuoted(mut d, name);
+        let _ = d.append(suffix);
+        return rsFailed(d.view());
+    }
+
+    /// state.json: the stream's state checked, the stream made (restoring) and started at its first sequence.
+    fn restoreState(borrow mut this, k: usize, e: borrow RsEntry) -> Result<void, RouterError> {
+        let raw = copyBytesOf(this.restores[k].raw.view()[e.nameStart..e.nameEnd + truncate<usize>(e.hdr + e.payload)]);
+        let nameLen = e.nameEnd - e.nameStart;
+        let entryName = raw.view()[0..nameLen];
+        let payload = raw.view()[nameLen..raw.length];
+        if (entryName != "state.json".bytes()) {
+            return this.restoreFinish(k, rsFailed("expected state.json first"));
+        }
+        if (jsBlank(payload)) {
+            return this.restoreFinish(k, rsFailed("error in state.json: EOF"));
+        }
+        let syntax = goJsonError(payload, "unexpected EOF");
+        if (syntax.view().length() > 0) {
+            var d = jsCopy("error in state.json: ");
+            let _ = d.append(syntax.view());
+            return this.restoreFinish(k, rsFailed(d.view()));
+        }
+        let doc = match (Json.parse(payload)) {
+            Ok(d) => d,
+            Err(_) => { return this.restoreFinish(k, rsFailed("error in state.json: unexpected EOF")); }
+        };
+        var vals: [i64; 4] = [0, 0, 0, 0];
+        let keys = ["messages", "first_seq", "last_seq", "consumer_count"];
+        for (i in 0..4) {
+            match (rsStateField(borrow doc, keys[i], if (i == 3) "int" else "uint64")) {
+                Ok(n) => { vals[i] = n; }
+                Err(t) => { return this.restoreFinish(k, rsFailed(t.view().slice(15, t.view().length()))); }
+            }
+        }
+        let msgs = truncate<u64>(vals[0]);
+        let first = truncate<u64>(vals[1]);
+        let last = truncate<u64>(vals[2]);
+        if (vals[3] < 0) {
+            return this.restoreFinish(k, rsFailed("invalid stream state: negative consumer count"));
+        }
+        if (first == 0) {
+            if (last != 0 || msgs != 0) {
+                return this.restoreFinish(
+                    k,
+                    rsFailed("invalid stream state: inconsistent message count or sequence range"),
+                );
+            }
+        } else if (first > last) {
+            if (first - 1 != last || msgs != 0) {
+                return this.restoreFinish(
+                    k,
+                    rsFailed("invalid stream state: inconsistent message count or sequence range"),
+                );
+            }
+        } else if (msgs > last - first + 1) {
+            return this.restoreFinish(k, rsFailed("invalid stream state: message count exceeds sequence range"));
+        }
+        let account = this.restores[k].account;
+        let name = copyBytesOf(this.restores[k].stream.view());
+        if (this.streamIndex(account, name.view()).isSome()) {
+            return this.restoreFinish(k, jsError(400, 10130, "stream name already in use, cannot restore"));
+        }
+        let cfg = match (copyStreamCfg(borrow this.restores[k].cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (this.jsOverlaps(account, borrow cfg, null)) {
+            return this.restoreFinish(k, rsFailed("error adding stream: subjects overlap with an existing stream"));
+        }
+        let index = match (this.jsMakeStream(account, cfg, truncate<i64>(nowNs()), false)?) {
+            Some(i) => i,
+            null => {
+                return this.restoreFinish(
+                    k,
+                    rsFailed("error adding stream: could not create storage directory for stream"),
+                );
+            }
+        };
+        this.restores[k].made = true;
+        this.jsStreamAction(index, "create", "CREATED")?;
+        // Compact(FirstSeq): the stream starts there.
+        match (this.streams[index].store.compact(first)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        this.jsStoreEvents(index)?;
+        let r = borrow mut this.restores[k];
+        r.firstSeq = first;
+        r.lastSeq = last;
+        r.lseq = first.wrappingSub(1);
+        r.consumers = truncate<u64>(vals[3]);
+        r.phase = if (r.consumers > 0) RS_CONSUMER else RS_MESSAGE;
+        return Ok();
+    }
+
+    /// A consumer's entry (consumers/<name>): its configuration and state, the consumer made (restoring).
+    fn restoreConsumer(borrow mut this, k: usize, e: borrow RsEntry) -> Result<void, RouterError> {
+        let raw = copyBytesOf(this.restores[k].raw.view()[e.nameStart..e.nameEnd + truncate<usize>(e.hdr + e.payload)]);
+        let nameLen = e.nameEnd - e.nameStart;
+        let entryName = raw.view()[0..nameLen];
+        let payload = raw.view()[nameLen..raw.length];
+        let pre = "consumers/".bytes();
+        if (entryName.length < pre.length || entryName[0..pre.length] != pre) {
+            var d = jsCopy("expected consumer, found ");
+            let _ = rsQuoted(mut d, entryName);
+            return this.restoreFinish(k, rsFailed(d.view()));
+        }
+        let name = entryName[pre.length..entryName.length];
+        if (jsBlank(payload)) {
+            return this.restoreFinish(k, this.restoreConsumerText(k, e, "failed to decode consumer ", " state: EOF"));
+        }
+        let syntax = goJsonError(payload, "unexpected EOF");
+        if (syntax.view().length() > 0) {
+            var suffix = jsCopy(" state: ");
+            let _ = suffix.append(syntax.view());
+            return this.restoreFinish(
+                k,
+                this.restoreConsumerText(k, e, "failed to decode consumer ", suffix.view()),
+            );
+        }
+        let doc = match (Json.parse(payload)) {
+            Ok(d) => d,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let cv = rsMember(borrow doc, "config");
+        let sv = rsMember(borrow doc, "state");
+        let cfgValue = match (cv) {
+            Some(c) => {
+                if (c.isNull()) {
+                    return this.restoreFinish(k, this.restoreConsumerText(k, e, "consumer ", " is missing config"));
+                }
+                c
+            }
+            null => { return this.restoreFinish(k, this.restoreConsumerText(k, e, "consumer ", " is missing config")); }
+        };
+        let stValue = match (sv) {
+            Some(s) => {
+                if (s.isNull()) {
+                    return this.restoreFinish(k, this.restoreConsumerText(k, e, "consumer ", " is missing state"));
+                }
+                s
+            }
+            null => { return this.restoreFinish(k, this.restoreConsumerText(k, e, "consumer ", " is missing state")); }
+        };
+        var cfg = match (decodeConsumerCfg(cfgValue)) {
+            Ok(c) => c,
+            Err(err) => {
+                var suffix = jsCopy(" state: ");
+                let _ = suffix.append(err.description.view());
+                return this.restoreFinish(
+                    k,
+                    this.restoreConsumerText(k, e, "failed to decode consumer ", suffix.view()),
+                );
+            }
+        };
+        let st = match (rsConsumerState(stValue)) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let index = this.streamIndex(this.restores[k].account, this.restores[k].stream.view()) ?? { return Ok(); };
+        var cname = copyText(StringView.fromUtf8(name) ?? "");
+        if (cfg.name.view().length() > 0) {
+            cname = copyText(cfg.name.view());
+        } else if (cfg.durable.view().length() > 0) {
+            cname = copyText(cfg.durable.view());
+        }
+        if (this.consumerIndex(index, cname.view().bytes()).isSome()) {
+            var suffix = jsCopy(": consumer already exists");
+            return this.restoreFinish(k, this.restoreConsumerText(k, e, "failed to add consumer ", suffix.view()));
+        }
+        let defaulted = cfg.durable.view().length() == 0 && cfg.inactiveThreshold <= 0;
+        jsEphemeralThreshold(mut cfg);
+        var lss = Vector<u64>.create();
+        var c = newJsConsumer(cname, cfg, truncate<i64>(nowNs()), st.dStream + 1, lss, 0, defaulted);
+        c.dseq = st.dCons + 1;
+        c.adflr = st.afCons;
+        c.asflr = st.afStream;
+        for (i in 0..st.pending.length) {
+            let p = borrow st.pending[i];
+            if (!c.pending.push(JsPending { sseq: p.sseq, dseq: p.dseq, ts: p.ts }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        for (i in 0..st.rdc.length) {
+            if (!c.rdc.push(JsCount { sseq: st.rdc[i].sseq, n: st.rdc[i].n }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        c.st = st;
+        if (!this.streams[index].consumers.push(c).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsConsumerDiskMeta(index, this.streams[index].consumers.length - 1, true)?;
+        let r = borrow mut this.restores[k];
+        r.consumers -= 1;
+        if (r.consumers == 0) {
+            r.phase = RS_MESSAGE;
+        }
+        return Ok();
+    }
+
+    /// A message entry's header checked (before its bytes are read): the end entry, a sequence, its sizes.
+    fn restoreMessageCheck(borrow this, k: usize, e: borrow RsEntry) -> Result<JsError?, RouterError> {
+        if (e.seq == 0) {
+            if (e.nameEnd == e.nameStart && e.ts == 0 && e.hdr == 0 && e.payload == 0) {
+                return Ok(null);
+            }
+            return Ok(rsFailed("expected message sequence"));
+        }
+        let mms = this.restores[k].cfg.maxMsgSize;
+        if (mms >= 0) {
+            let m = truncate<u64>(mms);
+            if (e.hdr > m || e.payload > m - e.hdr) {
+                return Ok(this.restoreSeqText(e.seq, "message sequence ", " exceeds maximum message size"));
+            }
+        }
+        return Ok(null);
+    }
+
+    /// A message stored at its sequence (the gap before it skipped), or only its sequence kept once its TTL passed.
+    fn restoreMessage(borrow mut this, k: usize, e: borrow RsEntry) -> Result<void, RouterError> {
+        let index = this.streamIndex(this.restores[k].account, this.restores[k].stream.view()) ?? { return Ok(); };
+        let seq = e.seq;
+        let lseq = this.restores[k].lseq;
+        if (seq <= lseq) {
+            return this.restoreFinish(k, this.restoreSeqText(seq, "message sequence ", " out of order"));
+        }
+        let now = truncate<i64>(nowNs());
+        if (seq - lseq > 1) {
+            this.jsSkipRange(index, lseq + 1, seq - 1, now)?;
+        }
+        this.restores[k].lseq = seq;
+        let raw = copyBytesOf(this.restores[k].raw.view()[e.nameStart..e.nameEnd + truncate<usize>(e.hdr + e.payload)]);
+        let nameLen = e.nameEnd - e.nameStart;
+        let subject = raw.view()[0..nameLen];
+        let hdr = raw.view()[nameLen..nameLen + truncate<usize>(e.hdr)];
+        let msg = raw.view()[nameLen + truncate<usize>(e.hdr)..raw.length];
+        let ttl = match (messageTtl(hdr)) {
+            Some(t) => t,
+            null => { return this.restoreFinish(k, rsFailed("failed to parse message TTL: invalid per-message TTL")); }
+        };
+        if (ttl > 0 && now > e.ts + ttl * 1000000000) {
+            this.jsSkipRange(index, seq, seq, now)?;
+            return Ok();
+        }
+        match (this.streams[index].store.storeRawMsg(subject, hdr, msg, seq, e.ts, false)) {
+            Ok() => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(err) => {
+                var suffix = jsCopy(": ");
+                let _ = suffix.append(storeErrorText(err));
+                return this.restoreFinish(
+                    k,
+                    this.restoreSeqText(seq, "failed to store message sequence ", suffix.view()),
+                );
+            }
+        }
+        var ops = replace(mut this.diskOps, Vector<DiskOp>.create());
+        let wrote = match (borrow mut this.streams[index].disk) {
+            Some(d) => d.appendMsg(mut ops, seq, subject, hdr, msg, e.ts),
+            null => Ok(),
+        };
+        this.diskOps = ops;
+        match (wrote) {
+            Err(DiskError.NoMemory) => { return Err(RouterError.NoMemory); }
+            _ => {}
+        }
+        this.jsStoreEvents(index)?;
+        this.jsTrackSource(index, hdr);
+        this.jsTrackTtl(index, seq, e.ts, ttl)?;
+        // rebuildDedupe: the message's id, when the stream keeps them.
+        match (sliceHeader("Nats-Msg-Id".bytes(), hdr)) {
+            Some(id) => {
+                if (id.length > 0 && this.streams[index].cfg.duplicates > 0) {
+                    if (!this.streams[index].dedupe.push(
+                        DedupeEntry { id: copyBytesOf(id), seq: seq, ts: e.ts },
+                    ).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The end entry: the sequences after the last message skipped up to state.json's last, the restore done.
+    fn restoreComplete(borrow mut this, k: usize) -> Result<void, RouterError> {
+        let lseq = this.restores[k].lseq;
+        let last = this.restores[k].lastSeq;
+        if (lseq < last) {
+            match (this.streamIndex(this.restores[k].account, this.restores[k].stream.view())) {
+                Some(index) => { this.jsSkipRange(index, lseq + 1, last, truncate<i64>(nowNs()))?; }
+                null => {}
+            }
+        }
+        return this.restoreFinish(k, null);
+    }
+
+    /// RestoreStreamV2's end (its deferred work): the stream, if made, and its consumers working from now on; the
+    /// error, if any, kept for the outcome.
+    fn restoreFinish(borrow mut this, k: usize, err: JsError?) -> Result<void, RouterError> {
+        this.restores[k].phase = RS_ENDED;
+        this.restores[k].err = err;
+        var rest = Vector<u8>.create();
+        let _ = replace(mut this.restores[k].raw, rest);
+        rest = Vector<u8>.create();
+        let _ = replace(mut this.restores[k].packed, rest);
+        if (!this.restores[k].made) {
+            return Ok();
+        }
+        let index = this.streamIndex(this.restores[k].account, this.restores[k].stream.view()) ?? { return Ok(); };
+        this.streams[index].lastMsgId.clear();
+        return this.jsActivateStream(index);
+    }
+
+    /// The outcome (processStreamRestore's finish): the restore_complete advisory, the stream's info or the error
+    /// to `reply` (none without one), the subscription gone.
+    fn restoreDone(borrow mut this, k: usize, reply: Slice<u8>) -> Result<void, RouterError> {
+        let r = this.restores.remove(k);
+        if (!this.out.push(Cmd.JsUnsub(r.account, copyBytesOf(r.subject.view()))).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let end = truncate<i64>(nowNs());
+        var adv = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let aok = JetStream.jsEventHead(mut adv, "io.nats.jetstream.advisory.v1.restore_complete").isOk() &&
+            jsonKey(mut adv, "stream", false).isOk() && jsonText(mut adv, r.stream.view()).isOk() &&
+            jsonKey(mut adv, "start", false).isOk() && jsonTime(mut adv, r.start).isOk() &&
+            jsonKey(mut adv, "end", false).isOk() && jsonTime(mut adv, end).isOk() &&
+            jsonKey(mut adv, "bytes", false).isOk() && jsonNumber(mut adv, r.total).isOk() &&
+            jsonKey(mut adv, "client", false).isOk() && adv.extend(r.info.view()).isOk() &&
+            this.jsDomainField(mut adv).isOk() && adv.push(125u8).isOk() &&
+            subject.extend("$JS.EVENT.ADVISORY.STREAM.RESTORE_COMPLETE.".bytes()).isOk() &&
+            subject.extend(r.stream.view()).isOk();
+        if (!aok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsAdvise(r.account, subject, adv)?;
+        if (reply.length == 0) {
+            return Ok();
+        }
+        let kind = "stream_create_response";
+        var out = Vector<u8>.create();
+        match (r.err) {
+            Some(e) => {
+                let err: JsError? = e;
+                if (!apiStart(mut out, kind, borrow err).isOk() || !out.push(125u8).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {
+                let index = match (this.streamIndex(r.account, r.stream.view())) {
+                    Some(i) => i,
+                    null => { return Ok(); }
+                };
+                if (!apiHead(mut out, kind).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                let none = Vector<SubjectState>.create();
+                this.jsStreamInfoBody(mut out, index, false, false, borrow none, false)?;
+                if (!out.push(125u8).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        if (!this.out.push(Cmd.JsPublish(r.account, copyBytesOf(reply), out)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// Restores whose input stalled (five seconds without a chunk): stopped, the outcome to no one.
+    fn restoreDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.restores.length) {
+            if (now < this.restores[k].stallAt) {
+                k += 1;
+                continue;
+            }
+            var d = jsCopy("restore for stream '");
+            let ok = d.append(this.jsNames[this.restores[k].account as usize].view()).isOk() &&
+                d.append(" > ").isOk() && d.append(StringView.fromUtf8(this.restores[k].stream.view()) ?? "").isOk() &&
+                d.append("' is stalled").isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.restoreEnd(k, d.view(), true)?;
+            this.restoreDone(k, "".bytes())?;
+        }
+        return Ok();
+    }
+
+    /// The restores' next timer (0 for none).
+    fn jsNextRestore(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (r in this.restores.iter()) {
+            if (next == 0 || r.stallAt < next) {
+                next = r.stallAt;
+            }
+        }
+        return next;
+    }
+}
