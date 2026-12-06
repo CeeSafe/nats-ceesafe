@@ -18,6 +18,11 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **0.3.0** | MQTT and WebSocket (phase 5). | Phase 5's done-when. |
 | **1.0.0** | Nothing new: the open items of phases 1 and 2 that a production user needs, performance, and time in service. | The 1.0 gates below pass. |
 
+**Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
+"where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on
+macOS arm64 through the probe regression (`f11/regmq.sh`), and CI runs the unit tests and the single-server suites on
+macOS and Linux. Whether to cut 0.2.0 and 0.3.0 or one release is decision 7.
+
 **Why ship 0.1 with clustered JetStream inside, marked experimental,** rather than turning it off: it is checked
 step by step against nats-server in mixed clusters (7a to 7q), and the users who most want to try it are the ones
 running mixed clusters. What it lacks is known and listed below. It has not been soaked or crash-tested, which is
@@ -128,3 +133,5 @@ they need a home of their own: a separate repository published next to this one.
 4. **Whether the probe scripts get a repository of their own.**
 5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.
 6. **Binaries as well as the Docker image** for the preview releases, or the image only.
+7. **The next release:** one 0.3.0 holding phases 4 and 5 (recommended: 0.2.0's contents were never shipped alone,
+   and the regression checks them together), or 0.2.0 from phase 4's last commit and then 0.3.0.
