@@ -53,6 +53,25 @@ const MQTT_SUBACK_FAILURE: u8 = 0x80;
 const MQTT_MAX_PACKET_OVERHEAD: i64 = 5 + 2 + 65535 + 2;
 /// Where a raw MQTT packet is queued among the router's output: no client protocol line starts with a zero byte.
 const MQTT_RAW: u8 = 0;
+/// A note from the packet task to the writer's side, through the same channel (see MqttOutState).
+const MQTT_CTRL: u8 = 1;
+
+const MQTT_DEFAULT_ACK_WAIT_MS: u64 = 30000;
+const MQTT_DEFAULT_MAX_ACK_PENDING: i64 = 1024;
+/// A session's consumers' max_ack_pending, all together (mqttMaxAckTotalLimit).
+const MQTT_MAX_ACK_TOTAL: i64 = 65535;
+/// QoS 2 publications kept in memory between PUBREC and PUBREL, in number and bytes (mqttMaxCachedQoS2Msgs, ...Bytes).
+const MQTT_MAX_HELD: usize = 1024;
+const MQTT_MAX_HELD_BYTES: usize = 4194304;
+
+/// The subjects an MQTT client subscribes to for its consumers' deliveries, which its permissions' allow list does
+/// not apply to (only the deny list): `$MQTT.sub.` and `$MQTT.deliver.pubrel.`.
+public fn mqttDeliverySubject(subject: Slice<u8>) -> bool {
+    let a = "$MQTT.sub.".bytes();
+    let b = "$MQTT.deliver.pubrel.".bytes();
+    return (subject.length >= a.length && subject[0..a.length] == a) ||
+        (subject.length >= b.length && subject[0..b.length] == b);
+}
 
 /// The mqtt block (opts.go parseMQTT).
 public struct MqttOptions {
@@ -814,6 +833,47 @@ fn natsPublishLine(subject: Slice<u8>, qos: u8, payload: Slice<u8>) -> Result<Ve
     return Ok(w);
 }
 
+/// HPUB of a message with the given header.
+fn natsHpubLine(subject: Slice<u8>, header: Slice<u8>, payload: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var w = Vector<u8>.create();
+    w.extend("HPUB ".bytes())?;
+    w.extend(subject)?;
+    w.push(32u8)?;
+    w.extend(numberText(truncate<i64>(header.length)).view().bytes())?;
+    w.push(32u8)?;
+    w.extend(numberText(truncate<i64>(header.length + payload.length)).view().bytes())?;
+    w.extend("\r\n".bytes())?;
+    w.extend(header)?;
+    w.extend(payload)?;
+    w.extend("\r\n".bytes())?;
+    return Ok(w);
+}
+
+/// mqttNewDeliverableMessage's header: `Nmqtt-Pub:<qos>`; held (QoS 2 in $MQTT_qos2in), the flags nibble after the
+/// QoS and the subject too; `msgId`, Nats-Msg-Id before the end (a QoS 2 delivery's store).
+fn mqttHeader(qos: u8, held: bool, flags: u8, subject: Slice<u8>, msgId: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    let hex = "0123456789abcdef".bytes();
+    var h = Vector<u8>.create();
+    h.extend("NATS/1.0\r\nNmqtt-Pub:".bytes())?;
+    h.push(48u8 + qos)?;
+    if (held) {
+        h.push(hex[(flags & 0x0f) as usize])?;
+    }
+    h.extend("\r\n".bytes())?;
+    if (held) {
+        h.extend("Nmqtt-Subject:".bytes())?;
+        h.extend(subject)?;
+        h.extend("\r\n".bytes())?;
+    }
+    if (msgId.length > 0) {
+        h.extend("Nats-Msg-Id:".bytes())?;
+        h.extend(msgId)?;
+        h.extend("\r\n".bytes())?;
+    }
+    h.extend("\r\n".bytes())?;
+    return Ok(h);
+}
+
 /// A fresh NUID (nuid.Next): 22 base 62 digits.
 fn newNuid() -> Result<Vector<u8>, AllocError> {
     let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
@@ -984,6 +1044,8 @@ impl Router {
 enum MqttAck {
     Pong,
     Err(Vector<u8>),
+    /// A publish the permissions refused (the reader's -ERR for it).
+    Denied,
 }
 
 /// A connection's MQTT state, kept by its packet task and read once the connection has ended.
@@ -1008,6 +1070,38 @@ struct MqttState {
     replicas: i64;
     rejectQos2Pub: bool;
     downgradeQos2Sub: bool;
+    /// The client ID's hash (the session's subjects and consumer names), and the options its consumers are made
+    /// with: ack_wait, max_ack_pending (0: their defaults), consumer_memory_storage, consumer_inactive_threshold.
+    idHash: Vector<u8>;
+    ackWaitMs: u64;
+    maxAckPending: i64;
+    memStorage: bool;
+    inactiveMs: u64;
+    /// The session's consumers (sess.cons), its PUBREL consumer, whether its delivery subject is subscribed, and
+    /// all their max_ack_pending (sess.tmaxack).
+    cons: Vector<MqttCons>;
+    pubRel: MqttCons?;
+    pubRelSubscribed: bool;
+    tmaxack: i64;
+    /// QoS 2 publications between PUBREC and PUBREL (qos2Exchanges, their bytes), and the identifiers released since
+    /// (qos2Released).
+    held: Vector<MqttHeld>;
+    heldBytes: usize;
+    qos2Released: Vector<u16>;
+    /// The user CONNECT named (a retained message's Nmqtt-RSource).
+    user: Vector<u8>;
+}
+
+/// A QoS 2 PUBLISH held in $MQTT_qos2in: its copy here, for its PUBREL, with the sequence it was stored at;
+/// `deduped` when the stream already had it (a retransmission), so the PUBREL loads it.
+struct MqttHeld {
+    pi: u16;
+    seq: u64;
+    deduped: bool;
+    /// The PUBLISH's flags (its RETAIN, for the PUBREL's delivery).
+    flags: u8;
+    subject: Vector<u8>;
+    payload: Vector<u8>;
 }
 
 enum MqttRead {
@@ -1072,8 +1166,22 @@ async fn mqttOut(
     wire: borrow Channel<Vector<u8>>,
     acks: borrow Channel<MqttAck>,
     inbound: borrow Channel<Vector<u8>>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<void, ServeError> {
     var connected = false;
+    var o = MqttOutState {
+        account: 0,
+        accountName: String.create(),
+        node: Vector<u8>.create(),
+        idHash: Vector<u8>.create(),
+        timeoutMs: 5000,
+        maxp: 1024,
+        lastPi: 0,
+        publishes: Vector<MqttPending>.create(),
+        pubRels: Vector<MqttPending>.create(),
+    };
     loop {
         let chunk = match (await out.recvAsync()?) {
             Some(c) => c,
@@ -1094,6 +1202,18 @@ async fn mqttOut(
                 connected = true;
             }
             if (!(await wire.sendAsync(packet)).isOk()) {
+                return Ok();
+            }
+            continue;
+        }
+        if (data.length > 1 && data[0] == MQTT_CTRL) {
+            let fine = await mqttControl(mut o, data, wire, commands, id)?;
+            if (!fine) {
+                // A PUBREL that could not be stored ends the connection.
+                endReason.get().store(CLOSED_PROTOCOL as u64);
+                acks.close();
+                wire.close();
+                inbound.close();
                 return Ok();
             }
             continue;
@@ -1120,12 +1240,72 @@ async fn mqttOut(
                 if (at + total > data.length || hsize > total) {
                     break;
                 }
+                let hdr = data[at..at + hsize];
                 let body = data[at + hsize..at + total];
                 at = at + total + 2;
                 let subject = line[tokens[2]..tokens[3]];
                 let sid = line[tokens[4]..tokens[5]];
+                let withReply = (headers && count == 6) || (!headers && count == 5);
+                let reply = if (withReply) line[tokens[6]..tokens[7]] else line[0..0];
+                if (sid.length == 0) {
+                    continue;
+                }
+                if (sid[0] == 112u8) {
+                    // The PUBREL consumer's delivery (mqttDeliverPubRelCb).
+                    let pi = pubRelHeader(hdr);
+                    if (reply.length == 0 || pi == 0) {
+                        continue;
+                    }
+                    trackAsPubRel(mut o, pi, reply);
+                    let rel = [MQTT_PACKET_PUBREL | 2u8, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+                    if (!packets.extend(rel[..]).isOk()) {
+                        return Err(ServeError.NoMemory);
+                    }
+                    continue;
+                }
+                if (sid[0] == 106u8) {
+                    // A QoS 1 or 2 subscription's consumer (mqttDeliverMsgCbQoS12): `j`, `r` or `n`, its QoS.
+                    let prefix = "$MQTT.msgs.".bytes();
+                    if (subject.length <= prefix.length || subject[0..prefix.length] != prefix || sid.length < 3 ||
+                        reply.length == 0) {
+                        continue;
+                    }
+                    let msgQos = pubHeaderQos(hdr);
+                    let subQos = sid[2] - 48u8;
+                    let qos = if (msgQos < subQos) msgQos else subQos;
+                    if (qos == 0) {
+                        continue;
+                    }
+                    let stripped = subject[prefix.length..subject.length];
+                    if (sid[1] == 114u8 && stripped[0] == 36u8) {
+                        await jsAck(commands, id, o.account, reply)?;
+                        continue;
+                    }
+                    let tracked = trackPublish(mut o, sid, reply, qos);
+                    if (tracked.pi == 0) {
+                        // Past max_ack_pending: JetStream delivers it again later.
+                        continue;
+                    }
+                    let topic = match (natsToMqtt(stripped)) {
+                        Ok(t) => t,
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    };
+                    let p = match (publishPacketWith(topic.view(), body, qos, tracked.pi, tracked.dup, false)) {
+                        Ok(p) => p,
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    };
+                    if (!packets.extend(p.view()).isOk()) {
+                        return Err(ServeError.NoMemory);
+                    }
+                    continue;
+                }
                 // A wildcard subscription that takes in everything does not take in `$` subjects.
-                if (sid.length > 0 && sid[0] == 114u8 && subject.length > 0 && subject[0] == 36u8) {
+                if (sid[0] == 114u8 && subject.length > 0 && subject[0] == 36u8) {
+                    continue;
+                }
+                // A QoS 1 or 2 subscription gets QoS 1 and 2 messages from its consumer (mqttDeliverMsgCbQoS0).
+                let subQos = if (sid.length > 2 && sid[2] >= 48u8 && sid[2] <= 50u8) sid[2] - 48u8 else 0u8;
+                if (subQos > 0 && pubHeaderQos(hdr) > 0) {
                     continue;
                 }
                 let topic = match (natsToMqtt(subject)) {
@@ -1150,6 +1330,8 @@ async fn mqttOut(
                     // authViolation: CONNACK with "not authorized", in place of the -ERR.
                     let refused = [MQTT_PACKET_CONNACK, 2u8, 0u8, MQTT_RC_NOT_AUTHORIZED];
                     let _ = packets.extend(refused[..]);
+                } else if (startsWith(line[5..line.length], "'Permissions Violation for Publish")) {
+                    let _ = acks.trySend(MqttAck.Denied);
                 } else {
                     var text = Vector<u8>.create();
                     let _ = text.extend(line[5..line.length]);
@@ -1161,6 +1343,318 @@ async fn mqttOut(
             return Ok();
         }
     }
+}
+
+/// The writer's side of the session (mqttSession's pendingPublish, pendingPubRel and cpending): the packet
+/// identifiers of QoS 1 and 2 deliveries waiting for the client's PUBACK or PUBREC, and of PUBRELs waiting for its
+/// PUBCOMP. The packet task sets it up and passes the client's acks on, as MQTT_CTRL notes in the router's channel,
+/// so they come after the deliveries they answer.
+struct MqttOutState {
+    account: u32;
+    accountName: String;
+    node: Vector<u8>;
+    idHash: Vector<u8>;
+    timeoutMs: u64;
+    /// max_ack_pending: deliveries waiting for acks at most.
+    maxp: usize;
+    lastPi: u16;
+    publishes: Vector<MqttPending>;
+    pubRels: Vector<MqttPending>;
+}
+
+struct MqttPending {
+    pi: u16;
+    /// The delivery subscription's sid (Go's consumer durable), `p` for the PUBREL consumer.
+    dur: Vector<u8>;
+    sseq: u64;
+    ack: Vector<u8>;
+    qos: u8;
+}
+
+struct MqttTracked {
+    pi: u16;
+    dup: bool;
+}
+
+fn findPending(list: borrow Vector<MqttPending>, pi: u16) -> usize? {
+    for (i in 0..list.length) {
+        if (list[i].pi == pi) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// bumpPI: the next identifier in use by neither a PUBLISH nor a PUBREL; 0 when all are.
+fn bumpPi(o: borrow mut MqttOutState) -> u16 {
+    var next = o.lastPi;
+    for (i in 0..65535) {
+        next = if (next == 65535) 1 else next + 1;
+        if (findPending(borrow o.publishes, next).isNull() && findPending(borrow o.pubRels, next).isNull()) {
+            o.lastPi = next;
+            return next;
+        }
+    }
+    return 0;
+}
+
+/// trackPublish: the identifier a delivery goes with (the one it had, for a redelivery), and whether it is one; pi 0
+/// when it must wait (max_ack_pending, or its PUBREL is under way).
+fn trackPublish(o: borrow mut MqttOutState, dur: Slice<u8>, ack: Slice<u8>, qos: u8) -> MqttTracked {
+    let none = MqttTracked { pi: 0, dup: false };
+    var sseq: u64 = 0;
+    var dup = false;
+    match (syncAckInfo(ack)) {
+        Some(info) => {
+            sseq = info.sseq;
+            dup = info.dc > 1;
+        }
+        null => {}
+    }
+    for (i in 0..o.publishes.length) {
+        if (o.publishes[i].dur.view() == dur && o.publishes[i].sseq == sseq) {
+            let pi = o.publishes[i].pi;
+            if (findPending(borrow o.pubRels, pi).isSome()) {
+                return none;
+            }
+            o.publishes[i].ack.clear();
+            if (!o.publishes[i].ack.extend(ack).isOk()) {
+                return none;
+            }
+            o.publishes[i].qos = qos;
+            return MqttTracked { pi: pi, dup: dup };
+        }
+    }
+    if (o.publishes.length >= o.maxp) {
+        return none;
+    }
+    let pi = bumpPi(o);
+    if (pi == 0) {
+        return none;
+    }
+    var d = Vector<u8>.create();
+    var a = Vector<u8>.create();
+    if (!d.extend(dur).isOk() || !a.extend(ack).isOk() ||
+        !o.publishes.push(MqttPending { pi: pi, dur: d, sseq: sseq, ack: a, qos: qos }).isOk()) {
+        return none;
+    }
+    return MqttTracked { pi: pi, dup: dup };
+}
+
+/// trackAsPubRel: the identifier now waits for a PUBCOMP; the ack subject comes with the PUBREL's delivery.
+fn trackAsPubRel(o: borrow mut MqttOutState, pi: u16, ack: Slice<u8>) {
+    let sseq = match (syncAckInfo(ack)) {
+        Some(info) => info.sseq,
+        null => 0u64,
+    };
+    var a = Vector<u8>.create();
+    let _ = a.extend(ack);
+    var d = Vector<u8>.create();
+    let _ = d.push(112u8);
+    match (findPending(borrow o.pubRels, pi)) {
+        Some(i) => {
+            o.pubRels[i].ack = a;
+            o.pubRels[i].sseq = sseq;
+        }
+        null => { let _ = o.pubRels.push(MqttPending { pi: pi, dur: d, sseq: sseq, ack: a, qos: 2 }); }
+    }
+}
+
+/// untrackPublish and untrackPubRel: the identifier's entry removed; its ack subject (empty: none).
+fn untrack(list: borrow mut Vector<MqttPending>, pi: u16) -> Vector<u8> {
+    return match (findPending(list, pi)) {
+        Some(i) => list.remove(i).ack,
+        null => Vector<u8>.create(),
+    };
+}
+
+/// sendAck: an empty message to the ack subject, from the account's internal client.
+async fn jsAck(commands: borrow Channel<Batch>, id: u64, account: u32, ack: Slice<u8>) -> Result<void, ServeError> {
+    if (ack.length == 0) {
+        return Ok();
+    }
+    var subject = Vector<u8>.create();
+    if (!subject.extend(ack).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.JsPublish(account, subject, Vector<u8>.create())).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
+    return Ok();
+}
+
+/// The QoS in a message's Nmqtt-Pub header (0: none).
+fn pubHeaderQos(hdr: Slice<u8>) -> u8 {
+    return match (sliceHeader("Nmqtt-Pub".bytes(), hdr)) {
+        Some(v) => if (v.length > 0 && v[0] >= 48u8 && v[0] <= 50u8) v[0] - 48u8 else 0u8,
+        null => 0u8,
+    };
+}
+
+/// The packet identifier in a PUBREL record's Nmqtt-PubRel header (0: none).
+fn pubRelHeader(hdr: Slice<u8>) -> u16 {
+    return match (sliceHeader("Nmqtt-PubRel".bytes(), hdr)) {
+        Some(v) => {
+            let n = sizeOf(v);
+            if (v.length == 0 || n > 65535) 0u16 else truncate<u16>(n)
+        }
+        null => 0u16,
+    };
+}
+
+/// A note from the packet task: the session set up (`S`), the client's PUBACK (`A`), PUBREC (`R`) or PUBCOMP
+/// (`C`), a consumer's deliveries forgotten (`X`), the session cleared (`Z`). False when the connection must end.
+async fn mqttControl(
+    o: borrow mut MqttOutState,
+    data: Slice<u8>,
+    wire: borrow Channel<Vector<u8>>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+) -> Result<bool, ServeError> {
+    let kind = data[1];
+    if (kind == 83u8) {
+        // account (4), max_ack_pending (2), timeout (8), node (8), the client ID's hash (8), the account's name.
+        if (data.length < 32) {
+            return Ok(true);
+        }
+        o.account = ((data[2] as u32) << 24) | ((data[3] as u32) << 16) | ((data[4] as u32) << 8) | (data[5] as u32);
+        o.maxp = ((data[6] as usize) << 8) | (data[7] as usize);
+        var t: u64 = 0;
+        for (i in 8..16) {
+            t = (t << 8) | (data[i] as u64);
+        }
+        o.timeoutMs = t;
+        o.node.clear();
+        o.idHash.clear();
+        let _ = o.node.extend(data[16..24]);
+        let _ = o.idHash.extend(data[24..32]);
+        o.accountName = copyText(StringView.fromUtf8(data[32..data.length]) ?? "");
+        return Ok(true);
+    }
+    if (kind == 88u8) {
+        let dur = data[2..data.length];
+        var i: usize = 0;
+        while (i < o.publishes.length) {
+            if (o.publishes[i].dur.view() == dur) {
+                let _ = o.publishes.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        return Ok(true);
+    }
+    if (kind == 80u8) {
+        // A retained message for a new subscription (trackPublishRetained): a packet identifier of its own, under
+        // the subscription's sid with "rmsgs/" before it; no JetStream ack. QoS 0 when none is left.
+        if (data.length < 7) {
+            return Ok(true);
+        }
+        var qos = data[2];
+        let sidLen = ((data[3] as usize) << 8) | (data[4] as usize);
+        if (5 + sidLen + 2 > data.length) {
+            return Ok(true);
+        }
+        let sid = data[5..5 + sidLen];
+        let at = 5 + sidLen;
+        let topicLen = ((data[at] as usize) << 8) | (data[at + 1] as usize);
+        if (at + 2 + topicLen > data.length) {
+            return Ok(true);
+        }
+        let topic = data[at + 2..at + 2 + topicLen];
+        let payload = data[at + 2 + topicLen..data.length];
+        let pi = bumpPi(o);
+        if (pi == 0) {
+            qos = 0;
+        } else {
+            var dur = Vector<u8>.create();
+            if (!(dur.extend("rmsgs/".bytes()).isOk() && dur.extend(sid).isOk() &&
+                o.publishes.push(MqttPending { pi: pi, dur: dur, sseq: pi as u64, ack: Vector<u8>.create(), qos: qos })
+                    .isOk())) {
+                return Err(ServeError.NoMemory);
+            }
+        }
+        let p = match (publishPacketWith(topic, payload, qos, pi, false, true)) {
+            Ok(p) => p,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let _ = await wire.sendAsync(p);
+        return Ok(true);
+    }
+    if (kind == 90u8) {
+        o.publishes.clear();
+        o.pubRels.clear();
+        o.lastPi = 0;
+        return Ok(true);
+    }
+    if (data.length < 4) {
+        return Ok(true);
+    }
+    let pi = ((data[2] as u16) << 8) | (data[3] as u16);
+    if (kind == 65u8) {
+        let ack = untrack(mut o.publishes, pi);
+        await jsAck(commands, id, o.account, ack.view())?;
+        return Ok(true);
+    }
+    if (kind == 67u8) {
+        let ack = untrack(mut o.pubRels, pi);
+        await jsAck(commands, id, o.account, ack.view())?;
+        return Ok(true);
+    }
+    if (kind == 82u8) {
+        // mqttProcessPubRec: a PUBREL for a PI not delivered as QoS 2 goes out without a record, so the client can
+        // complete; otherwise the PUBREL is stored in $MQTT_out (its consumer delivers it, again until PUBCOMP) and
+        // the message acknowledged.
+        let qos2 = match (findPending(borrow o.publishes, pi)) {
+            Some(i) => o.publishes[i].qos == 2,
+            null => false,
+        };
+        if (!qos2) {
+            var rel = Vector<u8>.create();
+            let p = [MQTT_PACKET_PUBREL | 2u8, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+            if (!rel.extend(p[..]).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            let _ = await wire.sendAsync(rel);
+            return Ok(true);
+        }
+        trackAsPubRel(o, pi, []);
+        let ack = untrack(mut o.publishes, pi);
+        var subject = Vector<u8>.create();
+        var hdr = Vector<u8>.create();
+        let built = appendText(mut subject, "$MQTT.out.pubrel.") && subject.extend(o.idHash.view()).isOk() &&
+            appendText(mut hdr, "NATS/1.0\r\nNmqtt-PubRel:") &&
+            appendText(mut hdr, numberText(pi as i64).view()) && appendText(mut hdr, "\r\n\r\n");
+        if (!built) {
+            return Err(ServeError.NoMemory);
+        }
+        let answer = await mqttApiAt(commands, id, o.account, o.accountName.view(), o.node.view(), o.timeoutMs, "MS",
+            [], subject.view(), hdr.view(), [])?;
+        match (outcomeOf(answer)) {
+            MqttApiOutcome.Answered(_) => {}
+            _ => { return Ok(false); }
+        }
+        await jsAck(commands, id, o.account, ack.view())?;
+        return Ok(true);
+    }
+    return Ok(true);
+}
+
+/// WritePublishHeader and the payload, for any QoS: the packet identifier after the topic when QoS > 0.
+fn publishPacketWith(topic: Slice<u8>, payload: Slice<u8>, qos: u8, pi: u16, dup: bool, retain: bool)
+    -> Result<Vector<u8>, AllocError> {
+    var w = Vector<u8>.create();
+    let flags = (if (dup) 8u8 else 0u8) | (qos << 1) | (if (retain) 1u8 else 0u8);
+    w.push(MQTT_PACKET_PUB | flags)?;
+    putVarInt(mut w, 2 + topic.length + payload.length + (if (qos > 0) 2 else 0))?;
+    putUint16(mut w, truncate<u16>(topic.length))?;
+    w.extend(topic)?;
+    if (qos > 0) {
+        putUint16(mut w, pi)?;
+    }
+    w.extend(payload)?;
+    return Ok(w);
 }
 
 fn lineEnd(data: Slice<u8>, from: usize) -> usize? {
@@ -1230,8 +1724,26 @@ async fn mqttApi(
     hdr: Slice<u8>,
     body: Slice<u8>,
 ) -> Result<Vector<u8>?, ServeError> {
+    return await mqttApiAt(commands, id, st.account, st.accountName.view(), st.node.view(), st.timeoutMs, kind, hash,
+        subject, hdr, body);
+}
+
+/// mqttApi for the given account, node and timeout (the writer's side has no MqttState).
+async fn mqttApiAt(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    account: u32,
+    accountName: StringView,
+    node: Slice<u8>,
+    timeoutMs: u64,
+    kind: StringView,
+    hash: Slice<u8>,
+    subject: Slice<u8>,
+    hdr: Slice<u8>,
+    body: Slice<u8>,
+) -> Result<Vector<u8>?, ServeError> {
     var reply = Vector<u8>.create();
-    let built = appendText(mut reply, "$MQTT.JSA.") && reply.extend(st.node.view()).isOk() && reply.push(46u8).isOk() &&
+    let built = appendText(mut reply, "$MQTT.JSA.") && reply.extend(node).isOk() && reply.push(46u8).isOk() &&
         appendText(mut reply, kind) && reply.push(46u8).isOk() &&
         (hash.length == 0 || (reply.extend(hash).isOk() && reply.push(46u8).isOk())) &&
         match (newNuid()) {
@@ -1241,7 +1753,7 @@ async fn mqttApi(
     var message = Vector<u8>.create();
     var copySubject = Vector<u8>.create();
     var replyCopy = Vector<u8>.create();
-    let info = if (hdr.length > 0) Vector<u8>.create() else match (requestInfoHeader(st.accountName.view())) {
+    let info = if (hdr.length > 0) Vector<u8>.create() else match (requestInfoHeader(accountName)) {
         Ok(h) => h,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -1256,7 +1768,7 @@ async fn mqttApi(
     };
     let hl: i64 = truncate<i64>(header.length);
     var cmds = Vector<Cmd>.create();
-    if (!cmds.push(Cmd.MqttRequest(st.account, copySubject, reply, hl, message, answer.clone())).isOk()) {
+    if (!cmds.push(Cmd.MqttRequest(account, copySubject, reply, hl, message, answer.clone())).isOk()) {
         return Err(ServeError.NoMemory);
     }
     if (!(await commands.sendAsync(Batch { from: id, cmds: cmds })).isOk()) {
@@ -1264,7 +1776,7 @@ async fn mqttApi(
     }
     let raced: Result<Raced<MqttRead>, ServeError> = await Async.race(
         async () => await mqttRecv(borrow answer),
-        async () => await mqttTimeout(st.timeoutMs),
+        async () => await mqttTimeout(timeoutMs),
     );
     let r = raced?;
     match (r.value) {
@@ -1306,6 +1818,122 @@ fn apiError(doc: borrow JsonValue?) -> ApiErr? {
         }
         null => { return null; }
     }
+}
+
+/// A JetStream API request's outcome: its answer, its error, or none in time.
+enum MqttApiOutcome {
+    Answered(JsonValue?),
+    Failed(ApiErr),
+    NoAnswer,
+}
+
+fn outcomeOf(answer: Vector<u8>?) -> MqttApiOutcome {
+    let body = match (answer) {
+        Some(b) => b,
+        null => { return MqttApiOutcome.NoAnswer; }
+    };
+    let doc: JsonValue? = match (Json.parse(body.view())) {
+        Ok(d) => d,
+        Err(_) => { return MqttApiOutcome.Failed(ApiErr { code: 0, text: copyText("invalid response") }); }
+    };
+    return match (apiError(borrow doc)) {
+        Some(e) => MqttApiOutcome.Failed(e),
+        null => MqttApiOutcome.Answered(doc),
+    };
+}
+
+async fn mqttCall(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    kind: StringView,
+    subject: Slice<u8>,
+    hdr: Slice<u8>,
+    body: Slice<u8>,
+) -> Result<MqttApiOutcome, ServeError> {
+    let answer = await mqttApi(commands, id, st, kind, [], subject, hdr, body)?;
+    return Ok(outcomeOf(answer));
+}
+
+fn concat3(a: StringView, b: Slice<u8>, c: StringView) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    v.extend(a.bytes())?;
+    v.extend(b)?;
+    v.extend(c.bytes())?;
+    return Ok(v);
+}
+
+/// createDurableConsumer: the consumer on `stream`; whether JetStream made it.
+async fn mqttCreateConsumer(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    stream: StringView,
+    c: borrow MqttCons,
+) -> Result<bool, ServeError> {
+    var subject = Vector<u8>.create();
+    var body = Vector<u8>.create();
+    let built = appendText(mut subject, "$JS.API.CONSUMER.DURABLE.CREATE.") && appendText(mut subject, stream) &&
+        subject.push(46u8).isOk() && subject.extend(c.durable.view()).isOk() &&
+        appendText(mut body, "{\"stream_name\":") && goJsonString(mut body, stream.bytes()).isOk() &&
+        appendText(mut body, ",\"config\":") && consumerConfigJson(mut body, c).isOk() && body.push(125u8).isOk();
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    return match (await mqttCall(commands, id, st, "CC", subject.view(), [], body.view())?) {
+        MqttApiOutcome.Answered(_) => Ok(true),
+        _ => Ok(false),
+    };
+}
+
+/// deleteConsumer: gone, or not there.
+async fn mqttDeleteConsumer(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    stream: StringView,
+    durable: Slice<u8>,
+) -> Result<void, ServeError> {
+    var subject = Vector<u8>.create();
+    let built = appendText(mut subject, "$JS.API.CONSUMER.DELETE.") && appendText(mut subject, stream) &&
+        subject.push(46u8).isOk() && subject.extend(durable).isOk();
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    let _ = await mqttCall(commands, id, st, "CD", subject.view(), [], [])?;
+    return Ok();
+}
+
+/// storeMsg: a message stored through the account's JetStream; its sequence, or the error.
+async fn mqttStore(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    subject: Slice<u8>,
+    hdr: Slice<u8>,
+    body: Slice<u8>,
+) -> Result<MqttApiOutcome, ServeError> {
+    return await mqttCall(commands, id, st, "MS", subject, hdr, body);
+}
+
+/// A message deleted from a stream (deleteMsg), whatever came of it.
+async fn mqttDeleteMsg(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    stream: StringView,
+    seq: u64,
+) -> Result<void, ServeError> {
+    var subject = Vector<u8>.create();
+    var body = Vector<u8>.create();
+    let built = appendText(mut subject, "$JS.API.STREAM.MSG.DELETE.") && appendText(mut subject, stream) &&
+        appendText(mut body, "{\"seq\":") && appendText(mut body, numberText(truncate<i64>(seq)).view()) &&
+        appendText(mut body, ",\"no_erase\":true}");
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    let _ = await mqttCall(commands, id, st, "MD", subject.view(), [], body.view())?;
+    return Ok();
 }
 
 fn timeoutText(kind: StringView, subject: Slice<u8>, ms: u64) -> String {
@@ -1494,8 +2122,113 @@ fn sessionRecord(st: borrow MqttState) -> Result<Vector<u8>, AllocError> {
         }
         w.push(125u8)?;
     }
+    if (st.cons.length > 0) {
+        var order = Vector<usize>.create();
+        for (i in 0..st.cons.length) {
+            var j = order.length;
+            while (j > 0 && bytesAfter(st.cons[order[j - 1]].sid.view(), st.cons[i].sid.view())) {
+                j -= 1;
+            }
+            order.insert(j, i)?;
+        }
+        w.extend((",\"cons\":{").bytes())?;
+        for (k in 0..order.length) {
+            if (k > 0) {
+                w.push(44u8)?;
+            }
+            goJsonString(mut w, st.cons[order[k]].sid.view())?;
+            w.push(58u8)?;
+            consumerConfigJson(mut w, borrow st.cons[order[k]])?;
+        }
+        w.push(125u8)?;
+    }
+    match (borrow st.pubRel) {
+        Some(c) => {
+            w.extend((",\"pubrel\":").bytes())?;
+            consumerConfigJson(mut w, c)?;
+        }
+        null => {}
+    }
     w.push(125u8)?;
     return Ok(w);
+}
+
+/// A QoS 1 or 2 subscription's consumer (its ConsumerConfig in the session record), or the session's PUBREL
+/// consumer.
+struct MqttCons {
+    /// Go's sid: the filter's subject, or "<subject> fwc" for the level above a `.>` filter.
+    sid: Vector<u8>;
+    durable: Vector<u8>;
+    deliver: Vector<u8>;
+    filter: Vector<u8>;
+    ackWaitNs: u64;
+    maxAckPending: i64;
+    memStorage: bool;
+    inactiveNs: u64;
+    /// The QoS its delivery subscription was made with (in that subscription's sid).
+    qos: u8;
+}
+
+/// json.Marshal of the ConsumerConfig nats-server makes for MQTT: its fields in Go's order, the empty ones left out.
+fn consumerConfigJson(w: borrow mut Vector<u8>, c: borrow MqttCons) -> Result<void, AllocError> {
+    w.extend("{\"durable_name\":".bytes())?;
+    goJsonString(w, c.durable.view())?;
+    w.extend(",\"deliver_policy\":\"new\",\"ack_policy\":\"explicit\"".bytes())?;
+    if (c.ackWaitNs > 0) {
+        w.extend(",\"ack_wait\":".bytes())?;
+        w.extend(numberText(truncate<i64>(c.ackWaitNs)).view().bytes())?;
+    }
+    w.extend(",\"filter_subject\":".bytes())?;
+    goJsonString(w, c.filter.view())?;
+    w.extend(",\"replay_policy\":\"instant\"".bytes())?;
+    if (c.maxAckPending != 0) {
+        w.extend(",\"max_ack_pending\":".bytes())?;
+        w.extend(numberText(c.maxAckPending).view().bytes())?;
+    }
+    w.extend(",\"deliver_subject\":".bytes())?;
+    goJsonString(w, c.deliver.view())?;
+    if (c.inactiveNs > 0) {
+        w.extend(",\"inactive_threshold\":".bytes())?;
+        w.extend(numberText(truncate<i64>(c.inactiveNs)).view().bytes())?;
+    }
+    w.extend(",\"num_replicas\":0".bytes())?;
+    if (c.memStorage) {
+        w.extend(",\"mem_storage\":true".bytes())?;
+    }
+    w.push(125u8)?;
+    return Ok();
+}
+
+/// A text field's bytes, empty when it is not there (or no memory).
+fn optText(doc: borrow JsonValue?, key: StringView) -> Vector<u8> {
+    return match (jsOptText(doc, key)) {
+        Ok(v) => v,
+        Err(_) => Vector<u8>.create(),
+    };
+}
+
+/// A ConsumerConfig of the session record read back: null when it has no durable or deliver subject.
+fn consumerFrom(sid: Slice<u8>, doc: borrow JsonValue?, qos: u8) -> MqttCons? {
+    let durable = optText(doc, "durable_name");
+    let deliver = optText(doc, "deliver_subject");
+    if (durable.length == 0 || deliver.length == 0) {
+        return null;
+    }
+    var key = Vector<u8>.create();
+    if (!key.extend(sid).isOk()) {
+        return null;
+    }
+    return MqttCons {
+        sid: key,
+        durable: durable,
+        deliver: deliver,
+        filter: optText(doc, "filter_subject"),
+        ackWaitNs: jsOptU64(doc, "ack_wait"),
+        maxAckPending: jsOptI64(doc, "max_ack_pending"),
+        memStorage: jsOptBool(doc, "mem_storage"),
+        inactiveNs: jsOptU64(doc, "inactive_threshold"),
+        qos: qos,
+    };
 }
 
 /// sess.save: the record, expecting the last one's sequence when there is one. An error's text, if it failed.
@@ -1668,25 +2401,68 @@ async fn mqttRestore(commands: borrow Channel<Batch>, id: u64, st: borrow mut Mq
         }
         null => {}
     }
+    st.cons.clear();
+    match (jsOpt(borrow record, "cons")) {
+        Some(cons) => {
+            match (cons.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        let v: JsonValue? = match (o.valueAt(i).clone()) {
+                            Ok(v) => v,
+                            Err(_) => { return Err(ServeError.NoMemory); }
+                        };
+                        match (consumerFrom(o.keyAt(i).bytes(), borrow v, 0)) {
+                            Some(c) => { let _ = st.cons.push(c); }
+                            null => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    st.pubRel = match (jsOpt(borrow record, "pubrel")) {
+        Some(p) => {
+            let v: JsonValue? = match (p.clone()) {
+                Ok(v) => v,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            consumerFrom([], borrow v, 2)
+        }
+        null => null,
+    };
     return Ok(Restored { error: null, collision: false, found: true, clean: wasClean });
 }
 
 /// The sid of a filter's subscription: `r` when it is a reserved wildcard (no `$` subjects), `n` when not; then `m`
-/// for the filter's subject, `f` for the level above a `.>` filter (nats-server's "<subject> fwc").
-fn filterSid(subject: Slice<u8>, levelUp: bool, reserved: bool) -> Result<Vector<u8>, AllocError> {
+/// for the filter's subject, `f` for the level above a `.>` filter (nats-server's "<subject> fwc"); then its QoS
+/// digit (a QoS 1 or 2 subscription leaves QoS 1 and 2 messages to its consumer); then the subject.
+fn filterSid(subject: Slice<u8>, levelUp: bool, reserved: bool, qos: u8) -> Result<Vector<u8>, AllocError> {
     var sid = Vector<u8>.create();
     sid.push(if (reserved) 114u8 else 110u8)?;
     sid.push(if (levelUp) 102u8 else 109u8)?;
+    sid.push(48u8 + qos)?;
     sid.extend(subject)?;
     return Ok(sid);
 }
 
 /// A filter's sid put after `lines`; false when that failed.
-fn sidInto(lines: borrow mut Vector<u8>, subject: Slice<u8>, levelUp: bool, reserved: bool) -> bool {
-    return match (filterSid(subject, levelUp, reserved)) {
+fn sidInto(lines: borrow mut Vector<u8>, subject: Slice<u8>, levelUp: bool, reserved: bool, qos: u8) -> bool {
+    return match (filterSid(subject, levelUp, reserved, qos)) {
         Ok(sid) => lines.extend(sid.view()).isOk(),
         Err(_) => false,
     };
+}
+
+/// The sid of a consumer's delivery subscription: `j`, `r` or `n`, its QoS, then the deliver subject.
+fn deliverySid(c: borrow MqttCons, reserved: bool) -> Result<Vector<u8>, AllocError> {
+    var sid = Vector<u8>.create();
+    sid.push(106u8)?;
+    sid.push(if (reserved) 114u8 else 110u8)?;
+    sid.push(48u8 + c.qos)?;
+    sid.extend(c.deliver.view())?;
+    return Ok(sid);
 }
 
 /// What the reader said to what was sent before a PING: true when no -ERR came back.
@@ -1696,6 +2472,33 @@ async fn mqttAwaitPong(acks: borrow Channel<MqttAck>) -> Result<bool?, ServeErro
         match (await acks.recvAsync()?) {
             Some(MqttAck.Pong) => { return Ok(clean); }
             Some(MqttAck.Err(_)) => { clean = false; }
+            Some(MqttAck.Denied) => {}
+            null => { return Ok(null); }
+        }
+    }
+}
+
+/// A publication handed to the reader between two PINGs, so that what comes back before the second PONG is its own:
+/// whether its permissions let it through; null when the reader is gone.
+async fn mqttPublishChecked(inbound: borrow Channel<Vector<u8>>, acks: borrow Channel<MqttAck>, line: Slice<u8>)
+    -> Result<bool?, ServeError> {
+    var lines = Vector<u8>.create();
+    if (!(appendText(mut lines, "PING\r\n") && lines.extend(line).isOk() && appendText(mut lines, "PING\r\n"))) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await toReader(inbound, borrow lines))) {
+        return Ok(null);
+    }
+    match (await mqttAwaitPong(acks)?) {
+        Some(_) => {}
+        null => { return Ok(null); }
+    }
+    var denied = false;
+    loop {
+        match (await acks.recvAsync()?) {
+            Some(MqttAck.Pong) => { return Ok(!denied); }
+            Some(MqttAck.Denied) => { denied = true; }
+            Some(MqttAck.Err(_)) => {}
             null => { return Ok(null); }
         }
     }
@@ -1703,19 +2506,19 @@ async fn mqttAwaitPong(acks: borrow Channel<MqttAck>) -> Result<bool?, ServeErro
 
 /// processSub for a filter: its subject, and with `foo.>` the level above too (MQTT's `foo/#` takes in `foo`). Whether
 /// the reader took them; null when the reader is gone.
-async fn mqttSubscribe(inbound: borrow Channel<Vector<u8>>, acks: borrow Channel<MqttAck>, subject: Slice<u8>)
+async fn mqttSubscribe(inbound: borrow Channel<Vector<u8>>, acks: borrow Channel<MqttAck>, subject: Slice<u8>, qos: u8)
     -> Result<bool?, ServeError> {
     let reserved = reservedFilter(subject);
     var lines = Vector<u8>.create();
     let ok = appendText(mut lines, "SUB ") && lines.extend(subject).isOk() && lines.push(32u8).isOk() &&
-        sidInto(mut lines, subject, false, reserved) && appendText(mut lines, "\r\n");
+        sidInto(mut lines, subject, false, reserved, qos) && appendText(mut lines, "\r\n");
     if (!ok) {
         return Err(ServeError.NoMemory);
     }
     if (needsLevelUp(subject)) {
         let up = subject[0..subject.length - 2];
         let more = appendText(mut lines, "SUB ") && lines.extend(up).isOk() && lines.push(32u8).isOk() &&
-            sidInto(mut lines, up, true, reserved) && appendText(mut lines, "\r\n");
+            sidInto(mut lines, up, true, reserved, qos) && appendText(mut lines, "\r\n");
         if (!more) {
             return Err(ServeError.NoMemory);
         }
@@ -1729,19 +2532,423 @@ async fn mqttSubscribe(inbound: borrow Channel<Vector<u8>>, acks: borrow Channel
     return await mqttAwaitPong(acks);
 }
 
-async fn mqttUnsubscribe(inbound: borrow Channel<Vector<u8>>, subject: Slice<u8>) -> Result<bool, ServeError> {
+async fn mqttUnsubscribe(inbound: borrow Channel<Vector<u8>>, subject: Slice<u8>, qos: u8) -> Result<bool, ServeError> {
     let reserved = reservedFilter(subject);
     var lines = Vector<u8>.create();
-    var ok = appendText(mut lines, "UNSUB ") && sidInto(mut lines, subject, false, reserved) &&
+    var ok = appendText(mut lines, "UNSUB ") && sidInto(mut lines, subject, false, reserved, qos) &&
         appendText(mut lines, "\r\n");
     if (ok && needsLevelUp(subject)) {
         ok = appendText(mut lines, "UNSUB ") &&
-            sidInto(mut lines, subject[0..subject.length - 2], true, reserved) && appendText(mut lines, "\r\n");
+            sidInto(mut lines, subject[0..subject.length - 2], true, reserved, qos) && appendText(mut lines, "\r\n");
     }
     if (!ok) {
         return Err(ServeError.NoMemory);
     }
     return Ok(await toReader(inbound, borrow lines));
+}
+
+/// A subscription of its own (a consumer's deliver subject): whether the reader took it; null when it is gone.
+async fn mqttSubscribeSid(
+    inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    subject: Slice<u8>,
+    sid: Slice<u8>,
+) -> Result<bool?, ServeError> {
+    var lines = Vector<u8>.create();
+    let ok = appendText(mut lines, "SUB ") && lines.extend(subject).isOk() && lines.push(32u8).isOk() &&
+        lines.extend(sid).isOk() && appendText(mut lines, "\r\nPING\r\n");
+    if (!ok) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await toReader(inbound, borrow lines))) {
+        return Ok(null);
+    }
+    return await mqttAwaitPong(acks);
+}
+
+async fn mqttUnsubscribeSid(inbound: borrow Channel<Vector<u8>>, sid: Slice<u8>) -> Result<bool, ServeError> {
+    var lines = Vector<u8>.create();
+    if (!(appendText(mut lines, "UNSUB ") && lines.extend(sid).isOk() && appendText(mut lines, "\r\n"))) {
+        return Err(ServeError.NoMemory);
+    }
+    return Ok(await toReader(inbound, borrow lines));
+}
+
+/// A note to the writer's side (MqttOutState): its kind, then what goes with it.
+fn sendCtrl(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>, kind: u8, rest: Slice<u8>) -> bool {
+    var v = Vector<u8>.create();
+    if (!v.push(MQTT_CTRL).isOk() || !v.push(kind).isOk() || !v.extend(rest).isOk()) {
+        return false;
+    }
+    return send(out, pending, v);
+}
+
+/// What became of a consumer's setup: done, refused (the filter fails), or the reader is gone.
+enum MqttSetupStep {
+    Done,
+    Refused,
+    Gone,
+}
+
+/// A new consumer for the session: on `stream`, its durable `durable`, delivering on `deliver` what is published
+/// on `filter`, with the session's options.
+fn newCons(st: borrow MqttState, sid: Slice<u8>, durable: Vector<u8>, deliver: Vector<u8>, filter: Vector<u8>, qos: u8)
+    -> Result<MqttCons, AllocError> {
+    var key = Vector<u8>.create();
+    key.extend(sid)?;
+    return Ok(MqttCons {
+        sid: key,
+        durable: durable,
+        deliver: deliver,
+        filter: filter,
+        ackWaitNs: st.ackWaitMs * 1000000,
+        maxAckPending: st.maxAckPending,
+        memStorage: st.memStorage,
+        inactiveNs: st.inactiveMs * 1000000,
+        qos: qos,
+    });
+}
+
+/// ensurePubRelConsumerSubscription: the session's PUBREL deliveries subscribed (before the consumer is made, so
+/// none is lost), and its consumer on $MQTT_out made if the session has none.
+async fn mqttEnsurePubRel(
+    inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+) -> Result<MqttSetupStep, ServeError> {
+    var deliver = Vector<u8>.create();
+    if (!(appendText(mut deliver, "$MQTT.deliver.pubrel.") && deliver.extend(st.idHash.view()).isOk())) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!st.pubRelSubscribed) {
+        match (await mqttSubscribeSid(inbound, acks, deliver.view(), "p".bytes())?) {
+            Some(true) => { st.pubRelSubscribed = true; }
+            Some(false) => { return Ok(MqttSetupStep.Refused); }
+            null => { return Ok(MqttSetupStep.Gone); }
+        }
+    }
+    if (st.pubRel.isSome()) {
+        return Ok(MqttSetupStep.Done);
+    }
+    if (st.tmaxack + st.maxAckPending > MQTT_MAX_ACK_TOTAL) {
+        return Ok(MqttSetupStep.Refused);
+    }
+    var durable = Vector<u8>.create();
+    var filter = Vector<u8>.create();
+    let built = appendText(mut durable, "$MQTT_PUBREL_") && durable.extend(st.idHash.view()).isOk() &&
+        appendText(mut filter, "$MQTT.out.pubrel.") && filter.extend(st.idHash.view()).isOk();
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    let c = match (newCons(st, [], durable, deliver, filter, 2)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!(await mqttCreateConsumer(commands, id, st, "$MQTT_out", borrow c)?)) {
+        return Ok(MqttSetupStep.Refused);
+    }
+    st.tmaxack += c.maxAckPending;
+    st.pubRel = c;
+    return Ok(MqttSetupStep.Done);
+}
+
+/// processJSConsumer: for a QoS 1 or 2 filter, its consumer on $MQTT_msgs made (or, restoring the session, the one
+/// it had) and its deliveries subscribed; for QoS 0, the one it had deleted. `fromSub`: a SUBSCRIBE, which leaves
+/// an existing consumer as it is.
+async fn mqttConsumer(
+    inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+    subject: Slice<u8>,
+    sid: Slice<u8>,
+    qos: u8,
+    fromSub: bool,
+    reserved: bool,
+) -> Result<MqttSetupStep, ServeError> {
+    var existing: usize? = null;
+    for (i in 0..st.cons.length) {
+        if (st.cons[i].sid.view() == sid) {
+            existing = i;
+        }
+    }
+    match (existing) {
+        Some(i) => {
+            if (qos == 0) {
+                return await mqttRemoveCons(inbound, out, pending, commands, id, st, i, reserved);
+            }
+            if (fromSub) {
+                // The consumer stays; its deliveries' subscription takes the new QoS.
+                if (st.cons[i].qos == qos) {
+                    return Ok(MqttSetupStep.Done);
+                }
+                let old = match (deliverySid(borrow st.cons[i], reserved)) {
+                    Ok(d) => d,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                };
+                st.cons[i].qos = qos;
+                let new = match (deliverySid(borrow st.cons[i], reserved)) {
+                    Ok(d) => d,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                };
+                var deliver = Vector<u8>.create();
+                if (!deliver.extend(st.cons[i].deliver.view()).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+                match (await mqttSubscribeSid(inbound, acks, deliver.view(), new.view())?) {
+                    null => { return Ok(MqttSetupStep.Gone); }
+                    Some(_) => {}
+                }
+                if (!(await mqttUnsubscribeSid(inbound, old.view())?)) {
+                    return Ok(MqttSetupStep.Gone);
+                }
+                return Ok(MqttSetupStep.Done);
+            }
+        }
+        null => {}
+    }
+    if (qos == 0) {
+        return Ok(MqttSetupStep.Done);
+    }
+    let made = match (existing) {
+        Some(i) => {
+            st.cons[i].qos = qos;
+            false
+        }
+        null => {
+            if (st.tmaxack + st.maxAckPending > MQTT_MAX_ACK_TOTAL) {
+                return Ok(MqttSetupStep.Refused);
+            }
+            let nuid = match (newNuid()) {
+                Ok(n) => n,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let nuid2 = match (newNuid()) {
+                Ok(n) => n,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            var durable = Vector<u8>.create();
+            var deliver = Vector<u8>.create();
+            var filter = Vector<u8>.create();
+            let built = durable.extend(st.idHash.view()).isOk() && durable.push(95u8).isOk() &&
+                durable.extend(nuid2.view()).isOk() && appendText(mut deliver, "$MQTT.sub.") &&
+                deliver.extend(nuid.view()).isOk() && appendText(mut filter, "$MQTT.msgs.") &&
+                filter.extend(subject).isOk();
+            if (!built) {
+                return Err(ServeError.NoMemory);
+            }
+            let c = match (newCons(st, sid, durable, deliver, filter, qos)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            if (!(await mqttCreateConsumer(commands, id, st, "$MQTT_msgs", borrow c)?)) {
+                return Ok(MqttSetupStep.Refused);
+            }
+            st.tmaxack += c.maxAckPending;
+            if (!st.cons.push(c).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            true
+        }
+    };
+    let at = match (existing) {
+        Some(i) => i,
+        null => st.cons.length - 1,
+    };
+    var deliver = Vector<u8>.create();
+    let dsid = match (deliverySid(borrow st.cons[at], reserved)) {
+        Ok(d) => d,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!deliver.extend(st.cons[at].deliver.view()).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    match (await mqttSubscribeSid(inbound, acks, deliver.view(), dsid.view())?) {
+        Some(true) => { return Ok(MqttSetupStep.Done); }
+        Some(false) => {
+            if (made) {
+                let c = st.cons.remove(at);
+                st.tmaxack -= c.maxAckPending;
+                await mqttDeleteConsumer(commands, id, st, "$MQTT_msgs", c.durable.view())?;
+            }
+            return Ok(MqttSetupStep.Refused);
+        }
+        null => { return Ok(MqttSetupStep.Gone); }
+    }
+}
+
+/// A consumer of the session's gone (an unsubscribe, or QoS 0 now): its deliveries waiting for acks forgotten,
+/// the consumer deleted, its deliveries unsubscribed.
+async fn mqttRemoveCons(
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+    at: usize,
+    reserved: bool,
+) -> Result<MqttSetupStep, ServeError> {
+    let c = st.cons.remove(at);
+    st.tmaxack -= c.maxAckPending;
+    let dsid = match (deliverySid(borrow c, reserved)) {
+        Ok(d) => d,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let _ = sendCtrl(out, pending, 88u8, dsid.view());
+    await mqttDeleteConsumer(commands, id, st, "$MQTT_msgs", c.durable.view())?;
+    if (!(await mqttUnsubscribeSid(inbound, dsid.view())?)) {
+        return Ok(MqttSetupStep.Gone);
+    }
+    return Ok(MqttSetupStep.Done);
+}
+
+/// The writer's side's setup (MQTT_CTRL `S`): account, max_ack_pending, the API timeout, node, the ID's hash, the
+/// account's name.
+fn outSetup(st: borrow MqttState) -> Vector<u8> {
+    var v = Vector<u8>.create();
+    let a = st.account;
+    let m = truncate<u16>(if (st.maxAckPending > 65535) 65535 else st.maxAckPending);
+    let bytes = [truncate<u8>(a >> 24), truncate<u8>(a >> 16), truncate<u8>(a >> 8), truncate<u8>(a),
+        truncate<u8>(m >> 8), truncate<u8>(m)];
+    let _ = v.extend(bytes[..]);
+    var shift: u64 = 56;
+    for (k in 0..8) {
+        let _ = v.push(truncate<u8>(st.timeoutMs >> shift));
+        shift = if (shift >= 8) shift - 8 else 0;
+    }
+    let _ = v.extend(st.node.view());
+    let _ = v.extend(st.idHash.view());
+    let _ = v.extend(st.accountName.view().bytes());
+    return v;
+}
+
+/// processSubs and processJSConsumer for one filter: its subscriptions (with QoS 1 or 2 its consumers, and with
+/// QoS 2 the session's PUBREL consumer); a change of QoS moves them to the new one.
+async fn mqttFilter(
+    inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+    subject: Slice<u8>,
+    qos: u8,
+    fromSub: bool,
+) -> Result<MqttSetupStep, ServeError> {
+    var oldQos: u8? = null;
+    if (fromSub) {
+        for (i in 0..st.filters.length) {
+            if (st.filters[i].view() == subject) {
+                oldQos = st.qos[i];
+            }
+        }
+    }
+    let reserved = reservedFilter(subject);
+    if (qos == 2) {
+        match (await mqttEnsurePubRel(inbound, acks, commands, id, st)?) {
+            MqttSetupStep.Done => {}
+            other => { return Ok(other); }
+        }
+    }
+    match (await mqttSubscribe(inbound, acks, subject, qos)?) {
+        Some(true) => {}
+        Some(false) => {
+            let _ = await mqttUnsubscribe(inbound, subject, qos)?;
+            return Ok(MqttSetupStep.Refused);
+        }
+        null => { return Ok(MqttSetupStep.Gone); }
+    }
+    match (oldQos) {
+        Some(q) => {
+            if (q != qos && !(await mqttUnsubscribe(inbound, subject, q)?)) {
+                return Ok(MqttSetupStep.Gone);
+            }
+        }
+        null => {}
+    }
+    var sid = Vector<u8>.create();
+    if (!sid.extend(subject).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let step = await mqttConsumer(inbound, acks, out, pending, commands, id, st, subject, sid.view(), qos, fromSub,
+        reserved)?;
+    match (step) {
+        MqttSetupStep.Done => {}
+        other => { return Ok(other); }
+    }
+    if (needsLevelUp(subject)) {
+        let _ = sid.extend(" fwc".bytes());
+        let up = subject[0..subject.length - 2];
+        return await mqttConsumer(inbound, acks, out, pending, commands, id, st, up, sid.view(), qos, fromSub,
+            reserved);
+    }
+    return Ok(MqttSetupStep.Done);
+}
+
+/// An unsubscribed filter: its consumers gone, then its subscriptions.
+async fn mqttUnfilter(
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+    subject: Slice<u8>,
+) -> Result<MqttSetupStep, ServeError> {
+    let reserved = reservedFilter(subject);
+    var qos: u8 = 0;
+    for (i in 0..st.filters.length) {
+        if (st.filters[i].view() == subject) {
+            qos = st.qos[i];
+        }
+    }
+    var fwc = Vector<u8>.create();
+    if (!(fwc.extend(subject).isOk() && fwc.extend(" fwc".bytes()).isOk())) {
+        return Err(ServeError.NoMemory);
+    }
+    var i: usize = 0;
+    while (i < st.cons.length) {
+        if (st.cons[i].sid.view() == subject || st.cons[i].sid.view() == fwc.view()) {
+            match (await mqttRemoveCons(inbound, out, pending, commands, id, st, i, reserved)?) {
+                MqttSetupStep.Gone => { return Ok(MqttSetupStep.Gone); }
+                _ => {}
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if (!(await mqttUnsubscribe(inbound, subject, qos)?)) {
+        return Ok(MqttSetupStep.Gone);
+    }
+    return Ok(MqttSetupStep.Done);
+}
+
+/// sess.clear: the session's consumers deleted, then its record.
+async fn mqttClear(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttState) -> Result<void, ServeError> {
+    for (i in 0..st.cons.length) {
+        var durable = Vector<u8>.create();
+        if (!durable.extend(st.cons[i].durable.view()).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+        await mqttDeleteConsumer(commands, id, st, "$MQTT_msgs", durable.view())?;
+    }
+    st.cons.clear();
+    match (replace(mut st.pubRel, null)) {
+        Some(c) => { await mqttDeleteConsumer(commands, id, st, "$MQTT_out", c.durable.view())?; }
+        null => {}
+    }
+    st.tmaxack = 0;
+    st.filters.clear();
+    st.qos.clear();
+    await mqttDeleteRecord(commands, id, st)?;
+    return Ok();
 }
 
 /// False when the connection is gone or the packet could not be made.
@@ -1856,8 +3063,8 @@ async fn mqttPackets(
                     return Err(ServeError.NoMemory);
                 }
             }
-            MqttRead.Ended => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_CLIENT); }
-            MqttRead.TimedOut => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_READ_ERROR); }
+            MqttRead.Ended => { return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_CLIENT); }
+            MqttRead.TimedOut => { return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_READ_ERROR); }
         }
         var at: usize = 0;
         loop {
@@ -1867,10 +3074,10 @@ async fn mqttPackets(
             let first = buf[at];
             if (!st.connected && (first & 0xf0) != MQTT_PACKET_CONNECT) {
                 // The first packet must be CONNECT; an HTTP request means a websocket client on the wrong port.
-                return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL);
+                return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_PROTOCOL);
             }
             match (mqttFlagsError(first)) {
-                Some(_) => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
+                Some(_) => { return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
                 null => {}
             }
             let maxLen: i64 = if (maxPayload < 0) -1 else if (st.connected) maxPayload + MQTT_MAX_PACKET_OVERHEAD
@@ -1878,9 +3085,9 @@ async fn mqttPackets(
             let frame = match (mqttNextPacket(buf.view(), at, maxLen)) {
                 MqttNext.Packet(f) => f,
                 MqttNext.Partial => { break; }
-                MqttNext.Bad(_) => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
+                MqttNext.Bad(_) => { return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
                 MqttNext.TooBig => {
-                    return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_MAX_PAYLOAD);
+                    return await mqttEnd(inbound, acks, endReason, commands, id, st, true, CLOSED_MAX_PAYLOAD);
                 }
             };
             var body = Vector<u8>.create();
@@ -1892,7 +3099,7 @@ async fn mqttPackets(
             match (step) {
                 MqttStep.Go => {}
                 MqttStep.End(will, reason) => {
-                    return await mqttEnd(inbound, endReason, commands, id, st, will, reason);
+                    return await mqttEnd(inbound, acks, endReason, commands, id, st, will, reason);
                 }
                 MqttStep.Gone => { return Ok(); }
             }
@@ -1911,6 +3118,7 @@ async fn mqttPackets(
 /// and the will is published (unless DISCONNECT came). Then the reader ends, for `reason`.
 async fn mqttEnd(
     inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
     endReason: borrow Arc<AtomicU64>,
     commands: borrow Channel<Batch>,
     id: u64,
@@ -1923,14 +3131,31 @@ async fn mqttEnd(
     }
     if (await mqttRelease(commands, id, st)?) {
         if (st.clean) {
-            await mqttDeleteRecord(commands, id, st)?;
+            await mqttClear(commands, id, st)?;
         }
         if (withWill && st.connected) {
             match (borrow st.will) {
                 Some(w) => {
-                    match (natsPublishLine(w.subject.view(), w.qos, w.message.view())) {
-                        Ok(line) => { let _ = await toReader(inbound, borrow line); }
+                    let line = match (natsPublishLine(w.subject.view(), w.qos, w.message.view())) {
+                        Ok(l) => l,
                         Err(_) => { return Err(ServeError.NoMemory); }
+                    };
+                    let flags = (w.qos << 1) | (if (w.retain) 1u8 else 0u8);
+                    if (w.qos == 0 && !w.retain) {
+                        let _ = await toReader(inbound, borrow line);
+                    } else if ((await mqttPublishChecked(inbound, acks, line.view())?) ?? false) {
+                        if (w.retain) {
+                            await mqttRetain(commands, id, st, w.subject.view(), flags, w.message.view())?;
+                        }
+                        if (w.qos > 0) {
+                            // A QoS 1 or 2 will is stored for the QoS 1 and 2 subscriptions too (no PUBACK).
+                            let hdr = match (mqttHeader(w.qos, false, 0, [], [])) {
+                                Ok(h) => h,
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            };
+                            let _ = await mqttStoreDelivery(commands, id, st, w.subject.view(), hdr.view(),
+                                w.message.view())?;
+                        }
                     }
                 }
                 null => {}
@@ -2011,22 +3236,44 @@ async fn mqttPacket(
                 return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
             }
         }
-        // QoS 1 and 2 are stored in JetStream from step 5; until then a QoS 1 message is delivered as is and
-        // acknowledged, and QoS 2 is refused.
+        let payload = body[r.pos..body.length];
         if (qos == 2) {
-            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+            return await mqttHold(first, pi, subject.view(), payload, out, pending, commands, id, st);
         }
-        let line = match (natsPublishLine(subject.view(), qos, body[r.pos..body.length])) {
+        let line = match (natsPublishLine(subject.view(), qos, payload)) {
             Ok(l) => l,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
-        if (!(await toReader(inbound, borrow line))) {
-            return Ok(MqttStep.Gone);
+        let retain = (first & 1) != 0;
+        if (qos == 0 && !retain) {
+            if (!(await toReader(inbound, borrow line))) {
+                return Ok(MqttStep.Gone);
+            }
+            return Ok(MqttStep.Go);
         }
-        if (qos == 1) {
-            let ack = [MQTT_PACKET_PUBACK, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
-            let _ = sendRaw(out, pending, ack[..]);
+        // QoS 1: delivered, stored for the QoS 1 and 2 subscriptions' consumers, then PUBACK (a refused publish is
+        // acknowledged all the same).
+        let permitted = match (await mqttPublishChecked(inbound, acks, line.view())?) {
+            Some(p) => p,
+            null => { return Ok(MqttStep.Gone); }
+        };
+        if (permitted && retain) {
+            await mqttRetain(commands, id, st, subject.view(), first & 0x0f, payload)?;
         }
+        if (qos == 0) {
+            return Ok(MqttStep.Go);
+        }
+        if (permitted) {
+            let hdr = match (mqttHeader(1, false, 0, [], [])) {
+                Ok(h) => h,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            if (!(await mqttStoreDelivery(commands, id, st, subject.view(), hdr.view(), payload)?)) {
+                return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+            }
+        }
+        let ack = [MQTT_PACKET_PUBACK, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+        let _ = sendRaw(out, pending, ack[..]);
         return Ok(MqttStep.Go);
     }
     if (pt == MQTT_PACKET_SUB) {
@@ -2044,22 +3291,20 @@ async fn mqttPacket(
             if (st.downgradeQos2Sub && qos == 2) {
                 qos = 1;
             }
-            // Deliveries are QoS 0 until step 5 (QoS 1 and 2 consumers).
-            qos = 0;
             let reservedPrefix = f.subject.length >= 6 && f.subject.view()[0..6] == "$MQTT.".bytes();
             if (f.invalid || reservedPrefix) {
                 let _ = granted.push(MQTT_SUBACK_FAILURE);
                 continue;
             }
-            match (await mqttSubscribe(inbound, acks, f.subject.view())?) {
-                Some(true) => {
+            match (await mqttFilter(inbound, acks, out, pending, commands, id, st, f.subject.view(), qos, true)?) {
+                MqttSetupStep.Done => {
                     let _ = granted.push(qos);
                     if (updateFilters(st, f.subject.view(), qos, true)) {
                         changed = true;
                     }
                 }
-                Some(false) => { let _ = granted.push(MQTT_SUBACK_FAILURE); }
-                null => { return Ok(MqttStep.Gone); }
+                MqttSetupStep.Refused => { let _ = granted.push(MQTT_SUBACK_FAILURE); }
+                MqttSetupStep.Gone => { return Ok(MqttStep.Gone); }
             }
         }
         if (changed) {
@@ -2075,6 +3320,27 @@ async fn mqttPacket(
             return Err(ServeError.NoMemory);
         }
         let _ = sendRaw(out, pending, ack.view());
+        // Then the retained messages, for each subscription made (and the level above a `.>` filter).
+        for (i in 0..filters.length) {
+            if (granted[i] == MQTT_SUBACK_FAILURE) {
+                continue;
+            }
+            let subject = filters[i].subject.view();
+            let reserved = reservedFilter(subject);
+            let sid = match (filterSid(subject, false, reserved, granted[i])) {
+                Ok(s) => s,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            await mqttSendRetained(out, pending, commands, id, st, subject, sid.view(), granted[i])?;
+            if (needsLevelUp(subject)) {
+                let up = subject[0..subject.length - 2];
+                let upSid = match (filterSid(up, true, reserved, granted[i])) {
+                    Ok(s) => s,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                };
+                await mqttSendRetained(out, pending, commands, id, st, up, upSid.view(), granted[i])?;
+            }
+        }
         return Ok(MqttStep.Go);
     }
     if (pt == MQTT_PACKET_UNSUB) {
@@ -2090,8 +3356,9 @@ async fn mqttPacket(
             if (f.invalid) {
                 continue;
             }
-            if (!(await mqttUnsubscribe(inbound, f.subject.view())?)) {
-                return Ok(MqttStep.Gone);
+            match (await mqttUnfilter(inbound, out, pending, commands, id, st, f.subject.view())?) {
+                MqttSetupStep.Gone => { return Ok(MqttStep.Gone); }
+                _ => {}
             }
             if (updateFilters(st, f.subject.view(), 0, false)) {
                 changed = true;
@@ -2118,15 +3385,448 @@ async fn mqttPacket(
         return Ok(MqttStep.End(false, CLOSED_CLIENT));
     }
     if (pt == MQTT_PACKET_PUBACK || pt == MQTT_PACKET_PUBREC || pt == MQTT_PACKET_PUBREL || pt == MQTT_PACKET_PUBCOMP) {
-        // Acknowledgments of QoS 1 and 2 deliveries come with step 5.
         let pi = ((body[0] as u16) << 8) | (body[1] as u16);
         if (pi == 0) {
             return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
         }
+        if (pt == MQTT_PACKET_PUBREL) {
+            return await mqttPubRel(pi, inbound, out, pending, acks, commands, id, st);
+        }
+        // The writer's side holds the deliveries these answer.
+        let kind = if (pt == MQTT_PACKET_PUBACK) 65u8 else if (pt == MQTT_PACKET_PUBREC) 82u8 else 67u8;
+        let rest = [truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+        let _ = sendCtrl(out, pending, kind, rest[..]);
         return Ok(MqttStep.Go);
     }
     // "received unknown packet type".
     return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+}
+
+/// A message stored under $MQTT.msgs.<subject> for the QoS 1 and 2 subscriptions; false when JetStream failed it.
+async fn mqttStoreDelivery(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    subject: Slice<u8>,
+    hdr: Slice<u8>,
+    payload: Slice<u8>,
+) -> Result<bool, ServeError> {
+    var target = Vector<u8>.create();
+    if (!(appendText(mut target, "$MQTT.msgs.") && target.extend(subject).isOk())) {
+        return Err(ServeError.NoMemory);
+    }
+    return match (await mqttStore(commands, id, st, target.view(), hdr, payload)?) {
+        MqttApiOutcome.Answered(_) => Ok(true),
+        _ => Ok(false),
+    };
+}
+
+/// mqttHandlePubRetain: a publication with the RETAIN flag stored in $MQTT_rmsgs under its subject (its topic, flags,
+/// this server and the user in the header). An empty one removes what was retained: it is stored, then deleted, as
+/// processRetainedMsg does on the server it came from. A failure is not the client's (Go logs it).
+async fn mqttRetain(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    subject: Slice<u8>,
+    flags: u8,
+    payload: Slice<u8>,
+) -> Result<void, ServeError> {
+    let topic = match (natsToMqtt(subject)) {
+        Ok(t) => t,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let hex = "0123456789abcdef".bytes();
+    var hdr = Vector<u8>.create();
+    var target = Vector<u8>.create();
+    var built = appendText(mut hdr, "NATS/1.0\r\nNmqtt-RTopic:") && hdr.extend(topic.view()).isOk() &&
+        appendText(mut hdr, "\r\nNmqtt-RFlags:") && (payload.length > 0 || hdr.push(45u8).isOk()) &&
+        (flags < 16 || hdr.push(hex[(flags >> 4) as usize]).isOk()) && hdr.push(hex[(flags & 15) as usize]).isOk() &&
+        appendText(mut hdr, "\r\nNmqtt-ROrigin:") && hdr.extend(st.node.view()).isOk() && appendText(mut hdr, "\r\n");
+    if (built && st.user.length > 0) {
+        built = appendText(mut hdr, "Nmqtt-RSource:") && hdr.extend(st.user.view()).isOk() &&
+            appendText(mut hdr, "\r\n");
+    }
+    built = built && appendText(mut hdr, "\r\n") && appendText(mut target, "$MQTT.rmsgs.") &&
+        target.extend(subject).isOk();
+    if (!built) {
+        return Err(ServeError.NoMemory);
+    }
+    match (await mqttStore(commands, id, st, target.view(), hdr.view(), payload)?) {
+        MqttApiOutcome.Answered(doc) => {
+            if (payload.length == 0) {
+                await mqttDeleteMsg(commands, id, st, "$MQTT_rmsgs", jsOptU64(borrow doc, "seq"))?;
+            }
+        }
+        _ => {}
+    }
+    return Ok();
+}
+
+/// The retained messages for a new subscription (addRetainedSubjectsForSubject, loadRetainedMessages and
+/// serializeRetainedMsgsForSub): each subject in $MQTT_rmsgs that `subject` matches, its last message, sent with the
+/// RETAIN flag at the lower of its QoS and the subscription's. QoS 1 and 2 ones get their packet identifiers on the
+/// writer's side (MQTT_CTRL `P`).
+async fn mqttSendRetained(
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    subject: Slice<u8>,
+    sid: Slice<u8>,
+    subQos: u8,
+) -> Result<void, ServeError> {
+    var request = Vector<u8>.create();
+    var filter = Vector<u8>.create();
+    if (!(appendText(mut filter, "$MQTT.rmsgs.") && filter.extend(subject).isOk() &&
+        appendText(mut request, "{\"subjects_filter\":") && goJsonString(mut request, filter.view()).isOk() &&
+        request.push(125u8).isOk())) {
+        return Err(ServeError.NoMemory);
+    }
+    let info = match (await mqttCall(commands, id, st, "SI", "$JS.API.STREAM.INFO.$MQTT_rmsgs".bytes(), [],
+        request.view())?) {
+        MqttApiOutcome.Answered(doc) => doc,
+        _ => { return Ok(); }
+    };
+    let state: JsonValue? = match (jsOpt(borrow info, "state")) {
+        Some(v) => match (v.clone()) {
+            Ok(c) => c,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        null => null,
+    };
+    var subjects = Vector<Vector<u8>>.create();
+    match (jsOpt(borrow state, "subjects")) {
+        Some(m) => {
+            match (m.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        var k = Vector<u8>.create();
+                        if (!k.extend(o.keyAt(i).bytes()).isOk()) {
+                            return Err(ServeError.NoMemory);
+                        }
+                        var j = subjects.length;
+                        while (j > 0 && bytesAfter(subjects[j - 1].view(), k.view())) {
+                            j -= 1;
+                        }
+                        if (!subjects.insert(j, k).isOk()) {
+                            return Err(ServeError.NoMemory);
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    for (i in 0..subjects.length) {
+        var get = Vector<u8>.create();
+        if (!(appendText(mut get, "{\"last_by_subj\":") && goJsonString(mut get, subjects[i].view()).isOk() &&
+            get.push(125u8).isOk())) {
+            return Err(ServeError.NoMemory);
+        }
+        let message: JsonValue? = match (await mqttCall(commands, id, st, "ML", "$JS.API.STREAM.MSG.GET.$MQTT_rmsgs".bytes(),
+            [], get.view())?) {
+            MqttApiOutcome.Answered(doc) => match (jsOpt(borrow doc, "message")) {
+                Some(m) => match (m.clone()) {
+                    Ok(v) => v,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                },
+                null => null,
+            },
+            _ => null,
+        };
+        let hdrs = optText(borrow message, "hdrs");
+        let data = optText(borrow message, "data");
+        var hdr = Vector<u8>.create();
+        var payload = Vector<u8>.create();
+        if ((hdrs.length > 0 && !Base64.decode(hdrs.view(), mut hdr).isOk()) ||
+            (data.length > 0 && !Base64.decode(data.view(), mut payload).isOk())) {
+            continue;
+        }
+        // An empty one is a removal (mqttDecodeRetainedMessage's delete marker).
+        if (payload.length == 0) {
+            continue;
+        }
+        let flags: u8 = match (sliceHeader("Nmqtt-RFlags".bytes(), hdr.view())) {
+            Some(v) => {
+                var n: u8 = 0;
+                var ok = v.length > 0 && v.length <= 2;
+                for (k in 0..v.length) {
+                    let c = v[k];
+                    let d: u8 = if (c >= 48u8 && c <= 57u8) c - 48u8 else if (c >= 97u8 && c <= 102u8) c - 87u8
+                        else if (c >= 65u8 && c <= 70u8) c - 55u8 else 255u8;
+                    if (d == 255u8) {
+                        ok = false;
+                    } else {
+                        n = (n << 4) | d;
+                    }
+                }
+                if (!ok) {
+                    continue;
+                }
+                n
+            }
+            null => { continue; }
+        };
+        var topic = Vector<u8>.create();
+        match (sliceHeader("Nmqtt-RTopic".bytes(), hdr.view())) {
+            Some(v) => {
+                if (!topic.extend(v).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            null => { continue; }
+        }
+        let msgQos = (flags & 0x06) >> 1;
+        let qos = if (msgQos < subQos) msgQos else subQos;
+        if (st.rejectQos2Pub && qos == 2) {
+            continue;
+        }
+        if (qos == 0) {
+            let p = match (publishPacketWith(topic.view(), payload.view(), 0, 0, false, true)) {
+                Ok(p) => p,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            if (!sendRaw(out, pending, p.view())) {
+                return Ok();
+            }
+            continue;
+        }
+        // qos, the sid's length and the sid, the topic's length and the topic, the payload.
+        var note = Vector<u8>.create();
+        let built = note.push(qos).isOk() && putUint16(mut note, truncate<u16>(sid.length)).isOk() &&
+            note.extend(sid).isOk() && putUint16(mut note, truncate<u16>(topic.length)).isOk() &&
+            note.extend(topic.view()).isOk() && note.extend(payload.view()).isOk();
+        if (!built) {
+            return Err(ServeError.NoMemory);
+        }
+        if (!sendCtrl(out, pending, 80u8, note.view())) {
+            return Ok();
+        }
+    }
+    return Ok();
+}
+
+/// $MQTT.qos2.in.<client ID>.<pi>: where a QoS 2 publication waits for its PUBREL.
+fn heldSubject(st: borrow MqttState, pi: u16) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    v.extend("$MQTT.qos2.in.".bytes())?;
+    v.extend(st.clientId.view())?;
+    v.push(46u8)?;
+    v.extend(numberText(pi as i64).view().bytes())?;
+    return Ok(v);
+}
+
+fn heldIndex(st: borrow MqttState, pi: u16) -> usize? {
+    for (i in 0..st.held.length) {
+        if (st.held[i].pi == pi) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// mqttPipelineHoldAndPubRec: a QoS 2 PUBLISH stored in $MQTT_qos2in (and a copy kept, for the PUBREL), then
+/// PUBREC; a retransmission of one held here gets PUBREC alone.
+async fn mqttHold(
+    first: u8,
+    pi: u16,
+    subject: Slice<u8>,
+    payload: Slice<u8>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+) -> Result<MqttStep, ServeError> {
+    let rec = [MQTT_PACKET_PUBREC, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+    if (heldIndex(st, pi).isSome()) {
+        let _ = sendRaw(out, pending, rec[..]);
+        return Ok(MqttStep.Go);
+    }
+    // mqttRecordQoS2Publish: on a released PI this is a new publication; a DUP unknown here may duplicate a copy
+    // from a connection before, which only the stream knows, so the PUBREL loads it.
+    var wasReleased = false;
+    for (i in 0..st.qos2Released.length) {
+        if (st.qos2Released[i] == pi) {
+            let _ = st.qos2Released.remove(i);
+            wasReleased = true;
+            break;
+        }
+    }
+    let cache = (wasReleased || (first & 0x08) == 0) && st.held.length < MQTT_MAX_HELD &&
+        st.heldBytes + subject.length + payload.length <= MQTT_MAX_HELD_BYTES;
+    let hdr = match (mqttHeader(2, true, first & 0x0f, subject, [])) {
+        Ok(h) => h,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let target = match (heldSubject(st, pi)) {
+        Ok(t) => t,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var seq: u64 = 0;
+    var deduped = false;
+    match (await mqttStore(commands, id, st, target.view(), hdr.view(), payload)?) {
+        MqttApiOutcome.Answered(doc) => { seq = jsOptU64(borrow doc, "seq"); }
+        MqttApiOutcome.Failed(e) => {
+            if (e.code != 10077 || !startsWith(e.text.view().bytes(), "maximum messages per subject exceeded")) {
+                return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+            }
+            deduped = true;
+        }
+        MqttApiOutcome.NoAnswer => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+    }
+    if (cache) {
+        var subj = Vector<u8>.create();
+        var data = Vector<u8>.create();
+        if (!subj.extend(subject).isOk() || !data.extend(payload).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+        st.heldBytes += subject.length + payload.length;
+        if (!st.held.push(MqttHeld { pi: pi, seq: seq, deduped: deduped, flags: first & 0x0f, subject: subj, payload: data }).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    let _ = sendRaw(out, pending, rec[..]);
+    return Ok(MqttStep.Go);
+}
+
+/// mqttProcessPubRel: the held publication delivered (from the copy, or loaded from the stream), stored for the
+/// QoS 1 and 2 subscriptions, its held copy deleted, then PUBCOMP. A PUBREL for nothing held gets PUBCOMP.
+async fn mqttPubRel(
+    pi: u16,
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    acks: borrow Channel<MqttAck>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+) -> Result<MqttStep, ServeError> {
+    let comp = [MQTT_PACKET_PUBCOMP, 2u8, truncate<u8>(pi >> 8), truncate<u8>(pi & 0xff)];
+    var subject = Vector<u8>.create();
+    var payload = Vector<u8>.create();
+    var heldSeq: u64 = 0;
+    var flags: u8 = 4;
+    var found = false;
+    match (heldIndex(st, pi)) {
+        Some(i) => {
+            let h = st.held.remove(i);
+            st.heldBytes -= h.subject.length + h.payload.length;
+            if (!h.deduped) {
+                flags = h.flags;
+                subject = h.subject;
+                payload = h.payload;
+                heldSeq = h.seq;
+                found = true;
+            }
+        }
+        null => {
+            for (i in 0..st.qos2Released.length) {
+                if (st.qos2Released[i] == pi) {
+                    let _ = sendRaw(out, pending, comp[..]);
+                    return Ok(MqttStep.Go);
+                }
+            }
+        }
+    }
+    if (!found) {
+        // mqttLoadHeldQoS2Msg.
+        let held = match (heldSubject(st, pi)) {
+            Ok(t) => t,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        var request = Vector<u8>.create();
+        if (!(appendText(mut request, "{\"last_by_subj\":") && goJsonString(mut request, held.view()).isOk() &&
+            request.push(125u8).isOk())) {
+            return Err(ServeError.NoMemory);
+        }
+        let outcome = await mqttCall(commands, id, st, "ML", "$JS.API.STREAM.MSG.GET.$MQTT_qos2in".bytes(), [],
+            request.view())?;
+        let message: JsonValue? = match (outcome) {
+            MqttApiOutcome.Answered(doc) => match (jsOpt(borrow doc, "message")) {
+                Some(m) => match (m.clone()) {
+                    Ok(v) => v,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                },
+                null => null,
+            },
+            MqttApiOutcome.Failed(e) => {
+                if (e.code == 10037) {
+                    let _ = sendRaw(out, pending, comp[..]);
+                    return Ok(MqttStep.Go);
+                }
+                return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+            }
+            MqttApiOutcome.NoAnswer => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+        };
+        heldSeq = jsOptU64(borrow message, "seq");
+        let hdrs = optText(borrow message, "hdrs");
+        let data = optText(borrow message, "data");
+        var hdr = Vector<u8>.create();
+        if ((hdrs.length > 0 && !Base64.decode(hdrs.view(), mut hdr).isOk()) ||
+            (data.length > 0 && !Base64.decode(data.view(), mut payload).isOk())) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        let qosOk = match (sliceHeader("Nmqtt-Pub".bytes(), hdr.view())) {
+            Some(v) => {
+                // mqttNatsHeaderDecodeFlags: the RETAIN bit of the nibble after the QoS.
+                if (v.length > 1 && ((v[1] >= 48u8 && v[1] <= 57u8 && ((v[1] - 48u8) & 1) != 0) ||
+                    (v[1] >= 97u8 && v[1] <= 102u8 && ((v[1] - 87u8) & 1) != 0))) {
+                    flags = 5;
+                }
+                v.length > 0 && v[0] == 50u8
+            }
+            null => false,
+        };
+        match (sliceHeader("Nmqtt-Subject".bytes(), hdr.view())) {
+            Some(v) => {
+                if (!subject.extend(v).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        if (!qosOk || subject.length == 0) {
+            // errMQTTInvalidQoS2HeldMessage: deleted, so the PUBREL tried again ends with a PUBCOMP.
+            await mqttDeleteMsg(commands, id, st, "$MQTT_qos2in", heldSeq)?;
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+    }
+    let _ = st.qos2Released.push(pi);
+    let deliverHdr = match (mqttHeader(2, false, 0, [], [])) {
+        Ok(h) => h,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let line = match (natsHpubLine(subject.view(), deliverHdr.view(), payload.view())) {
+        Ok(l) => l,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let permitted = match (await mqttPublishChecked(inbound, acks, line.view())?) {
+        Some(p) => p,
+        null => { return Ok(MqttStep.Gone); }
+    };
+    if (permitted && (flags & 1) != 0) {
+        await mqttRetain(commands, id, st, subject.view(), flags, payload.view())?;
+    }
+    if (permitted) {
+        var msgId = Vector<u8>.create();
+        if (!(appendText(mut msgId, "q2-") && appendText(mut msgId, numberText(truncate<i64>(heldSeq)).view()))) {
+            return Err(ServeError.NoMemory);
+        }
+        let hdr = match (mqttHeader(2, false, 0, [], msgId.view())) {
+            Ok(h) => h,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        if (!(await mqttStoreDelivery(commands, id, st, subject.view(), hdr.view(), payload.view())?)) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+    }
+    await mqttDeleteMsg(commands, id, st, "$MQTT_qos2in", heldSeq)?;
+    let _ = sendRaw(out, pending, comp[..]);
+    return Ok(MqttStep.Go);
 }
 
 /// CONNECT: the client protocol's CONNECT (authorization), the client ID claimed, the account's streams made the
@@ -2186,6 +3886,10 @@ async fn mqttConnect(
     st.claimed = true;
     st.account = claimed.index;
     st.accountName = claimed.account;
+    st.idHash = hashSize(st.clientId.view(), 8);
+    if (!sendCtrl(out, pending, 83u8, outSetup(st).view())) {
+        return Ok(MqttStep.Gone);
+    }
     if (claimed.setup) {
         match (await mqttSetup(commands, id, st)?) {
             Some(_) => { return Ok(MqttStep.End(false, CLOSED_PROTOCOL)); }
@@ -2212,10 +3916,8 @@ async fn mqttConnect(
     var present = false;
     if (restored.found) {
         if (cleanSession || restored.clean) {
-            // [MQTT-3.1.2-6]: a clean session discards the one before.
-            st.filters.clear();
-            st.qos.clear();
-            await mqttDeleteRecord(commands, id, st)?;
+            // [MQTT-3.1.2-6]: a clean session discards the one before, its consumers too.
+            await mqttClear(commands, id, st)?;
         } else {
             present = true;
         }
@@ -2226,17 +3928,49 @@ async fn mqttConnect(
         null => {}
     }
     st.connected = true;
+    st.user.clear();
+    match (borrow c.user) {
+        Some(u) => { let _ = st.user.extend(u.view()); }
+        null => {}
+    }
     st.will = c.will;
     // 1.5 times the keep alive, in whole seconds: time.Duration(float64(ka)*1.5) * time.Second.
     st.keepAliveMs = ((c.keepAlive as u64) * 3 / 2) * 1000;
     let accepted = [MQTT_PACKET_CONNACK, 2u8, if (present) 1u8 else 0u8, MQTT_RC_ACCEPTED];
     let _ = sendRaw(out, pending, accepted[..]);
+    // The session's subscriptions, and the consumers it had for them (or new ones).
+    st.tmaxack = 0;
+    for (i in 0..st.cons.length) {
+        st.tmaxack += st.cons[i].maxAckPending;
+    }
+    match (borrow st.pubRel) {
+        Some(rel) => { st.tmaxack += rel.maxAckPending; }
+        null => {}
+    }
+    var consChanged = false;
     for (i in 0..st.filters.length) {
         var subject = Vector<u8>.create();
         let _ = subject.extend(st.filters[i].view());
-        match (await mqttSubscribe(inbound, acks, subject.view())?) {
-            null => { return Ok(MqttStep.Gone); }
-            Some(_) => {}
+        let qos = st.qos[i];
+        let before = st.cons.length;
+        match (await mqttFilter(inbound, acks, out, pending, commands, id, st, subject.view(), qos, false)?) {
+            MqttSetupStep.Gone => { return Ok(MqttStep.Gone); }
+            _ => {}
+        }
+        if (st.cons.length != before) {
+            consChanged = true;
+        }
+    }
+    if (st.pubRel.isSome()) {
+        match (await mqttEnsurePubRel(inbound, acks, commands, id, st)?) {
+            MqttSetupStep.Gone => { return Ok(MqttStep.Gone); }
+            _ => {}
+        }
+    }
+    if (consChanged) {
+        match (await mqttSave(commands, id, st)?) {
+            Some(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+            null => {}
         }
     }
     return Ok(MqttStep.Go);
@@ -2395,6 +4129,19 @@ async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Share
         replicas: if (s.mqtt.streamReplicas > 0) s.mqtt.streamReplicas else 1,
         rejectQos2Pub: s.mqtt.rejectQos2Pub,
         downgradeQos2Sub: s.mqtt.downgradeQos2Sub,
+        idHash: Vector<u8>.create(),
+        ackWaitMs: if (s.mqtt.ackWaitMs > 0) s.mqtt.ackWaitMs else MQTT_DEFAULT_ACK_WAIT_MS,
+        maxAckPending: if (s.mqtt.maxAckPending > 0) s.mqtt.maxAckPending as i64 else MQTT_DEFAULT_MAX_ACK_PENDING,
+        memStorage: s.mqtt.consumerMemoryStorage,
+        inactiveMs: s.mqtt.consumerInactiveThresholdMs,
+        cons: Vector<MqttCons>.create(),
+        pubRel: null,
+        pubRelSubscribed: false,
+        tmaxack: 0,
+        held: Vector<MqttHeld>.create(),
+        heldBytes: 0,
+        qos2Released: Vector<u16>.create(),
+        user: Vector<u8>.create(),
     };
     let _ = await Async.race(
         async () => await mqttTasks(borrow plain, mut secure, s, id, peer.ip.view(), borrow commands, borrow answer,
@@ -2450,7 +4197,7 @@ async fn mqttTasks(
                 scope.spawn(async () => await reader(null, inbound, s, id, clientIp, noNonce.view(), commands, answer,
                     out, pending, pingsOut, rttStart, permits, lastIn, connectSignal, borrow noWs, endReason, true));
                 scope.spawn(async () => await tlsPump(mut tlsSession, wire, wirePending, raw));
-                scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound));
+                scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound, commands, id, endReason));
                 scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason, commands, id,
                     maxPayload, st));
             });
@@ -2464,7 +4211,7 @@ async fn mqttTasks(
                             endReason, true));
                         scope.spawn(async () => await mqttSocketRead(p, raw));
                         scope.spawn(async () => await writer(p, wire, wirePending));
-                        scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound));
+                        scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound, commands, id, endReason));
                         scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason, commands,
                             id, maxPayload, st));
                     });

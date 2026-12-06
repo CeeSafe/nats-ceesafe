@@ -3579,7 +3579,7 @@ fit. The oracles:
 | 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | **done** 2026-12-06 | `flate.cee` (inflate: stored, fixed and dynamic blocks; deflate: hash chains, fixed codes, stored when that is smaller), `websocket.cee` (the extension's negotiation, compressed messages both ways) |
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
 | 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
-| 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
+| 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | 5a **done** 2026-12-06 (QoS 1 and 2); 5b **done** 2026-12-06 (retained messages). Step 5 **done** | `mqtt.cee` |
 | 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
 
 **Step 1 (WebSocket clients).** The upgrade follows nats-server and net/http to the byte: refusals in http.Error's
@@ -3644,10 +3644,73 @@ a reload takes) is refused with Go's `%v` of both blocks. Results:
   after DISCONNECT or a takeover, refused client IDs) gives the same output against both servers, in five runs out of five;
 - the existing websocket transcripts, compression and leaf probes are unchanged.
 
-For now (step 5 replaces it): subscriptions are granted QoS 0, a QoS 1 publish is acknowledged at once and a QoS 2 one
-closes the connection, retained messages are not kept. Not done: `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's own sids (ours carry the
+Step 5a replaced the interim QoS handling (subscriptions granted QoS 0, a QoS 1 publish acknowledged at once, a QoS 2
+one closing the connection); 5b keeps retained messages. Not done: `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's own sids (ours carry the
 subject but differ in form). In the reload message a TLS config prints as `<tls>`, where Go prints a pointer, and
 `consumer_replicas` as 0.
+
+**Step 5a (MQTT QoS 1 and 2).** As in nats-server 4d4596372, JetStream holds the state:
+- **Publishing.** A QoS 1 PUBLISH is delivered, stored under `$MQTT.msgs.<subject>` in `$MQTT_msgs`, then
+  acknowledged with PUBACK. A QoS 2 one is stored in `$MQTT_qos2in` under `$MQTT.qos2.in.<client ID>.<pi>` (its
+  header carries the flags and the subject), a copy is kept for the PUBREL, and PUBREC goes back. A retransmission
+  gets PUBREC alone; the stream's per-subject limit dedupes one from an earlier connection. PUBREL delivers the
+  message (from the copy, or loaded from the stream), stores it with `Nats-Msg-Id: q2-<held seq>`, deletes the held
+  copy, and answers PUBCOMP. A PUBREL for nothing held gets PUBCOMP.
+- **Permissions.** Publish permissions are checked as for any client: the publication goes to the reader between two
+  PINGs, so the `-ERR` for it can be told apart. A refused one is not stored but still acknowledged, as Go does.
+- **Subscribing.** A QoS 1 or 2 subscription gets a durable consumer on `$MQTT_msgs` (filter `$MQTT.msgs.<subject>`,
+  deliver `$MQTT.sub.<nuid>`, the block's ack_wait, max_ack_pending, memory storage and inactive threshold). A `.>`
+  filter gets a second consumer for the level above. QoS 2 also gets the session's PUBREL consumer on `$MQTT_out`.
+  The session record carries `cons` and `pubrel` as Go marshals them, and a persistent session reconnects to its
+  consumers. A downgrade to QoS 0 deletes the consumer; a clean session deletes them all.
+- **Delivering.** Deliveries go at the lower of the message's and the subscription's QoS, with a packet identifier
+  kept per stream sequence. A redelivery keeps its identifier and sets DUP. Past max_ack_pending a delivery waits for
+  JetStream to send it again. PUBACK acks it. PUBREC stores `Nmqtt-PubRel:<pi>` in `$MQTT_out` and acks it, so
+  PUBREL is sent again until PUBCOMP.
+- **Wills.** A QoS 1 or 2 will is stored too.
+- **Allow lists.** An MQTT client's subscriptions to `$MQTT.sub.` and `$MQTT.deliver.pubrel.` skip its allow list
+  (only the deny list applies), as client.go does.
+
+Our packet handling is synchronous where Go pipelines the JetStream acks; the order of the answers is the same.
+
+Results:
+- `mqtt/qos.py` (the publish flows and retransmits, delivery at each QoS, redelivery with DUP, PUBREL redelivery,
+  PUBREC for an unknown identifier, persistent sessions and their records, downgrades, clean sessions,
+  max_ack_pending) gives the same 76 lines against both servers. Consumer names are listed sorted, and the identifiers
+  of two consumers delivering at once are masked, because which one gets 1 is a race in Go too.
+- paho.mqtt.golang's QoS 1 and 2 sections (delivery at each QoS, a downgrade, messages kept for a persistent session,
+  a QoS 1 will) are the same.
+- The step 4 transcripts are unchanged.
+
+Not done: a subscription's deny list is not applied to its consumer's deliveries (Go acks and skips those), and
+Sparkplug B.
+
+**Step 5b (MQTT retained messages).**
+- **Storing.** A PUBLISH with RETAIN that its permissions let through is stored in `$MQTT_rmsgs` under
+  `$MQTT.rmsgs.<subject>`, encoded as mqttEncodeRetainedMessage does: `Nmqtt-RTopic`, `Nmqtt-RFlags` (the flags in
+  hex), `Nmqtt-ROrigin` (the node) and `Nmqtt-RSource` (CONNECT's user, when there is one). This covers QoS 0, a QoS 1
+  PUBLISH, a QoS 2 one at its PUBREL (the flags travel in the held copy's header), and a retained will. Live
+  subscribers get it with RETAIN 0.
+- **Removing.** An empty payload removes what was retained. It is stored with a `-` before the flags, then deleted,
+  as the server it came from does in processRetainedMsg.
+- **New subscriptions.** After SUBACK, each new subscription (and the level above a `#` filter) gets the retained
+  messages its subject matches, with RETAIN 1, at the lower of the two QoS. Those at QoS 1 and 2 take packet
+  identifiers of their own (trackPublishRetained) and are acknowledged with no JetStream ack. Subscribing again sends
+  them again; a restored session's subscriptions get none. As in Go, `#` and `+` match retained `$` topics.
+- **Our design.** Where Go keeps an account-wide in-memory index fed by a consumer on `$MQTT_rmsgs`, ours asks the
+  stream at SUBSCRIBE time: STREAM.INFO with `subjects_filter`, then the last message for each subject. So there is no
+  shared state, and nothing to propagate between servers.
+
+Results:
+- `mqtt/retain.py` (each QoS, the records, delivery at each QoS and acks, removal, `$` topics and the level above,
+  retained wills and the user, resubscribing, restored sessions) is the same against both servers. Go sends retained
+  messages in map order, so the probe sorts those after the SUBACK.
+- paho.mqtt.golang's retained section is the same.
+- `mqtt/qos.py`, the raw transcripts and `/varz` are unchanged.
+
+Not done: Go's per-server ephemeral consumer on `$MQTT_rmsgs` (visible as that stream's consumer count), the retained
+messages' check against a reloaded publish permission (mqttCheckPubRetainedPerms), and a subscription's deny list
+applied to retained messages.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
