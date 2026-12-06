@@ -9,6 +9,15 @@ struct TtlEntry {
     expires: i64;
 }
 
+/// An expiry proposed: the message's sequence and subject (SDMMeta's pending).
+struct SdmPending {
+    seq: u64;
+    subject: Vector<u8>;
+}
+
+/// How soon an expiry check runs again while what is due waits on the stream's log.
+const SDM_RECHECK: i64 = 250000000;
+
 const SECOND: i64 = 1000000000;
 
 /// leadingInt: the digits at `i`, with Go's overflow rule (above 1<<63).
@@ -369,8 +378,109 @@ impl JetStream {
             if (at > 0 && at <= now) {
                 this.jsExpire(s, now)?;
                 this.jsNextExpiry(s);
+                // Still due: it waits on the log (a follower's, or the leader's proposals).
+                let next = this.streams[s].expireAt;
+                if (next > 0 && next <= now) {
+                    this.streams[s].expireAt = now + SDM_RECHECK;
+                }
             }
             s += 1;
+        }
+        return Ok();
+    }
+
+    /// A replicated stream's group when its expiries leave subject delete markers: they go through its log
+    /// (the store's removal and message callbacks); null when they are this server's own.
+    fn jsSdmGroup(borrow this, index: usize) -> usize? {
+        if (this.streams[index].cfg.subjectDeleteMarkerTtl <= 0) {
+            return null;
+        }
+        return this.jsProposing(index);
+    }
+
+    /// handleRemovalOrSdm, replicated: the leader proposes the marker (as sourced: processClusteredInboundMsg) or
+    /// the delete (no erase), once until applied; `last` from what the subject has left past those proposed.
+    fn jsProposeExpiry(
+        borrow mut this,
+        k: usize,
+        index: usize,
+        seq: u64,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        sdmTtl: i64,
+    ) -> Result<void, RouterError> {
+        var pending: u64 = 0;
+        for (p in this.streams[index].sdmPending.iter()) {
+            if (p.seq == seq) {
+                return Ok();
+            }
+            if (p.subject.view() == subject) {
+                pending += 1;
+            }
+        }
+        let msgs = match (this.streams[index].store.filteredState(0, subject)) {
+            Ok(ss) => ss.msgs,
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => 0,
+        };
+        if (msgs == 0) {
+            return Ok();
+        }
+        let entry = SdmPending { seq: seq, subject: copyBytesOf(subject) };
+        if (!this.streams[index].sdmPending.push(entry).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (msgs <= pending + 1 && !isSubjectDeleteMarker(hdr)) {
+            var marker = Vector<u8>.create();
+            let ok = marker.extend("NATS/1.0\r\nNats-Marker-Reason: MaxAge\r\nNats-TTL: ".bytes()).isOk() &&
+                goSecondsText(mut marker, sdmTtl).isOk() &&
+                marker.extend("\r\nNats-Rollup: sub\r\n\r\n".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.jsOutcome = OUT_STORED;
+            return this.jsPropose(k, index, subject, "".bytes(), marker.view(), "".bytes(), true);
+        }
+        // Proposed as the store's own removal: no request of a client's.
+        let info = replace(mut this.jsReqInfo, Vector<u8>.create());
+        let rsubject = replace(mut this.jsReqSubject, Vector<u8>.create());
+        let r = this.jsProposeDelete(k, "".bytes(), seq, true);
+        this.jsReqInfo = info;
+        this.jsReqSubject = rsubject;
+        return r;
+    }
+
+    /// The proposed expiries applied (their messages gone) are no longer pending.
+    fn jsSdmSettle(borrow mut this, index: usize) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.streams[index].sdmPending.length) {
+            let seq = this.streams[index].sdmPending[k].seq;
+            match (this.streams[index].store.loadMsg(seq)) {
+                Ok(_) => { k += 1; }
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { let _ = this.streams[index].sdmPending.remove(k); }
+            }
+        }
+        return Ok();
+    }
+
+    /// A follower of a replicated stream with markers: its expiries come through the log; the TTLs due of
+    /// messages gone are dropped, the others kept for when it leads.
+    fn jsFollowerTtls(borrow mut this, index: usize, now: i64) -> Result<void, RouterError> {
+        var k: usize = 0;
+        while (k < this.streams[index].ttls.length) {
+            let (seq, expires) = (this.streams[index].ttls[k].seq, this.streams[index].ttls[k].expires);
+            if (expires <= now) {
+                match (this.streams[index].store.loadMsg(seq)) {
+                    Ok(_) => {}
+                    Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                    Err(_) => {
+                        let _ = this.streams[index].ttls.remove(k);
+                        continue;
+                    }
+                }
+            }
+            k += 1;
         }
         return Ok();
     }
@@ -385,6 +495,10 @@ impl JetStream {
         hdr: Slice<u8>,
     ) -> Result<void, RouterError> {
         let sdmTtl = this.streams[index].cfg.subjectDeleteMarkerTtl / SECOND;
+        match (this.jsSdmGroup(index)) {
+            Some(k) => { return this.jsProposeExpiry(k, index, seq, subject, hdr, sdmTtl); }
+            null => {}
+        }
         if (sdmTtl > 0) {
             let msgs = match (this.streams[index].store.filteredState(0, subject)) {
                 Ok(ss) => ss.msgs,
@@ -425,6 +539,15 @@ impl JetStream {
     /// expireMsgs: messages older than max_age (but those that never expire), then those whose TTL ran out, in
     /// sequence order.
     fn jsExpire(borrow mut this, index: usize, now: i64) -> Result<void, RouterError> {
+        match (this.jsSdmGroup(index)) {
+            Some(k) => {
+                if (!this.jsGroups[k].leader) {
+                    return this.jsFollowerTtls(index, now);
+                }
+                this.jsSdmSettle(index)?;
+            }
+            null => {}
+        }
         let maxAge = this.streams[index].cfg.maxAge;
         if (maxAge > 0) {
             var seq: u64 = 0;

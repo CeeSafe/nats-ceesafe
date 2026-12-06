@@ -1017,7 +1017,7 @@ impl JetStream {
                 if (st.msgs == 0) {
                     this.jsSkipTo(index, delivered, now)?;
                 } else {
-                    this.jsSkipRange(index, st.lastSeq + 1, delivered, now)?;
+                    this.jsMirrorSkip(index, st.lastSeq + 1, delivered, now)?;
                 }
             }
             let m = borrow mut this.streams[index].syncs[k];
@@ -1066,6 +1066,53 @@ impl JetStream {
         }
         this.jsStoreEvents(index)?;
         return Ok();
+    }
+
+    /// The group a replicated stream's mirror or sources propose to: when this server leads it (and it is not
+    /// scaling from or to one replica).
+    fn jsSyncProposing(borrow this, index: usize) -> usize? {
+        let k = this.jsReplicated(index) ?? { return null; };
+        return if (this.jsGroups[k].leader && !this.jsGroups[k].local) Some(k) else null;
+    }
+
+    /// A mirror's skipMsgs: replicated, one deleteRangeOp proposed.
+    fn jsMirrorSkip(borrow mut this, index: usize, start: u64, end: u64, now: i64) -> Result<void, RouterError> {
+        if (end < start) {
+            return Ok();
+        }
+        match (this.jsSyncProposing(index)) {
+            Some(g) => {
+                let entry = match (encodeDeleteRange(start, end - start + 1)) {
+                    Ok(e) => e,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                return this.jsProposeEntry(g, entry);
+            }
+            null => {}
+        }
+        return this.jsSkipRange(index, start, end, now);
+    }
+
+    /// processInboundMirrorMsg, clustered: the message proposed at the origin's sequence and time, unless this
+    /// server's resources are spent or a file stream's message is too large.
+    fn jsProposeMirrored(
+        borrow mut this,
+        g: usize,
+        index: usize,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        lseq: u64,
+        ts: i64,
+    ) -> Result<void, RouterError> {
+        if (this.jsServerFull(jsMemoryStorage(borrow this.streams[index].cfg))) {
+            return Ok();
+        }
+        let entry = match (encodeStreamMsg(subject, "".bytes(), hdr, msg, lseq, ts, true)) {
+            Ok(e) => e,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return this.jsProposeEntry(g, entry);
     }
 
     /// skipMsgs: the sequences `start` to `end` taken by nothing.
@@ -1235,7 +1282,7 @@ impl JetStream {
         } else if (a.dseq == s.dseq + 1) {
             // The origin expired or removed the messages between.
             let from = s.sseq + 1;
-            this.jsSkipRange(index, from, a.sseq - 1, now)?;
+            this.jsMirrorSkip(index, from, a.sseq - 1, now)?;
             let s2 = borrow mut this.streams[index].syncs[k];
             s2.dseq += 1;
             s2.sseq = a.sseq;
@@ -1257,6 +1304,12 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         let account = this.streams[index].account;
+        match (this.jsSyncProposing(index)) {
+            Some(g) => {
+                return this.jsProposeMirrored(g, index, subject.view(), hdr.view(), w.body.view(), a.sseq - 1, a.ts);
+            }
+            null => {}
+        }
         this.jsProcess(
             index,
             account,
@@ -1353,7 +1406,27 @@ impl JetStream {
         };
         let subject = this.jsSyncSubject(index, k, w.subject.view())?;
         let account = this.streams[index].account;
-        this.jsProcess(index, account, subject.view(), "".bytes(), hdr.view(), w.body.view(), 0, 0, true, false)?;
+        match (this.jsSyncProposing(index)) {
+            Some(g) => {
+                // processClusteredInboundMsg, as sourced.
+                this.jsOutcome = OUT_STORED;
+                this.jsPropose(g, index, subject.view(), "".bytes(), hdr.view(), w.body.view(), true)?;
+            }
+            null => {
+                this.jsProcess(
+                    index,
+                    account,
+                    subject.view(),
+                    "".bytes(),
+                    hdr.view(),
+                    w.body.view(),
+                    0,
+                    0,
+                    true,
+                    false,
+                )?;
+            }
+        }
         if (this.jsOutcome == OUT_FAILED || this.jsOutcome == OUT_MISMATCH) {
             let s3 = borrow mut this.streams[index].syncs[k];
             s3.dseq = odseq;
@@ -1496,6 +1569,10 @@ impl JetStream {
     /// A stream update's sources and mirror: a promoted mirror's sync ends; sources that came get syncs, those that
     /// went have theirs end; the consumers of those no longer used are asked to go (tryDeleteSourceConsumer).
     fn jsSyncUpdate(borrow mut this, index: usize, old: borrow StreamCfg) -> Result<void, RouterError> {
+        // A replicated stream's follower runs no syncs.
+        if (this.jsFollower(index)) {
+            return Ok();
+        }
         let now = truncate<i64>(nowNs());
         let account = this.streams[index].account;
         if (old.hasMirror && !this.streams[index].cfg.hasMirror) {

@@ -119,6 +119,7 @@ fn encodeStreamMsg(
     msg: Slice<u8>,
     lseq: u64,
     ts: i64,
+    sourced: bool,
 ) -> Result<Vector<u8>, AllocError> {
     var b = Vector<u8>.create();
     b.push(OP_STREAM_MSG)?;
@@ -135,7 +136,8 @@ fn encodeStreamMsg(
     b.extend(hdr[0..hl])?;
     sgPut(mut b, truncate<u64>(msg.length), 4)?;
     b.extend(msg)?;
-    b.push(0u8)?;
+    // msgFlagFromSourceOrMirror.
+    b.push(if (sourced) 1u8 else 0u8)?;
     if (sl + rl + hl + msg.length > COMPRESS_THRESHOLD) {
         var c = Vector<u8>.create();
         c.push(OP_COMPRESSED_STREAM_MSG)?;
@@ -759,7 +761,33 @@ impl JetStream {
         if (op == OP_PURGE_STREAM) {
             return this.jsApplyPurge(k, index, data[1..data.length]);
         }
+        if (op == OP_DELETE_RANGE) {
+            return this.jsApplyDeleteRange(index, data[1..data.length]);
+        }
         return Ok();
+    }
+
+    /// deleteRangeOp (a mirror's skipped sequences): the part past the stream's last sequence skipped.
+    fn jsApplyDeleteRange(borrow mut this, index: usize, doc: Slice<u8>) -> Result<void, RouterError> {
+        let d = match (Json.parse(doc)) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        var first = scNumber(borrow d, "First");
+        var num = scNumber(borrow d, "Num");
+        if (num == 0) {
+            return Ok();
+        }
+        let end = first + num - 1;
+        let lseq = this.streams[index].store.lastSeqNow();
+        if (lseq >= end) {
+            return Ok();
+        }
+        if (lseq >= first) {
+            first = lseq + 1;
+            num = end - lseq;
+        }
+        return this.jsSkipRange(index, first, first + num - 1, truncate<i64>(nowNs()));
     }
 
     /// Whether the group's answers are sent: its leader's, outside of a replay.
@@ -1038,6 +1066,10 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
+        // The mirror or sources run on the leader alone (setLeader, stopClusterSubs); expiries proposed before
+        // are the new leader's to see again (the store's ResetState).
+        this.jsSyncStop(index)?;
+        this.streams[index].sdmPending.clear();
         if (!leader) {
             if (this.streams[index].subscribed) {
                 this.jsSubscribe(account, borrow subjects, false)?;
@@ -1046,6 +1078,8 @@ impl JetStream {
             return Ok();
         }
         this.jsLeaderElected(k, index)?;
+        this.jsRecoverSourceState(index)?;
+        this.jsSyncStart(index)?;
         if (!this.streams[index].subscribed) {
             this.jsSubscribe(account, borrow subjects, true)?;
             this.streams[index].subscribed = true;
@@ -1269,6 +1303,7 @@ impl JetStream {
         reply: Slice<u8>,
         hdr: Slice<u8>,
         msg: Slice<u8>,
+        sourced: bool,
     ) -> Result<void, RouterError> {
         let account = this.streams[index].account;
         if (this.streams[index].cfg.sealed) {
@@ -1312,14 +1347,14 @@ impl JetStream {
                     jsError(400, 10097, "header size exceeds maximum allowed of 64k"),
                 );
             }
-            if (jsHasHeader(hdr, "Nats-Incr")) {
+            if (!sourced && jsHasHeader(hdr, "Nats-Incr")) {
                 return this.jsPubFail(account, reply, index, jsError(400, 10168, "message counters is disabled"));
             }
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
                 return this.jsPubFail(account, reply, index, jsError(400, 10060, "expected stream does not match"));
             }
-            match (messageTtl(hdr)) {
+            match (if (sourced) Some(0i64) else messageTtl(hdr)) {
                 Some(t) => {
                     if (t != 0 && !this.streams[index].cfg.allowMsgTtl) {
                         return this.jsPubFail(
@@ -1370,7 +1405,7 @@ impl JetStream {
                     null => {}
                 }
             }
-            if (jsHasHeader(hdr, "Nats-Stream-Source")) {
+            if (!sourced && jsHasHeader(hdr, "Nats-Stream-Source")) {
                 return this.jsPubFail(
                     account,
                     reply,
@@ -1493,7 +1528,7 @@ impl JetStream {
         }
         // Proposed: the original subject (each member transforms it), after clseq.
         let now = truncate<i64>(nowNs());
-        let entry = match (encodeStreamMsg(published, reply, hdr, msg, this.jsGroups[k].clseq, now)) {
+        let entry = match (encodeStreamMsg(published, reply, hdr, msg, this.jsGroups[k].clseq, now, sourced)) {
             Ok(e) => e,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
