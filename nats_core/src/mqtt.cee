@@ -4004,13 +4004,6 @@ async fn mqttConnection(stream: AsyncTcpStream, id: u64, shared: Arc<Shared>, co
         let _ = counter.get().fetchSub(1);
         return Ok();
     }
-    let result = await mqttBody(stream, peer, id, shared, commands);
-    let _ = counter.get().fetchSub(1);
-    return result;
-}
-
-async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Shared>, commands: Channel<Batch>)
-    -> Result<void, ServeError> {
     var plain: AsyncTcpStream? = stream;
     var secure: TlsStream? = null;
     let s = shared.get();
@@ -4018,16 +4011,60 @@ async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Share
         Some(config) => {
             let tcp = match (replace(mut plain, null)) {
                 Some(t) => t,
-                null => { return Ok(); }
+                null => {
+                    let _ = counter.get().fetchSub(1);
+                    return Ok();
+                }
             };
             let timeout = if (s.mqtt.tls.timeoutMs > 0) s.mqtt.tls.timeoutMs else 2000;
             secure = match (await TlsStream.acceptWithin(tcp, config, timeout)) {
                 Ok(session) => session,
-                Err(_) => { return Ok(); }
+                Err(_) => {
+                    let _ = counter.get().fetchSub(1);
+                    return Ok();
+                }
             };
         }
         null => {}
     }
+    let result = await mqttBody(plain, secure, null, peer, id, shared, commands);
+    let _ = counter.get().fetchSub(1);
+    return result;
+}
+
+/// An MQTT client over WebSocket (a request on the websocket port for `/mqtt`): createMQTTClient with its websocket.
+async fn mqttWsConnection(
+    plain: AsyncTcpStream?,
+    secure: TlsStream?,
+    conn: WsConn,
+    peer: Peer,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let counter = shared.get().connections.clone();
+    let before = counter.get().fetchAdd(1);
+    let max = settingsOf(shared.get()).get().maxConnections;
+    if (max < 0 || truncate<i64>(before) >= max) {
+        let _ = counter.get().fetchSub(1);
+        return Ok();
+    }
+    let result = await mqttBody(plain, secure, conn, peer, id, shared, commands);
+    let _ = counter.get().fetchSub(1);
+    return result;
+}
+
+async fn mqttBody(
+    plain: AsyncTcpStream?,
+    secureIn: TlsStream?,
+    ws: WsConn?,
+    peer: Peer,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var secure = secureIn;
+    let s = shared.get();
     let out = match (Channel<Vector<u8>>.create(65536)) {
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -4095,8 +4132,9 @@ async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Share
         ip: copyText(StringView.fromUtf8(peer.ip.view()) ?? ""),
         port: peer.port,
         startNs: nowNs(),
-        ws: false,
+        ws: ws.isSome(),
         mqtt: true,
+        endReason: endReason.clone(),
     };
     var register = Vector<Cmd>.create();
     if (!register.push(Cmd.Register(id, handle)).isOk()) {
@@ -4147,7 +4185,7 @@ async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Share
         async () => await mqttTasks(borrow plain, mut secure, s, id, peer.ip.view(), borrow commands, borrow answer,
             borrow out, borrow pending, borrow pingsOut, borrow rttStart, borrow permits, borrow lastIn,
             borrow connectSignal, borrow endReason, borrow raw, borrow inbound, borrow acks, borrow wire,
-            borrow wirePending, maxPayload, mut st),
+            borrow wirePending, maxPayload, borrow ws, mut st),
         async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow rttStart, borrow permits,
             borrow lastIn, borrow connectSignal, borrow endReason, false),
     );
@@ -4187,10 +4225,58 @@ async fn mqttTasks(
     wire: borrow Channel<Vector<u8>>,
     wirePending: borrow Arc<AtomicU64>,
     maxPayload: i64,
+    ws: borrow (WsConn?),
     st: borrow mut MqttState,
 ) -> Result<bool, ServeError> {
     let noNonce = Vector<u8>.create();
     let noWs: WsConn? = null;
+    match (ws) {
+        Some(conn) => {
+            // Over WebSocket: the frames carry the packets both ways (the pumps of a websocket client, with the
+            // packet task's channels for the reader's).
+            let frameMax: i64 = if (maxPayload < 0) -1 else maxPayload + MQTT_MAX_PACKET_OVERHEAD;
+            match (secure) {
+                Some(tlsSession) => {
+                    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                        scope.spawn(async () => await reader(null, inbound, s, id, clientIp, noNonce.view(), commands,
+                            answer, out, pending, pingsOut, rttStart, permits, lastIn, connectSignal, borrow noWs,
+                            endReason, true));
+                        scope.spawn(async () => await wsTlsPump(mut tlsSession, wire, wirePending, raw, conn,
+                            endReason, frameMax));
+                        scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound, commands, id, endReason));
+                        scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason, commands,
+                            id, maxPayload, st));
+                    });
+                }
+                null => {
+                    match (plain) {
+                        Some(p) => {
+                            let control = match (Channel<Vector<u8>>.create(16)) {
+                                Ok(c) => c,
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            };
+                            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                                scope.spawn(async () => await reader(null, inbound, s, id, clientIp, noNonce.view(),
+                                    commands, answer, out, pending, pingsOut, rttStart, permits, lastIn, connectSignal,
+                                    borrow noWs, endReason, true));
+                                scope.spawn(async () => await wsReadPlain(p, conn, frameMax, raw, borrow control,
+                                    endReason));
+                                scope.spawn(async () => await wsWritePlain(p, wire, wirePending, borrow control, conn,
+                                    endReason));
+                                scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound, commands, id,
+                                    endReason));
+                                scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason,
+                                    commands, id, maxPayload, st));
+                            });
+                        }
+                        null => {}
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        null => {}
+    }
     match (secure) {
         Some(tlsSession) => {
             let _ = await Async.scope(ServeError.NoMemory, (scope) => {

@@ -3580,7 +3580,7 @@ fit. The oracles:
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
 | 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | 5a **done** 2026-12-06 (QoS 1 and 2); 5b **done** 2026-12-06 (retained messages). Step 5 **done** | `mqtt.cee` |
-| 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
+| 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | 6a **done** 2026-12-06 (over WebSocket); 6b (in a cluster) next | `mqtt.cee`, `websocket.cee` |
 
 **Step 1 (WebSocket clients).** The upgrade follows nats-server and net/http to the byte: refusals in http.Error's
 form on a connection kept open, the requests net/http cannot read refused with `Connection: close`, the checks in Go's
@@ -3711,6 +3711,26 @@ Results:
 Not done: Go's per-server ephemeral consumer on `$MQTT_rmsgs` (visible as that stream's consumer count), the retained
 messages' check against a reloaded publish permission (mqttCheckPubRetainedPerms), and a subscription's deny list
 applied to retained messages.
+
+**Step 6a (MQTT over WebSocket).**
+- **Upgrade.** A request on the websocket port whose path ends in `/mqtt` becomes an MQTT client, when the server
+  has an MQTT port; otherwise it gets 404, as before. The 101 reply adds `Sec-Websocket-Protocol: mqtt`, and browser
+  detection and cookies are a client's.
+- **Connection.** The connection runs the same MQTT tasks, with the websocket client's frame pumps (plain and TLS) in
+  place of the socket reader and writer. It counts against max_connections and shows in `/connz` as type `mqtt`.
+- **Close frames.** Probing nats-server shows it sends no close frame when an MQTT-over-ws connection ends for its
+  packets (a protocol violation, a payload too big), so ours sends none either. A DISCONNECT gets "Client Closed".
+- **Server-initiated closes.** The router now leaves its reason for closing a connection where the connection's
+  tasks keep theirs (`ConnHandle.endReason`). So a close frame names it: "Duplicate Client ID" (1011) for a takeover,
+  "Authentication Failure" (1008) for bad credentials, the slow-consumer reasons for any websocket client. Before,
+  these said "Client Closed".
+
+Results:
+- paho.mqtt.golang over `ws://…/mqtt` (`mqtt/pahows.sh`, the whole program) gives the same output against both
+  servers, and for nats-server the same as over TCP apart from how a refused CONNECT's socket ends.
+- `mqtt/wsclose.py` (the upgrade reply, then a refused client ID, a takeover, bad credentials, a payload too big, a
+  second CONNECT, DISCONNECT and a malformed PUBACK, each with its close frame or none) is the same byte for byte.
+- The TCP probes (`qos.py`, `retain.py`, `raw.py`, `mon.py`, paho) are unchanged.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed

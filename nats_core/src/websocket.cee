@@ -932,6 +932,9 @@ struct WsConn {
     compress: bool;
     noCompressedFragments: bool;
     cookies: WsCookies;
+    /// An MQTT client's (`/mqtt`): one closed for its packets (a protocol violation, a payload too big) gets no close
+    /// frame, as nats-server's do not.
+    mqtt: bool;
 }
 
 /// What a request on the websocket port came to.
@@ -939,6 +942,8 @@ enum WsUpgraded {
     Client(WsConn),
     /// /leafnode: a leaf node, when this server has a leafnode port (else the connection is closed after the 101).
     Leaf(WsConn),
+    /// /mqtt: an MQTT client, when this server has an MQTT port (else 404).
+    Mqtt(WsConn),
     /// The connection is to be closed.
     Closed,
 }
@@ -1050,6 +1055,7 @@ async fn wsHandshake(
     ws: borrow WebsocketOptions,
     tls: bool,
     hasLeaf: bool,
+    hasMqtt: bool,
 ) -> Result<WsUpgraded, ServeError> {
     var pending = Vector<u8>.create();
     loop {
@@ -1091,7 +1097,7 @@ async fn wsHandshake(
         let path = requestPath(borrow request);
         let isLeaf = path.endsWith("/leafnode");
         let isMqtt = !isLeaf && path.endsWith("/mqtt");
-        let refusal: StringView? = if (isMqtt) "404"
+        let refusal: StringView? = if (isMqtt && !hasMqtt) "404"
             else if (request.method.view() != "GET") "405"
             else if (request.host.view().length() == 0) "400"
             else if (!request.hasToken("upgrade", "websocket")) "400"
@@ -1157,6 +1163,9 @@ async fn wsHandshake(
         if (noMasking) {
             let _ = reply.extend("Nats-No-Masking: true\r\n".bytes());
         }
+        if (isMqtt) {
+            let _ = reply.extend("Sec-Websocket-Protocol: mqtt\r\n".bytes());
+        }
         for (h in 0..ws.headerNames.length) {
             let _ = reply.extend(ws.headerNames[h].view().bytes());
             let _ = reply.extend(": ".bytes());
@@ -1173,6 +1182,7 @@ async fn wsHandshake(
                 return Ok(WsUpgraded.Closed);
             }
             return Ok(WsUpgraded.Leaf(WsConn {
+                mqtt: false,
                 maskRead: !noMasking,
                 browser: false,
                 compress: compress,
@@ -1186,7 +1196,8 @@ async fn wsHandshake(
             }));
         }
         let browser = agent.startsWith("Mozilla/");
-        return Ok(WsUpgraded.Client(WsConn {
+        let conn = WsConn {
+            mqtt: isMqtt,
             maskRead: !noMasking,
             browser: browser,
             compress: compress,
@@ -1197,7 +1208,8 @@ async fn wsHandshake(
                 pass: cookieValue(borrow request, ws.passCookie.view()) ?? String.create(),
                 token: cookieValue(borrow request, ws.tokenCookie.view()) ?? String.create(),
             },
-        }));
+        };
+        return Ok(if (isMqtt) WsUpgraded.Mqtt(conn) else WsUpgraded.Client(conn));
     }
 }
 
@@ -1776,11 +1788,14 @@ fn collapse(first: Vector<u8>, out: borrow Channel<Vector<u8>>, conn: borrow WsC
 
 /// The close frame that ends the connection: the one answering the client's (or its framing error), else the one for
 /// why the connection ended.
-fn finalClose(held: Vector<u8>?, endReason: borrow Arc<AtomicU64>) -> Vector<u8> {
+fn finalClose(held: Vector<u8>?, endReason: borrow Arc<AtomicU64>, conn: borrow WsConn) -> Vector<u8> {
     return match (held) {
         Some(f) => f,
         null => {
             let reason = truncate<u8>(endReason.get().load());
+            if (conn.mqtt && (reason == CLOSED_PROTOCOL || reason == CLOSED_MAX_PAYLOAD)) {
+                return Vector<u8>.create();
+            }
             // markConnAsClosed's skipFlush: nothing more is sent after a read error.
             if (reason == CLOSED_READ_ERROR) Vector<u8>.create() else reasonCloseFrame(reason)
         }
@@ -1840,7 +1855,7 @@ async fn wsWritePlain(
                         null => { break; }
                     }
                 }
-                let last = finalClose(held, endReason);
+                let last = finalClose(held, endReason, conn);
                 let _ = await stream.write(last.view());
                 return Err(ServeError.Closed);
             }
@@ -1950,7 +1965,7 @@ async fn wsTlsPump(
                 }
             }
             WsTlsEvent.OutClosed => {
-                let last = finalClose(held, endReason);
+                let last = finalClose(held, endReason, conn);
                 let _ = await session.write(last.view());
                 let closed: Result<void, TlsError> = await Async.timeout(
                     100,
