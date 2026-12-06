@@ -24,7 +24,51 @@ public struct JsWork {
     /// How an API request came: in its account (VIA_ACCOUNT), through the system account with its requester in the
     /// header (VIA_SYSTEM, answered there), or from a system account client without one (VIA_SYSTEM_DENIED).
     public path: u8;
+    /// An account's JetStream settings (interest JS_SETTINGS; path 1 enabled, 0 not): its tiers.
+    public tiers: Vector<JsTier>;
 }
+
+/// Whether two JWTs give an account the same JetStream.
+fn sameJsSettings(a: borrow AccountJwt?, b: borrow AccountJwt?) -> bool {
+    let empty = Vector<JsTier>.create();
+    let aOn = match (a) {
+        Some(j) => j.valid && j.jsOn,
+        null => false,
+    };
+    let bOn = match (b) {
+        Some(j) => j.valid && j.jsOn,
+        null => false,
+    };
+    if (aOn != bOn) {
+        return false;
+    }
+    let at = match (a) {
+        Some(j) => borrow j.jsTiers,
+        null => borrow empty,
+    };
+    let bt = match (b) {
+        Some(j) => borrow j.jsTiers,
+        null => borrow empty,
+    };
+    if (at.length != bt.length) {
+        return false;
+    }
+    for (i in 0..at.length) {
+        let x = at[i].limits;
+        let y = bt[i].limits;
+        let same = at[i].name.view() == bt[i].name.view() && x.maxMemory == y.maxMemory &&
+            x.maxStore == y.maxStore && x.maxStreams == y.maxStreams && x.maxConsumers == y.maxConsumers &&
+            x.maxAckPending == y.maxAckPending && x.memoryMaxStreamBytes == y.memoryMaxStreamBytes &&
+            x.storeMaxStreamBytes == y.storeMaxStreamBytes && x.maxBytesRequired == y.maxBytesRequired;
+        if (!same) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// JsWork.interest for an account's JetStream settings (a claims update in operator mode).
+const JS_SETTINGS: i8 = -2;
 
 const VIA_ACCOUNT: u8 = 0;
 const VIA_SYSTEM: u8 = 1;
@@ -314,6 +358,9 @@ public struct JetStream {
     restorePending: Vector<RsPending>;
     /// V1 restores' disk work, for the task's worker thread.
     restoreJobs: Vector<RsV1Job>;
+    /// Streams of accounts whose JetStream was disabled (a claims update): their subjects given up until the
+    /// account is enabled again (account index, stream name).
+    jsParked: Vector<JsParked>;
 }
 
 const OUT_STORED: u8 = 0;
@@ -871,8 +918,7 @@ impl JetStream {
     /// system account.
     public fn create(
         names: borrow Vector<String>,
-        accounts: borrow Vector<String>,
-        limits: borrow Vector<JsLimits>,
+        settings: borrow JsAccountSettings,
         system: u32,
         serverId: StringView,
         domain: StringView,
@@ -936,24 +982,12 @@ impl JetStream {
             restores: Vector<RestoreServe>.create(),
             restorePending: Vector<RsPending>.create(),
             restoreJobs: Vector<RsV1Job>.create(),
+            jsParked: Vector<JsParked>.create(),
         };
         for (a in 0..names.length) {
-            var on = false;
-            var tiers = Vector<JsTier>.create();
-            for (k in 0..accounts.length) {
-                if (accounts[k].view() == names[a].view()) {
-                    on = true;
-                    tiers.clear();
-                    tiers.push(JsTier {
-                        name: String.create(),
-                        limits: if (k < limits.length) limits[k] else dynamicJsLimits(),
-                    })?;
-                }
-            }
-            if (accounts.length == 0 && names[a].view() == "$G") {
-                on = true;
-                tiers.push(JsTier { name: String.create(), limits: dynamicJsLimits() })?;
-            }
+            let on = a < settings.on.length && settings.on[a];
+            let tiers = if (a < settings.tiers.length) copyTiers(borrow settings.tiers[a])?
+                else Vector<JsTier>.create();
             js.jsAccounts.push(on && truncate<u32>(a) != system)?;
             js.jsTiers.push(tiers)?;
             js.jsUsageTiers.push(Vector<String>.create())?;
@@ -972,6 +1006,13 @@ impl JetStream {
     }
 
     public fn handle(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        if (w.interest == JS_SETTINGS) {
+            let tiers = match (copyTiers(borrow w.tiers)) {
+                Ok(t) => t,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            return this.jsConfigureAccount(w.account, w.subject.view(), w.path == 1, tiers);
+        }
         if ((w.account as usize) >= this.jsAccounts.length) {
             return Ok();
         }
@@ -1153,7 +1194,9 @@ impl JetStream {
         if (this.jsQuiet) {
             return Ok();
         }
-        match (counted) {
+        // An account without JetStream has no counts (no jsAccount).
+        let counts = this.jsHas(account) || account == this.jsSystem;
+        match (if (counts) counted else Counted.Uncounted) {
             Counted.Request => { this.jsApiTotal[account as usize] += 1; }
             Counted.Failure => {
                 this.jsApiTotal[account as usize] += 1;
@@ -1297,6 +1340,14 @@ impl JetStream {
         if (!this.jsHas(account)) {
             return this.jsFail(account, reply, kind, jsError(503, 10039, NOT_ENABLED), "");
         }
+        let defaultTier = match (this.jsSelectLimits(account, 1)) {
+            Some(s) => s.flat,
+            null => false,
+        };
+        let limits = match (this.jsSelectLimits(account, 1)) {
+            Some(s) if (s.flat) => s.limits,
+            _ => zeroJsLimits(),
+        };
         var memory: u64 = 0;
         var storage: u64 = 0;
         var streams: u64 = 0;
@@ -1307,7 +1358,8 @@ impl JetStream {
             if (this.streams[i].account == account) {
                 streams += 1;
                 let c = borrow this.streams[i].cfg;
-                let r = truncate<u64>(accountReservation(true, c.replicas, c.maxBytes));
+                let r = if (defaultTier) truncate<u64>(accountReservation(true, c.replicas, c.maxBytes))
+                    else if (c.maxBytes > 0) truncate<u64>(c.maxBytes) else 0;
                 if (jsMemoryStorage(c)) {
                     memory += this.streams[i].store.bytesNow();
                     reservedMemory += r;
@@ -1318,10 +1370,6 @@ impl JetStream {
                 consumers += this.streams[i].consumers.length as u64;
             }
         }
-        let limits = match (this.jsSelectLimits(account, 1)) {
-            Some(s) if (s.flat) => s.limits,
-            _ => dynamicJsLimits(),
-        };
         // Clustered: the streams and consumers the meta group assigned, and what their max_bytes reserve
         // (reservedStorage, times the replicas).
         if (this.jsClustered) {
@@ -1341,7 +1389,7 @@ impl JetStream {
                         if (c.maxBytes > 0) {
                             let r: u64 = truncate<u64>(
                                 c.maxBytes,
-                            ) * (if (c.replicas > 1) truncate<u64>(c.replicas) else 1);
+                            ) * (if (defaultTier && c.replicas > 1) truncate<u64>(c.replicas) else 1);
                             match (c.storage) {
                                 Storage.Memory => { reservedMemory += r; }
                                 Storage.File => { reservedStore += r; }
@@ -1375,8 +1423,14 @@ impl JetStream {
             jsonNumber(mut out, JS_API_LEVEL).isOk() && out.extend(",\"total\":".bytes()).isOk() &&
             jsonNumber(mut out, apiTotal).isOk() &&
             out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(mut out, apiErrors).isOk() &&
-            out.extend("}}".bytes()).isOk();
+            out.extend("}".bytes()).isOk();
         if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!defaultTier && this.jsAccountTiers(mut out, account).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!out.push(truncate<u8>(125)).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return this.jsSend(account, reply, out, Counted.Request);
@@ -3297,6 +3351,7 @@ impl Router {
                 via: Vector<u8>.create(),
                 info: Vector<u8>.create(),
                 path: VIA_ACCOUNT,
+                tiers: Vector<JsTier>.create(),
             };
             match (borrow this.jsWork) {
                 Some(c) => { let _ = c.trySend(w); }
@@ -3305,6 +3360,76 @@ impl Router {
         }
         return Ok();
     }
+
+    /// After a claims update in operator mode: each account's JetStream settings from its JWT, to JetStream
+    /// (configJetStream on each account updated).
+    fn jsSendSettings(
+        borrow mut this,
+        before: borrow Vector<AccountJwt?>,
+        jwtAccounts: borrow Vector<AccountJwt?>,
+    ) -> Result<void, RouterError> {
+        if (this.jsWork.isNull()) {
+            return Ok();
+        }
+        for (a in 0..this.names.length) {
+            if (a < before.length && a < jwtAccounts.length && sameJsSettings(
+                borrow before[a],
+                borrow jwtAccounts[a],
+            )) {
+                continue;
+            }
+            var on = false;
+            var tiers = Vector<JsTier>.create();
+            if (a < jwtAccounts.length) {
+                match (borrow jwtAccounts[a]) {
+                    Some(j) => {
+                        if (j.valid && j.jsOn) {
+                            on = true;
+                            tiers = match (copyTiers(borrow j.jsTiers)) {
+                                Ok(t) => t,
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            };
+                        }
+                    }
+                    null => {}
+                }
+            }
+            var name = Vector<u8>.create();
+            if (!name.extend(this.names[a].view().bytes()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            let w = JsWork {
+                api: false,
+                interest: JS_SETTINGS,
+                account: truncate<u32>(a),
+                subject: name,
+                reply: Vector<u8>.create(),
+                hdr: Vector<u8>.create(),
+                body: Vector<u8>.create(),
+                via: Vector<u8>.create(),
+                info: Vector<u8>.create(),
+                path: if (on) 1 else 0,
+                tiers: tiers,
+            };
+            match (borrow this.jsWork) {
+                Some(c) => { let _ = c.trySend(w); }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// Whether `account`'s JetStream could not be enabled, or can be again.
+    public fn setJsBlocked(borrow mut this, account: u32, blocked: bool) -> Result<void, AllocError> {
+        while (this.jsBlocked.length <= account as usize) {
+            this.jsBlocked.push(false)?;
+        }
+        this.jsBlocked[account as usize] = blocked;
+        return Ok();
+    }
+
+    fn jsBlockedAccount(borrow this, account: u32) -> bool =>
+        (account as usize) < this.jsBlocked.length && this.jsBlocked[account as usize];
 
     /// The account names, for JetStream's accounts.
     public fn accountNames(borrow this) -> Result<Vector<String>, AllocError> {
@@ -3384,6 +3509,7 @@ impl Router {
             via: Vector<u8>.create(),
             info: Vector<u8>.create(),
             path: VIA_ACCOUNT,
+            tiers: Vector<JsTier>.create(),
         };
         if (!w.subject.extend(req.subject.view()).isOk() || !w.body.extend(req.body.view()).isOk()) {
             return Err(RouterError.NoMemory);
@@ -3409,6 +3535,7 @@ impl Router {
             via: Vector<u8>.create(),
             info: Vector<u8>.create(),
             path: VIA_ACCOUNT,
+            tiers: Vector<JsTier>.create(),
         };
         let ok = w.via.extend(req.matched.view()).isOk() && w.subject.extend(req.subject.view()).isOk() &&
             w.reply.extend(req.reply.view()).isOk() &&
