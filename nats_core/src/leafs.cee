@@ -171,6 +171,186 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
 
 /// The hub's INFO to a leaf (copyLeafNodeInfo): always `auth_required`, with the nonce and the compression it offers;
 /// after CONNECT, `connect_info` and the account the leaf is bound to (sendPermsAndAccountInfo).
+/// addLeafNodeConnection's JetStream rules for a leaf of an account: what neither side sends the other, what this
+/// side does not send it, whether the account gets this domain's API mapping, and what is logged.
+public struct LeafJs {
+    public both: Vector<String>;
+    public outgoing: Vector<String>;
+    public mapDomain: bool;
+    public notices: Vector<String>;
+    /// The system client's notice (the system account shared within one domain).
+    public systemNotice: String;
+}
+
+/// denyAllClientJs, and with the system account denyAllJs: the JetStream API (and the cluster's own subjects) do not
+/// cross a leaf between different domains, nor, for an account other than the system account, at all (the system
+/// account carries it when it is shared). The local domain's API is not sent out through a leaf it was denied on.
+public fn leafJsRules(
+    local: StringView,
+    remote: StringView,
+    jsOn: bool,
+    system: bool,
+    hasSystem: bool,
+    remoteServer: StringView,
+) -> Result<LeafJs, AllocError> {
+    var r = LeafJs {
+        both: Vector<String>.create(),
+        outgoing: Vector<String>.create(),
+        mapDomain: false,
+        notices: Vector<String>.create(),
+        systemNotice: String.create(),
+    };
+    let client = ["$JS.API.>", "$KV.>", "$OBJ.>"];
+    let all = ["$JSC.>", "$NRG.>", "$JS.API.>", "$KV.>", "$OBJ.>"];
+    var block = false;
+    if (local != remote || (!jsOn && local.length() == 0) || !hasSystem) {
+        if (system) {
+            var from = String.create();
+            from.append("System account connected from ")?;
+            from.append(remoteServer)?;
+            r.notices.push(from)?;
+            r.notices.push(copyTextOk("JetStream not extended, domains differ")?)?;
+            for (d in all) {
+                r.both.push(copyTextOk(d)?)?;
+            }
+        } else {
+            var line = String.create();
+            line.append("JetStream using domains: local ")?;
+            var q = Vector<u8>.create();
+            jsonText(mut q, local.bytes())?;
+            line.append(StringView.fromUtf8(q.view()) ?? "")?;
+            line.append(", remote ")?;
+            q.clear();
+            jsonText(mut q, remote.bytes())?;
+            line.append(StringView.fromUtf8(q.view()) ?? "")?;
+            r.notices.push(line)?;
+            for (d in client) {
+                r.both.push(copyTextOk(d)?)?;
+            }
+        }
+        block = true;
+    } else if (system) {
+        // Extending the domain over the leaf (one JetStream; its meta group's observer mode is not ported).
+        r.systemNotice.append("Extending JetStream domain ")?;
+        var q = Vector<u8>.create();
+        jsonText(mut q, remote.bytes())?;
+        r.systemNotice.append(StringView.fromUtf8(q.view()) ?? "")?;
+        r.systemNotice.append(" as System Account connected from server ")?;
+        r.systemNotice.append(remoteServer)?;
+    } else {
+        for (d in client) {
+            r.both.push(copyTextOk(d)?)?;
+        }
+    }
+    if (local.length() > 0 && jsOn) {
+        r.mapDomain = !system;
+        if (block) {
+            var api = String.create();
+            api.append("$JS.")?;
+            api.append(local)?;
+            api.append(".API.>")?;
+            r.outgoing.push(api)?;
+        }
+    }
+    return Ok(r);
+}
+
+fn copyTextOk(text: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    out.append(text)?;
+    return Ok(out);
+}
+
+/// A leaf's permissions with its JetStream rules merged in (mergeDenyPermissionsLocked): `both` denied each way,
+/// `outgoing` not sent.
+fn withLeafJs(perms: Permissions?, rules: borrow LeafJs) -> Result<Permissions?, AllocError> {
+    if (rules.both.length == 0 && rules.outgoing.length == 0) {
+        return Ok(perms);
+    }
+    var p = perms ?? Permissions.none();
+    var pub = replace(mut p.publish.deny, null) ?? Vector<String>.create();
+    var sub = replace(mut p.subscribe.deny, null) ?? Vector<String>.create();
+    for (i in 0..rules.both.length) {
+        if (!hasText(borrow pub, rules.both[i].view())) {
+            pub.push(copyTextOk(rules.both[i].view())?)?;
+        }
+        if (!hasText(borrow sub, rules.both[i].view())) {
+            sub.push(copyTextOk(rules.both[i].view())?)?;
+        }
+    }
+    for (i in 0..rules.outgoing.length) {
+        if (!hasText(borrow pub, rules.outgoing[i].view())) {
+            pub.push(copyTextOk(rules.outgoing[i].view())?)?;
+        }
+    }
+    p.publish.deny = pub;
+    p.subscribe.deny = sub;
+    return Ok(p);
+}
+
+fn hasText(list: borrow Vector<String>, text: StringView) -> bool {
+    for (i in 0..list.length) {
+        if (list[i].view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The rules for a leaf of `account` whose other side has `remote` domain, its notices logged as nats-server's
+/// (the connection's address and id first).
+async fn leafJsFor(
+    shared: borrow Shared,
+    account: u32,
+    remote: StringView,
+    remoteServer: StringView,
+    id: u64,
+    address: borrow Result<SocketAddress, IoError>,
+) -> Result<LeafJs, AllocError> {
+    let settings = settingsOf(shared);
+    let now = settings.get();
+    let system = now.auth.system != NO_SYSTEM && now.auth.system == account;
+    let rules = leafJsRules(
+        shared.jsDomain.view(),
+        remote,
+        shared.jetstream,
+        system,
+        now.auth.system != NO_SYSTEM,
+        remoteServer,
+    )?;
+    for (i in 0..rules.notices.length) {
+        var line = String.create();
+        let _ = line.append("[INF] ");
+        match (address) {
+            Ok(a) => {
+                var ip = Vector<u8>.create();
+                let _ = appendIp(mut ip, *a);
+                let _ = line.append(StringView.fromUtf8(ip.view()) ?? "");
+                let _ = line.append(":");
+                let _ = line.appendNumber(match (*a) {
+                    SocketAddress.V4(_, p) => p as u64,
+                    SocketAddress.V6(_, p, _) => p as u64,
+                });
+            }
+            Err(_) => {}
+        }
+        let _ = line.append(" - lid:");
+        let _ = line.appendNumber(id);
+        let _ = line.append(" - ");
+        let _ = line.append(rules.notices[i].view());
+        let _ = line.append("\n");
+        await log(line.view());
+    }
+    if (rules.systemNotice.view().length() > 0) {
+        var line = String.create();
+        let _ = line.append("[INF] SYSTEM - ");
+        let _ = line.append(rules.systemNotice.view());
+        let _ = line.append("\n");
+        await log(line.view());
+    }
+    return Ok(rules);
+}
+
 fn leafInfoJson(
     shared: borrow Shared,
     cid: u64,
@@ -202,11 +382,18 @@ fn leafInfoJson(
     }
     jsonKey(mut out, "max_payload", false)?;
     jsonNumber(mut out, truncate<u64>(shared.maxPayload))?;
+    if (shared.jetstream) {
+        out.extend(",\"jetstream\":true".bytes())?;
+    }
     jsonKey(mut out, "client_id", false)?;
     jsonNumber(mut out, cid)?;
     if (nonce.length > 0) {
         jsonKey(mut out, "nonce", false)?;
         jsonText(mut out, nonce)?;
+    }
+    if (shared.jsDomain.view().length() > 0) {
+        jsonKey(mut out, "domain", false)?;
+        jsonText(mut out, shared.jsDomain.view().bytes())?;
     }
     match (compression) {
         Compression.NotSupported => {}
@@ -492,7 +679,35 @@ async fn leafConnection(
         Err(_) => false,
     };
     let noImports = Vector<String>.create();
-    let acceptedPerms = leafDenyPermissions(borrow denyPub, borrow noImports);
+    // The leaf's JetStream domain and name (remoteDomain, remoteServer): what JetStream traffic crosses.
+    var leafDomain = String.create();
+    var leafServer = String.create();
+    match (Json.parse(connect.view())) {
+        Ok(doc) => {
+            leafDomain = leafField(borrow doc, "domain");
+            leafServer = leafField(borrow doc, "name");
+        }
+        Err(_) => {}
+    }
+    if (leafCluster.length > 0) {
+        let _ = leafServer.append("/");
+        let _ = leafServer.append(StringView.fromUtf8(leafCluster.view()) ?? "");
+    }
+    let jsRules = match (await leafJsFor(
+        shared.get(),
+        account,
+        leafDomain.view(),
+        leafServer.view(),
+        id,
+        borrow address,
+    )) {
+        Ok(r) => r,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let acceptedPerms = match (withLeafJs(leafDenyPermissions(borrow denyPub, borrow noImports), borrow jsRules)) {
+        Ok(p) => p,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     // is_hub: the leaf is the hub here, so this connection is a spoke's.
     let spoke = match (Json.parse(connect.view())) {
         Ok(doc) => jsonFlag(borrow doc, "is_hub"),
@@ -543,6 +758,7 @@ async fn leafConnection(
         acceptedPerms,
         leafCluster,
         isolated,
+        jsRules.mapDomain,
     );
     return Ok();
 }
@@ -567,6 +783,7 @@ async fn leafRun(
     perms: Permissions?,
     cluster: Vector<u8>,
     isolated: bool,
+    mapDomain: bool,
 ) -> Result<u64, ServeError> {
     let reconnect = shared.get().leafnodes.reconnectMs;
     var parser = handshakeParser;
@@ -615,7 +832,7 @@ async fn leafRun(
     };
     var register = Vector<Cmd>.create();
     if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(
-        Cmd.LeafUp(id, account, spoke, perms, cluster, isolated),
+        Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain),
     ).isOk()) {
         return Err(ServeError.NoMemory);
     }
@@ -727,6 +944,11 @@ fn leafConnectJson(
     }
     jsonKey(mut out, "server_id", false)?;
     jsonText(mut out, shared.serverId.view())?;
+    let domain = shared.jsDomain.view();
+    if (domain.length() > 0) {
+        jsonKey(mut out, "domain", false)?;
+        jsonText(mut out, domain.bytes())?;
+    }
     jsonKey(mut out, "name", false)?;
     jsonText(mut out, shared.serverName.view())?;
     if (hub) {
@@ -738,6 +960,9 @@ fn leafConnectJson(
     if (shared.cluster.port != 0) {
         jsonKey(mut out, "cluster", false)?;
         jsonText(mut out, clusterName(shared).view().bytes())?;
+    } else if (shared.leafClusterName.view().length() > 0) {
+        jsonKey(mut out, "cluster", false)?;
+        jsonText(mut out, shared.leafClusterName.view().bytes())?;
     }
     out.extend(",\"headers\":true".bytes())?;
     jsonKey(mut out, "compress_mode", false)?;
@@ -1010,6 +1235,33 @@ async fn leafSolicited(
         Err(_) => { return Ok(reconnect); }
     }
     let isolatedHere = shared.get().leafnodes.isolate || remote.localIsolation;
+    var hubServer = leafField(borrow hubInfo, "server_name");
+    if (hubServer.view().length() == 0) {
+        hubServer = copyText(peerName.view());
+    }
+    if (hubCluster.length > 0) {
+        let _ = hubServer.append("/");
+        let _ = hubServer.append(StringView.fromUtf8(hubCluster.view()) ?? "");
+    }
+    let hubDomain = leafField(borrow hubInfo, "domain");
+    let jsRules = match (await leafJsFor(
+        shared.get(),
+        account,
+        hubDomain.view(),
+        hubServer.view(),
+        id,
+        borrow address,
+    )) {
+        Ok(r) => r,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let perms = match (withLeafJs(
+        leafDenyPermissions(borrow remote.denyExports, borrow remote.denyImports),
+        borrow jsRules,
+    )) {
+        Ok(p) => p,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     return await leafRun(
         wire,
         parser,
@@ -1025,9 +1277,10 @@ async fn leafSolicited(
         address,
         shared,
         commands,
-        leafDenyPermissions(borrow remote.denyExports, borrow remote.denyImports),
+        perms,
         hubCluster,
         isolatedHere,
+        jsRules.mapDomain,
     );
     return Ok(reconnect);
 }
