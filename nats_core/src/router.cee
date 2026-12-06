@@ -33,6 +33,8 @@ public struct ConnHandle {
     port: u16;
     startNs: u64;
     ws: bool;
+    /// An MQTT client (/connz's type).
+    mqtt: bool;
 }
 
 /// A connection's permissions after a reload: the reader takes them when `version` moves.
@@ -116,6 +118,7 @@ public const CLOSED_READ_ERROR: u8 = 12;
 public const CLOSED_AUTH_EXPIRED: u8 = 13;
 public const CLOSED_MAX_ACCOUNT_CONNECTIONS: u8 = 14;
 public const CLOSED_REVOKED: u8 = 15;
+public const CLOSED_DUPLICATE_CLIENT_ID: u8 = 16;
 
 /// activationExpired: an import an activation token granted ends when the token expires (Unix seconds; 0: never).
 /// nkeys.IsValidPublicKey: a public key of any kind (operator, server, cluster, account, user, curve).
@@ -170,6 +173,7 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_AUTH_EXPIRED) "Authentication Expired"
     else if (reason == CLOSED_MAX_ACCOUNT_CONNECTIONS) "Maximum Account Connections Exceeded"
     else if (reason == CLOSED_REVOKED) "Credentials Revoked"
+    else if (reason == CLOSED_DUPLICATE_CLIENT_ID) "Duplicate Client ID"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -336,6 +340,8 @@ public struct ConnInfo {
     public subjects: Vector<String>;
     public rttNs: u64;
     public ws: bool;
+    public mqtt: bool;
+    public mqttClient: String;
 }
 
 /// The counters /varz and /connz report.
@@ -415,6 +421,15 @@ public enum Cmd {
     /// A JetStream subscription in a queue group (a stream's direct gets, in _sys_).
     JsQueueSub(u32, Vector<u8>, Vector<u8>),
     JsUnsub(u32, Vector<u8>),
+    /// An MQTT connection's JetStream API request from its account's internal client: account, subject, reply, header
+    /// length (-1 none), message, and where the answer goes. MqttCancel gives up on a reply.
+    MqttRequest(u32, Vector<u8>, Vector<u8>, i64, Vector<u8>, Channel<Vector<u8>>),
+    MqttCancel(Vector<u8>),
+    /// An MQTT CONNECT's client ID, claimed in the connection's account; MqttReady: the account's MQTT streams are made;
+    /// MqttRelease: the connection ended, and the answer is whether it still held the ID (account, ID, connection).
+    MqttClaim(u64, Vector<u8>, Channel<MqttClaimed>),
+    MqttReady(u32),
+    MqttRelease(u32, Vector<u8>, u64, Channel<bool>),
     /// A push consumer's deliver subject and queue group: watch its interest (registerNotification), the
     /// interest now on the channel; JsUnwatch ends one watch.
     JsInterest(u32, Vector<u8>, Vector<u8>, Channel<bool>),
@@ -490,6 +505,9 @@ public const STALL_PENDING: u64 = 8388608;
 struct Conn {
     /// A websocket client (/connz's type).
     ws: bool;
+    /// An MQTT client, and the client ID its CONNECT gave (/connz's type and mqtt_client).
+    mqtt: bool;
+    mqttClient: Vector<u8>;
     out: Channel<Vector<u8>>;
     pending: Arc<AtomicU64>;
     answer: Channel<Arc<AtomicU64>?>;
@@ -986,6 +1004,11 @@ public struct Router {
     jsDomainMaps: Vector<bool>;
     /// The deliver subjects JetStream watches, and the interest it was last told.
     jsWatches: Vector<JsWatch>;
+    /// MQTT: requests waiting for JetStream's answer, the client IDs connections hold, and the accounts whose MQTT
+    /// streams are made.
+    mqttWaits: Vector<MqttWait>;
+    mqttHolders: Vector<MqttHolder>;
+    mqttReady: Vector<u32>;
     /// JetStream's last report, and the servers known by node id (nodeToInfo).
     jsReport: JsReport?;
     nodes: Vector<NodeName>;
@@ -1154,6 +1177,9 @@ public struct Router {
             jsReport: null,
             nodes: Vector<NodeName>.create(),
             jsWatches: Vector<JsWatch>.create(),
+            mqttWaits: Vector<MqttWait>.create(),
+            mqttHolders: Vector<MqttHolder>.create(),
+            mqttReady: Vector<u32>.create(),
             serving: false,
             deferred: Vector<DeferredEvent>.create(),
             counters: counters,
@@ -1220,6 +1246,7 @@ public struct Router {
             port: 0,
             startNs: nowNs(),
             ws: false,
+            mqtt: false,
         }))?;
         this.totalConnections -= 1;
         match (this.conns.getMut(borrow SYSTEM_CONN)) {
@@ -3809,6 +3836,14 @@ public struct Router {
                     this.toJetStream(req)?;
                     continue;
                 }
+                if (req.kind == MQTT_REPLY) {
+                    var body = Vector<u8>.create();
+                    if (!body.extend(req.body.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.mqttAnswered(req.subject.view(), body);
+                    continue;
+                }
                 if (req.reply.length == 0) {
                     continue;
                 }
@@ -4755,6 +4790,8 @@ public struct Router {
                 var sids = HashMap<Vector<u8>, u32>.create();
                 let conn = Conn {
                     ws: handle.ws,
+                    mqtt: handle.mqtt,
+                    mqttClient: Vector<u8>.create(),
                     out: handle.out,
                     pending: handle.pending,
                     answer: handle.answer,
@@ -5014,6 +5051,15 @@ public struct Router {
                         break;
                     }
                 }
+            }
+            Cmd.MqttRequest(id, subject, reply, hdr, message, answer) => {
+                this.mqttRequest(id, subject.view(), reply, hdr, message.view(), answer)?;
+            }
+            Cmd.MqttCancel(reply) => { this.mqttAnswered(reply.view(), null); }
+            Cmd.MqttClaim(id, clientId, answer) => { this.mqttClaim(id, clientId, answer)?; }
+            Cmd.MqttReady(account) => { this.mqttAccountReady(account)?; }
+            Cmd.MqttRelease(account, clientId, id, answer) => {
+                let _ = answer.trySend(this.mqttRelease(account, clientId.view(), id));
             }
             Cmd.GatewayUp(id, outbound, name) => { this.gatewayUp(id, outbound, name.view())?; }
             Cmd.ToRoutes(line) => {
@@ -6558,6 +6604,8 @@ public struct Router {
                 subjects: subjects,
                 rttNs: c.rttNs,
                 ws: c.ws,
+                mqtt: c.mqtt,
+                mqttClient: copyText(StringView.fromUtf8(c.mqttClient.view()) ?? ""),
             });
         }
         return Snapshot {

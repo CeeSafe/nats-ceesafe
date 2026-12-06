@@ -1,0 +1,2497 @@
+// MQTT 3.1.1 clients (PLAN.md, phase 5 step 4; nats-server's server/mqtt.go).
+//
+// An MQTT connection is a client connection like any other: its packets become the client protocol for the same reader
+// (CONNECT with the packet's user name and password, SUB and UNSUB for topic filters, HPUB for PUBLISH, with the
+// `Nmqtt-Pub` header nats-server puts on), so authorization, permissions, limits and delivery are the client's. What
+// the router sends it (MSG and HMSG) becomes PUBLISH packets; the reader's replies (PONG, -ERR) are never written,
+// they tell the connection's packet task how a request ended, and an MQTT client gets no -ERR (sendErr). The
+// packet task writes its own packets (CONNACK, SUBACK, UNSUBACK, PINGRESP) through the same queue, so they keep
+// their order with deliveries.
+//
+// Sessions live in the account's `$MQTT_sess` stream as nats-server keeps them, one message per client ID (the subject
+// ends with the ID's hash), written and read with JetStream API requests from an internal client of the account
+// (Cmd.MqttRequest).
+
+import encoding.Base64;
+import json.Json;
+import json.JsonValue;
+import tls.TlsConfig;
+import tls.TlsStream;
+
+const MQTT_PACKET_CONNECT: u8 = 0x10;
+const MQTT_PACKET_CONNACK: u8 = 0x20;
+const MQTT_PACKET_PUB: u8 = 0x30;
+const MQTT_PACKET_PUBACK: u8 = 0x40;
+const MQTT_PACKET_PUBREC: u8 = 0x50;
+const MQTT_PACKET_PUBREL: u8 = 0x60;
+const MQTT_PACKET_PUBCOMP: u8 = 0x70;
+const MQTT_PACKET_SUB: u8 = 0x80;
+const MQTT_PACKET_SUBACK: u8 = 0x90;
+const MQTT_PACKET_UNSUB: u8 = 0xa0;
+const MQTT_PACKET_UNSUBACK: u8 = 0xb0;
+const MQTT_PACKET_PING: u8 = 0xc0;
+const MQTT_PACKET_PINGRESP: u8 = 0xd0;
+const MQTT_PACKET_DISCONNECT: u8 = 0xe0;
+
+const MQTT_CONN_FLAG_RESERVED: u8 = 0x01;
+const MQTT_CONN_FLAG_CLEAN: u8 = 0x02;
+const MQTT_CONN_FLAG_WILL: u8 = 0x04;
+const MQTT_CONN_FLAG_WILL_QOS: u8 = 0x18;
+const MQTT_CONN_FLAG_WILL_RETAIN: u8 = 0x20;
+const MQTT_CONN_FLAG_PASSWORD: u8 = 0x40;
+const MQTT_CONN_FLAG_USER: u8 = 0x80;
+
+const MQTT_RC_ACCEPTED: u8 = 0;
+const MQTT_RC_PROTOCOL_VERSION: u8 = 1;
+const MQTT_RC_IDENTIFIER_REJECTED: u8 = 2;
+const MQTT_RC_BAD_USER_OR_PASSWORD: u8 = 4;
+const MQTT_RC_NOT_AUTHORIZED: u8 = 5;
+const MQTT_RC_QOS2_WILL_REJECTED: u8 = 0x10;
+
+const MQTT_SUBACK_FAILURE: u8 = 0x80;
+/// Room for a topic or filter past max_payload (mqttMaxPacketOverhead).
+const MQTT_MAX_PACKET_OVERHEAD: i64 = 5 + 2 + 65535 + 2;
+/// Where a raw MQTT packet is queued among the router's output: no client protocol line starts with a zero byte.
+const MQTT_RAW: u8 = 0;
+
+/// The mqtt block (opts.go parseMQTT).
+public struct MqttOptions {
+    public host: String;
+    /// 0 for none, -1 for any free port.
+    public port: i64;
+    public tls: TlsOptions;
+    public user: String;
+    public pass: String;
+    public token: String;
+    public authTimeoutMs: u64;
+    public noAuthUser: String;
+    public ackWaitMs: u64;
+    public jsApiTimeoutMs: u64;
+    public maxAckPending: u16;
+    public jsDomain: String;
+    public streamReplicas: i64;
+    public consumerMemoryStorage: bool;
+    public consumerInactiveThresholdMs: u64;
+    public rejectQos2Pub: bool;
+    public downgradeQos2Sub: bool;
+}
+
+public fn noMqtt() -> MqttOptions => MqttOptions {
+    host: String.create(),
+    port: 0,
+    tls: TlsOptions.none(),
+    user: String.create(),
+    pass: String.create(),
+    token: String.create(),
+    authTimeoutMs: 0,
+    noAuthUser: String.create(),
+    ackWaitMs: 0,
+    jsApiTimeoutMs: 0,
+    maxAckPending: 0,
+    jsDomain: String.create(),
+    streamReplicas: 0,
+    consumerMemoryStorage: false,
+    consumerInactiveThresholdMs: 0,
+    rejectQos2Pub: false,
+    downgradeQos2Sub: false,
+};
+
+fn copyMqtt(m: borrow MqttOptions) -> MqttOptions => MqttOptions {
+    host: copyText(m.host.view()),
+    port: m.port,
+    tls: m.tls.copy(),
+    user: copyText(m.user.view()),
+    pass: copyText(m.pass.view()),
+    token: copyText(m.token.view()),
+    authTimeoutMs: m.authTimeoutMs,
+    noAuthUser: copyText(m.noAuthUser.view()),
+    ackWaitMs: m.ackWaitMs,
+    jsApiTimeoutMs: m.jsApiTimeoutMs,
+    maxAckPending: m.maxAckPending,
+    jsDomain: copyText(m.jsDomain.view()),
+    streamReplicas: m.streamReplicas,
+    consumerMemoryStorage: m.consumerMemoryStorage,
+    consumerInactiveThresholdMs: m.consumerInactiveThresholdMs,
+    rejectQos2Pub: m.rejectQos2Pub,
+    downgradeQos2Sub: m.downgradeQos2Sub,
+};
+
+/// Whether the block overrides the server's authorization for MQTT clients (mqttConfigAuth).
+fn mqttAuthOverride(m: borrow MqttOptions) -> bool => m.user.view().length() > 0 ||
+    m.token.view().length() > 0 || m.noAuthUser.view().length() > 0;
+
+/// opts.go parseMQTT.
+fn mqttBlock(v: borrow ConfValue, options: borrow mut ServerOptions, warnings: borrow mut Vector<String>)
+    -> Result<void, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected mqtt to be a map, got ", goTypeOf(v), "")); }
+    };
+    let mq = borrow mut options.mqtt;
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        let value = m.valueAt(i);
+        if (k == "listen") {
+            var port: u16 = 0;
+            hostPort(value, mut mq.host, mut port)?;
+            mq.port = port as i64;
+        } else if (k == "port") {
+            mq.port = intOf(value, k)?;
+        } else if (k == "host" || k == "net") {
+            mq.host = textValue(value, k)?;
+        } else if (k == "tls") {
+            let t = tlsOptionsOf(value, false)?;
+            let _ = serverTlsConfig(borrow t)?;
+            mq.tls = t;
+        } else if (k == "authorization" || k == "authentication") {
+            mqttAuthorization(value, mut mq)?;
+        } else if (k == "no_auth_user") {
+            mq.noAuthUser = textValue(value, k)?;
+        } else if (k == "ack_wait" || k == "ackwait") {
+            mq.ackWaitMs = durationMs(value, "ack_wait", mut warnings)?;
+        } else if (k == "js_api_timeout" || k == "api_timeout") {
+            mq.jsApiTimeoutMs = durationMs(value, "js_api_timeout", mut warnings)?;
+        } else if (k == "max_ack_pending" || k == "max_pending" || k == "max_inflight") {
+            let n = intOf(value, k)?;
+            if (n < 0 || n > 65535) {
+                var s = String.create();
+                let _ = s.append("invalid value ");
+                let _ = s.append(numberText(n).view());
+                let _ = s.append(", should in [0..65535] range");
+                return Err(ConfError { message: s });
+            }
+            mq.maxAckPending = truncate<u16>(n);
+        } else if (k == "js_domain") {
+            mq.jsDomain = textValue(value, k)?;
+        } else if (k == "stream_replicas") {
+            mq.streamReplicas = intOf(value, k)?;
+        } else if (k == "consumer_replicas") {
+            note(mut warnings, "consumer_replicas", ": consumer replicas setting ignored in this server version", "");
+        } else if (k == "consumer_memory_storage") {
+            mq.consumerMemoryStorage = boolValue(value, k)?;
+        } else if (k == "consumer_inactive_threshold" || k == "consumer_auto_cleanup") {
+            mq.consumerInactiveThresholdMs = durationMs(value, "consumer_inactive_threshold", mut warnings)?;
+        } else if (k == "reject_qos2_publish") {
+            mq.rejectQos2Pub = boolValue(value, k)?;
+        } else if (k == "downgrade_qos2_subscribe") {
+            mq.downgradeQos2Sub = boolValue(value, k)?;
+        } else {
+            return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
+        }
+    }
+    return Ok();
+}
+
+/// parseSimpleAuth, for the mqtt block.
+fn mqttAuthorization(v: borrow ConfValue, mq: borrow mut MqttOptions) -> Result<void, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(b) => b,
+        _ => { return Err(configError("Expected map to define authorization", "", "")); }
+    };
+    for (a in 0..block.length()) {
+        let ak = lowerKey(block.keyAt(a));
+        let k = ak.view();
+        let value = block.valueAt(a);
+        if (k == "user" || k == "username") {
+            mq.user = textValue(value, k)?;
+        } else if (k == "pass" || k == "password") {
+            mq.pass = textValue(value, k)?;
+        } else if (k == "token") {
+            mq.token = textValue(value, k)?;
+        } else if (k == "timeout") {
+            mq.authTimeoutMs = match (value) {
+                ConfValue.Int(n) => (checkedTruncate<u64>(n) ?? 0) * 1000,
+                ConfValue.Float(f) => saturatingTruncate<u64>(f * 1000.0),
+                _ => 1000,
+            };
+        } else {
+            return Err(configError("unknown field ", q(block.keyAt(a)).view(), ""));
+        }
+    }
+    return Ok();
+}
+
+/// validateMQTTOptions.
+fn validateMqtt(options: borrow ServerOptions) -> Result<void, ConfError> {
+    let mq = borrow options.mqtt;
+    if (mq.port == 0) {
+        return Ok();
+    }
+    if (options.serverName.view().length() == 0 && (options.cluster.port != 0 || options.gateway.port != 0)) {
+        return Err(configError("mqtt requires server name to be explicitly set", "", ""));
+    }
+    if (mq.noAuthUser.view().length() > 0) {
+        checkNoAuthUser(options, mq.noAuthUser.view())?;
+    }
+    if (options.auth.users.length > 0) {
+        if (mq.user.view().length() > 0) {
+            return Err(
+                configError("mqtt authentication username not compatible with presence of users/nkeys", "", ""),
+            );
+        }
+        if (mq.token.view().length() > 0) {
+            return Err(configError("mqtt authentication token not compatible with presence of users/nkeys", "", ""));
+        }
+    }
+    if (!options.jetstream.enabled && options.cluster.port == 0 && options.gateway.port == 0 &&
+        options.leafnodes.port == 0 && options.leafnodes.remotes.length == 0) {
+        return Err(configError("mqtt requires JetStream to be enabled if running in standalone mode", "", ""));
+    }
+    if (mq.streamReplicas < 0) {
+        return Ok();
+    }
+    return Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Packets
+
+/// mqttReader over one packet's bytes. Errors carry nats-server's text.
+struct MqttReader {
+    buf: Vector<u8>;
+    pos: usize;
+}
+
+impl MqttReader {
+    fn readByte(borrow mut this, field: StringView) -> Result<u8, String> {
+        if (this.pos >= this.buf.length) {
+            return Err(text3("error reading ", field, ": EOF"));
+        }
+        let b = this.buf[this.pos];
+        this.pos += 1;
+        return Ok(b);
+    }
+
+    fn readUint16(borrow mut this, field: StringView) -> Result<u16, String> {
+        if (this.buf.length - this.pos < 2) {
+            return Err(text3("error reading ", field, ": unexpected EOF"));
+        }
+        let v = ((this.buf[this.pos] as u16) << 8) | (this.buf[this.pos + 1] as u16);
+        this.pos += 2;
+        return Ok(v);
+    }
+
+    fn readBytes(borrow mut this, field: StringView) -> Result<Vector<u8>, String> {
+        let l = this.readUint16(field)? as usize;
+        var out = Vector<u8>.create();
+        if (l == 0) {
+            return Ok(out);
+        }
+        if (this.pos + l > this.buf.length) {
+            return Err(text3("error reading ", field, ": unexpected EOF"));
+        }
+        let _ = out.extend(this.buf.view()[this.pos..this.pos + l]);
+        this.pos += l;
+        return Ok(out);
+    }
+}
+
+fn text3(a: StringView, b: StringView, c: StringView) -> String {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    let _ = s.append(c);
+    return s;
+}
+
+/// Go's %q of bytes, enough for what MQTT errors quote (printable ASCII as is).
+fn quotedBytes(b: Slice<u8>) -> String {
+    var s = String.create();
+    let _ = s.append("\"");
+    let hex = "0123456789abcdef".bytes();
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (c == 34u8 || c == 92u8) {
+            let one = [92u8, c];
+            let _ = s.append(StringView.fromUtf8(one[..]) ?? "");
+        } else if (c >= 32u8 && c < 127u8) {
+            let one = [c];
+            let _ = s.append(StringView.fromUtf8(one[..]) ?? "");
+        } else {
+            let esc = [92u8, 120u8, hex[(c >> 4) as usize], hex[(c & 15) as usize]];
+            let _ = s.append(StringView.fromUtf8(esc[..]) ?? "");
+        }
+    }
+    let _ = s.append("\"");
+    return s;
+}
+
+/// A packet's fixed header (mqttParse): its type and flags, and where its remaining bytes start and end.
+struct MqttFrame {
+    first: u8;
+    start: usize;
+    end: usize;
+}
+
+enum MqttNext {
+    /// A whole packet.
+    Packet(MqttFrame),
+    /// More bytes are needed.
+    Partial,
+    /// The packet cannot be read: nats-server's error text.
+    Bad(String),
+    /// Longer than max_payload allows (ErrMaxPayload).
+    TooBig,
+}
+
+/// The packet at `at` in `buf`, if all of it is there (readPacketLen): the remaining length is checked for the packets
+/// whose length is fixed, and the whole packet against `maxLen` (negative: no limit).
+fn mqttNextPacket(buf: Slice<u8>, at: usize, maxLen: i64) -> MqttNext {
+    if (at >= buf.length) {
+        return MqttNext.Partial;
+    }
+    let first = buf[at];
+    var pos = at + 1;
+    var m: usize = 1;
+    var v: usize = 0;
+    loop {
+        if (pos >= buf.length) {
+            return MqttNext.Partial;
+        }
+        let b = buf[pos];
+        pos += 1;
+        v += ((b & 0x7f) as usize) * m;
+        if ((b & 0x80) == 0) {
+            break;
+        }
+        m *= 128;
+        if (m > 0x200000) {
+            return MqttNext.Bad(copyText("malformed variable int"));
+        }
+    }
+    let pt = first & 0xf0;
+    let expected: i64 = if (pt == MQTT_PACKET_PUBACK || pt == MQTT_PACKET_PUBREC || pt == MQTT_PACKET_PUBREL ||
+        pt == MQTT_PACKET_PUBCOMP) 2 else if (pt == MQTT_PACKET_PING || pt == MQTT_PACKET_DISCONNECT) 0 else -1;
+    if (expected >= 0 && truncate<i64>(v) != expected) {
+        var s = String.create();
+        let _ = s.append("invalid remaining length ");
+        let _ = s.append(numberText(truncate<i64>(v)).view());
+        let _ = s.append(" for packet type ");
+        let _ = s.append(hexByte(pt).view());
+        return MqttNext.Bad(s);
+    }
+    let total = pos + v - at;
+    if (maxLen >= 0 && truncate<i64>(total) > maxLen) {
+        return MqttNext.TooBig;
+    }
+    if (pos + v > buf.length) {
+        return MqttNext.Partial;
+    }
+    return MqttNext.Packet(MqttFrame { first: first, start: pos, end: pos + v });
+}
+
+/// Go's %x of a byte (no leading zero).
+fn hexByte(b: u8) -> String {
+    let hex = "0123456789abcdef".bytes();
+    var s = String.create();
+    if (b >= 16u8) {
+        let one = [hex[(b >> 4) as usize]];
+        let _ = s.append(StringView.fromUtf8(one[..]) ?? "");
+    }
+    let low = [hex[(b & 15) as usize]];
+    let _ = s.append(StringView.fromUtf8(low[..]) ?? "");
+    return s;
+}
+
+/// mqttCheckFixedHeaderFlags.
+fn mqttFlagsError(first: u8) -> String? {
+    let pt = first & 0xf0;
+    let flags = first & 0x0f;
+    let expected: u8 = if (pt == MQTT_PACKET_PUBREL || pt == MQTT_PACKET_SUB || pt == MQTT_PACKET_UNSUB) 2 else 0;
+    let checked = pt == MQTT_PACKET_CONNECT || pt == MQTT_PACKET_PUBACK || pt == MQTT_PACKET_PUBREC ||
+        pt == MQTT_PACKET_PUBCOMP || pt == MQTT_PACKET_PING || pt == MQTT_PACKET_DISCONNECT ||
+        pt == MQTT_PACKET_PUBREL || pt == MQTT_PACKET_SUB || pt == MQTT_PACKET_UNSUB;
+    if (!checked || flags == expected) {
+        return null;
+    }
+    var s = String.create();
+    let _ = s.append("invalid fixed header flags ");
+    let _ = s.append(hexByte(flags).view());
+    let _ = s.append(" for packet type ");
+    let _ = s.append(hexByte(pt).view());
+    return s;
+}
+
+/// mqttWriter.WriteVarInt.
+fn putVarInt(w: borrow mut Vector<u8>, value: usize) {
+    var v = value;
+    loop {
+        var b = truncate<u8>(v & 0x7f);
+        v = v >> 7;
+        if (v > 0) {
+            b = b | 0x80;
+        }
+        let _ = w.push(b);
+        if (v == 0) {
+            return;
+        }
+    }
+}
+
+fn putUint16(w: borrow mut Vector<u8>, v: u16) {
+    let _ = w.push(truncate<u8>(v >> 8));
+    let _ = w.push(truncate<u8>(v & 0xff));
+}
+
+/// A packet the connection writes itself, marked for its writer.
+fn rawPacket(bytes: Slice<u8>) -> Vector<u8> {
+    var v = Vector<u8>.create();
+    let _ = v.push(MQTT_RAW);
+    let _ = v.extend(bytes);
+    return v;
+}
+
+/// mqttWriter.WritePublishHeader and the payload: a QoS 0 PUBLISH.
+fn publishPacket(topic: Slice<u8>, payload: Slice<u8>, retain: bool) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    let _ = w.push(MQTT_PACKET_PUB | (if (retain) 1u8 else 0u8));
+    putVarInt(mut w, 2 + topic.length + payload.length);
+    putUint16(mut w, truncate<u16>(topic.length));
+    let _ = w.extend(topic);
+    let _ = w.extend(payload);
+    return w;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Topics and subjects
+
+/// mqttToNATSSubjectConversion: `/` separates levels (`foo/bar` is `foo.bar`); an empty level is kept with a `/`
+/// (`/foo` is `/.foo`, `foo/` is `foo./`, `foo//bar` is `foo./.bar`); a `.` is `//`; `+` and `#` are `*` and `>` in a
+/// filter, and refused in a topic; white space and DEL are refused.
+fn mqttToNats(mt: Slice<u8>, wildcards: bool) -> Result<Vector<u8>, String> {
+    var res = Vector<u8>.create();
+    let end = if (mt.length > 0) mt.length - 1 else 0;
+    for (i in 0..mt.length) {
+        let c = mt[i];
+        if (c == 47u8) {
+            let last = if (res.length > 0) res[res.length - 1] else 0u8;
+            if (i == 0 || last == 46u8) {
+                let _ = res.push(47u8);
+                let _ = res.push(46u8);
+            } else if (i == end || mt[i + 1] == 47u8) {
+                let _ = res.push(46u8);
+                let _ = res.push(47u8);
+            } else {
+                let _ = res.push(46u8);
+            }
+        } else if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 0x7fu8) {
+            return Err(copyText("character not supported for MQTT topics"));
+        } else if (c == 46u8) {
+            let _ = res.push(47u8);
+            let _ = res.push(47u8);
+        } else if (c == 43u8 || c == 35u8) {
+            if (!wildcards) {
+                var s = String.create();
+                let _ = s.append("wildcards not allowed in publish's topic: ");
+                let _ = s.append(quotedBytes(mt).view());
+                return Err(s);
+            }
+            let _ = res.push(if (c == 43u8) 42u8 else 62u8);
+        } else {
+            let _ = res.push(c);
+        }
+    }
+    if (res.length > 0 && res[res.length - 1] == 46u8) {
+        let _ = res.push(47u8);
+    }
+    return Ok(res);
+}
+
+/// natsSubjectToMQTTTopic: the conversion's reverse.
+fn natsToMqtt(subject: Slice<u8>) -> Vector<u8> {
+    var topic = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < subject.length) {
+        let c = subject[i];
+        if (c == 47u8) {
+            if (i + 1 < subject.length) {
+                let n = subject[i + 1];
+                if (n == 46u8) {
+                    let _ = topic.push(47u8);
+                    i += 1;
+                } else if (n == 47u8) {
+                    let _ = topic.push(46u8);
+                    i += 1;
+                }
+            }
+        } else if (c == 46u8) {
+            let _ = topic.push(47u8);
+        } else {
+            let _ = topic.push(c);
+        }
+        i += 1;
+    }
+    return topic;
+}
+
+/// mqttNeedSubForLevelUp: `foo.>` also needs `foo` (MQTT's `foo/#` takes in `foo`).
+fn needsLevelUp(subject: Slice<u8>) -> bool =>
+    subject.length >= 3 && subject[subject.length - 2] == 46u8 && subject[subject.length - 1] == 62u8;
+
+/// isMQTTReservedSubscription: `>`, `*` and `*.…` do not take in subjects starting with `$` [MQTT-4.7.2-1].
+fn reservedFilter(subject: Slice<u8>) -> bool =>
+    (subject.length == 1 && (subject[0] == 62u8 || subject[0] == 42u8)) ||
+    (subject.length > 1 && subject[0] == 42u8 && subject[1] == 46u8);
+
+/// mqttValidateString and mqttValidateTopic: valid UTF-8 without U+0000.
+fn validMqttString(b: Slice<u8>) -> bool {
+    if (StringView.fromUtf8(b).isNull()) {
+        return false;
+    }
+    for (i in 0..b.length) {
+        if (b[i] == 0u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn invalidUtf8(field: StringView, b: Slice<u8>) -> String {
+    var s = String.create();
+    let _ = s.append("invalid utf8 for ");
+    let _ = s.append(field);
+    let _ = s.append(" ");
+    let _ = s.append(quotedBytes(b).view());
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CONNECT
+
+struct MqttWill {
+    subject: Vector<u8>;
+    topic: Vector<u8>;
+    message: Vector<u8>;
+    qos: u8;
+    retain: bool;
+}
+
+struct MqttConnect {
+    flags: u8;
+    /// The keep alive, in seconds (0: none).
+    keepAlive: u16;
+    clientId: Vector<u8>;
+    /// Whether the server made up the client ID (an empty one with a clean session).
+    generatedId: bool;
+    will: MqttWill?;
+    user: Vector<u8>?;
+    pass: Vector<u8>?;
+}
+
+/// mqttParseConnect's outcome: the packet, or a CONNACK return code (0: none) with the error that ends the connection.
+enum MqttConnectResult {
+    Accepted(MqttConnect),
+    Refused(u8, String),
+}
+
+/// isValidName: a client ID is a token of a subject.
+fn validName(b: Slice<u8>) -> bool {
+    if (b.length == 0) {
+        return false;
+    }
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 46u8 || c == 42u8 || c == 62u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// mqttParseConnect.
+fn mqttParseConnect(body: Slice<u8>, rejectQos2Will: bool) -> MqttConnectResult {
+    var r = MqttReader { buf: Vector<u8>.create(), pos: 0 };
+    let _ = r.buf.extend(body);
+    let proto = match (r.readBytes("protocol name")) {
+        Ok(p) => p,
+        Err(e) => { return MqttConnectResult.Refused(0, e); }
+    };
+    if (proto.view() != "MQTT".bytes()) {
+        if (proto.view() == "MQIsdp".bytes()) {
+            return MqttConnectResult.Refused(0, text3("older protocol ", quotedBytes(proto.view()).view(), " not supported"));
+        }
+        var s = String.create();
+        let _ = s.append("expected connect packet with protocol name \"MQTT\", got ");
+        let _ = s.append(quotedBytes(proto.view()).view());
+        return MqttConnectResult.Refused(0, s);
+    }
+    let level = match (r.readByte("protocol level")) {
+        Ok(b) => b,
+        Err(e) => { return MqttConnectResult.Refused(0, e); }
+    };
+    if (level != 4u8) {
+        return MqttConnectResult.Refused(
+            MQTT_RC_PROTOCOL_VERSION,
+            text3("unacceptable protocol version of ", numberText(level as i64).view(), ""),
+        );
+    }
+    let flags = match (r.readByte("flags")) {
+        Ok(b) => b,
+        Err(e) => { return MqttConnectResult.Refused(0, e); }
+    };
+    if ((flags & MQTT_CONN_FLAG_RESERVED) != 0) {
+        return MqttConnectResult.Refused(0, copyText("connect flags reserved bit not set to 0"));
+    }
+    let wqos = (flags & MQTT_CONN_FLAG_WILL_QOS) >> 3;
+    let wretain = (flags & MQTT_CONN_FLAG_WILL_RETAIN) != 0;
+    var hasWill = false;
+    if ((flags & MQTT_CONN_FLAG_WILL) == 0) {
+        if (wqos != 0) {
+            return MqttConnectResult.Refused(
+                0,
+                text3("if Will flag is set to 0, Will QoS must be 0 too, got ", numberText(wqos as i64).view(), ""),
+            );
+        }
+        if (wretain) {
+            return MqttConnectResult.Refused(0, copyText("if Will flag is set to 0, Will Retain flag must be 0 too"));
+        }
+    } else {
+        if (wqos == 3) {
+            return MqttConnectResult.Refused(
+                0,
+                copyText("if Will flag is set to 1, Will QoS can be 0, 1 or 2, got 3"),
+            );
+        }
+        hasWill = true;
+    }
+    if (rejectQos2Will && hasWill && wqos == 2) {
+        return MqttConnectResult.Refused(MQTT_RC_QOS2_WILL_REJECTED, copyText("server does not accept QoS2 for Will messages"));
+    }
+    let hasUser = (flags & MQTT_CONN_FLAG_USER) != 0;
+    let hasPassword = (flags & MQTT_CONN_FLAG_PASSWORD) != 0;
+    if (!hasUser && hasPassword) {
+        return MqttConnectResult.Refused(0, copyText("password flag set but username flag is not"));
+    }
+    let keepAlive = match (r.readUint16("keep alive")) {
+        Ok(v) => v,
+        Err(e) => { return MqttConnectResult.Refused(0, e); }
+    };
+    var cid = match (r.readBytes("client ID")) {
+        Ok(v) => v,
+        Err(e) => { return MqttConnectResult.Refused(0, e); }
+    };
+    var generated = false;
+    if (cid.length == 0) {
+        if ((flags & MQTT_CONN_FLAG_CLEAN) == 0) {
+            return MqttConnectResult.Refused(
+                MQTT_RC_IDENTIFIER_REJECTED,
+                copyText("when client ID is empty, clean session flag must be set to 1"),
+            );
+        }
+        cid = newNuid();
+        generated = true;
+    }
+    if (!validMqttString(cid.view())) {
+        return MqttConnectResult.Refused(MQTT_RC_IDENTIFIER_REJECTED, invalidUtf8("client ID", cid.view()));
+    }
+    if (!validName(cid.view())) {
+        var s = String.create();
+        let _ = s.append("invalid character in client ID ");
+        let _ = s.append(quotedBytes(cid.view()).view());
+        return MqttConnectResult.Refused(MQTT_RC_IDENTIFIER_REJECTED, s);
+    }
+    var will: MqttWill? = null;
+    if (hasWill) {
+        let topic = match (r.readBytes("Will topic")) {
+            Ok(v) => v,
+            Err(e) => { return MqttConnectResult.Refused(0, e); }
+        };
+        if (topic.length == 0) {
+            return MqttConnectResult.Refused(0, copyText("empty Will topic not allowed"));
+        }
+        if (!validMqttString(topic.view())) {
+            return MqttConnectResult.Refused(0, invalidUtf8("Will topic", topic.view()));
+        }
+        let subject = match (mqttToNats(topic.view(), false)) {
+            Ok(s) => s,
+            Err(e) => { return MqttConnectResult.Refused(0, e); }
+        };
+        let message = match (r.readBytes("Will message")) {
+            Ok(v) => v,
+            Err(e) => { return MqttConnectResult.Refused(0, e); }
+        };
+        will = MqttWill { subject: subject, topic: topic, message: message, qos: wqos, retain: wretain };
+    }
+    var user: Vector<u8>? = null;
+    if (hasUser) {
+        let u = match (r.readBytes("user name")) {
+            Ok(v) => v,
+            Err(e) => { return MqttConnectResult.Refused(0, e); }
+        };
+        if (u.length == 0) {
+            return MqttConnectResult.Refused(MQTT_RC_BAD_USER_OR_PASSWORD, copyText("empty user name not allowed"));
+        }
+        if (!validMqttString(u.view())) {
+            return MqttConnectResult.Refused(MQTT_RC_BAD_USER_OR_PASSWORD, invalidUtf8("user name", u.view()));
+        }
+        user = u;
+    }
+    var pass: Vector<u8>? = null;
+    if (hasPassword) {
+        pass = match (r.readBytes("password")) {
+            Ok(v) => v,
+            Err(e) => { return MqttConnectResult.Refused(0, e); }
+        };
+    }
+    return MqttConnectResult.Accepted(MqttConnect {
+        flags: flags,
+        keepAlive: keepAlive,
+        clientId: cid,
+        generatedId: generated,
+        will: will,
+        user: user,
+        pass: pass,
+    });
+}
+
+/// The client protocol's CONNECT for an MQTT client: its user name and password (the password is the token too, as
+/// mqttParseConnect sets c.opts), headers on (for `Nmqtt-Pub`), echo on.
+fn natsConnectLine(c: borrow MqttConnect) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    let _ = w.extend("CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"echo\":true,\"protocol\":1".bytes());
+    match (borrow c.user) {
+        Some(u) => {
+            let _ = w.extend(",\"user\":".bytes());
+            let _ = jsonString(mut w, u.view());
+        }
+        null => {}
+    }
+    match (borrow c.pass) {
+        Some(p) => {
+            let _ = w.extend(",\"pass\":".bytes());
+            let _ = jsonString(mut w, p.view());
+            let _ = w.extend(",\"auth_token\":".bytes());
+            let _ = jsonString(mut w, p.view());
+        }
+        null => {}
+    }
+    let _ = w.extend("}\r\nPING\r\n".bytes());
+    return w;
+}
+
+/// An HPUB of a QoS 0 message (mqttNewDeliverableMessage): the `Nmqtt-Pub` header carries the QoS.
+fn natsPublishLine(subject: Slice<u8>, qos: u8, payload: Slice<u8>) -> Vector<u8> {
+    let header = "NATS/1.0\r\nNmqtt-Pub:0\r\n\r\n".bytes();
+    var w = Vector<u8>.create();
+    let _ = w.extend("HPUB ".bytes());
+    let _ = w.extend(subject);
+    let _ = w.push(32u8);
+    let _ = w.extend(numberText(truncate<i64>(header.length)).view().bytes());
+    let _ = w.push(32u8);
+    let _ = w.extend(numberText(truncate<i64>(header.length + payload.length)).view().bytes());
+    let _ = w.extend("\r\n".bytes());
+    let start = w.length;
+    let _ = w.extend(header);
+    w[start + 20] = 48u8 + qos;
+    let _ = w.extend(payload);
+    let _ = w.extend("\r\n".bytes());
+    return w;
+}
+
+/// A fresh NUID (nuid.Next): 22 base 62 digits.
+fn newNuid() -> Vector<u8> {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".bytes();
+    var out = Vector<u8>.create();
+    for (i in 0..22) {
+        let n = match (Random.below(62)) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        let _ = out.push(digits[n as usize]);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The router's part: JetStream API requests from an account's internal client, and who holds each client ID
+
+/// $MQTT.JSA.<node>.<kind>.… replies: a subscription of the server's own, answered to the requester's channel.
+const MQTT_REPLY: u8 = 31;
+
+struct MqttWait {
+    slot: u32;
+    reply: Vector<u8>;
+    answer: Channel<Vector<u8>>;
+}
+
+struct MqttHolder {
+    account: u32;
+    clientId: Vector<u8>;
+    conn: u64;
+}
+
+/// What a CONNECT's claim of its client ID found: whether another connection held it (it is now being closed), whether
+/// the account's MQTT streams are still to be made, and the account's name.
+public struct MqttClaimed {
+    replaced: bool;
+    setup: bool;
+    account: String;
+    index: u32;
+}
+
+impl Router {
+    /// Cmd.MqttRequest: the reply subject is subscribed, then the request published in the connection's account.
+    fn mqttRequest(
+        borrow mut this,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Vector<u8>,
+        hdr: i64,
+        message: Slice<u8>,
+        answer: Channel<Vector<u8>>,
+    ) -> Result<void, RouterError> {
+        if ((account as usize) >= this.names.length) {
+            return Ok();
+        }
+        let slot = this.addInternalSub(account, reply.view(), MQTT_REPLY)?;
+        var r = Vector<u8>.create();
+        if (!r.extend(reply.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!this.mqttWaits.push(MqttWait { slot: slot, reply: reply, answer: answer }).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let to: Vector<u8>? = r;
+        return this.publishIn(SYSTEM_CONN, account, subject, to, hdr, message);
+    }
+
+    /// The answer to a request, or its cancellation (Cmd.MqttCancel, after the requester's timeout).
+    fn mqttAnswered(borrow mut this, reply: Slice<u8>, body: Vector<u8>?) {
+        for (i in 0..this.mqttWaits.length) {
+            if (this.mqttWaits[i].reply.view() == reply) {
+                let w = this.mqttWaits.remove(i);
+                this.endSubscription(w.slot);
+                match (body) {
+                    Some(b) => { let _ = w.answer.trySend(b); }
+                    null => {}
+                }
+                return;
+            }
+        }
+    }
+
+    /// Cmd.MqttClaim: the connection now holds the client ID in its account; one that held it before is closed
+    /// (DuplicateClientID).
+    fn mqttClaim(borrow mut this, conn: u64, clientId: Vector<u8>, answer: Channel<MqttClaimed>) -> Result<void, RouterError> {
+        let account = match (this.conns.get(borrow conn)) {
+            Some(c) => c.account,
+            null => { return Ok(); }
+        };
+        var previous: u64? = null;
+        var found = false;
+        for (i in 0..this.mqttHolders.length) {
+            let h = borrow mut this.mqttHolders[i];
+            if (h.account == account && h.clientId.view() == clientId.view()) {
+                if (h.conn != conn) {
+                    previous = h.conn;
+                }
+                h.conn = conn;
+                found = true;
+                break;
+            }
+        }
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => {
+                c.mqttClient.clear();
+                if (!c.mqttClient.extend(clientId.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        if (!found && !this.mqttHolders.push(MqttHolder { account: account, clientId: clientId, conn: conn }).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var replaced = false;
+        match (previous) {
+            Some(old) => {
+                if (this.conns.get(borrow old).isSome()) {
+                    replaced = true;
+                    this.endClient(old, "", CLOSED_DUPLICATE_CLIENT_ID)?;
+                }
+            }
+            null => {}
+        }
+        var ready = false;
+        for (i in 0..this.mqttReady.length) {
+            if (this.mqttReady[i] == account) {
+                ready = true;
+            }
+        }
+        let name = if ((account as usize) < this.names.length) copyText(this.names[account as usize].view()) else String.create();
+        let _ = answer.trySend(MqttClaimed { replaced: replaced, setup: !ready, account: name, index: account });
+        return Ok();
+    }
+
+    fn mqttAccountReady(borrow mut this, account: u32) -> Result<void, RouterError> {
+        for (i in 0..this.mqttReady.length) {
+            if (this.mqttReady[i] == account) {
+                return Ok();
+            }
+        }
+        if (!this.mqttReady.push(account).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// A connection that ended gives up its client ID, if it still held it.
+    fn mqttRelease(borrow mut this, account: u32, clientId: Slice<u8>, conn: u64) -> bool {
+        for (i in 0..this.mqttHolders.length) {
+            let h = borrow this.mqttHolders[i];
+            if (h.account == account && h.clientId.view() == clientId) {
+                if (h.conn != conn) {
+                    return false;
+                }
+                let _ = this.mqttHolders.remove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The connection
+
+/// What the writer tells the packet task of the reader's replies.
+enum MqttAck {
+    Pong,
+    Err(Vector<u8>),
+}
+
+/// A connection's MQTT state, kept by its packet task and read once the connection has ended.
+struct MqttState {
+    connected: bool;
+    clientId: Vector<u8>;
+    account: u32;
+    accountName: String;
+    clean: bool;
+    /// The session record's sequence in $MQTT_sess (0: none).
+    seq: u64;
+    /// The session's subscriptions: filters (NATS subjects) and their QoS, in the order they came.
+    filters: Vector<Vector<u8>>;
+    qos: Vector<u8>;
+    will: MqttWill?;
+    /// Whether the connection claimed its client ID, and gave it up already.
+    claimed: bool;
+    released: bool;
+    keepAliveMs: u64;
+    node: Vector<u8>;
+    timeoutMs: u64;
+    replicas: i64;
+    rejectQos2Pub: bool;
+    downgradeQos2Sub: bool;
+}
+
+enum MqttRead {
+    Data(Vector<u8>),
+    Ended,
+    TimedOut,
+}
+
+async fn mqttRecv(raw: borrow Channel<Vector<u8>>) -> Result<MqttRead, ServeError> {
+    return match (await raw.recvAsync()?) {
+        Some(v) => Ok(MqttRead.Data(v)),
+        null => Ok(MqttRead.Ended),
+    };
+}
+
+async fn mqttRecvWithin(raw: borrow Channel<Vector<u8>>, ms: u64) -> Result<MqttRead, ServeError> {
+    let raced: Result<Raced<MqttRead>, ServeError> = await Async.race(
+        async () => await mqttRecv(raw),
+        async () => await mqttTimeout(ms),
+    );
+    let r = raced?;
+    return Ok(r.value);
+}
+
+async fn mqttTimeout(ms: u64) -> Result<MqttRead, ServeError> {
+    await Timer.sleep(ms)?;
+    return Ok(MqttRead.TimedOut);
+}
+
+/// A plain connection's reading task: what the socket gives, for the packet task.
+async fn mqttSocketRead(stream: borrow AsyncTcpStream, raw: borrow Channel<Vector<u8>>) -> Result<void, ServeError> {
+    var buf = Vector<u8>.create();
+    match (buf.resize(32768, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    loop {
+        let n = match (await stream.read(buf.viewMut())) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            raw.close();
+            return Ok();
+        }
+        var chunk = Vector<u8>.create();
+        if (!chunk.extend(buf.view()[0..n]).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+        if (!(await raw.sendAsync(chunk)).isOk()) {
+            return Ok();
+        }
+    }
+}
+
+/// The writer's side: the router's MSG and HMSG become PUBLISH packets, the connection's own packets go as they are,
+/// and the reader's replies go to the packet task (a PING from the pinger is answered here). When the queue closes,
+/// what is left is written and the connection ends.
+async fn mqttOut(
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    wire: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    inbound: borrow Channel<Vector<u8>>,
+) -> Result<void, ServeError> {
+    var connected = false;
+    loop {
+        let chunk = match (await out.recvAsync()?) {
+            Some(c) => c,
+            null => {
+                acks.close();
+                wire.close();
+                return Ok();
+            }
+        };
+        let _ = pending.get().fetchSub(chunk.length as u64);
+        let data = chunk.view();
+        if (data.length > 0 && data[0] == MQTT_RAW) {
+            var packet = Vector<u8>.create();
+            if (!packet.extend(data[1..data.length]).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            if (packet.length > 0 && packet[0] == MQTT_PACKET_CONNACK) {
+                connected = true;
+            }
+            if (!(await wire.sendAsync(packet)).isOk()) {
+                return Ok();
+            }
+            continue;
+        }
+        var packets = Vector<u8>.create();
+        var at: usize = 0;
+        while (at < data.length) {
+            let eol = match (lineEnd(data, at)) {
+                Some(e) => e,
+                null => { break; }
+            };
+            let line = data[at..eol];
+            at = eol + 2;
+            if (startsWith(line, "MSG ") || startsWith(line, "HMSG ")) {
+                let headers = line[0] == 72u8;
+                var tokens = Vector<usize>.create();
+                splitTokens(line, mut tokens);
+                let count = tokens.length / 2;
+                if (count < 4) {
+                    break;
+                }
+                let total = sizeOf(line[tokens[2 * count - 2]..tokens[2 * count - 1]]);
+                let hsize = if (headers) sizeOf(line[tokens[2 * count - 4]..tokens[2 * count - 3]]) else 0;
+                if (at + total > data.length || hsize > total) {
+                    break;
+                }
+                let body = data[at + hsize..at + total];
+                at = at + total + 2;
+                let subject = line[tokens[2]..tokens[3]];
+                let sid = line[tokens[4]..tokens[5]];
+                // A wildcard subscription that takes in everything does not take in `$` subjects.
+                if (sid.length > 0 && sid[0] == 114u8 && subject.length > 0 && subject[0] == 36u8) {
+                    continue;
+                }
+                let topic = natsToMqtt(subject);
+                let p = publishPacket(topic.view(), body, false);
+                if (!packets.extend(p.view()).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            } else if (line == "PING".bytes()) {
+                var pong = Vector<u8>.create();
+                let _ = pong.extend("PONG\r\n".bytes());
+                let _ = inbound.trySend(pong);
+            } else if (line == "PONG".bytes()) {
+                let _ = acks.trySend(MqttAck.Pong);
+            } else if (startsWith(line, "-ERR ")) {
+                if (!connected && line[5..line.length] == "'Authorization Violation'".bytes()) {
+                    // authViolation: CONNACK with "not authorized", in place of the -ERR.
+                    let refused = [MQTT_PACKET_CONNACK, 2u8, 0u8, MQTT_RC_NOT_AUTHORIZED];
+                    let _ = packets.extend(refused[..]);
+                } else {
+                    var text = Vector<u8>.create();
+                    let _ = text.extend(line[5..line.length]);
+                    let _ = acks.trySend(MqttAck.Err(text));
+                }
+            }
+        }
+        if (packets.length > 0 && !(await wire.sendAsync(packets)).isOk()) {
+            return Ok();
+        }
+    }
+}
+
+fn lineEnd(data: Slice<u8>, from: usize) -> usize? {
+    var i = from;
+    while (i + 1 < data.length) {
+        if (data[i] == 13u8 && data[i + 1] == 10u8) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn startsWith(b: Slice<u8>, prefix: StringView) -> bool {
+    let p = prefix.bytes();
+    return b.length >= p.length && b[0..p.length] == p;
+}
+
+/// Where each of the line's tokens starts and ends, in pairs.
+fn splitTokens(line: Slice<u8>, tokens: borrow mut Vector<usize>) {
+    var i: usize = 0;
+    while (i < line.length) {
+        while (i < line.length && (line[i] == 32u8 || line[i] == 9u8)) {
+            i += 1;
+        }
+        let start = i;
+        while (i < line.length && line[i] != 32u8 && line[i] != 9u8) {
+            i += 1;
+        }
+        if (i > start) {
+            let _ = tokens.push(start);
+            let _ = tokens.push(i);
+        }
+    }
+}
+
+fn sizeOf(b: Slice<u8>) -> usize {
+    var n: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] < 48u8 || b[i] > 57u8) {
+            return 0;
+        }
+        n = n * 10 + ((b[i] - 48u8) as usize);
+    }
+    return n;
+}
+
+/// How a packet left the connection.
+enum MqttStep {
+    Go,
+    /// The connection ends: its will goes out (or not), and why it ended.
+    End(bool, u8),
+    /// The reader is gone already.
+    Gone,
+}
+
+fn appendText(w: borrow mut Vector<u8>, s: StringView) -> bool => w.extend(s.bytes()).isOk();
+
+/// A JetStream API request from the account's internal client, answered within js_api_timeout (null: no answer).
+async fn mqttApi(
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow MqttState,
+    kind: StringView,
+    hash: Slice<u8>,
+    subject: Slice<u8>,
+    hdr: Slice<u8>,
+    body: Slice<u8>,
+) -> Result<Vector<u8>?, ServeError> {
+    var reply = Vector<u8>.create();
+    let built = appendText(mut reply, "$MQTT.JSA.") && reply.extend(st.node.view()).isOk() && reply.push(46u8).isOk() &&
+        appendText(mut reply, kind) && reply.push(46u8).isOk() &&
+        (hash.length == 0 || (reply.extend(hash).isOk() && reply.push(46u8).isOk())) &&
+        reply.extend(newNuid().view()).isOk();
+    var message = Vector<u8>.create();
+    var copySubject = Vector<u8>.create();
+    var replyCopy = Vector<u8>.create();
+    let info = if (hdr.length == 0) requestInfoHeader(st.accountName.view()) else Vector<u8>.create();
+    let header = if (hdr.length > 0) hdr else info.view();
+    if (!built || !message.extend(header).isOk() || !message.extend(body).isOk() || !copySubject.extend(subject).isOk() ||
+        !replyCopy.extend(reply.view()).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let answer = match (Channel<Vector<u8>>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let hl: i64 = truncate<i64>(header.length);
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.MqttRequest(st.account, copySubject, reply, hl, message, answer.clone())).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await commands.sendAsync(Batch { from: id, cmds: cmds })).isOk()) {
+        return Ok(null);
+    }
+    let raced: Result<Raced<MqttRead>, ServeError> = await Async.race(
+        async () => await mqttRecv(borrow answer),
+        async () => await mqttTimeout(st.timeoutMs),
+    );
+    let r = raced?;
+    match (r.value) {
+        MqttRead.Data(v) => { return Ok(v); }
+        _ => {}
+    }
+    var cancel = Vector<Cmd>.create();
+    if (cancel.push(Cmd.MqttCancel(replyCopy)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: id, cmds: cancel });
+    }
+    return Ok(null);
+}
+
+/// A JetStream API answer's error, as ApiError's text ("<description> (<err_code>)"), if it has one; with its
+/// err_code.
+struct ApiErr {
+    code: u64;
+    text: String;
+}
+
+fn apiError(doc: borrow JsonValue?) -> ApiErr? {
+    match (jsOpt(doc, "error")) {
+        Some(e) => {
+            let ev: JsonValue? = match (e.clone()) {
+                Ok(v) => v,
+                Err(_) => { return Some(ApiErr { code: 0, text: String.create() }); }
+            };
+            let code = jsOptU64(borrow ev, "err_code");
+            let text = match (jsOptText(borrow ev, "description")) {
+                Ok(t) => t,
+                Err(_) => Vector<u8>.create(),
+            };
+            var s = String.create();
+            let _ = s.append(StringView.fromUtf8(text.view()) ?? "");
+            let _ = s.append(" (");
+            let _ = s.append(numberText(truncate<i64>(code)).view());
+            let _ = s.append(")");
+            return Some(ApiErr { code: code, text: s });
+        }
+        null => { return null; }
+    }
+}
+
+fn timeoutText(kind: StringView, subject: Slice<u8>, ms: u64) -> String {
+    var s = String.create();
+    let _ = s.append("timeout after ");
+    let _ = s.append(numberText(truncate<i64>(ms / 1000)).view());
+    let _ = s.append("s: request type ");
+    let _ = s.append(quotedBytes(kind.bytes()).view());
+    let _ = s.append(" on ");
+    let _ = s.append(quotedBytes(subject).view());
+    return s;
+}
+
+/// mqttCreateAccountSessionManager's streams: each looked up, and made if it is not there.
+async fn mqttSetup(commands: borrow Channel<Batch>, id: u64, st: borrow MqttState) -> Result<String?, ServeError> {
+    var line = String.create();
+    let _ = line.append("[INF] Creating MQTT streams/consumers with replicas ");
+    let _ = line.appendNumber(checkedTruncate<u64>(st.replicas) ?? 1);
+    let _ = line.append(" for account ");
+    let _ = line.append(quotedBytes(st.accountName.view().bytes()).view());
+    let _ = line.append("\n");
+    await log(line.view());
+    let names = ["$MQTT_sess", "$MQTT_msgs", "$MQTT_qos2in", "$MQTT_out", "$MQTT_rmsgs"];
+    let texts = ["sessions", "messages", "QoS2 incoming messages", "QoS2 outgoing PUBREL", "retained messages"];
+    for (i in 0..names.length) {
+        var subject = Vector<u8>.create();
+        let _ = appendText(mut subject, "$JS.API.STREAM.INFO.");
+        let _ = appendText(mut subject, names[i]);
+        let answer = await mqttApi(commands, id, st, "SL", [], subject.view(), [], [])?;
+        let body = match (answer) {
+            Some(b) => b,
+            null => { return Ok(Some(timeoutText("SL", subject.view(), st.timeoutMs))); }
+        };
+        let doc: JsonValue? = match (Json.parse(body.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(Some(copyText("invalid stream info response"))); }
+        };
+        match (apiError(borrow doc)) {
+            Some(e) => {
+                if (e.code != 10059) {
+                    var s = String.create();
+                    let _ = s.append("lookup ");
+                    let _ = s.append(texts[i]);
+                    let _ = s.append(" stream for account ");
+                    let _ = s.append(quotedBytes(st.accountName.view().bytes()).view());
+                    let _ = s.append(": ");
+                    let _ = s.append(e.text.view());
+                    return Ok(Some(s));
+                }
+            }
+            null => { continue; }
+        }
+        var create = Vector<u8>.create();
+        let _ = appendText(mut create, "$JS.API.STREAM.CREATE.");
+        let _ = appendText(mut create, names[i]);
+        let config = streamConfigJson(i, st.replicas);
+        let made = await mqttApi(commands, id, st, "SC", [], create.view(), [], config.view())?;
+        let created = match (made) {
+            Some(b) => b,
+            null => { return Ok(Some(timeoutText("SC", create.view(), st.timeoutMs))); }
+        };
+        let cdoc: JsonValue? = match (Json.parse(created.view())) {
+            Ok(d) => d,
+            Err(_) => { return Ok(Some(copyText("invalid stream create response"))); }
+        };
+        match (apiError(borrow cdoc)) {
+            Some(e) => {
+                // Another server or connection made it first (JSStreamNameExistErr).
+                if (e.code != 10058) {
+                    var s = String.create();
+                    let _ = s.append("create ");
+                    let _ = s.append(texts[i]);
+                    let _ = s.append(" stream for account ");
+                    let _ = s.append(quotedBytes(st.accountName.view().bytes()).view());
+                    let _ = s.append(": ");
+                    let _ = s.append(e.text.view());
+                    return Ok(Some(s));
+                }
+            }
+            null => {}
+        }
+    }
+    return Ok(null);
+}
+
+/// The StreamConfig mqttCreateAccountSessionManager gives each stream, in its order.
+fn streamConfigJson(which: usize, replicas: i64) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    let r = numberText(replicas);
+    let text = if (which == 0) "{\"name\":\"$MQTT_sess\",\"subjects\":[\"$MQTT.sess.>\"],\"retention\":\"limits\",\"max_msgs_per_subject\":1,\"storage\":\"file\""
+        else if (which == 1) "{\"name\":\"$MQTT_msgs\",\"subjects\":[\"$MQTT.msgs.>\"],\"retention\":\"interest\",\"storage\":\"file\""
+        else if (which == 2) "{\"name\":\"$MQTT_qos2in\",\"subjects\":[\"$MQTT.qos2.in.>\"],\"retention\":\"limits\",\"max_msgs_per_subject\":1,\"discard\":\"new\",\"discard_new_per_subject\":true,\"storage\":\"file\""
+        else if (which == 3) "{\"name\":\"$MQTT_out\",\"subjects\":[\"$MQTT.out.>\"],\"retention\":\"interest\",\"storage\":\"file\""
+        else "{\"name\":\"$MQTT_rmsgs\",\"subjects\":[\"$MQTT.rmsgs.>\"],\"retention\":\"limits\",\"max_msgs_per_subject\":1,\"storage\":\"file\"";
+    let _ = appendText(mut w, text);
+    let _ = appendText(mut w, ",\"num_replicas\":");
+    let _ = appendText(mut w, r.view());
+    let _ = appendText(mut w, "}");
+    return w;
+}
+
+/// Whether `a` sorts after `b`, byte by byte (Go's string order).
+fn bytesAfter(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return a[i] > b[i];
+        }
+    }
+    return a.length > b.length;
+}
+
+/// A string as Go's json.Marshal writes it: `<`, `>` and `&` escaped too, and \n, \r and \t by name.
+fn goJsonString(w: borrow mut Vector<u8>, s: Slice<u8>) {
+    let hex = "0123456789abcdef".bytes();
+    let _ = w.push(34u8);
+    for (i in 0..s.length) {
+        let c = s[i];
+        if (c == 34u8 || c == 92u8) {
+            let _ = w.push(92u8);
+            let _ = w.push(c);
+        } else if (c == 10u8) {
+            let _ = appendText(mut w, "\\n");
+        } else if (c == 13u8) {
+            let _ = appendText(mut w, "\\r");
+        } else if (c == 9u8) {
+            let _ = appendText(mut w, "\\t");
+        } else if (c < 32u8 || c == 60u8 || c == 62u8 || c == 38u8) {
+            let _ = appendText(mut w, "\\u00");
+            let _ = w.push(hex[(c >> 4) as usize]);
+            let _ = w.push(hex[(c & 15) as usize]);
+        } else {
+            let _ = w.push(c);
+        }
+    }
+    let _ = w.push(34u8);
+}
+
+/// The header sendJSAPIrequests puts on a request that has none: the account in Nats-Request-Info, and an extra CRLF
+/// that ends up counted in the header.
+fn requestInfoHeader(account: StringView) -> Vector<u8> {
+    var h = Vector<u8>.create();
+    let _ = appendText(mut h, "NATS/1.0\r\nNats-Request-Info: {\"acc\":");
+    goJsonString(mut h, account.bytes());
+    let _ = appendText(mut h, "}\r\n\r\n\r\n");
+    return h;
+}
+
+/// The session record's subject: `$MQTT.sess.<hash of the client ID>`.
+fn sessionSubject(clientId: Slice<u8>) -> Vector<u8> {
+    var s = Vector<u8>.create();
+    let _ = appendText(mut s, "$MQTT.sess.");
+    let _ = s.extend(hashSize(clientId, 8).view());
+    return s;
+}
+
+/// mqttPersistedSession as json.Marshal writes it: origin, id, clean (when set), subs (when any, keys sorted).
+fn sessionRecord(st: borrow MqttState) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    let _ = appendText(mut w, "{\"origin\":");
+    goJsonString(mut w, st.node.view());
+    let _ = appendText(mut w, ",\"id\":");
+    goJsonString(mut w, st.clientId.view());
+    if (st.clean) {
+        let _ = appendText(mut w, ",\"clean\":true");
+    }
+    if (st.filters.length > 0) {
+        // Sorted, as Go's maps are marshaled.
+        var order = Vector<usize>.create();
+        for (i in 0..st.filters.length) {
+            var j = order.length;
+            while (j > 0 && bytesAfter(st.filters[order[j - 1]].view(), st.filters[i].view())) {
+                j -= 1;
+            }
+            let _ = order.insert(j, i);
+        }
+        let _ = appendText(mut w, ",\"subs\":{");
+        for (k in 0..order.length) {
+            if (k > 0) {
+                let _ = w.push(44u8);
+            }
+            goJsonString(mut w, st.filters[order[k]].view());
+            let _ = w.push(58u8);
+            let _ = appendText(mut w, numberText(st.qos[order[k]] as i64).view());
+        }
+        let _ = w.push(125u8);
+    }
+    let _ = w.push(125u8);
+    return w;
+}
+
+/// sess.save: the record, expecting the last one's sequence when there is one. An error's text, if it failed.
+async fn mqttSave(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttState) -> Result<String?, ServeError> {
+    let subject = sessionSubject(st.clientId.view());
+    let record = sessionRecord(st);
+    var hdr = Vector<u8>.create();
+    if (st.seq != 0) {
+        let _ = appendText(mut hdr, "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence:");
+        let _ = appendText(mut hdr, numberText(truncate<i64>(st.seq)).view());
+        let _ = appendText(mut hdr, "\r\n\r\n");
+    }
+    let hash = hashSize(st.clientId.view(), 8);
+    let answer = await mqttApi(commands, id, st, "SP", hash.view(), subject.view(), hdr.view(), record.view())?;
+    var failed = String.create();
+    let _ = failed.append("unable to persist session ");
+    let _ = failed.append(quotedBytes(st.clientId.view()).view());
+    let _ = failed.append(" (seq=");
+    let _ = failed.append(numberText(truncate<i64>(st.seq)).view());
+    let _ = failed.append("): ");
+    let body = match (answer) {
+        Some(b) => b,
+        null => {
+            let _ = failed.append(timeoutText("SP", subject.view(), st.timeoutMs).view());
+            return Ok(Some(failed));
+        }
+    };
+    let doc: JsonValue? = match (Json.parse(body.view())) {
+        Ok(d) => d,
+        Err(_) => {
+            let _ = failed.append("invalid pub ack response");
+            return Ok(Some(failed));
+        }
+    };
+    match (apiError(borrow doc)) {
+        Some(e) => {
+            let _ = failed.append(e.text.view());
+            return Ok(Some(failed));
+        }
+        null => {}
+    }
+    st.seq = jsOptU64(borrow doc, "seq");
+    return Ok(null);
+}
+
+/// sess.clear's record delete (the session's consumers come with QoS 1 and 2).
+async fn mqttDeleteRecord(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttState) -> Result<void, ServeError> {
+    if (st.seq == 0) {
+        return Ok();
+    }
+    var body = Vector<u8>.create();
+    let _ = appendText(mut body, "{\"seq\":");
+    let _ = appendText(mut body, numberText(truncate<i64>(st.seq)).view());
+    let _ = appendText(mut body, ",\"no_erase\":true}");
+    let _ = await mqttApi(commands, id, st, "MD", [], "$JS.API.STREAM.MSG.DELETE.$MQTT_sess".bytes(), [], body.view())?;
+    st.seq = 0;
+    return Ok();
+}
+
+/// createOrRestoreSession: the stored record, if there is one. Its error's text, if loading it failed; whether it was
+/// there.
+struct Restored {
+    error: String?;
+    /// The record is another client ID's (errMQTTSessionCollision).
+    collision: bool;
+    /// It was there, and whether it was a clean session's.
+    found: bool;
+    clean: bool;
+}
+
+fn restoreFailed(error: String, collision: bool) -> Restored =>
+    Restored { error: Some(error), collision: collision, found: false, clean: false };
+
+async fn mqttRestore(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttState) -> Result<Restored, ServeError> {
+    var request = Vector<u8>.create();
+    let _ = appendText(mut request, "{\"last_by_subj\":");
+    goJsonString(mut request, sessionSubject(st.clientId.view()).view());
+    let _ = request.push(125u8);
+    let subject = "$JS.API.STREAM.MSG.GET.$MQTT_sess".bytes();
+    let answer = await mqttApi(commands, id, st, "ML", [], subject, [], request.view())?;
+    let body = match (answer) {
+        Some(b) => b,
+        null => {
+            var s = String.create();
+            let _ = s.append("loading session record: ");
+            let _ = s.append(timeoutText("ML", subject, st.timeoutMs).view());
+            return Ok(restoreFailed(s, false));
+        }
+    };
+    let doc: JsonValue? = match (Json.parse(body.view())) {
+        Ok(d) => d,
+        Err(_) => { return Ok(restoreFailed(copyText("loading session record: invalid response"), false)); }
+    };
+    match (apiError(borrow doc)) {
+        Some(e) => {
+            if (e.code == 10037) {
+                return Ok(Restored { error: null, collision: false, found: false, clean: false });
+            }
+            var s = String.create();
+            let _ = s.append("loading session record: ");
+            let _ = s.append(e.text.view());
+            return Ok(restoreFailed(s, false));
+        }
+        null => {}
+    }
+    let message: JsonValue? = match (jsOpt(borrow doc, "message")) {
+        Some(m) => match (m.clone()) {
+            Ok(v) => v,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        null => null,
+    };
+    let seq = jsOptU64(borrow message, "seq");
+    let data = match (jsOptText(borrow message, "data")) {
+        Ok(d) => d,
+        Err(_) => Vector<u8>.create(),
+    };
+    var raw = Vector<u8>.create();
+    if (data.length > 0 && !Base64.decode(data.view(), mut raw).isOk()) {
+        return Ok(restoreFailed(copyText("loading session record: invalid data"), false));
+    }
+    let record: JsonValue? = match (Json.parse(raw.view())) {
+        Ok(d) => d,
+        Err(_) => {
+            var s = String.create();
+            let _ = s.append("unmarshal of session record at sequence ");
+            let _ = s.append(numberText(truncate<i64>(seq)).view());
+            return Ok(restoreFailed(s, false));
+        }
+    };
+    let storedId = match (jsOptText(borrow record, "id")) {
+        Ok(d) => d,
+        Err(_) => Vector<u8>.create(),
+    };
+    if (storedId.view() != st.clientId.view()) {
+        return Ok(restoreFailed(copyText("stored session does not match client ID"), true));
+    }
+    st.seq = seq;
+    let wasClean = jsOptBool(borrow record, "clean");
+    st.filters.clear();
+    st.qos.clear();
+    match (jsOpt(borrow record, "subs")) {
+        Some(subs) => {
+            match (subs.asObject()) {
+                Some(o) => {
+                    for (i in 0..o.length()) {
+                        var f = Vector<u8>.create();
+                        let _ = f.extend(o.keyAt(i).bytes());
+                        let q = match (o.valueAt(i).asI64()) {
+                            Some(n) => truncate<u8>(n),
+                            null => 0u8,
+                        };
+                        let _ = st.filters.push(f);
+                        let _ = st.qos.push(q);
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return Ok(Restored { error: null, collision: false, found: true, clean: wasClean });
+}
+
+/// The sid of a filter's subscription: `r` when it is a reserved wildcard (no `$` subjects), `n` when not; then `m`
+/// for the filter's subject, `f` for the level above a `.>` filter (nats-server's "<subject> fwc").
+fn filterSid(subject: Slice<u8>, levelUp: bool, reserved: bool) -> Vector<u8> {
+    var sid = Vector<u8>.create();
+    let _ = sid.push(if (reserved) 114u8 else 110u8);
+    let _ = sid.push(if (levelUp) 102u8 else 109u8);
+    let _ = sid.extend(subject);
+    return sid;
+}
+
+/// What the reader said to what was sent before a PING: true when no -ERR came back.
+async fn mqttAwaitPong(acks: borrow Channel<MqttAck>) -> Result<bool?, ServeError> {
+    var clean = true;
+    loop {
+        match (await acks.recvAsync()?) {
+            Some(MqttAck.Pong) => { return Ok(clean); }
+            Some(MqttAck.Err(_)) => { clean = false; }
+            null => { return Ok(null); }
+        }
+    }
+}
+
+/// processSub for a filter: its subject, and with `foo.>` the level above too (MQTT's `foo/#` takes in `foo`). Whether
+/// the reader took them; null when the reader is gone.
+async fn mqttSubscribe(inbound: borrow Channel<Vector<u8>>, acks: borrow Channel<MqttAck>, subject: Slice<u8>)
+    -> Result<bool?, ServeError> {
+    let reserved = reservedFilter(subject);
+    var lines = Vector<u8>.create();
+    let ok = appendText(mut lines, "SUB ") && lines.extend(subject).isOk() && lines.push(32u8).isOk() &&
+        lines.extend(filterSid(subject, false, reserved).view()).isOk() && appendText(mut lines, "\r\n");
+    if (!ok) {
+        return Err(ServeError.NoMemory);
+    }
+    if (needsLevelUp(subject)) {
+        let up = subject[0..subject.length - 2];
+        let more = appendText(mut lines, "SUB ") && lines.extend(up).isOk() && lines.push(32u8).isOk() &&
+            lines.extend(filterSid(up, true, reserved).view()).isOk() && appendText(mut lines, "\r\n");
+        if (!more) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    let _ = appendText(mut lines, "PING\r\n");
+    if (!(await toReader(inbound, borrow lines))) {
+        return Ok(null);
+    }
+    return await mqttAwaitPong(acks);
+}
+
+async fn mqttUnsubscribe(inbound: borrow Channel<Vector<u8>>, subject: Slice<u8>) -> Result<bool, ServeError> {
+    let reserved = reservedFilter(subject);
+    var lines = Vector<u8>.create();
+    let _ = appendText(mut lines, "UNSUB ");
+    let _ = lines.extend(filterSid(subject, false, reserved).view());
+    let _ = appendText(mut lines, "\r\n");
+    if (needsLevelUp(subject)) {
+        let _ = appendText(mut lines, "UNSUB ");
+        let _ = lines.extend(filterSid(subject[0..subject.length - 2], true, reserved).view());
+        let _ = appendText(mut lines, "\r\n");
+    }
+    return Ok(await toReader(inbound, borrow lines));
+}
+
+fn sendRaw(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>, packet: Slice<u8>) -> bool =>
+    send(out, pending, rawPacket(packet));
+
+/// A filter as SUBSCRIBE and UNSUBSCRIBE carry it.
+struct MqttFilter {
+    topic: Vector<u8>;
+    /// Its subject, or why it has none.
+    subject: Vector<u8>;
+    invalid: bool;
+    qos: u8;
+}
+
+/// mqttParseSubsOrUnsubs: the packet identifier and the filters.
+fn mqttParseFilters(body: Slice<u8>, sub: bool, pi: borrow mut u16, filters: borrow mut Vector<MqttFilter>) -> String? {
+    var r = MqttReader { buf: Vector<u8>.create(), pos: 0 };
+    let _ = r.buf.extend(body);
+    *pi = match (r.readUint16("packet identifier")) {
+        Ok(v) => v,
+        Err(e) => { return Some(e); }
+    };
+    if (*pi == 0) {
+        return Some(copyText("packet identifier cannot be 0"));
+    }
+    while (r.pos < r.buf.length) {
+        let topic = match (r.readBytes("topic filter")) {
+            Ok(t) => t,
+            Err(e) => { return Some(e); }
+        };
+        if (topic.length == 0) {
+            return Some(copyText("topic filter cannot be empty"));
+        }
+        if (!validMqttString(topic.view())) {
+            return Some(invalidUtf8("topic filter", topic.view()));
+        }
+        var f = MqttFilter { topic: Vector<u8>.create(), subject: Vector<u8>.create(), invalid: false, qos: 0 };
+        match (mqttToNats(topic.view(), true)) {
+            Ok(s) => { f.subject = s; }
+            Err(_) => { f.invalid = true; }
+        }
+        f.topic = topic;
+        if (sub) {
+            f.qos = match (r.readByte("QoS")) {
+                Ok(q) => q,
+                Err(e) => { return Some(e); }
+            };
+            if (f.qos > 2) {
+                return Some(text3("subscribe QoS value must be 0, 1 or 2, got ", numberText(f.qos as i64).view(), ""));
+            }
+        }
+        let _ = filters.push(f);
+    }
+    if (filters.length == 0) {
+        return Some(copyText(if (sub) "subscribe protocol must contain at least 1 topic filter"
+            else "unsubscribe protocol must contain at least 1 topic filter"));
+    }
+    return null;
+}
+
+/// The session's filters gain or lose these; whether anything changed (sess.update).
+fn updateFilters(st: borrow mut MqttState, subject: Slice<u8>, qos: u8, add: bool) -> bool {
+    for (i in 0..st.filters.length) {
+        if (st.filters[i].view() == subject) {
+            if (!add) {
+                let _ = st.filters.remove(i);
+                let _ = st.qos.remove(i);
+                return true;
+            }
+            if (st.qos[i] == qos) {
+                return false;
+            }
+            st.qos[i] = qos;
+            return true;
+        }
+    }
+    if (!add) {
+        return false;
+    }
+    var f = Vector<u8>.create();
+    let _ = f.extend(subject);
+    let _ = st.filters.push(f);
+    let _ = st.qos.push(qos);
+    return true;
+}
+
+/// The packet task: MQTT in, the client protocol out to the reader.
+async fn mqttPackets(
+    raw: borrow Channel<Vector<u8>>,
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    acks: borrow Channel<MqttAck>,
+    endReason: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    maxPayload: i64,
+    st: borrow mut MqttState,
+) -> Result<void, ServeError> {
+    var buf = Vector<u8>.create();
+    loop {
+        let got = if (st.connected && st.keepAliveMs > 0) await mqttRecvWithin(raw, st.keepAliveMs)?
+            else await mqttRecv(raw)?;
+        match (got) {
+            MqttRead.Data(v) => {
+                if (!buf.extend(v.view()).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            MqttRead.Ended => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_CLIENT); }
+            MqttRead.TimedOut => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_READ_ERROR); }
+        }
+        var at: usize = 0;
+        loop {
+            if (at >= buf.length) {
+                break;
+            }
+            let first = buf[at];
+            if (!st.connected && (first & 0xf0) != MQTT_PACKET_CONNECT) {
+                // The first packet must be CONNECT; an HTTP request means a websocket client on the wrong port.
+                return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL);
+            }
+            match (mqttFlagsError(first)) {
+                Some(_) => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
+                null => {}
+            }
+            let maxLen: i64 = if (maxPayload < 0) -1 else if (st.connected) maxPayload + MQTT_MAX_PACKET_OVERHEAD
+                else maxPayload;
+            let frame = match (mqttNextPacket(buf.view(), at, maxLen)) {
+                MqttNext.Packet(f) => f,
+                MqttNext.Partial => { break; }
+                MqttNext.Bad(_) => { return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_PROTOCOL); }
+                MqttNext.TooBig => {
+                    return await mqttEnd(inbound, endReason, commands, id, st, true, CLOSED_MAX_PAYLOAD);
+                }
+            };
+            var body = Vector<u8>.create();
+            if (!body.extend(buf.view()[frame.start..frame.end]).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            at = frame.end;
+            let step = await mqttPacket(frame.first, body.view(), inbound, out, pending, acks, commands, id, st)?;
+            match (step) {
+                MqttStep.Go => {}
+                MqttStep.End(will, reason) => {
+                    return await mqttEnd(inbound, endReason, commands, id, st, will, reason);
+                }
+                MqttStep.Gone => { return Ok(); }
+            }
+        }
+        if (at > 0) {
+            var rest = Vector<u8>.create();
+            if (!rest.extend(buf.view()[at..buf.length]).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            buf = rest;
+        }
+    }
+}
+
+/// mqttHandleClosedClient: a connection that still holds its client ID gives it up, a clean session's record goes,
+/// and the will is published (unless DISCONNECT came). Then the reader ends, for `reason`.
+async fn mqttEnd(
+    inbound: borrow Channel<Vector<u8>>,
+    endReason: borrow Arc<AtomicU64>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+    withWill: bool,
+    reason: u8,
+) -> Result<void, ServeError> {
+    if (reason != CLOSED_CLIENT) {
+        endReason.get().store(reason as u64);
+    }
+    if (await mqttRelease(commands, id, st)?) {
+        if (st.clean) {
+            await mqttDeleteRecord(commands, id, st)?;
+        }
+        if (withWill && st.connected) {
+            match (borrow st.will) {
+                Some(w) => {
+                    let line = natsPublishLine(w.subject.view(), w.qos, w.message.view());
+                    let _ = await toReader(inbound, borrow line);
+                }
+                null => {}
+            }
+        }
+    }
+    inbound.close();
+    return Ok();
+}
+
+/// The connection gives up its client ID (once); whether it still held it.
+async fn mqttRelease(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttState) -> Result<bool, ServeError> {
+    if (!st.claimed || st.released) {
+        return Ok(false);
+    }
+    st.released = true;
+    let answer = match (Channel<bool>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var cid = Vector<u8>.create();
+    let _ = cid.extend(st.clientId.view());
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.MqttRelease(st.account, cid, id, answer.clone())).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await commands.sendAsync(Batch { from: id, cmds: cmds })).isOk()) {
+        return Ok(false);
+    }
+    return Ok((await answer.recvAsync()?) ?? false);
+}
+
+/// One packet (mqttParse's switch).
+async fn mqttPacket(
+    first: u8,
+    body: Slice<u8>,
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    acks: borrow Channel<MqttAck>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+) -> Result<MqttStep, ServeError> {
+    let pt = first & 0xf0;
+    if (pt == MQTT_PACKET_CONNECT) {
+        if (st.connected) {
+            // errMQTTSecondConnectPacket.
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        return await mqttConnect(body, inbound, out, pending, acks, commands, id, st);
+    }
+    if (pt == MQTT_PACKET_PUB) {
+        let qos = (first & 0x06) >> 1;
+        if (qos > 2 || (qos == 2 && st.rejectQos2Pub)) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        var r = MqttReader { buf: Vector<u8>.create(), pos: 0 };
+        let _ = r.buf.extend(body);
+        let topic = match (r.readBytes("topic")) {
+            Ok(t) => t,
+            Err(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+        };
+        if (topic.length == 0 || !validMqttString(topic.view())) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        let subject = match (mqttToNats(topic.view(), false)) {
+            Ok(s) => s,
+            Err(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+        };
+        var pi: u16 = 0;
+        if (qos > 0) {
+            pi = match (r.readUint16("packet identifier")) {
+                Ok(v) => v,
+                Err(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+            };
+            if (pi == 0) {
+                return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+            }
+        }
+        // QoS 1 and 2 are stored in JetStream from step 5; until then a QoS 1 message is delivered as is and
+        // acknowledged, and QoS 2 is refused.
+        if (qos == 2) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        let line = natsPublishLine(subject.view(), qos, body[r.pos..body.length]);
+        if (!(await toReader(inbound, borrow line))) {
+            return Ok(MqttStep.Gone);
+        }
+        if (qos == 1) {
+            var ack = Vector<u8>.create();
+            let _ = ack.push(MQTT_PACKET_PUBACK);
+            let _ = ack.push(2u8);
+            putUint16(mut ack, pi);
+            let _ = sendRaw(out, pending, ack.view());
+        }
+        return Ok(MqttStep.Go);
+    }
+    if (pt == MQTT_PACKET_SUB) {
+        var pi: u16 = 0;
+        var filters = Vector<MqttFilter>.create();
+        match (mqttParseFilters(body, true, mut pi, mut filters)) {
+            Some(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+            null => {}
+        }
+        var changed = false;
+        var granted = Vector<u8>.create();
+        for (i in 0..filters.length) {
+            let f = borrow filters[i];
+            var qos = f.qos;
+            if (st.downgradeQos2Sub && qos == 2) {
+                qos = 1;
+            }
+            // Deliveries are QoS 0 until step 5 (QoS 1 and 2 consumers).
+            qos = 0;
+            let reservedPrefix = f.subject.length >= 6 && f.subject.view()[0..6] == "$MQTT.".bytes();
+            if (f.invalid || reservedPrefix) {
+                let _ = granted.push(MQTT_SUBACK_FAILURE);
+                continue;
+            }
+            match (await mqttSubscribe(inbound, acks, f.subject.view())?) {
+                Some(true) => {
+                    let _ = granted.push(qos);
+                    if (updateFilters(st, f.subject.view(), qos, true)) {
+                        changed = true;
+                    }
+                }
+                Some(false) => { let _ = granted.push(MQTT_SUBACK_FAILURE); }
+                null => { return Ok(MqttStep.Gone); }
+            }
+        }
+        if (changed) {
+            match (await mqttSave(commands, id, st)?) {
+                Some(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+                null => {}
+            }
+        }
+        var ack = Vector<u8>.create();
+        let _ = ack.push(MQTT_PACKET_SUBACK);
+        putVarInt(mut ack, 2 + granted.length);
+        putUint16(mut ack, pi);
+        let _ = ack.extend(granted.view());
+        let _ = sendRaw(out, pending, ack.view());
+        return Ok(MqttStep.Go);
+    }
+    if (pt == MQTT_PACKET_UNSUB) {
+        var pi: u16 = 0;
+        var filters = Vector<MqttFilter>.create();
+        match (mqttParseFilters(body, false, mut pi, mut filters)) {
+            Some(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+            null => {}
+        }
+        var changed = false;
+        for (i in 0..filters.length) {
+            let f = borrow filters[i];
+            if (f.invalid) {
+                continue;
+            }
+            if (!(await mqttUnsubscribe(inbound, f.subject.view())?)) {
+                return Ok(MqttStep.Gone);
+            }
+            if (updateFilters(st, f.subject.view(), 0, false)) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            match (await mqttSave(commands, id, st)?) {
+                Some(_) => { return Ok(MqttStep.End(true, CLOSED_PROTOCOL)); }
+                null => {}
+            }
+        }
+        var ack = Vector<u8>.create();
+        let _ = ack.push(MQTT_PACKET_UNSUBACK);
+        let _ = ack.push(2u8);
+        putUint16(mut ack, pi);
+        let _ = sendRaw(out, pending, ack.view());
+        return Ok(MqttStep.Go);
+    }
+    if (pt == MQTT_PACKET_PING) {
+        let resp = [MQTT_PACKET_PINGRESP, 0u8];
+        let _ = sendRaw(out, pending, resp[..]);
+        return Ok(MqttStep.Go);
+    }
+    if (pt == MQTT_PACKET_DISCONNECT) {
+        // A normal disconnect: the will is discarded [MQTT-3.1.2-8].
+        st.will = null;
+        return Ok(MqttStep.End(false, CLOSED_CLIENT));
+    }
+    if (pt == MQTT_PACKET_PUBACK || pt == MQTT_PACKET_PUBREC || pt == MQTT_PACKET_PUBREL || pt == MQTT_PACKET_PUBCOMP) {
+        // Acknowledgments of QoS 1 and 2 deliveries come with step 5.
+        let pi = ((body[0] as u16) << 8) | (body[1] as u16);
+        if (pi == 0) {
+            return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+        }
+        return Ok(MqttStep.Go);
+    }
+    // "received unknown packet type".
+    return Ok(MqttStep.End(true, CLOSED_PROTOCOL));
+}
+
+/// CONNECT: the client protocol's CONNECT (authorization), the client ID claimed, the account's streams made the
+/// first time, the session restored or begun and saved, CONNACK, then the session's subscriptions again
+/// (mqttProcessConnect).
+async fn mqttConnect(
+    body: Slice<u8>,
+    inbound: borrow Channel<Vector<u8>>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    acks: borrow Channel<MqttAck>,
+    commands: borrow Channel<Batch>,
+    id: u64,
+    st: borrow mut MqttState,
+) -> Result<MqttStep, ServeError> {
+    let c = match (mqttParseConnect(body, st.rejectQos2Pub)) {
+        MqttConnectResult.Accepted(c) => c,
+        MqttConnectResult.Refused(rc, _) => {
+            if (rc != 0) {
+                let refused = [MQTT_PACKET_CONNACK, 2u8, 0u8, rc];
+                let _ = sendRaw(out, pending, refused[..]);
+            }
+            return Ok(MqttStep.End(false, CLOSED_PROTOCOL));
+        }
+    };
+    st.clientId.clear();
+    let _ = st.clientId.extend(c.clientId.view());
+    let line = natsConnectLine(borrow c);
+    if (!(await toReader(inbound, borrow line))) {
+        return Ok(MqttStep.Gone);
+    }
+    match (await mqttAwaitPong(acks)?) {
+        Some(_) => {}
+        // Not authorized: the writer answered with CONNACK.
+        null => { return Ok(MqttStep.Gone); }
+    }
+    let answer = match (Channel<MqttClaimed>.create(1)) {
+        Ok(ch) => ch,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var cid = Vector<u8>.create();
+    let _ = cid.extend(c.clientId.view());
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.MqttClaim(id, cid, answer.clone())).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await commands.sendAsync(Batch { from: id, cmds: cmds })).isOk()) {
+        return Ok(MqttStep.Gone);
+    }
+    let claimed = match (await answer.recvAsync()?) {
+        Some(a) => a,
+        null => { return Ok(MqttStep.Gone); }
+    };
+    st.claimed = true;
+    st.account = claimed.index;
+    st.accountName = claimed.account;
+    if (claimed.setup) {
+        match (await mqttSetup(commands, id, st)?) {
+            Some(_) => { return Ok(MqttStep.End(false, CLOSED_PROTOCOL)); }
+            null => {}
+        }
+        var ready = Vector<Cmd>.create();
+        if (!ready.push(Cmd.MqttReady(st.account)).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+        let _ = await commands.sendAsync(Batch { from: id, cmds: ready });
+    }
+    let restored = await mqttRestore(commands, id, st)?;
+    match (borrow restored.error) {
+        Some(_) => {
+            if (restored.collision) {
+                let refused = [MQTT_PACKET_CONNACK, 2u8, 0u8, MQTT_RC_IDENTIFIER_REJECTED];
+                let _ = sendRaw(out, pending, refused[..]);
+            }
+            return Ok(MqttStep.End(false, CLOSED_PROTOCOL));
+        }
+        null => {}
+    }
+    let cleanSession = (c.flags & MQTT_CONN_FLAG_CLEAN) != 0;
+    var present = false;
+    if (restored.found) {
+        if (cleanSession || restored.clean) {
+            // [MQTT-3.1.2-6]: a clean session discards the one before.
+            st.filters.clear();
+            st.qos.clear();
+            await mqttDeleteRecord(commands, id, st)?;
+        } else {
+            present = true;
+        }
+    }
+    st.clean = cleanSession;
+    match (await mqttSave(commands, id, st)?) {
+        Some(_) => { return Ok(MqttStep.End(false, CLOSED_PROTOCOL)); }
+        null => {}
+    }
+    st.connected = true;
+    st.will = c.will;
+    // 1.5 times the keep alive, in whole seconds: time.Duration(float64(ka)*1.5) * time.Second.
+    st.keepAliveMs = ((c.keepAlive as u64) * 3 / 2) * 1000;
+    let accepted = [MQTT_PACKET_CONNACK, 2u8, if (present) 1u8 else 0u8, MQTT_RC_ACCEPTED];
+    let _ = sendRaw(out, pending, accepted[..]);
+    for (i in 0..st.filters.length) {
+        var subject = Vector<u8>.create();
+        let _ = subject.extend(st.filters[i].view());
+        match (await mqttSubscribe(inbound, acks, subject.view())?) {
+            null => { return Ok(MqttStep.Gone); }
+            Some(_) => {}
+        }
+    }
+    return Ok(MqttStep.Go);
+}
+
+/// The MQTT port's accept loop: its clients take ids with the others.
+async fn mqttAcceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let stream = await listener.accept()?;
+        let id = shared.get().clientIds.fetchAdd(1);
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await mqttConnection(stream, id, sharedHere, mine))?;
+    }
+}
+
+/// createMQTTClient: TLS first when the block has it; then the connection is registered as a client, and its tasks
+/// run until it ends.
+async fn mqttConnection(stream: AsyncTcpStream, id: u64, shared: Arc<Shared>, commands: Channel<Batch>)
+    -> Result<void, ServeError> {
+    let peer = peerOf(borrow stream)?;
+    let counter = shared.get().connections.clone();
+    let before = counter.get().fetchAdd(1);
+    let max = settingsOf(shared.get()).get().maxConnections;
+    if (max < 0 || truncate<i64>(before) >= max) {
+        let _ = counter.get().fetchSub(1);
+        return Ok();
+    }
+    let result = await mqttBody(stream, peer, id, shared, commands);
+    let _ = counter.get().fetchSub(1);
+    return result;
+}
+
+async fn mqttBody(stream: AsyncTcpStream, peer: Peer, id: u64, shared: Arc<Shared>, commands: Channel<Batch>)
+    -> Result<void, ServeError> {
+    var plain: AsyncTcpStream? = stream;
+    var secure: TlsStream? = null;
+    let s = shared.get();
+    match (borrow s.mqttTls) {
+        Some(config) => {
+            let tcp = match (replace(mut plain, null)) {
+                Some(t) => t,
+                null => { return Ok(); }
+            };
+            let timeout = if (s.mqtt.tls.timeoutMs > 0) s.mqtt.tls.timeoutMs else 2000;
+            secure = match (await TlsStream.acceptWithin(tcp, config, timeout)) {
+                Ok(session) => session,
+                Err(_) => { return Ok(); }
+            };
+        }
+        null => {}
+    }
+    let out = match (Channel<Vector<u8>>.create(65536)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let answer = match (Channel<Arc<AtomicU64>?>.create(4)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let pingsOut = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let rttStart = match (Arc<AtomicU64>.create(AtomicU64.create(Clock.monotonicNanos()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(Clock.monotonicNanos()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let connectSignal = match (Channel<u64>.create(2)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let endReason = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let permits = match (PermitSlot.create()) {
+        Ok(slot) => match (Arc<PermitSlot>.create(slot)) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let raw = match (Channel<Vector<u8>>.create(64)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let inbound = match (Channel<Vector<u8>>.create(64)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let acks = match (Channel<MqttAck>.create(256)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let wire = match (Channel<Vector<u8>>.create(1024)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let wirePending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let handle = ConnHandle {
+        permits: permits.clone(),
+        out: out.clone(),
+        pending: pending.clone(),
+        answer: answer.clone(),
+        ip: copyText(StringView.fromUtf8(peer.ip.view()) ?? ""),
+        port: peer.port,
+        startNs: nowNs(),
+        ws: false,
+        mqtt: true,
+    };
+    var register = Vector<Cmd>.create();
+    if (!register.push(Cmd.Register(id, handle)).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await commands.sendAsync(Batch { from: id, cmds: register })).isOk()) {
+        return Ok();
+    }
+    match (await answer.recvAsync()) {
+        Ok(_) => {}
+        Err(_) => { return Ok(); }
+    }
+    let settings = mqttSettings(s);
+    let maxPayload = settings.get().maxPayload;
+    var st = MqttState {
+        connected: false,
+        clientId: Vector<u8>.create(),
+        account: 0,
+        accountName: String.create(),
+        clean: false,
+        seq: 0,
+        filters: Vector<Vector<u8>>.create(),
+        qos: Vector<u8>.create(),
+        will: null,
+        claimed: false,
+        released: false,
+        keepAliveMs: 0,
+        node: hashSize(s.serverName.view(), 8),
+        timeoutMs: if (s.mqtt.jsApiTimeoutMs > 0) s.mqtt.jsApiTimeoutMs else 5000,
+        replicas: if (s.mqtt.streamReplicas > 0) s.mqtt.streamReplicas else 1,
+        rejectQos2Pub: s.mqtt.rejectQos2Pub,
+        downgradeQos2Sub: s.mqtt.downgradeQos2Sub,
+    };
+    let _ = await Async.race(
+        async () => await mqttTasks(borrow plain, mut secure, s, id, peer.ip.view(), borrow commands, borrow answer,
+            borrow out, borrow pending, borrow pingsOut, borrow rttStart, borrow permits, borrow lastIn,
+            borrow connectSignal, borrow endReason, borrow raw, borrow inbound, borrow acks, borrow wire,
+            borrow wirePending, maxPayload, mut st),
+        async () => await pinger(s, borrow out, borrow pending, borrow pingsOut, borrow rttStart, borrow permits,
+            borrow lastIn, borrow connectSignal, borrow endReason, false),
+    );
+    // A connection the router or the reader ended still gives up its client ID, and a clean session's record goes.
+    if (await mqttRelease(borrow commands, id, mut st)?) {
+        if (st.clean) {
+            await mqttDeleteRecord(borrow commands, id, mut st)?;
+        }
+    }
+    var gone = Vector<Cmd>.create();
+    if (gone.push(Cmd.Gone(id, truncate<u8>(endReason.get().load()), Vector<u8>.create())).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: id, cmds: gone });
+    }
+    return Ok();
+}
+
+/// The connection's tasks: the client reader, the transport (the socket, or TLS), the writer's side and the packets.
+async fn mqttTasks(
+    plain: borrow (AsyncTcpStream?),
+    secure: borrow mut (TlsStream?),
+    s: borrow Shared,
+    id: u64,
+    clientIp: Slice<u8>,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    pingsOut: borrow Arc<AtomicU64>,
+    rttStart: borrow Arc<AtomicU64>,
+    permits: borrow Arc<PermitSlot>,
+    lastIn: borrow Arc<AtomicU64>,
+    connectSignal: borrow Channel<u64>,
+    endReason: borrow Arc<AtomicU64>,
+    raw: borrow Channel<Vector<u8>>,
+    inbound: borrow Channel<Vector<u8>>,
+    acks: borrow Channel<MqttAck>,
+    wire: borrow Channel<Vector<u8>>,
+    wirePending: borrow Arc<AtomicU64>,
+    maxPayload: i64,
+    st: borrow mut MqttState,
+) -> Result<bool, ServeError> {
+    let noNonce = Vector<u8>.create();
+    let noWs: WsConn? = null;
+    match (secure) {
+        Some(tlsSession) => {
+            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                scope.spawn(async () => await reader(null, inbound, s, id, clientIp, noNonce.view(), commands, answer,
+                    out, pending, pingsOut, rttStart, permits, lastIn, connectSignal, borrow noWs, endReason, true));
+                scope.spawn(async () => await tlsPump(mut tlsSession, wire, wirePending, raw));
+                scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound));
+                scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason, commands, id,
+                    maxPayload, st));
+            });
+        }
+        null => {
+            match (plain) {
+                Some(p) => {
+                    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                        scope.spawn(async () => await reader(null, inbound, s, id, clientIp, noNonce.view(), commands,
+                            answer, out, pending, pingsOut, rttStart, permits, lastIn, connectSignal, borrow noWs,
+                            endReason, true));
+                        scope.spawn(async () => await mqttSocketRead(p, raw));
+                        scope.spawn(async () => await writer(p, wire, wirePending));
+                        scope.spawn(async () => await mqttOut(out, pending, wire, acks, inbound));
+                        scope.spawn(async () => await mqttPackets(raw, inbound, out, pending, acks, endReason, commands,
+                            id, maxPayload, st));
+                    });
+                }
+                null => {}
+            }
+        }
+    }
+    return Ok(true);
+}
+
+/// Seconds as Go's %v writes a float64: 2, 0.5, 1.25.
+fn goSeconds(ms: u64) -> String {
+    var s = String.create();
+    let _ = s.appendNumber(ms / 1000);
+    var frac = ms % 1000;
+    if (frac != 0) {
+        let _ = s.append(".");
+        var digits: u64 = 100;
+        while (frac != 0) {
+            let _ = s.appendNumber(frac / digits);
+            frac = frac % digits;
+            digits = digits / 10;
+        }
+    }
+    return s;
+}
+
+/// MQTTOpts as Go's %v writes it, fields in their order: Host, Port, NoAuthUser, Username, Password, Token, JsDomain,
+/// StreamReplicas, ConsumerReplicas, ConsumerMemoryStorage, ConsumerInactiveThreshold, AuthTimeout, TLSConfig, TLSMap,
+/// TLSTimeout, TLSPinnedCerts, AckWait, JSAPITimeout, MaxAckPending, tlsConfigOpts, rejectQoS2Pub, downgradeQoS2Sub.
+/// With TLS, Go's pointers print as addresses; here as <tls>.
+fn mqttVText(m: borrow MqttOptions) -> String {
+    var s = String.create();
+    let _ = s.append("{");
+    let _ = s.append(m.host.view());
+    let _ = s.append(" ");
+    if (m.port < 0) {
+        let _ = s.append("-1");
+    } else {
+        let _ = s.appendNumber(checkedTruncate<u64>(m.port) ?? 0);
+    }
+    let texts = [m.noAuthUser.view(), m.user.view(), m.pass.view(), m.token.view(), m.jsDomain.view()];
+    for (i in 0..texts.length) {
+        let _ = s.append(" ");
+        let _ = s.append(texts[i]);
+    }
+    let _ = s.append(" ");
+    if (m.streamReplicas < 0) {
+        let _ = s.append("-");
+    }
+    let _ = s.appendNumber(checkedTruncate<u64>(if (m.streamReplicas < 0) 0 - m.streamReplicas else m.streamReplicas) ?? 0);
+    let _ = s.append(" 0 ");
+    let _ = s.append(if (m.consumerMemoryStorage) "true " else "false ");
+    let _ = s.append(goDuration(m.consumerInactiveThresholdMs * 1000000).view());
+    let _ = s.append(" ");
+    let _ = s.append(goSeconds(m.authTimeoutMs).view());
+    let _ = s.append(if (m.tls.enabled) " <tls> false " else " <nil> false ");
+    let timeout: u64 = if (m.tls.enabled && m.tls.timeoutMs > 0) m.tls.timeoutMs else if (m.port != 0) 2000 else 0;
+    let _ = s.append(goSeconds(timeout).view());
+    let _ = s.append(" map[] ");
+    let _ = s.append(goDuration(m.ackWaitMs * 1000000).view());
+    let _ = s.append(" ");
+    let _ = s.append(goDuration(m.jsApiTimeoutMs * 1000000).view());
+    let _ = s.append(" ");
+    let _ = s.appendNumber(m.maxAckPending as u64);
+    let _ = s.append(if (m.tls.enabled) " <tls> " else " <nil> ");
+    let _ = s.append(if (m.rejectQos2Pub) "true " else "false ");
+    let _ = s.append(if (m.downgradeQos2Sub) "true}" else "false}");
+    return s;
+}
+
+fn withoutReloadable(m: borrow MqttOptions) -> MqttOptions {
+    var c = copyMqtt(m);
+    c.ackWaitMs = 0;
+    c.maxAckPending = 0;
+    c.streamReplicas = 0;
+    c.consumerMemoryStorage = false;
+    c.consumerInactiveThresholdMs = 0;
+    return c;
+}
+
+/// diffOptions' "mqtt": a change to anything but the fields a reload takes (ack_wait, max_ack_pending,
+/// stream_replicas, consumer_replicas, consumer_memory_storage, consumer_inactive_threshold) and the TLS files is
+/// refused, with both blocks whole in the message.
+fn mqttReloadRefusal(old: borrow MqttOptions, new: borrow MqttOptions) -> String? {
+    let a = withoutReloadable(old);
+    let b = withoutReloadable(new);
+    if (mqttVText(borrow a).view() == mqttVText(borrow b).view()) {
+        return null;
+    }
+    var s = String.create();
+    let _ = s.append("config reload not supported for MQTT: old=");
+    let _ = s.append(mqttVText(old).view());
+    let _ = s.append(", new=");
+    let _ = s.append(mqttVText(new).view());
+    return s;
+}

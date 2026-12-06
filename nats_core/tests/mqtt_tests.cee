@@ -1,0 +1,181 @@
+// Tests of MQTT's codec (src/mqtt.cee; PLAN.md, phase 5 step 4): topics to subjects and back, the fixed header and its
+// remaining length, CONNECT's parse and its refusals, the session record's JSON, and the client protocol lines an MQTT
+// connection hands its reader.
+
+fn subjectOf(topic: StringView, wildcards: bool) -> Result<Vector<u8>, TestFailure> {
+    return match (mqttToNats(topic.bytes(), wildcards)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(TestFailure.create("the topic did not convert")),
+    };
+}
+
+@test
+fn topicsAndSubjects() -> Result<void, TestFailure> {
+    let cases = [
+        "a", "a", "a/b", "a.b", "/a", "/.a", "a/", "a./", "a//b", "a./.b", "a.b", "a//b", "//", "/././",
+        "a/b/c/d", "a.b.c.d",
+    ];
+    var i: usize = 0;
+    while (i < cases.length) {
+        let s = subjectOf(cases[i], false)?;
+        Check.isTrue(s.view() == cases[i + 1].bytes(), cases[i])?;
+        let back = natsToMqtt(s.view());
+        Check.isTrue(back.view() == cases[i].bytes(), "back again")?;
+        i += 2;
+    }
+    let f = subjectOf("+/x/#", true)?;
+    Check.isTrue(f.view() == "*.x.>".bytes(), "wildcards in a filter")?;
+    Check.isTrue(mqttToNats("a/+".bytes(), false).isErr(), "no wildcard in a topic")?;
+    Check.isTrue(mqttToNats("a b".bytes(), true).isErr(), "no white space")?;
+    Check.isTrue(needsLevelUp("foo.>".bytes()), "foo.> takes in foo")?;
+    Check.isTrue(!needsLevelUp(">".bytes()), "> alone")?;
+    Check.isTrue(reservedFilter(">".bytes()) && reservedFilter("*.x".bytes()), "reserved wildcards")?;
+    Check.isTrue(!reservedFilter("$x.>".bytes()), "a $ filter")?;
+    return Ok();
+}
+
+@test
+fn fixedHeaders() -> Result<void, TestFailure> {
+    // PINGREQ: whole, then cut short, then with a length it may not have.
+    let ping = [0xc0u8, 0u8];
+    match (mqttNextPacket(ping[..], 0, -1)) {
+        MqttNext.Packet(f) => { Check.isTrue(f.start == 2 && f.end == 2, "an empty packet")?; }
+        _ => { return Check.fail("PINGREQ"); }
+    }
+    match (mqttNextPacket(ping[0..1], 0, -1)) {
+        MqttNext.Partial => {}
+        _ => { return Check.fail("a partial header"); }
+    }
+    let bad = [0xc0u8, 1u8, 0u8];
+    match (mqttNextPacket(bad[..], 0, -1)) {
+        MqttNext.Bad(e) => { Check.equalText("invalid remaining length 1 for packet type c0", e.view())?; }
+        _ => { return Check.fail("a PINGREQ with a length"); }
+    }
+    // A two-byte remaining length: 200 bytes.
+    var big = Vector<u8>.create();
+    let _ = big.push(0x30u8);
+    putVarInt(mut big, 200);
+    Check.isTrue(big.length == 3 && big[1] == 0xc8u8 && big[2] == 1u8, "a variable length")?;
+    for (i in 0..200) {
+        let _ = big.push(0u8);
+    }
+    match (mqttNextPacket(big.view(), 0, 100)) {
+        MqttNext.TooBig => {}
+        _ => { return Check.fail("past the limit"); }
+    }
+    match (mqttNextPacket(big.view(), 0, -1)) {
+        MqttNext.Packet(f) => { Check.isTrue(f.start == 3 && f.end == 203, "the packet's bounds")?; }
+        _ => { return Check.fail("a long packet"); }
+    }
+    let flags = mqttFlagsError(0x83u8) ?? String.create();
+    Check.equalText("invalid fixed header flags 3 for packet type 80", flags.view())?;
+    Check.isTrue(mqttFlagsError(0x82u8).isNull() && mqttFlagsError(0x3du8).isNull(), "flags that are right")?;
+    return Ok();
+}
+
+fn connectBody(name: StringView, level: u8, flags: u8, id: StringView, rest: Slice<u8>) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    putUint16(mut w, truncate<u16>(name.length()));
+    let _ = w.extend(name.bytes());
+    let _ = w.push(level);
+    let _ = w.push(flags);
+    putUint16(mut w, 30);
+    putUint16(mut w, truncate<u16>(id.length()));
+    let _ = w.extend(id.bytes());
+    let _ = w.extend(rest);
+    return w;
+}
+
+fn connectRefused(body: Slice<u8>, rc: u8, text: StringView) -> Result<void, TestFailure> {
+    match (mqttParseConnect(body, false)) {
+        MqttConnectResult.Refused(code, e) => {
+            Check.isTrue(code == rc, "the return code")?;
+            Check.equalText(text, e.view())?;
+            return Ok();
+        }
+        MqttConnectResult.Accepted(_) => { return Check.fail("accepted"); }
+    }
+}
+
+@test
+fn connectPackets() -> Result<void, TestFailure> {
+    var will = Vector<u8>.create();
+    putUint16(mut will, 5);
+    let _ = will.extend("w/a.b".bytes());
+    putUint16(mut will, 3);
+    let _ = will.extend("bye".bytes());
+    putUint16(mut will, 1);
+    let _ = will.extend("u".bytes());
+    putUint16(mut will, 1);
+    let _ = will.extend("p".bytes());
+    let body = connectBody("MQTT", 4, 0x02u8 | 0x04u8 | 0x08u8 | 0x80u8 | 0x40u8, "c1", will.view());
+    match (mqttParseConnect(body.view(), false)) {
+        MqttConnectResult.Accepted(c) => {
+            Check.isTrue(c.keepAlive == 30 && c.clientId.view() == "c1".bytes(), "keep alive and id")?;
+            match (borrow c.will) {
+                Some(w) => {
+                    Check.isTrue(w.subject.view() == "w.a//b".bytes() && w.qos == 1, "the will")?;
+                    Check.isTrue(w.message.view() == "bye".bytes(), "its message")?;
+                }
+                null => { return Check.fail("no will"); }
+            }
+            let line = natsConnectLine(borrow c);
+            Check.isTrue(
+                line.view() == "CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"echo\":true,\"protocol\":1,\"user\":\"u\",\"pass\":\"p\",\"auth_token\":\"p\"}\r\nPING\r\n".bytes(),
+                "the client protocol's CONNECT",
+            )?;
+        }
+        MqttConnectResult.Refused(_, _) => { return Check.fail("refused"); }
+    }
+    let old = connectBody("MQIsdp", 3, 2, "c", []);
+    connectRefused(old.view(), 0, "older protocol \"MQIsdp\" not supported")?;
+    let five = connectBody("MQTT", 5, 2, "c", []);
+    connectRefused(five.view(), 1, "unacceptable protocol version of 5")?;
+    let reserved = connectBody("MQTT", 4, 3, "c", []);
+    connectRefused(reserved.view(), 0, "connect flags reserved bit not set to 0")?;
+    let empty = connectBody("MQTT", 4, 0, "", []);
+    connectRefused(empty.view(), 2, "when client ID is empty, clean session flag must be set to 1")?;
+    let dotted = connectBody("MQTT", 4, 2, "a.b", []);
+    connectRefused(dotted.view(), 2, "invalid character in client ID \"a.b\"")?;
+    let wqos = connectBody("MQTT", 4, 0x0au8, "c", []);
+    connectRefused(wqos.view(), 0, "if Will flag is set to 0, Will QoS must be 0 too, got 1")?;
+    let pass = connectBody("MQTT", 4, 0x42u8, "c", []);
+    connectRefused(pass.view(), 0, "password flag set but username flag is not")?;
+    // An empty ID with a clean session gets one made up.
+    let made = connectBody("MQTT", 4, 2, "", []);
+    match (mqttParseConnect(made.view(), false)) {
+        MqttConnectResult.Accepted(c) => { Check.isTrue(c.clientId.length == 22 && c.generatedId, "a NUID")?; }
+        MqttConnectResult.Refused(_, _) => { return Check.fail("refused an empty ID"); }
+    }
+    return Ok();
+}
+
+@test
+fn publishLinesAndRecords() -> Result<void, TestFailure> {
+    let line = natsPublishLine("a.b".bytes(), 1, "hi".bytes());
+    Check.isTrue(line.view() == "HPUB a.b 25 27\r\nNATS/1.0\r\nNmqtt-Pub:1\r\n\r\nhi\r\n".bytes(), "an HPUB")?;
+    let packet = publishPacket("a/b".bytes(), "hi".bytes(), false);
+    let want = [0x30u8, 7u8, 0u8, 3u8, 97u8, 47u8, 98u8, 104u8, 105u8];
+    Check.isTrue(packet.view() == want[..], "a PUBLISH")?;
+    var w = Vector<u8>.create();
+    goJsonString(mut w, "q.<&>\n".bytes());
+    Check.isTrue(w.view() == "\"q.\\u003c\\u0026\\u003e\\n\"".bytes(), "Go's escapes")?;
+    var stripped = match (withoutRequestInfo("NATS/1.0\r\nNats-Request-Info: {}\r\n\r\n\r\n".bytes())) {
+        Ok(Some(h)) => h,
+        _ => { return Check.fail("the header was kept"); }
+    };
+    Check.isTrue(stripped.view() == "NATS/1.0\r\n\r\n\r\n".bytes(), "Nats-Request-Info removed")?;
+    stripped = match (withoutRequestInfo("NATS/1.0\r\nNats-Request-Info: {}\r\n\r\n".bytes())) {
+        Ok(Some(h)) => h,
+        _ => { return Check.fail("the header was kept"); }
+    };
+    Check.isTrue(stripped.length == 0, "nothing left")?;
+    Check.isTrue(
+        match (withoutRequestInfo("NATS/1.0\r\nA: b\r\n\r\n".bytes())) {
+            Ok(null) => true,
+            _ => false,
+        },
+        "a header without it",
+    )?;
+    return Ok();
+}

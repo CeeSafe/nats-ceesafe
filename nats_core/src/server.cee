@@ -54,6 +54,8 @@ public struct ServerOptions {
     public jetstream: JetStreamOptions;
     /// WebSocket clients (PLAN.md, phase 5).
     public websocket: WebsocketOptions;
+    /// MQTT clients (PLAN.md, phase 5 step 4).
+    public mqtt: MqttOptions;
     /// system_account (empty: $SYS), and no_system_account.
     public systemAccount: String;
     public noSystemAccount: bool;
@@ -98,6 +100,7 @@ public struct ServerOptions {
         gateway: noGateway(),
         jetstream: noJetStream(),
         websocket: noWebsocket(),
+        mqtt: noMqtt(),
         systemAccount: String.create(),
         noSystemAccount: false,
         operatorJwt: String.create(),
@@ -166,6 +169,10 @@ struct Shared {
     wsTls: TlsConfig?;
     wsHost: Vector<u8>;
     wsPort: u16;
+    /// The mqtt block, its port's TLS configuration, and the port it listens on.
+    mqtt: MqttOptions;
+    mqttTls: TlsConfig?;
+    mqttPort: u16;
     /// Client ids, for plain and websocket clients alike (c.cid).
     clientIds: AtomicU64;
 }
@@ -380,6 +387,8 @@ public struct Settings {
     ws: Arc<Settings>?;
     /// Whether these are a websocket client's: INFO then names the websocket port.
     isWs: bool;
+    /// The settings MQTT clients get, when there is an MQTT port: the block's authorization and auth timeout.
+    mqtt: Arc<Settings>?;
     /// The INFO after the first PONG's auth_required: the server's, whatever a websocket block overrides (that INFO is
     /// the server's own).
     connectInfoAuth: bool;
@@ -438,8 +447,59 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
             Err(_) => { return Err(ServeError.NoMemory); }
         } else null,
         isWs: false,
+        mqtt: if (options.mqtt.port != 0) match (Arc<Settings>.create(mqttSettingsFrom(options, authTimeoutMs)?)) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        } else null,
         connectInfoAuth: options.auth.required(),
     });
+}
+
+/// An MQTT client's settings (createMQTTClient): with an authorization override, the block's user, password, token
+/// and no_auth_user in place of the server's.
+fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<Settings, ServeError> {
+    let mq = borrow options.mqtt;
+    var auth = copyAuth(borrow options.auth)?;
+    let override = mqttAuthOverride(mq);
+    if (override) {
+        auth.user = copyText(mq.user.view());
+        auth.pass = copyText(mq.pass.view());
+        auth.token = copyText(mq.token.view());
+        auth.noAuthUser = copyText(mq.noAuthUser.view());
+    }
+    let required = options.auth.required() || override;
+    return Ok(Settings {
+        maxPayload: options.maxPayload,
+        maxControlLine: options.maxControlLine,
+        pingIntervalMs: options.pingIntervalMs,
+        maxPingsOut: options.maxPingsOut,
+        auth: auth,
+        authRequired: required,
+        nonceRequired: false,
+        authTimeoutMs: if (mq.authTimeoutMs > 0) mq.authTimeoutMs else authTimeoutMs,
+        tls: null,
+        tlsVerify: false,
+        tlsTimeoutMs: options.tls.timeoutMs,
+        infoAuthRequired: required,
+        maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        ws: null,
+        isWs: false,
+        mqtt: null,
+        connectInfoAuth: options.auth.required(),
+    });
+}
+
+/// The settings for MQTT clients.
+fn mqttSettings(shared: borrow Shared) -> Arc<Settings> {
+    let main = settingsOf(shared);
+    let mine: Arc<Settings>? = match (borrow main.get().mqtt) {
+        Some(m) => m.clone(),
+        null => null,
+    };
+    return match (mine) {
+        Some(m) => m,
+        null => main,
+    };
 }
 
 /// A websocket client's settings (createWSClient, processClientOrLeafAuthentication): with an authorization override,
@@ -471,6 +531,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         ws: null,
         isWs: true,
+        mqtt: null,
         connectInfoAuth: options.auth.required(),
     });
 }
@@ -1362,12 +1423,13 @@ async fn reader(
     connected: borrow Channel<u64>,
     ws: borrow (WsConn?),
     endReason: borrow Arc<AtomicU64>,
+    mqtt: bool,
 ) -> Result<void, ServeError> {
     let isWs = ws.isSome();
     var parser = Parser.create();
     // The settings in force; a reload moves the generation, and the reader then takes the new ones (max_payload
     // applies to existing clients, as nats-server's maxPayloadOption does).
-    var settings = clientSettings(shared, isWs);
+    var settings = if (mqtt) mqttSettings(shared) else clientSettings(shared, isWs);
     var generation = shared.generation.load();
     parser.setMaxPayload(settings.get().maxPayload);
     parser.setMaxControlLine(settings.get().maxControlLine);
@@ -1427,6 +1489,12 @@ async fn reader(
             },
         };
         if (n == 0) {
+            // A transport that ended the connection for a reason of its own (a websocket's read error, an MQTT
+            // protocol error) left it.
+            let given = truncate<u8>(endReason.get().load());
+            if (inbound.isSome() && given != CLOSED_CLIENT && session.closeReason == CLOSED_CLIENT) {
+                session.closeReason = given;
+            }
             break;
         }
         // A reload's new permissions (Cmd.Reload), when the router left them.
@@ -1443,7 +1511,7 @@ async fn reader(
         }
         if (shared.generation.load() != generation) {
             generation = shared.generation.load();
-            settings = clientSettings(shared, isWs);
+            settings = if (mqtt) mqttSettings(shared) else clientSettings(shared, isWs);
             parser.setMaxPayload(settings.get().maxPayload);
             parser.setMaxControlLine(settings.get().maxControlLine);
         }
@@ -1888,6 +1956,7 @@ async fn readAndWrite(
                                 connected,
                                 ws,
                                 endReason,
+                                false,
                             ),
                         );
                         scope.spawn(
@@ -1930,6 +1999,7 @@ async fn readAndWrite(
                                         connected,
                                         ws,
                                         endReason,
+                                        false,
                                     ),
                                 );
                                 scope.spawn(
@@ -1988,6 +2058,7 @@ async fn readAndWrite(
                         connected,
                         ws,
                         endReason,
+                        false,
                     ),
                 );
                 scope.spawn(async () => await tlsPump(mut tlsSession, out, pending, borrow inbound));
@@ -2016,6 +2087,7 @@ async fn readAndWrite(
                                 connected,
                                 ws,
                                 endReason,
+                                false,
                             ),
                         );
                         scope.spawn(async () => await writer(plain, out, pending));
@@ -2246,6 +2318,7 @@ async fn connectionBody(
         port: clientPort,
         startNs: nowNs(),
         ws: isWs,
+        mqtt: false,
     };
     match (register.push(Cmd.Register(id, handle))) {
         Ok() => {}
@@ -2465,6 +2538,38 @@ public struct Server {
                 await log("[WRN] Websocket not configured with TLS. DO NOT USE IN PRODUCTION!\n");
             }
         }
+        // The MQTT port (startMQTT).
+        var mqttTls: TlsConfig? = null;
+        if (options.mqtt.port != 0 && options.mqtt.tls.enabled) {
+            let mqttTlsOptions = borrow options.mqtt.tls;
+            mqttTls = match (await Async.blocking(() => serverTlsConfig(mqttTlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.Tls); }
+            };
+        }
+        var mqttListener: AsyncTcpListener? = null;
+        var mqttPort: u16 = 0;
+        if (options.mqtt.port != 0) {
+            let mqttHost = copyText(if (options.mqtt.host.view().length() == 0) "0.0.0.0" else options.mqtt.host.view());
+            let wanted: u16 = if (options.mqtt.port < 0) 0 else checkedTruncate<u16>(options.mqtt.port) ?? 0;
+            let l = match (AsyncTcpListener.bind(mqttHost.view(), wanted)) {
+                Ok(l) => l,
+                Err(_) => {
+                    await log("[FTL] Unable to listen for MQTT connections\n");
+                    return Err(ServeError.Closed);
+                }
+            };
+            mqttPort = l.port()?;
+            mqttListener = l;
+            var line = String.create();
+            let _ = line.append("[INF] Listening for MQTT clients on ");
+            let _ = line.append(if (mqttTls.isSome()) "tls://" else "mqtt://");
+            let _ = line.append(mqttHost.view());
+            let _ = line.append(":");
+            let _ = line.appendNumber(mqttPort as u64);
+            let _ = line.append("\n");
+            await log(line.view());
+        }
         let pinned = copyTexts(borrow clusterCopy.accounts)?;
         let shared = match (Arc<Shared>.create(Shared {
             serverId: serverId,
@@ -2513,6 +2618,9 @@ public struct Server {
                 Err(e) => { return Err(e); }
             },
             wsPort: wsPort,
+            mqtt: copyMqtt(borrow options.mqtt),
+            mqttTls: mqttTls,
+            mqttPort: mqttPort,
             clientIds: AtomicU64.create(1),
             maxPayload: options.maxPayload,
             jetstream: options.jetstream.enabled,
@@ -2737,6 +2845,8 @@ public struct Server {
             websocket: copyWebsocket(borrow options.websocket),
             wsHost: copyText(StringView.fromUtf8(shared.get().wsHost.view()) ?? ""),
             wsPort: shared.get().wsPort,
+            mqtt: copyMqtt(borrow options.mqtt),
+            mqttPort: shared.get().mqttPort,
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -2846,6 +2956,14 @@ public struct Server {
                     1000000,
                     ServeError.NoMemory,
                     async (set) => await wsAcceptLoop(l, set, borrow shared, borrow commands),
+                ),
+                null => Ok(),
+            });
+            s.spawn(async () => match (borrow mqttListener) {
+                Some(l) => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await mqttAcceptLoop(l, set, borrow shared, borrow commands),
                 ),
                 null => Ok(),
             });
@@ -3226,6 +3344,10 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
     let newWs = wsReloadText(borrow new.websocket);
     if (oldWs.view() != newWs.view()) {
         return refusal("Websocket", oldWs.view(), newWs.view());
+    }
+    match (mqttReloadRefusal(borrow old.mqtt, borrow new.mqtt)) {
+        Some(r) => { return r; }
+        null => {}
     }
     if (accountsText(old).view() != accountsText(new).view()) {
         var s = String.create();

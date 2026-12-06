@@ -3578,7 +3578,7 @@ fit. The oracles:
 | 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | **done** 2026-12-06 | `websocket.cee` (the block, the upgrade, frames, both transports), `server.cee` (the websocket listener, `Settings.ws`, the connection path), `monitor.cee`, `options.cee` |
 | 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | **done** 2026-12-06 | `flate.cee` (inflate: stored, fixed and dynamic blocks; deflate: hash chains, fixed codes, stored when that is smaller), `websocket.cee` (the extension's negotiation, compressed messages both ways) |
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
-| 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | | |
+| 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 (the client oracle still to run) | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
 | 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
 
@@ -3622,6 +3622,30 @@ nats-server's.
 
 Not done: a close frame when a websocket leaf ends (the connection just closes), and `ws_connect_urls` from a hub's
 INFO. `/leafz` and the leaf connection log lines are missing for all leaf nodes, not only websocket ones.
+
+**Step 4 (MQTT, QoS 0 and sessions).** An MQTT connection is a client of the router like any other: its packets
+become client protocol lines (CONNECT, SUB, UNSUB, HPUB with the `Nmqtt-Pub` header) fed to the same reader, and what
+the router sends back (MSG, HMSG, PONG, -ERR) becomes PUBLISH packets, acks and CONNACK codes. So permissions,
+accounts, imports and the slow-consumer rules are the clients' own. The session is nats-server's: on an account's first
+CONNECT its five streams are made (`$MQTT_sess`, `$MQTT_msgs`, `$MQTT_qos2in`, `$MQTT_out`, `$MQTT_rmsgs`, the same
+configs), and the session record is stored in `$MQTT_sess` under `$MQTT.sess.<hash>`, byte for byte as Go's
+json.Marshal writes it, through the JetStream API on `$MQTT.JSA.<node>.…` replies. A client ID taken again closes the
+old connection ("Duplicate Client ID"); the will goes out on an abrupt close or a keep-alive timeout (1.5 times the
+keep-alive, in whole seconds), not after DISCONNECT nor for a connection replaced. Streams now drop the
+`Nats-Request-Info` header before storing a message, as processJetStreamMsg does, for all clients. `/varz` has the
+`mqtt` object, `/connz` the `mqtt` type and `mqtt_client`, and a reload that changes the block (but the six fields
+a reload takes) is refused with Go's `%v` of both blocks. Results:
+- the raw transcripts (`mqtt/raw.py`: CONNECT and its refusals, topics and wildcards, `$` subjects, sessions and
+  their records read back raw, wills, takeover, malformed packets, the block's own authorization) are the same for
+  both servers;
+- `/varz` and `/connz` for an MQTT client are the same; the reload refusals are the same text;
+- the existing websocket transcripts, compression and leaf probes are unchanged.
+
+For now (step 5 replaces it): subscriptions are granted QoS 0, a QoS 1 publish is acknowledged at once and a QoS 2 one
+closes the connection, retained messages are not kept. Not done: the paho.mqtt.golang client oracle (it is not on this
+machine yet), `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's own sids (ours carry the
+subject but differ in form). In the reload message a TLS config prints as `<tls>`, where Go prints a pointer, and
+`consumer_replicas` as 0.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
