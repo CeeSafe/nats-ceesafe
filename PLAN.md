@@ -3578,7 +3578,7 @@ fit. The oracles:
 | 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | **done** 2026-12-06 | `websocket.cee` (the block, the upgrade, frames, both transports), `server.cee` (the websocket listener, `Settings.ws`, the connection path), `monitor.cee`, `options.cee` |
 | 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | **done** 2026-12-06 | `flate.cee` (inflate: stored, fixed and dynamic blocks; deflate: hash chains, fixed codes, stored when that is smaller), `websocket.cee` (the extension's negotiation, compressed messages both ways) |
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
-| 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 (the client oracle still to run) | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
+| 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
 | 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
 
@@ -3639,11 +3639,13 @@ a reload takes) is refused with Go's `%v` of both blocks. Results:
   their records read back raw, wills, takeover, malformed packets, the block's own authorization) are the same for
   both servers;
 - `/varz` and `/connz` for an MQTT client are the same; the reload refusals are the same text;
+- paho.mqtt.golang v1.5.2 (`mqtt/paho`: QoS 0 with wildcards and empty levels, a QoS 1 publish, NATS clients
+  publishing to MQTT and subscribing to it, unsubscribe, persistent and clean sessions, takeover, wills not sent
+  after DISCONNECT or a takeover, refused client IDs) gives the same output against both servers, in five runs out of five;
 - the existing websocket transcripts, compression and leaf probes are unchanged.
 
 For now (step 5 replaces it): subscriptions are granted QoS 0, a QoS 1 publish is acknowledged at once and a QoS 2 one
-closes the connection, retained messages are not kept. Not done: the paho.mqtt.golang client oracle (it is not on this
-machine yet), `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's own sids (ours carry the
+closes the connection, retained messages are not kept. Not done: `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's own sids (ours carry the
 subject but differ in form). In the reload message a TLS config prints as `<tls>`, where Go prints a pointer, and
 `consumer_replicas` as 0.
 
