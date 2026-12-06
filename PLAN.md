@@ -3562,6 +3562,30 @@ Still open from phase 4 (none blocks phase 5):
 - **Monitoring and logs:** /jsz's account details; the JetStream task's log lines; several advisories (quorum lost,
   out of storage, API limit, domain leader).
 
+## Phase 5: MQTT and WebSocket
+
+nats-server 4d4596372's websocket.go is 1,700 lines and mqtt.go 6,900. MQTT keeps its state in JetStream (each
+account's `$MQTT_sess`, `$MQTT_msgs`, `$MQTT_rmsgs` and `$MQTT_out` streams and their consumers), so it builds on
+phase 4. The `mqtt` module's 31 units (packet and header codecs, topic conversion, error texts) are reused where they
+fit. The oracles:
+- **WebSocket:** nats.go's own `ws://` and `wss://` connections (an unchanged client), and a raw probe of the HTTP
+  upgrade and the frames (masks, fragments, control frames, closes, refusals) against both servers.
+- **MQTT:** an MQTT client program (eclipse/paho.mqtt.golang, outside this tree) and raw packet transcripts, against
+  both servers, then in mixed clusters, where the MQTT streams are replicated.
+
+| Step | State | Where |
+|---|---|---|
+| 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | | |
+| 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | | |
+| 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | | |
+| 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | | |
+| 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
+| 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
+
+**Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
+retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
+cluster; and the raw WebSocket and MQTT transcripts are the same.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
