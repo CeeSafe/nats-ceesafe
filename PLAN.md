@@ -3611,7 +3611,7 @@ kvcheck over `ws://` with nats.go's `Compression(true)` gives the same 277 lines
 port's, so the INFO goes framed), and a remote with `ws://` or `wss://` URLs connects as leafNodeSolicitWSConnection
 does: TLS first for `wss://` or a `tls` block, `GET /leafnode` after the URL's own path, permessage-deflate when the
 remote has `ws_compression` and Nats-No-Masking when it has `ws_no_masking`, the reply checked as Go checks it. Frames
-are read by each frame's mask bit; this side masks what it sends when it made the connection, unless the hub agreed
+are unmasked by the connection's rule, as nats-server's; this side masks what it sends when it made the connection, unless the hub agreed
 not to. When the two settle on S2 and the websocket does not compress, the S2 streams go around the frames, as
 nats-server's readLoop and flushOutbound put them; when it does compress, S2 is off. A leaf remote's host is now dialed
 at each of its addresses in turn (`localhost`'s ::1 and then 127.0.0.1), for TCP remotes too. Results: `ws/leafws.py`
