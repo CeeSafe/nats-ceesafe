@@ -3497,6 +3497,71 @@ the Raft scenarios the same; the full suite unchanged
 (js now 39 cases, all the same); the cluster traces differing in placement, order and leaders only, by about as
 many sections as 8h's; the snapshot, restore, limits, operator and domain probes identical.
 
+**Found while closing the phase: route pools.** With R1 buckets on cs,ns,ns, a bucket made right after the cluster
+started lost its first put about one run in three ("no response from stream"). The cause was the route pool: when
+both servers dialed each other at once, the port took a solicited connection whose slot 0 was already filled as the
+duplicate and closed it, while the other server had kept that one and dropped its own, so neither had the slot; a
+second later it was dialed again, and only then were the pool's other connections dialed. Until then an account
+whose pool connection was missing had no interest across. nats-server's addRoute never takes a solicited pool
+connection as the duplicate while a slot is free: it takes the first free one and names it in its INFO. The port now
+does the same. f15/routes.py (three servers started at once, routez over time): the pool between a cs and an ns
+server complete in about 1.2 s (2.3 s before; nats-server's own often 0.1 s, as one side's first dial is refused);
+f15/first.py and kvcheck R1 on cs,ns,ns: no first put lost in eight runs.
+The full suite unchanged, the Raft scenarios the same (f11/regpool.sh).
+
+### Phase 4: where it stands (2026-12-06)
+
+All eight steps are done: the memory and file stores (compression, encryption, recovery), JetStream on one server
+(streams, consumers, retention, direct get, transforms, republish, TTLs, mirrors and sources, KV and object store
+through nats.go), Raft and the meta group as a member of nats-server's, clustered JetStream (replicated streams and
+consumers, leader moves, scaling, peer and server removal, META.RESCUE), snapshots and restores (V1 and V2, alone and
+clustered), account limits (config and JWT, tiers, clustered usage), domains over leaf nodes and replicated mirrors
+and sources.
+
+**Done when:**
+1. **nats.go's JetStream API gives the same results against both servers, on one server and in a mixed cluster.**
+   kvcheck (nats.go v1.55.0's `jetstream` package and its legacy JetStream context; the program is outside this
+   tree): publishing with acks and de-duplication, pull consumers (fetch, consume, next, acks), an ordered consumer,
+   a push subscription, the key-value store (puts, creates and updates by revision, deletes, purges, history,
+   watchers, keys, per-key TTLs and limit markers, compression, mirrors and sourced buckets) and the object store
+   (puts and gets of several sizes, chunks, digests, metadata, links, deletes, watches, lists, sealed stores), in
+   memory and file storage:
+   - **One server:** the same 277 lines as nats-server's.
+   - **A three-server cluster**, the client on n1, every bucket and stream R3: identical on cs,ns,ns, ns,cs,ns,
+     ns,ns,cs and cs,cs,cs, twice each; and with R1 buckets (placed anywhere), identical on the same mixes.
+     (f11/regpool.sh, after the route pool fix below the steps: R3 and R1, all four mixes, identical.)
+2. **A stream directory moves between them.** kvcheck's persistence pass (a file bucket and an object store written
+   by one server, read after a restart by the other, all four pairings): the same reads. Step 4's directories,
+   written by either server and read by the other, encrypted and compressed included, and step 8's snapshots,
+   restored by either.
+3. **The conformance suites** give the same transcripts against both servers: the js suite (39 cases: the API,
+   consumers, acks, retention, TTLs, direct get, transforms, mirrors and sources, limits) with phase 2's and phase 3's
+   suites; and the cluster traces (the meta and group entries, advisories, catch-ups, scaling, peer removal,
+   snapshots, restores, limits, domains) differ from nats-server's only in placement, order and leaders.
+
+Found while closing: replicated mirrors and sources did not run (8i); a message delete the store refused stopped the
+server (c0e2f81); a cs leader's subject delete markers stayed in its own store; the clustered consumer_count; the
+route pool's slots (above).
+
+Still open from phase 4 (none blocks phase 5):
+- **Not implemented:** consumer pause and priority groups (pinned, overflow) and their advisories; message
+  scheduling; extending a JetStream over a leaf (the meta group's observer mode), default_js_domain and
+  extension_hint, INFO's api_lvl.
+- **Clustered, not done:** inflight proposals in the meta leader's checks; allPeersOffline (a stream or consumer
+  whose peers are all gone shows as missing after 4 s, not at once) and the consumer list's offline map; moves (a
+  placement change, cancel move), retention changes and the migration status; ephemeral consumers that lose all their
+  peers; interest and work-queue retention for replicated consumers (their stream acks run on the leader at once);
+  scaling a consumer on its own; a group reset after three failed catch-ups; the legacy JSON snapshot; a memory
+  stream's or consumer's group log is a file here; a removed meta leader does not hand over its leadership first.
+- **Snapshots and restores:** a clustered snapshot's consumers are the stream leader's own (nats-server asks each
+  consumer's leader); a restore's byte checks against the account's limits; a failed clustered restore is not
+  reported to the meta leader; the consumer assignment request is sent once (nats-server retries).
+- **Limits and accounts:** the server's `limits` block (max_ack_pending, max_request_batch, default_max_consumers);
+  a disabled account's streams are not unloaded; this server's max_memory default is 256 MiB (nats-server's is three
+  quarters of the machine's).
+- **Monitoring and logs:** /jsz's account details; the JetStream task's log lines; several advisories (quorum lost,
+  out of storage, API limit, domain leader).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
