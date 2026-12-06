@@ -3577,7 +3577,7 @@ fit. The oracles:
 |---|---|---|
 | 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | **done** 2026-12-06 | `websocket.cee` (the block, the upgrade, frames, both transports), `server.cee` (the websocket listener, `Settings.ws`, the connection path), `monitor.cee`, `options.cee` |
 | 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | **done** 2026-12-06 | `flate.cee` (inflate: stored, fixed and dynamic blocks; deflate: hash chains, fixed codes, stored when that is smaller), `websocket.cee` (the extension's negotiation, compressed messages both ways) |
-| 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | | |
+| 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
 | 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | | |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
 | 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
@@ -3606,6 +3606,22 @@ sent is compressed past 64 bytes, INFO included; a browser's compressed messages
 DEFLATE is our own (`flate.cee`), tested against zlib's streams. Results: the compression transcripts
 (`ws/comp.py`: negotiation, fragments, RSV1 misuse, bad input, the limits, browsers) are the same for both servers, and
 kvcheck over `ws://` with nats.go's `Compression(true)` gives the same 277 lines.
+
+**Step 3 (leaf nodes over WebSocket).** A `/leafnode` upgrade on the websocket port becomes a leaf (its TLS is the
+port's, so the INFO goes framed), and a remote with `ws://` or `wss://` URLs connects as leafNodeSolicitWSConnection
+does: TLS first for `wss://` or a `tls` block, `GET /leafnode` after the URL's own path, permessage-deflate when the
+remote has `ws_compression` and Nats-No-Masking when it has `ws_no_masking`, the reply checked as Go checks it. Frames
+are read by each frame's mask bit; this side masks what it sends when it made the connection, unless the hub agreed
+not to. When the two settle on S2 and the websocket does not compress, the S2 streams go around the frames, as
+nats-server's readLoop and flushOutbound put them; when it does compress, S2 is off. A leaf remote's host is now dialed
+at each of its addresses in turn (`localhost`'s ::1 and then 127.0.0.1), for TCP remotes too. Results: `ws/leafws.py`
+(plain, a URL path, compressed, compression offered but not agreed, no masking, wss, wss compressed: messages both
+ways, a 30 KB message, a request across) gives the same in all four pairings of nats-server and nats-ceesafe as hub and
+leaf; nats-server's `/leafz` and logs see the same of a nats-ceesafe peer as of its own; the mixed-URL config error is
+nats-server's.
+
+Not done: a close frame when a websocket leaf ends (the connection just closes), and `ws_connect_urls` from a hub's
+INFO. `/leafz` and the leaf connection log lines are missing for all leaf nodes, not only websocket ones.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed

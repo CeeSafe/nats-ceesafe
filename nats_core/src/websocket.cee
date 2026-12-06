@@ -937,8 +937,8 @@ struct WsConn {
 /// What a request on the websocket port came to.
 enum WsUpgraded {
     Client(WsConn),
-    /// /leafnode: a leaf node (not accepted over websocket yet: the connection is closed, as without a leafnode port).
-    Leaf,
+    /// /leafnode: a leaf node, when this server has a leafnode port (else the connection is closed after the 101).
+    Leaf(WsConn),
     /// The connection is to be closed.
     Closed,
 }
@@ -1167,10 +1167,24 @@ async fn wsHandshake(
         if (!(await wsWrite(plain, secure, reply.view()))) {
             return Ok(WsUpgraded.Closed);
         }
-        if (isLeaf) {
-            return Ok(if (hasLeaf) WsUpgraded.Leaf else WsUpgraded.Closed);
-        }
         let agent = request.header("user-agent");
+        if (isLeaf) {
+            if (!hasLeaf) {
+                return Ok(WsUpgraded.Closed);
+            }
+            return Ok(WsUpgraded.Leaf(WsConn {
+                maskRead: !noMasking,
+                browser: false,
+                compress: compress,
+                noCompressedFragments: false,
+                cookies: WsCookies {
+                    jwt: String.create(),
+                    user: String.create(),
+                    pass: String.create(),
+                    token: String.create(),
+                },
+            }));
+        }
         let browser = agent.startsWith("Mozilla/");
         return Ok(WsUpgraded.Client(WsConn {
             maskRead: !noMasking,
@@ -1330,6 +1344,8 @@ enum WsStep {
 /// wsReadLoop's state across reads: the header being read, then the payload's remaining bytes.
 struct WsDecoder {
     maskRead: bool;
+    /// Whether the frame being read is masked.
+    masked: bool;
     header: Vector<u8>;
     inPayload: bool;
     remaining: u64;
@@ -1358,6 +1374,7 @@ impl WsDecoder {
         remaining: 0,
         key: [0u8; 4],
         keyPos: 0,
+        masked: false,
         control: 0,
         controlPayload: Vector<u8>.create(),
         finalSeen: true,
@@ -1468,7 +1485,7 @@ impl WsDecoder {
             let n = truncate<usize>(if (this.remaining < left) this.remaining else left);
             for (k in 0..n) {
                 var b = bytes[at + k];
-                if (this.maskRead) {
+                if (this.masked) {
                     b = b ^ this.key[this.keyPos & 3];
                     this.keyPos += 1;
                 }
@@ -1534,7 +1551,9 @@ impl WsDecoder {
             }
             this.finalSeen = fin;
         }
-        if ((h[1] & 128u8) != 0) {
+        // A frame is unmasked when its mask bit says so (r.mask): a leaf may send without masking.
+        this.masked = (h[1] & 128u8) != 0;
+        if (this.masked) {
             for (k in 0usize..4) {
                 this.key[k] = h[p + k];
             }
@@ -1943,6 +1962,435 @@ async fn wsTlsPump(
                     async () => await session.shutdown(),
                 );
                 let _ = closed;
+                inbound.close();
+                return Err(ServeError.Closed);
+            }
+        }
+    }
+}
+
+// ---- leaf nodes (PLAN.md, phase 5 step 3) ----
+
+/// A leaf connection over websocket (RouteWire.Ws): the socket, plain or TLS; what has been read and decoded but not
+/// yet taken; and how this side's frames go out (masked when this server made the connection, unless the hub agreed
+/// to Nats-No-Masking; compressed when permessage-deflate was agreed).
+struct WsWire {
+    plain: AsyncTcpStream?;
+    secure: TlsStream?;
+    decoder: WsDecoder;
+    ready: Vector<u8>;
+    /// Bytes that came with the upgrade's reply, decoded before the socket is read.
+    early: Vector<u8>;
+    maskWrite: bool;
+    compress: bool;
+    ended: bool;
+    /// S2 compression of the leaf connection, which nats-server puts outside the frames (the readLoop's s2.NewReader
+    /// on the socket, flushOutbound's compression of the framed buffers): the writer's level (0: off), and the
+    /// reader's stream once the peer has switched.
+    s2Level: u64;
+    s2On: bool;
+    s2In: S2Reader;
+}
+
+impl WsWire {
+    fn create(
+        plain: AsyncTcpStream?,
+        secure: TlsStream?,
+        maskRead: bool,
+        maskWrite: bool,
+        compress: bool,
+        early: Vector<u8>,
+    ) -> WsWire => WsWire {
+        plain: plain,
+        secure: secure,
+        decoder: WsDecoder.create(maskRead, compress, MAX_PAYLOAD * 64),
+        ready: Vector<u8>.create(),
+        early: early,
+        maskWrite: maskWrite,
+        compress: compress,
+        ended: false,
+        s2Level: 0,
+        s2On: false,
+        s2In: S2Reader.create(),
+    };
+
+    /// From here on both directions are S2 streams around the frames.
+    fn startS2(borrow mut this, level: u64) {
+        this.s2Level = level;
+        this.s2On = true;
+    }
+
+    /// Bytes for the socket: one S2 stream per write once compression is on.
+    fn packed(borrow this, frames: Vector<u8>) -> Result<Vector<u8>, AllocError> {
+        if (this.s2Level == 0) {
+            return Ok(frames);
+        }
+        var out = Vector<u8>.create();
+        match (s2Stream(frames.view(), this.s2Level >= 2, mut out)) {
+            Ok() => {}
+            Err(_) => { return Err(AllocError.OutOfMemory); }
+        }
+        return Ok(out);
+    }
+
+    /// One message of this side's as frames.
+    fn frame(borrow this, payload: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+        let f = if (this.compress && payload.length > 64) compressedFrames(payload, false) else framed(payload, false);
+        return if (this.maskWrite) maskedFrame(f?.view()) else f;
+    }
+
+    /// Takes in what was read: decoded bytes to `ready`, control frames answered. False when the connection ends.
+    async fn take(borrow mut this, raw: Slice<u8>) -> bool {
+        var replies = Vector<Vector<u8>>.create();
+        var plain = Vector<u8>.create();
+        if (this.s2On) {
+            if (!this.s2In.feed(raw, mut plain).isOk()) {
+                return false;
+            }
+        } else if (!plain.extend(raw).isOk()) {
+            return false;
+        }
+        let step = match (this.decoder.feed(plain.view(), mut this.ready, mut replies)) {
+            Ok(s) => s,
+            Err(_) => { return false; }
+        };
+        for (i in 0..replies.length) {
+            let framedReply = if (this.maskWrite) match (maskedFrame(replies[i].view())) {
+                Ok(m) => m,
+                Err(_) => { return false; }
+            } else {
+                var copy = Vector<u8>.create();
+                let _ = copy.extend(replies[i].view());
+                copy
+            };
+            let reply = match (this.packed(framedReply)) {
+                Ok(r) => r,
+                Err(_) => { return false; }
+            };
+            if (!(await wsWrite(borrow this.plain, mut this.secure, reply.view()))) {
+                return false;
+            }
+        }
+        return match (step) {
+            WsStep.Go => true,
+            _ => false,
+        };
+    }
+
+    /// What arrives (0: the end, or an error), as RouteWire.read.
+    async fn read(borrow mut this, buffer: SliceMut<u8>) -> usize {
+        loop {
+            if (this.ready.length > 0) {
+                let n = if (this.ready.length < buffer.length) this.ready.length else buffer.length;
+                for (i in 0..n) {
+                    buffer[i] = this.ready[i];
+                }
+                dropFront(mut this.ready, n);
+                return n;
+            }
+            if (this.ended) {
+                return 0;
+            }
+            if (this.early.length > 0) {
+                let early = replace(mut this.early, Vector<u8>.create());
+                if (!(await this.take(early.view()))) {
+                    this.ended = true;
+                }
+                continue;
+            }
+            var raw = Vector<u8>.create();
+            if (!raw.resize(16384, 0u8).isOk()) {
+                return 0;
+            }
+            let n = await wsRead(borrow this.plain, mut this.secure, mut raw);
+            if (n == 0) {
+                return 0;
+            }
+            if (!(await this.take(raw.view()[0..n]))) {
+                this.ended = true;
+            }
+        }
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> bool {
+        let f = match (this.frame(bytes)) {
+            Ok(f) => match (this.packed(f)) {
+                Ok(p) => p,
+                Err(_) => { return false; }
+            },
+            Err(_) => { return false; }
+        };
+        return await wsWrite(borrow this.plain, mut this.secure, f.view());
+    }
+}
+
+/// One unmasked frame of ours, masked with a fresh key (wsFillFrameHeader and wsMaskBuf for a client's frames).
+fn maskedFrame(frame: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    if (frame.length < 2) {
+        out.extend(frame)?;
+        return Ok(out);
+    }
+    let small = frame[1] & 127u8;
+    let head: usize = if (small == 126u8) 4 else if (small == 127u8) 10 else 2;
+    var key = [0u8; 4];
+    match (Random.fill(mut key[..])) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    out.push(frame[0])?;
+    out.push(frame[1] | 128u8)?;
+    out.extend(frame[2..head])?;
+    out.extend(key[..])?;
+    for (i in head..frame.length) {
+        out.push(frame[i] ^ key[(i - head) & 3])?;
+    }
+    return Ok(out);
+}
+
+/// What the hub's reply to the upgrade came to.
+enum WsSolicited {
+    Upgraded(WsWire),
+    /// leafNodeSolicitWSConnection's error, for "Error soliciting websocket connection: ...".
+    Failed(String),
+}
+
+/// leafNodeSolicitWSConnection: GET /leafnode (after the URL's own path), the key, permessage-deflate when the remote
+/// has ws_compression, Nats-No-Masking when it has ws_no_masking; then the reply, checked as nats-server checks it.
+async fn wsSolicit(
+    plain: AsyncTcpStream?,
+    secure: TlsStream?,
+    host: StringView,
+    port: u16,
+    urlPath: StringView,
+    compress: bool,
+    noMasking: bool,
+) -> Result<WsSolicited, ServeError> {
+    var p = plain;
+    var t = secure;
+    var raw = [0u8; 16];
+    match (Random.fill(mut raw[..])) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    var key = Vector<u8>.create();
+    if (!Base64.encode(raw[..], mut key).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let keyText = StringView.fromUtf8(key.view()) ?? "";
+    var path = String.create();
+    var trimmed = urlPath;
+    while (trimmed.startsWith("/")) {
+        trimmed = trimmed.sliceFrom(1);
+    }
+    while (trimmed.endsWith("/")) {
+        trimmed = trimmed.sliceTo(trimmed.length() - 1);
+    }
+    let _ = path.append("/");
+    if (trimmed.length() > 0) {
+        let _ = path.append(trimmed);
+        let _ = path.append("/");
+    }
+    let _ = path.append("leafnode");
+    var request = String.create();
+    let _ = request.append("GET ");
+    let _ = request.append(path.view());
+    let _ = request.append(" HTTP/1.1\r\nHost: ");
+    let _ = request.append(host);
+    let _ = request.append(":");
+    let _ = request.appendNumber(port as u64);
+    // http.Request.Write: Host, User-Agent, then the headers sorted by name.
+    let _ = request.append("\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\n");
+    if (noMasking) {
+        let _ = request.append("Nats-No-Masking: true\r\n");
+    }
+    let _ = request.append("Sec-WebSocket-Key: ");
+    let _ = request.append(keyText);
+    let _ = request.append("\r\nSec-WebSocket-Version: 13\r\n");
+    if (compress) {
+        let _ = request.append(
+            "Sec-Websocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n",
+        );
+    }
+    let _ = request.append("Upgrade: websocket\r\n\r\n");
+    if (!(await wsWrite(borrow p, mut t, request.view().bytes()))) {
+        return Ok(WsSolicited.Failed(copyText("EOF")));
+    }
+    var pending = Vector<u8>.create();
+    let end = match (await readHead(borrow p, mut t, mut pending)?) {
+        WsHead.Got(e) => e,
+        WsHead.Gone => { return Ok(WsSolicited.Failed(copyText("unexpected EOF"))); }
+    };
+    if (end == 0) {
+        return Ok(WsSolicited.Failed(copyText("invalid websocket connection")));
+    }
+    // The status line, then the headers by lower-cased name.
+    let head = pending.view()[0..end];
+    var names = Vector<String>.create();
+    var values = Vector<String>.create();
+    var status = String.create();
+    var start: usize = 0;
+    var first = true;
+    for (i in 0..head.length) {
+        if (head[i] != 10u8) {
+            continue;
+        }
+        let stop = if (i > start && head[i - 1] == 13u8) i - 1 else i;
+        let line = trimSpace(head[start..stop]);
+        start = i + 1;
+        if (first) {
+            first = false;
+            let _ = status.append(StringView.fromUtf8(line) ?? "");
+            continue;
+        }
+        var colon: usize = 0;
+        while (colon < line.length && line[colon] != 58u8) {
+            colon += 1;
+        }
+        if (colon == line.length) {
+            continue;
+        }
+        let _ = names.push(lowerText(trimSpace(line[0..colon])));
+        var v = String.create();
+        let _ = v.append(StringView.fromUtf8(trimSpace(line[colon + 1..line.length])) ?? "");
+        let _ = values.push(v);
+    }
+    let reply = WsRequest {
+        method: String.create(),
+        target: String.create(),
+        http11: true,
+        host: String.create(),
+        names: names,
+        values: values,
+    };
+    let expected = acceptKey(keyText);
+    let st = status.view();
+    let ok101 = st.startsWith("HTTP/1.1 101") || st.startsWith("HTTP/1.0 101");
+    if (!ok101 || lowerText(reply.header("upgrade").bytes()).view() != "websocket" ||
+        lowerText(reply.header("connection").bytes()).view() != "upgrade" ||
+        reply.header("sec-websocket-accept").bytes() != expected.view()) {
+        return Ok(WsSolicited.Failed(copyText("invalid websocket connection")));
+    }
+    // wsPMCExtensionSupport for a reply: permessage-deflate, with both no-context-takeover parameters, or none.
+    var agreed = false;
+    if (compress) {
+        let ext = lowerText(reply.header("sec-websocket-extensions").bytes());
+        if (ext.view().contains("permessage-deflate")) {
+            if (!ext.view().contains(
+                "server_no_context_takeover",
+            ) || !ext.view().contains("client_no_context_takeover")) {
+                return Ok(WsSolicited.Failed(copyText("compression negotiation error")));
+            }
+            agreed = true;
+        }
+    }
+    let unmasked = noMasking && reply.header("nats-no-masking") == "true";
+    var early = Vector<u8>.create();
+    let _ = early.extend(pending.view()[end..pending.length]);
+    return Ok(WsSolicited.Upgraded(WsWire.create(p, t, false, !unmasked, agreed, early)));
+}
+
+enum WsLeafEvent {
+    Read(usize),
+    Out(Vector<u8>),
+    OutClosed,
+}
+
+async fn wsLeafRead(wire: borrow mut WsWire, buffer: borrow mut Vector<u8>) -> Result<WsLeafEvent, ServeError> =>
+    Ok(WsLeafEvent.Read(await wsRead(borrow wire.plain, mut wire.secure, buffer)));
+
+async fn wsLeafOut(out: borrow Channel<Vector<u8>>) -> Result<WsLeafEvent, ServeError> {
+    return match (await out.recvAsync()?) {
+        Some(v) => Ok(WsLeafEvent.Out(v)),
+        null => Ok(WsLeafEvent.OutClosed),
+    };
+}
+
+/// A websocket leaf's one task, as tlsPump: the socket's read raced against the queue to send. Frames read are decoded
+/// for the reader (what came with the upgrade's reply first); what is queued goes out as one message.
+async fn wsLeafPump(
+    wire: borrow mut WsWire,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    inbound: borrow Channel<Vector<u8>>,
+    level: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    var buffer = Vector<u8>.create();
+    match (buffer.resize(16384, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    var reading = true;
+    // What was read in the handshake and not yet taken.
+    if (wire.ready.length > 0 || wire.early.length > 0) {
+        if (wire.early.length > 0) {
+            let early = replace(mut wire.early, Vector<u8>.create());
+            if (!(await wire.take(early.view()))) {
+                wire.ended = true;
+            }
+        }
+        let ready = replace(mut wire.ready, Vector<u8>.create());
+        if (!(await toReader(inbound, borrow ready))) {
+            reading = false;
+        }
+        if (wire.ended) {
+            reading = false;
+            inbound.close();
+        }
+    }
+    loop {
+        let event = if (reading) {
+            let raced: Result<Raced<WsLeafEvent>, ServeError> = await Async.race(
+                async () => await wsLeafRead(mut wire, mut buffer),
+                async () => await wsLeafOut(out),
+            );
+            let r = raced?;
+            r.value
+        } else await wsLeafOut(out)?;
+        match (event) {
+            WsLeafEvent.Read(n) => {
+                if (n == 0) {
+                    reading = false;
+                    inbound.close();
+                    continue;
+                }
+                let more = await wire.take(buffer.view()[0..n]);
+                let ready = replace(mut wire.ready, Vector<u8>.create());
+                if (!(await toReader(inbound, borrow ready))) {
+                    reading = false;
+                }
+                if (!more) {
+                    reading = false;
+                    inbound.close();
+                }
+            }
+            WsLeafEvent.Out(bytes) => {
+                let size = bytes.length as u64;
+                if (wire.s2On) {
+                    // s2_auto's level, as the router changes it.
+                    let lv = level.get().load();
+                    wire.s2Level = if (lv == 0) 1 else lv;
+                }
+                let written = await wire.write(bytes.view());
+                let _ = pending.get().fetchSub(size);
+                if (!written) {
+                    inbound.close();
+                    return Err(ServeError.Closed);
+                }
+            }
+            WsLeafEvent.OutClosed => {
+                match (replace(mut wire.secure, null)) {
+                    Some(session) => {
+                        var s = session;
+                        let closed: Result<void, TlsError> = await Async.timeout(
+                            100,
+                            TlsError.Closed,
+                            async () => await s.shutdown(),
+                        );
+                        let _ = closed;
+                    }
+                    null => {}
+                }
                 inbound.close();
                 return Err(ServeError.Closed);
             }

@@ -40,6 +40,9 @@ public struct LeafRemote {
     /// isolate: this connection hears no other leaf's interest; request_isolation: the hub is asked the same.
     public localIsolation: bool;
     public requestIsolation: bool;
+    /// ws_compression and ws_no_masking, for ws:// and wss:// URLs.
+    public wsCompression: bool;
+    public wsNoMasking: bool;
 }
 
 /// A leaf connection's permissions: publish, what may be sent over it; subscribe, what may be taken from it and what
@@ -116,6 +119,8 @@ public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
         },
         localIsolation: r.localIsolation,
         requestIsolation: r.requestIsolation,
+        wsCompression: r.wsCompression,
+        wsNoMasking: r.wsNoMasking,
     };
 }
 
@@ -574,11 +579,6 @@ async fn leafConnection(
         Ok(n) => n,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
-    parser.stopAtConnects();
-    var input = RouteIn.create();
-    var ops = Vector<RouteOp>.create();
-    var level: u64 = 0;
     let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null)) {
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -587,7 +587,7 @@ async fn leafConnection(
     if (!(await stream.write(info.view())).isOk()) {
         return Ok();
     }
-    var wire = match (borrow shared.get().leafTls) {
+    let wire = match (borrow shared.get().leafTls) {
         Some(config) => match (await TlsStream.acceptWithin(stream, config, shared.get().leafnodes.tls.timeoutMs)) {
             Ok(session) => RouteWire.Tls(session),
             Err(e) => {
@@ -597,6 +597,56 @@ async fn leafConnection(
         },
         null => RouteWire.Tcp(stream),
     };
+    return await leafAccepted(wire, address, id, nonce, configured, thresholds, startNs, shared, commands);
+}
+
+/// A leaf on the websocket port (/leafnode): its TLS was the port's, so the INFO goes framed and the handshake goes
+/// on. With permessage-deflate agreed, the INFO offers no S2 compression.
+async fn leafWsConnection(
+    plain: AsyncTcpStream?,
+    secure: TlsStream?,
+    conn: WsConn,
+    address: Result<SocketAddress, IoError>,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let id = shared.get().nextRoute.fetchAdd(1);
+    let startNs = nowNs();
+    let configured = if (conn.compress) Compression.NotSupported else shared.get().leafnodes.compression;
+    let thresholds = copyU64s(borrow shared.get().leafnodes.rttThresholds);
+    let nonce = match (newNonce()) {
+        Ok(n) => n,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null)) {
+        Ok(i) => i,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var wire = RouteWire.Ws(WsWire.create(plain, secure, conn.maskRead, false, conn.compress, Vector<u8>.create()));
+    if (!await wire.write(info.view())) {
+        return Ok();
+    }
+    return await leafAccepted(wire, address, id, nonce, configured, thresholds, startNs, shared, commands);
+}
+
+/// An accepted leaf once its INFO is sent: its INFO when it compresses, its CONNECT, then leafRun.
+async fn leafAccepted(
+    handshakeWire: RouteWire,
+    address: Result<SocketAddress, IoError>,
+    id: u64,
+    nonce: Vector<u8>,
+    configured: Compression,
+    thresholds: Vector<u64>,
+    startNs: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var wire = handshakeWire;
+    var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
+    parser.stopAtConnects();
+    var input = RouteIn.create();
+    var ops = Vector<RouteOp>.create();
+    var level: u64 = 0;
     var connect = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
         Some(LeafHello.Connect(json)) => json,
         Some(LeafHello.Refused(_)) => { return Ok(); }
@@ -611,7 +661,7 @@ async fn leafConnection(
             };
             if (writerLevel(chosen) > 0) {
                 level = writerLevel(chosen);
-                if (!input.start(mut parser, mut ops)) {
+                if (!startS2(mut wire, level, mut input, mut parser, mut ops)) {
                     return Ok();
                 }
                 let again = match (leafInfoJson(
@@ -873,29 +923,64 @@ async fn leafRun(
     };
     var plain: AsyncTcpStream? = null;
     var session: TlsStream? = null;
+    var socket: WsWire? = null;
     match (wire) {
         RouteWire.Tcp(s) => { plain = s; }
         RouteWire.Tls(s) => { session = s; }
+        RouteWire.Ws(w) => { socket = w; }
     }
-    let _ = await routeTasks(
-        borrow plain,
-        mut session,
-        mut parser,
-        mut input,
-        id,
-        peerName.view(),
-        shared.get(),
-        borrow commands,
-        borrow answer,
-        borrow out,
-        borrow pending,
-        borrow unanswered,
-        borrow writing,
-        borrow pingSent,
-        if (auto) Some(
-            RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
-        ) else null,
-    );
+    match (socket) {
+        Some(w) => {
+            var ws = w;
+            let _ = await leafWsTasks(
+                mut ws,
+                mut parser,
+                mut input,
+                id,
+                peerName.view(),
+                shared.get(),
+                borrow commands,
+                borrow answer,
+                borrow out,
+                borrow pending,
+                borrow unanswered,
+                borrow writing,
+                borrow pingSent,
+                if (auto) Some(
+                    RouteAuto {
+                        level: writing.clone(),
+                        pingSent: pingSent.clone(),
+                        thresholds: copyU64s(borrow thresholds),
+                    },
+                ) else null,
+            );
+        }
+        null => {
+            let _ = await routeTasks(
+                borrow plain,
+                mut session,
+                mut parser,
+                mut input,
+                id,
+                peerName.view(),
+                shared.get(),
+                borrow commands,
+                borrow answer,
+                borrow out,
+                borrow pending,
+                borrow unanswered,
+                borrow writing,
+                borrow pingSent,
+                if (auto) Some(
+                    RouteAuto {
+                        level: writing.clone(),
+                        pingSent: pingSent.clone(),
+                        thresholds: copyU64s(borrow thresholds),
+                    },
+                ) else null,
+            );
+        }
+    }
     // handleLeafNodeLoop: the other side found a loop; this server waits 30 s before connecting again.
     let text = StringView.fromUtf8(input.refused.view()) ?? "";
     if (text.contains("Loop detected")) {
@@ -907,6 +992,67 @@ async fn leafRun(
         return Ok(30000);
     }
     return Ok(reconnect);
+}
+
+/// routeTasks for a leaf over websocket: the reader, the writer and the pinger as for TLS, with wsLeafPump doing the
+/// socket's I/O (frames both ways).
+async fn leafWsTasks(
+    wire: borrow mut WsWire,
+    parser: borrow mut RouteParser,
+    input: borrow mut RouteIn,
+    id: u64,
+    peerId: StringView,
+    shared: borrow Shared,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    unanswered: borrow Arc<AtomicU64>,
+    writing: borrow Arc<AtomicU64>,
+    pingSent: borrow Arc<AtomicU64>,
+    auto: RouteAuto?,
+) -> Result<void, ServeError> {
+    let inbound = match (Channel<Vector<u8>>.create(64)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let toPump = match (Channel<Vector<u8>>.create(64)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let wirePending = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let none: AsyncTcpStream? = null;
+    // The writer queues plain bytes: the pump frames them, then compresses at `writing`'s level.
+    let unpacked = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+        scope.spawn(
+            async () => await routeReader(
+                borrow none,
+                borrow inbound,
+                parser,
+                input,
+                id,
+                peerId,
+                shared,
+                commands,
+                answer,
+                out,
+                pending,
+                unanswered,
+                borrow auto,
+            ),
+        );
+        scope.spawn(async () => await routeWriter(borrow none, borrow toPump, out, pending, borrow unpacked));
+        scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+        scope.spawn(async () => await wsLeafPump(wire, borrow toPump, borrow wirePending, borrow inbound, writing));
+    });
+    return Ok();
 }
 
 /// A leaf's CONNECT (sendLeafConnect): this server's id and name, whether it is the hub, its cluster, the compression
@@ -1053,6 +1199,25 @@ async fn solicitLeafs(
     return Ok();
 }
 
+/// net.Dial for a name: each of its addresses in turn (localhost's ::1, then 127.0.0.1), until one connects.
+async fn dialHost(host: StringView, port: u16) -> Result<AsyncTcpStream, AsyncError> {
+    let addresses = match (await AsyncDns.resolve(host, port)) {
+        Ok(a) => a,
+        Err(_) => { return await AsyncTcpStream.connect(host, port); }
+    };
+    var last: AsyncError? = null;
+    for (i in 0..addresses.length) {
+        match (await AsyncTcpStream.connectTo(addresses[i])) {
+            Ok(stream) => { return Ok(stream); }
+            Err(e) => { last = e; }
+        }
+    }
+    return match (last) {
+        Some(e) => Err(e),
+        null => await AsyncTcpStream.connect(host, port),
+    };
+}
+
 /// connectToRemoteLeafNode: the remote's URLs in turn, again after each connection ends (the reconnect delay, or 30 s
 /// after a loop was detected).
 async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
@@ -1068,7 +1233,7 @@ async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>
         var delay = shared.get().leafnodes.reconnectMs;
         match (parseRouteUrl(text.view())) {
             Some(url) => {
-                match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
+                match (await dialHost(url.host.view(), url.port)) {
                     Ok(stream) => {
                         let id = shared.get().nextRoute.fetchAdd(1);
                         delay = await leafSolicited(stream, id, index, url, shared.clone(), commands.clone())?;
@@ -1107,6 +1272,57 @@ async fn leafSolicited(
     };
     let accountName = copyText(auth.accounts[account as usize].view());
     var wire = RouteWire.Tcp(stream);
+    // ws:// and wss:// (leafNodeSolicitWSConnection): TLS first when the remote has it, then the upgrade; the hub's
+    // INFO comes framed.
+    let urlText = remoteUrlText(shared.get(), index, url);
+    let isWs = urlText.view().startsWith("ws://") || urlText.view().startsWith("wss://");
+    var wsCompressed = false;
+    if (isWs) {
+        let tcp = match (wire) {
+            RouteWire.Tcp(s) => s,
+            _ => { return Ok(reconnect); }
+        };
+        var plain: AsyncTcpStream? = null;
+        var secure: TlsStream? = null;
+        if (remote.tls.enabled || urlText.view().startsWith("wss://")) {
+            let tlsOptions = remote.tls.copy();
+            let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return Ok(reconnect); }
+            };
+            secure = match (await TlsStream.connectWithin(tcp, borrow config, url.host.view(), remote.tls.timeoutMs)) {
+                Ok(s) => s,
+                Err(e) => {
+                    await leafTlsFailed(e);
+                    return Ok(reconnect);
+                }
+            };
+        } else {
+            plain = tcp;
+        }
+        match (await wsSolicit(
+            plain,
+            secure,
+            url.host.view(),
+            url.port,
+            urlPathOf(urlText.view()),
+            remote.wsCompression,
+            remote.wsNoMasking,
+        )?) {
+            WsSolicited.Upgraded(w) => {
+                wsCompressed = w.compress;
+                wire = RouteWire.Ws(w);
+            }
+            WsSolicited.Failed(e) => {
+                var line = String.create();
+                let _ = line.append("[ERR] Error soliciting websocket connection: ");
+                let _ = line.append(e.view());
+                let _ = line.append("\n");
+                await log(line.view());
+                return Ok(reconnect);
+            }
+        }
+    }
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
     var ops = Vector<RouteOp>.create();
@@ -1125,11 +1341,11 @@ async fn leafSolicited(
         return Ok(reconnect);
     }
     // TLS when the hub requires it, the remote has a tls block, or its URL is tls:// (leafClientHandshakeIfNeeded).
-    let urlText = remoteUrlText(shared.get(), index, url);
-    if (jsonFlag(borrow first, "tls_required") || remote.tls.enabled || urlText.view().startsWith("tls://")) {
+    if (!isWs &&
+        (jsonFlag(borrow first, "tls_required") || remote.tls.enabled || urlText.view().startsWith("tls://"))) {
         let tcp = match (wire) {
             RouteWire.Tcp(s) => s,
-            RouteWire.Tls(_) => { return Ok(reconnect); }
+            _ => { return Ok(reconnect); }
         };
         let tlsOptions = remote.tls.copy();
         let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
@@ -1145,7 +1361,13 @@ async fn leafSolicited(
         };
         wire = RouteWire.Tls(session);
     }
-    let chosen = match (negotiated(remote.compression, info.view(), startNs, borrow remote.rttThresholds)) {
+    // negotiateLeafCompression: no S2 over a websocket that compresses.
+    let chosen = if (wsCompressed) Compression.Off else match (negotiated(
+        remote.compression,
+        info.view(),
+        startNs,
+        borrow remote.rttThresholds,
+    )) {
         Some(c) => c,
         null => {
             await refuseCompression(mut wire, info.view());
@@ -1161,7 +1383,7 @@ async fn leafSolicited(
         if (!await wire.write(mine.view())) {
             return Ok(reconnect);
         }
-        if (!input.start(mut parser, mut ops)) {
+        if (!startS2(mut wire, level, mut input, mut parser, mut ops)) {
             return Ok(reconnect);
         }
         info = match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
@@ -1284,6 +1506,18 @@ async fn leafSolicited(
         jsRules.mapDomain,
     );
     return Ok(reconnect);
+}
+
+/// A URL's path (after its host), or nothing.
+fn urlPathOf(text: StringView) -> StringView {
+    let rest = match (text.indexOf("://")) {
+        Some(at) => text.sliceFrom(at + 3),
+        null => text,
+    };
+    return match (rest.indexOf("/")) {
+        Some(slash) => rest.sliceFrom(slash),
+        null => "",
+    };
 }
 
 /// The URL this connection was made to, as configured (to see its scheme).
