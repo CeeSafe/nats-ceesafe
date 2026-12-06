@@ -3754,9 +3754,69 @@ ns,ns,ns, cs,ns,ns, ns,cs,ns, ns,ns,cs and cs,cs,cs.
 - messages kept while the client is away;
 - a clean session clearing the record.
 
+**Found while closing: a consumer deleted twice at once (clustered JetStream).** paho against an all-nats-ceesafe
+cluster lost its connection when it reconnected a clean session straight after a QoS 1 or 2 subscriber disconnected.
+The new CONNECT's CONNACK came after 5 s, past paho's connect timeout. The old connection's cleanup and the new
+CONNECT both delete the same consumer. Our meta leader proposed both deletes and never answered the second, so the
+MQTT request timed out.
+
+nats-server's jsClusteredConsumerDeleteRequest finds the first delete in flight (consumerAssignmentOrInflight) and
+answers "consumer not found" at once. Ours now marks the assignment when its removal is proposed, and a second
+delete gets that answer. The marks clear when the meta leadership changes, as Go's inflight proposals do.
+
+Not fixed: when two requests share one reply subject on different servers, the answers of our clustered API reach
+only the asking connection, while nats-server publishes each to every subscriber. Clients use a unique inbox per
+request, so only a probe sees this.
+
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
 cluster; and the raw WebSocket and MQTT transcripts are the same.
+
+### Phase 5: where it stands (2026-12-07)
+
+All six steps are done:
+- WebSocket clients: the upgrade and its refusals, frames, TLS, cookies and browser detection, and permessage-deflate;
+- leaf nodes over WebSocket, both ways;
+- MQTT 3.1.1: QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages and permissions, kept in
+  JetStream as nats-server keeps them;
+- MQTT over WebSocket;
+- MQTT in a cluster.
+
+**Done when:**
+1. **nats.go over WebSocket.** kvcheck over `ws://` gives nats-server's 277 lines, plain and with compression, alone
+   (the regression's ws suite). It gives the same in a three-server cluster with the client on n2 over ws
+   (`kvcheck/clusterws.sh`), identical on ns,ns,ns, cs,ns,ns, ns,cs,ns, ns,ns,cs and cs,cs,cs. nats-server's ws
+   output is the same as its TCP output, alone and clustered. The leaf-over-ws probes give the same result in all
+   three pairings.
+2. **The MQTT client.** paho.mqtt.golang's program (`mqtt/paho`: QoS 0, wildcards, QoS 1 and 2, a persistent
+   session, wills at QoS 0 and 1, takeovers, retained messages, refused client IDs) gives the same output against
+   both servers in each setup:
+   - alone (`paho.sh`);
+   - over WebSocket (`pahows.sh`);
+   - in a three-server cluster with the MQTT streams R3 (`pahocl.sh`), over TCP on n1 and over ws on n2, identical
+     on all four mixes against the all-nats-server output.
+3. **The raw transcripts.** These are the same against both servers:
+   - the WebSocket upgrade and frames;
+   - MQTT packets (`raw.py`);
+   - QoS (`qos.py`);
+   - retained messages (`retain.py`);
+   - monitoring (`mon.py`);
+   - the ws close frames (`wsclose.py`);
+   - MQTT in a cluster (`cluster.py`, all five mixes).
+
+Found while closing: a consumer deleted twice at once got no second answer in clustered JetStream (above).
+
+Still open from phase 5:
+- **WebSocket:** gossip of `ws_connect_urls`, `X-Forwarded-For`, the slow consumer's close status, a close frame when
+  a websocket leaf ends.
+- **MQTT:**
+  - `js_domain`, the flappers' jail, the "Replacing old client" warning, and Go's sid forms;
+  - a subscription's deny list applied to its deliveries and to retained messages;
+  - the retained messages' recheck after a permission reload;
+  - Go's per-server ephemeral consumer on `$MQTT_rmsgs`;
+  - Sparkplug B;
+  - replicas counting a route host's resolved addresses;
+  - MQTT connection log lines.
 
 ## Later phases
 
