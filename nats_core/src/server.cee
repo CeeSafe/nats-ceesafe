@@ -52,6 +52,8 @@ public struct ServerOptions {
     public gateway: GatewayOptions;
     /// JetStream (PLAN.md, phase 4).
     public jetstream: JetStreamOptions;
+    /// WebSocket clients (PLAN.md, phase 5).
+    public websocket: WebsocketOptions;
     /// system_account (empty: $SYS), and no_system_account.
     public systemAccount: String;
     public noSystemAccount: bool;
@@ -95,6 +97,7 @@ public struct ServerOptions {
         leafnodes: noLeafnodes(),
         gateway: noGateway(),
         jetstream: noJetStream(),
+        websocket: noWebsocket(),
         systemAccount: String.create(),
         noSystemAccount: false,
         operatorJwt: String.create(),
@@ -157,6 +160,14 @@ struct Shared {
     /// The cluster a leaf CONNECT names without a cluster port: the cluster's name, else the gateway's, else (with
     /// leaf remotes, leafNoCluster) server_name.
     leafClusterName: String;
+    /// The websocket block (PLAN.md, phase 5), its port's TLS configuration, and the host and port its clients' INFO
+    /// names.
+    websocket: WebsocketOptions;
+    wsTls: TlsConfig?;
+    wsHost: Vector<u8>;
+    wsPort: u16;
+    /// Client ids, for plain and websocket clients alike (c.cid).
+    clientIds: AtomicU64;
 }
 
 /// Route connections' ids, apart from the clients' (which count up from 1).
@@ -364,6 +375,30 @@ public struct Settings {
     /// INFO's auth_required: off when there is a no_auth_user, though CONNECT is still checked.
     infoAuthRequired: bool;
     maxConnections: i64;
+    /// The settings websocket clients get, when there is a websocket port: the block's authorization (when it has
+    /// one), auth timeout and ping interval in place of the server's.
+    ws: Arc<Settings>?;
+    /// Whether these are a websocket client's: INFO then names the websocket port.
+    isWs: bool;
+    /// The INFO after the first PONG's auth_required: the server's, whatever a websocket block overrides (that INFO is
+    /// the server's own).
+    connectInfoAuth: bool;
+}
+
+/// The settings for a client: a websocket client's, or the others'.
+fn clientSettings(shared: borrow Shared, ws: bool) -> Arc<Settings> {
+    let main = settingsOf(shared);
+    if (!ws) {
+        return main;
+    }
+    let mine: Arc<Settings>? = match (borrow main.get().ws) {
+        Some(w) => w.clone(),
+        null => null,
+    };
+    return match (mine) {
+        Some(w) => w,
+        null => main,
+    };
 }
 
 /// The settings now in force. The lock is held only to clone or replace the Arc, so this never waits long.
@@ -398,6 +433,45 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         tlsTimeoutMs: options.tls.timeoutMs,
         infoAuthRequired: options.auth.required() && options.auth.noAuthUser.view().length() == 0,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        ws: if (options.websocket.port != 0) match (Arc<Settings>.create(wsSettingsFrom(options, authTimeoutMs)?)) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        } else null,
+        isWs: false,
+        connectInfoAuth: options.auth.required(),
+    });
+}
+
+/// A websocket client's settings (createWSClient, processClientOrLeafAuthentication): with an authorization override,
+/// the block's user, password, token and no_auth_user in place of the server's; INFO's auth_required as CONNECT's.
+fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<Settings, ServeError> {
+    let ws = borrow options.websocket;
+    var auth = copyAuth(borrow options.auth)?;
+    let override = wsAuthOverride(ws);
+    if (override) {
+        auth.user = copyText(ws.user.view());
+        auth.pass = copyText(ws.pass.view());
+        auth.token = copyText(ws.token.view());
+        auth.noAuthUser = copyText(ws.noAuthUser.view());
+    }
+    let required = options.auth.required() || override;
+    return Ok(Settings {
+        maxPayload: options.maxPayload,
+        maxControlLine: options.maxControlLine,
+        pingIntervalMs: if (ws.pingIntervalMs > 0) ws.pingIntervalMs else options.pingIntervalMs,
+        maxPingsOut: options.maxPingsOut,
+        auth: auth,
+        authRequired: required,
+        nonceRequired: options.auth.hasNkeys(),
+        authTimeoutMs: if (ws.authTimeoutMs > 0) ws.authTimeoutMs else authTimeoutMs,
+        tls: null,
+        tlsVerify: false,
+        tlsTimeoutMs: options.tls.timeoutMs,
+        infoAuthRequired: required,
+        maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        ws: null,
+        isWs: true,
+        connectInfoAuth: options.auth.required(),
     });
 }
 
@@ -657,13 +731,13 @@ fn infoLine(
     w.extend(",\"version\":\"".bytes())?;
     w.extend(PROTOCOL_VERSION.bytes())?;
     w.extend("\",\"proto\":1,\"host\":".bytes())?;
-    jsonString(mut w, shared.host.view())?;
+    jsonString(mut w, if (cfg.isWs) shared.wsHost.view() else shared.host.view())?;
     w.extend(",\"port\":".bytes())?;
-    appendDecimal(mut w, shared.port as u64)?;
+    appendDecimal(mut w, if (cfg.isWs) shared.wsPort as u64 else shared.port as u64)?;
     w.extend(",\"headers\":true".bytes())?;
     // With a no_auth_user, nats-server leaves auth_required out of the first INFO only (createClientEx clears it
     // in that INFO's copy); the one after the first PING has it.
-    if (if (connectInfo) cfg.authRequired else cfg.infoAuthRequired) {
+    if (if (connectInfo) cfg.connectInfoAuth else cfg.infoAuthRequired) {
         w.extend(",\"auth_required\":true".bytes())?;
     }
     if (cfg.tls.isSome()) {
@@ -671,6 +745,9 @@ fn infoLine(
         if (cfg.tlsVerify) {
             w.extend(",\"tls_verify\":true".bytes())?;
         }
+    }
+    if (cfg.isWs && shared.wsTls.isSome()) {
+        w.extend(",\"tls_required\":true,\"tls_available\":true".bytes())?;
     }
     w.extend(",\"max_payload\":".bytes())?;
     appendDecimal(mut w, truncate<u64>(cfg.maxPayload))?;
@@ -689,7 +766,8 @@ fn infoLine(
         w.extend(",\"cluster\":".bytes())?;
         jsonString(mut w, clusterName(shared).view().bytes())?;
         infoDomain(mut w, shared)?;
-        match (if (shared.cluster.noAdvertise) null else knownUrls(shared)) {
+        // A websocket client's connect_urls are the cluster's websocket URLs (not gossiped yet: none).
+        match (if (shared.cluster.noAdvertise || cfg.isWs) null else knownUrls(shared)) {
             Some(urls) => {
                 w.extend(",\"connect_urls\":[".bytes())?;
                 for (i in 0..urls.length) {
@@ -809,6 +887,8 @@ struct Session {
     expiry: u64;
     /// Its account's connection limit (an account JWT's conn), -1 for none.
     accountConnLimit: i64;
+    /// A websocket client's cookies, for the credentials its CONNECT leaves out.
+    cookies: WsCookies?;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -899,7 +979,7 @@ async fn handle(
 ) -> Result<Next, ServeError> {
     match (op) {
         Op.Connect(json) => {
-            let o = match (parseConnect(json.view())) {
+            var o = match (parseConnect(json.view())) {
                 Ok(o) => o,
                 Err(ConnectError.Invalid) => {
                     session.closeReason = CLOSED_PROTOCOL;
@@ -907,6 +987,24 @@ async fn handle(
                 }
                 Err(ConnectError.NoMemory) => { return Err(ServeError.NoMemory); }
             };
+            // A websocket client's cookies, for what CONNECT leaves out (processConnect).
+            match (borrow session.cookies) {
+                Some(c) => {
+                    if (o.jwt.view().length() == 0) {
+                        o.jwt = copyText(c.jwt.view());
+                    }
+                    if (o.user.view().length() == 0) {
+                        o.user = copyText(c.user.view());
+                    }
+                    if (o.pass.view().length() == 0) {
+                        o.pass = copyText(c.pass.view());
+                    }
+                    if (o.authToken.view().length() == 0) {
+                        o.authToken = copyText(c.token.view());
+                    }
+                }
+                null => {}
+            }
             if (cfg.authRequired && !session.connected) {
                 // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
                 var needsBcrypt = isBcrypt(
@@ -1262,11 +1360,14 @@ async fn reader(
     permits: borrow Arc<PermitSlot>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
+    ws: borrow (WsConn?),
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<void, ServeError> {
+    let isWs = ws.isSome();
     var parser = Parser.create();
     // The settings in force; a reload moves the generation, and the reader then takes the new ones (max_payload
     // applies to existing clients, as nats-server's maxPayloadOption does).
-    var settings = settingsOf(shared);
+    var settings = clientSettings(shared, isWs);
     var generation = shared.generation.load();
     parser.setMaxPayload(settings.get().maxPayload);
     parser.setMaxControlLine(settings.get().maxControlLine);
@@ -1291,6 +1392,10 @@ async fn reader(
         maxSubs: -1,
         expiry: 0,
         accountConnLimit: -1,
+        cookies: match (ws) {
+            Some(w) => copyCookies(borrow w.cookies),
+            null => null,
+        },
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -1338,7 +1443,7 @@ async fn reader(
         }
         if (shared.generation.load() != generation) {
             generation = shared.generation.load();
-            settings = settingsOf(shared);
+            settings = clientSettings(shared, isWs);
             parser.setMaxPayload(settings.get().maxPayload);
             parser.setMaxControlLine(settings.get().maxControlLine);
         }
@@ -1445,6 +1550,10 @@ async fn reader(
         Err(_) => { return Err(ServeError.NoMemory); }
     }
     let _ = await commands.sendAsync(Batch { from: id, cmds: gone });
+    // Why, for a websocket client's close frame (the pinger may have said already).
+    if (session.closeReason != CLOSED_CLIENT) {
+        endReason.get().store(session.closeReason as u64);
+    }
     out.close();
     return Ok();
 }
@@ -1612,8 +1721,9 @@ async fn pinger(
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
     endReason: borrow Arc<AtomicU64>,
+    ws: bool,
 ) -> Result<bool, ServeError> {
-    let initial = settingsOf(shared);
+    let initial = clientSettings(shared, ws);
     var interval = initial.get().pingIntervalMs * 1000000;
     let start = Clock.monotonicNanos();
     var pingAt = start + interval;
@@ -1701,7 +1811,7 @@ async fn pinger(
                 }
                 if (at >= pingAt) {
                     // ping_interval and ping_max as they are now: a reload applies at the next ping.
-                    let current = settingsOf(shared);
+                    let current = clientSettings(shared, ws);
                     interval = current.get().pingIntervalMs * 1000000;
                     let maxPingsOut = current.get().maxPingsOut;
                     let needRtt = lastPing == 0 || at - lastPing > 3600000000000;
@@ -1746,7 +1856,112 @@ async fn readAndWrite(
     permits: borrow Arc<PermitSlot>,
     lastIn: borrow Arc<AtomicU64>,
     connected: borrow Channel<u64>,
+    ws: borrow (WsConn?),
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
+    match (ws) {
+        Some(conn) => {
+            // A websocket client: the reader takes what the frames carry.
+            let inbound = match (Channel<Vector<u8>>.create(64)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            match (session) {
+                Some(tlsSession) => {
+                    let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                        scope.spawn(
+                            async () => await reader(
+                                null,
+                                borrow inbound,
+                                shared,
+                                id,
+                                clientIp,
+                                nonce,
+                                commands,
+                                answer,
+                                out,
+                                pending,
+                                pingsOut,
+                                rttStart,
+                                permits,
+                                lastIn,
+                                connected,
+                                ws,
+                                endReason,
+                            ),
+                        );
+                        scope.spawn(
+                            async () => await wsTlsPump(
+                                mut tlsSession,
+                                out,
+                                pending,
+                                borrow inbound,
+                                conn,
+                                endReason,
+                                clientSettings(shared, true).get().maxPayload,
+                            ),
+                        );
+                    });
+                }
+                null => {
+                    match (stream) {
+                        Some(plain) => {
+                            let control = match (Channel<Vector<u8>>.create(16)) {
+                                Ok(c) => c,
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            };
+                            let _ = await Async.scope(ServeError.NoMemory, (scope) => {
+                                scope.spawn(
+                                    async () => await reader(
+                                        null,
+                                        borrow inbound,
+                                        shared,
+                                        id,
+                                        clientIp,
+                                        nonce,
+                                        commands,
+                                        answer,
+                                        out,
+                                        pending,
+                                        pingsOut,
+                                        rttStart,
+                                        permits,
+                                        lastIn,
+                                        connected,
+                                        ws,
+                                        endReason,
+                                    ),
+                                );
+                                scope.spawn(
+                                    async () => await wsReadPlain(
+                                        plain,
+                                        conn,
+                                        clientSettings(shared, true).get().maxPayload,
+                                        borrow inbound,
+                                        borrow control,
+                                        endReason,
+                                    ),
+                                );
+                                scope.spawn(
+                                    async () => await wsWritePlain(
+                                        plain,
+                                        out,
+                                        pending,
+                                        borrow control,
+                                        conn,
+                                        endReason,
+                                    ),
+                                );
+                            });
+                        }
+                        null => {}
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        null => {}
+    }
     match (session) {
         Some(tlsSession) => {
             let inbound = match (Channel<Vector<u8>>.create(64)) {
@@ -1771,6 +1986,8 @@ async fn readAndWrite(
                         permits,
                         lastIn,
                         connected,
+                        ws,
+                        endReason,
                     ),
                 );
                 scope.spawn(async () => await tlsPump(mut tlsSession, out, pending, borrow inbound));
@@ -1797,6 +2014,8 @@ async fn readAndWrite(
                                 permits,
                                 lastIn,
                                 connected,
+                                ws,
+                                endReason,
                             ),
                         );
                         scope.spawn(async () => await writer(plain, out, pending));
@@ -1809,6 +2028,31 @@ async fn readAndWrite(
     return Ok(true);
 }
 
+/// A client's address (c.host, c.port).
+struct Peer {
+    ip: Vector<u8>;
+    port: u16;
+}
+
+fn peerOf(stream: borrow AsyncTcpStream) -> Result<Peer, ServeError> {
+    let _ = stream.setNoDelay(true);
+    var peer = Peer { ip: Vector<u8>.create(), port: 0 };
+    match (stream.peerAddress()) {
+        Ok(a) => {
+            peer.port = match (a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
+            match (appendIp(mut peer.ip, a)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
+        Err(_) => {}
+    }
+    return Ok(peer);
+}
+
 /// A client connection, counted while it is open; past max_connections it gets INFO and an -ERR, and is not
 /// counted (createClientEx).
 async fn connection(
@@ -1817,6 +2061,60 @@ async fn connection(
     shared: Arc<Shared>,
     commands: Channel<Batch>,
 ) -> Result<void, ServeError> {
+    let peer = peerOf(borrow stream)?;
+    return await admitted(stream, null, peer, id, shared, commands, null);
+}
+
+/// A connection on the websocket port (startWebsocketServer's handler): TLS first when the port has it, then HTTP
+/// until a request upgrades. A client then goes on as any client (createWSClient).
+async fn wsConnection(
+    stream: AsyncTcpStream,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    let peer = peerOf(borrow stream)?;
+    var plain: AsyncTcpStream? = stream;
+    var secure: TlsStream? = null;
+    let s = shared.get();
+    match (borrow s.wsTls) {
+        Some(config) => {
+            let tcp = match (replace(mut plain, null)) {
+                Some(t) => t,
+                null => { return Ok(); }
+            };
+            let within = if (s.websocket.handshakeTimeoutMs > 0) s.websocket.handshakeTimeoutMs else 86400000;
+            secure = match (await TlsStream.acceptWithin(tcp, config, within)) {
+                Ok(session) => session,
+                Err(_) => { return Ok(); }
+            };
+        }
+        null => {}
+    }
+    let upgraded = await wsHandshake(
+        borrow plain,
+        mut secure,
+        borrow s.websocket,
+        s.wsTls.isSome(),
+        s.leafnodes.port != 0,
+    )?;
+    let conn = match (upgraded) {
+        WsUpgraded.Client(c) => c,
+        _ => { return Ok(); }
+    };
+    return await admitted(plain, secure, peer, id, shared, commands, conn);
+}
+
+/// A client counted while it is open, unless max_connections is reached.
+async fn admitted(
+    plain: AsyncTcpStream?,
+    secure: TlsStream?,
+    peer: Peer,
+    id: u64,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+    ws: WsConn?,
+) -> Result<void, ServeError> {
     let counter = shared.get().connections.clone();
     let before = counter.get().fetchAdd(1);
     let max = settingsOf(shared.get()).get().maxConnections;
@@ -1824,7 +2122,7 @@ async fn connection(
     if (!admitted) {
         let _ = counter.get().fetchSub(1);
     }
-    let result = await connectionBody(stream, id, shared, commands, admitted);
+    let result = await connectionBody(plain, secure, peer, id, shared, commands, admitted, ws);
     if (admitted) {
         let _ = counter.get().fetchSub(1);
     }
@@ -1832,31 +2130,23 @@ async fn connection(
 }
 
 async fn connectionBody(
-    stream: AsyncTcpStream,
+    plainIn: AsyncTcpStream?,
+    secureIn: TlsStream?,
+    peer: Peer,
     id: u64,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     admitted: bool,
+    ws: WsConn?,
 ) -> Result<void, ServeError> {
-    let _ = stream.setNoDelay(true);
-    var clientIp = Vector<u8>.create();
-    var clientPort: u16 = 0;
-    match (stream.peerAddress()) {
-        Ok(a) => {
-            clientPort = match (a) {
-                SocketAddress.V4(_, p) => p,
-                SocketAddress.V6(_, p, _) => p,
-            };
-            match (appendIp(mut clientIp, a)) {
-                Ok() => {}
-                Err(_) => { return Err(ServeError.NoMemory); }
-            }
-        }
-        Err(_) => {}
-    }
+    var plain = plainIn;
+    var secure = secureIn;
+    let isWs = ws.isSome();
+    let clientIp = peer.ip;
+    let clientPort = peer.port;
     // generateNonce, when there are nkey users: the client signs it in CONNECT.
     var nonce = Vector<u8>.create();
-    let settings = settingsOf(shared.get());
+    let settings = clientSettings(shared.get(), isWs);
     if (settings.get().nonceRequired) {
         nonce = match (newNonce()) {
             Ok(n) => n,
@@ -1867,17 +2157,29 @@ async fn connectionBody(
         Ok(line) => line,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    match (await stream.write(info.view())) {
-        Ok() => {}
-        Err(_) => { return Ok(); }
-    }
-    if (!admitted) {
-        let _ = await stream.write("-ERR 'maximum connections exceeded'\r\n".bytes());
+    let first = if (isWs) match (wsMessageFor(info.view(), borrow ws)) {
+        Ok(f) => f,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    } else info;
+    if (!(await wsWrite(borrow plain, mut secure, first.view()))) {
         return Ok();
     }
-    // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout.
-    var plain: AsyncTcpStream? = stream;
-    var secure: TlsStream? = null;
+    if (!admitted) {
+        let refusal = "-ERR 'maximum connections exceeded'\r\n".bytes();
+        if (isWs) {
+            match (wsMessageFor(refusal, borrow ws)) {
+                Ok(f) => { let _ = await wsWrite(borrow plain, mut secure, f.view()); }
+                Err(_) => {}
+            }
+            let close = closeFrame(WS_CLOSE_POLICY, "Maximum Connections Exceeded".bytes());
+            let _ = await wsWrite(borrow plain, mut secure, close.view());
+        } else {
+            let _ = await wsWrite(borrow plain, mut secure, refusal);
+        }
+        return Ok();
+    }
+    // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout. (A
+    // websocket client's TLS came before its HTTP request, and its settings have none here.)
     match (borrow settings.get().tls) {
         Some(config) => {
             let tcp = match (replace(mut plain, null)) {
@@ -1941,6 +2243,7 @@ async fn connectionBody(
         ip: copyText(StringView.fromUtf8(clientIp.view()) ?? ""),
         port: clientPort,
         startNs: nowNs(),
+        ws: isWs,
     };
     match (register.push(Cmd.Register(id, handle))) {
         Ok() => {}
@@ -1974,6 +2277,8 @@ async fn connectionBody(
             borrow permits,
             borrow lastIn,
             borrow connectSignal,
+            borrow ws,
+            borrow endReason,
         ),
         async () => await pinger(
             s,
@@ -1985,6 +2290,7 @@ async fn connectionBody(
             borrow lastIn,
             borrow connectSignal,
             borrow endReason,
+            isWs,
         ),
     );
     // However the connection ended (the client, an error, or the router cutting it off), the router forgets it. When
@@ -2003,14 +2309,28 @@ async fn acceptLoop(
     shared: borrow Arc<Shared>,
     commands: borrow Channel<Batch>,
 ) -> Result<void, ServeError> {
-    var next: u64 = 1;
     loop {
         let stream = await listener.accept()?;
-        let id = next;
-        next += 1;
+        let id = shared.get().clientIds.fetchAdd(1);
         let mine = commands.clone();
         let sharedHere = shared.clone();
         await set.spawnSend(async move () => await connection(stream, id, sharedHere, mine))?;
+    }
+}
+
+/// The websocket port's accept loop: its clients take ids with the others.
+async fn wsAcceptLoop(
+    listener: borrow AsyncTcpListener,
+    set: borrow TaskSet<ServeError>,
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+) -> Result<void, ServeError> {
+    loop {
+        let stream = await listener.accept()?;
+        let id = shared.get().clientIds.fetchAdd(1);
+        let mine = commands.clone();
+        let sharedHere = shared.clone();
+        await set.spawnSend(async move () => await wsConnection(stream, id, sharedHere, mine))?;
     }
 }
 
@@ -2106,6 +2426,43 @@ public struct Server {
                 Err(_) => { return Err(ServeError.Tls); }
             };
         }
+        // The websocket port (startWebsocketServer), before the routes as nats-server starts it.
+        var wsTls: TlsConfig? = null;
+        if (options.websocket.port != 0 && options.websocket.tls.enabled) {
+            let wsTlsOptions = borrow options.websocket.tls;
+            wsTls = match (await Async.blocking(() => serverTlsConfig(wsTlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.Tls); }
+            };
+        }
+        let wsHost = copyText(
+            if (options.websocket.host.view().length() == 0) "0.0.0.0" else options.websocket.host.view(),
+        );
+        var wsListener: AsyncTcpListener? = null;
+        var wsPort: u16 = 0;
+        if (options.websocket.port != 0) {
+            let wanted: u16 = if (options.websocket.port < 0) 0 else checkedTruncate<u16>(options.websocket.port) ?? 0;
+            let l = match (AsyncTcpListener.bind(wsHost.view(), wanted)) {
+                Ok(l) => l,
+                Err(_) => {
+                    await log("[FTL] Unable to listen for websocket connections\n");
+                    return Err(ServeError.Closed);
+                }
+            };
+            wsPort = l.port()?;
+            wsListener = l;
+            var line = String.create();
+            let _ = line.append("[INF] Listening for websocket clients on ");
+            let _ = line.append(if (wsTls.isSome()) "wss://" else "ws://");
+            let _ = line.append(wsHost.view());
+            let _ = line.append(":");
+            let _ = line.appendNumber(wsPort as u64);
+            let _ = line.append("\n");
+            await log(line.view());
+            if (wsTls.isNull()) {
+                await log("[WRN] Websocket not configured with TLS. DO NOT USE IN PRODUCTION!\n");
+            }
+        }
         let pinned = copyTexts(borrow clusterCopy.accounts)?;
         let shared = match (Arc<Shared>.create(Shared {
             serverId: serverId,
@@ -2147,6 +2504,14 @@ public struct Server {
                 Ok(c) => c,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
+            websocket: copyWebsocket(borrow options.websocket),
+            wsTls: wsTls,
+            wsHost: match (bytesOf(wsHost.view())) {
+                Ok(b) => b,
+                Err(e) => { return Err(e); }
+            },
+            wsPort: wsPort,
+            clientIds: AtomicU64.create(1),
             maxPayload: options.maxPayload,
             jetstream: options.jetstream.enabled,
             jsDomain: copyText(options.jetstream.domain.view()),
@@ -2367,6 +2732,9 @@ public struct Server {
                 if (options.auth.system != NO_SYSTEM) options.auth.accounts[options.auth.system as usize].view()
                     else "",
             ),
+            websocket: copyWebsocket(borrow options.websocket),
+            wsHost: copyText(StringView.fromUtf8(shared.get().wsHost.view()) ?? ""),
+            wsPort: shared.get().wsPort,
         })) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -2471,6 +2839,14 @@ public struct Server {
                     async (set) => await acceptLoop(listener, set, borrow shared, borrow commands),
                 ),
             );
+            s.spawn(async () => match (borrow wsListener) {
+                Some(l) => await Async.tasks(
+                    1000000,
+                    ServeError.NoMemory,
+                    async (set) => await wsAcceptLoop(l, set, borrow shared, borrow commands),
+                ),
+                null => Ok(),
+            });
             s.spawn(async () => match (borrow monitorListener) {
                 Some(l) => await serveMonitor(l, info.clone(), monitorCommands.clone()),
                 null => Ok(),
@@ -2842,6 +3218,12 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
         if (!allowed) {
             return refusal("NoAuthUser", oldNoAuth, newNoAuth);
         }
+    }
+    // Any change to the websocket block but its TLS files (diffOptions' "websocket").
+    let oldWs = wsReloadText(borrow old.websocket);
+    let newWs = wsReloadText(borrow new.websocket);
+    if (oldWs.view() != newWs.view()) {
+        return refusal("Websocket", oldWs.view(), newWs.view());
     }
     if (accountsText(old).view() != accountsText(new).view()) {
         var s = String.create();

@@ -1,0 +1,1951 @@
+// WebSocket clients (PLAN.md, phase 5 step 1; nats-server's server/websocket.go).
+//
+// The websocket port speaks HTTP/1.1 until a request asks to upgrade (RFC 6455 §4.2): a GET with `Upgrade: websocket`,
+// `Connection: Upgrade`, a 16-byte `Sec-WebSocket-Key` and `Sec-WebSocket-Version: 13`, from an allowed origin. A
+// refused request gets net/http's http.Error reply, and the connection stays open for another request, as net/http
+// keeps it. After the 101 reply the connection is a client connection whose bytes travel in binary frames: the client
+// masks what it sends (unless it asked for `Nats-No-Masking: true`), the server never does. What the server sends a
+// browser (a `Mozilla/` user agent) is cut into messages of at most 4 KiB.
+//
+// A connection's frames are read by a decoder in front of the client's reader, and what the client is sent is framed
+// by its writer. A close frame from the client is answered with the same status; a framing error gets a close frame
+// with status 1002 (protocol error) and its reason; a connection the server ends gets one with the status and text of
+// its reason (wsEnqueueCloseMessage).
+
+import encoding.Base64;
+import tls.TlsConfig;
+import tls.TlsStream;
+import tls.TlsError;
+
+const WS_GUID: StringView = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_FRAME_FOR_BROWSERS: usize = 4096;
+const WS_MAX_CONTROL_PAYLOAD: u64 = 125;
+/// net/http's DefaultMaxHeaderBytes, with the 4096 bytes of slack its reader allows.
+const WS_MAX_HEADER_BYTES: usize = 1052672;
+/// What the reader takes at once (its buffer is 64 KiB).
+const WS_INBOUND_CHUNK: usize = 65536;
+
+const WS_OP_CONTINUATION: u8 = 0;
+const WS_OP_TEXT: u8 = 1;
+const WS_OP_BINARY: u8 = 2;
+const WS_OP_CLOSE: u8 = 8;
+const WS_OP_PING: u8 = 9;
+const WS_OP_PONG: u8 = 10;
+
+const WS_CLOSE_NORMAL: u16 = 1000;
+const WS_CLOSE_GOING_AWAY: u16 = 1001;
+const WS_CLOSE_PROTOCOL: u16 = 1002;
+const WS_CLOSE_NO_STATUS: u16 = 1005;
+const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007;
+const WS_CLOSE_POLICY: u16 = 1008;
+const WS_CLOSE_TOO_BIG: u16 = 1009;
+const WS_CLOSE_INTERNAL: u16 = 1011;
+
+/// The websocket block (opts.go parseWebsocket).
+public struct WebsocketOptions {
+    public host: String;
+    /// The port: 0 for none, -1 for any free one.
+    public port: i64;
+    public advertise: String;
+    public noTls: bool;
+    public tls: TlsOptions;
+    public sameOrigin: bool;
+    public allowedOrigins: Vector<String>;
+    /// How long a request may take to arrive (net/http's ReadTimeout); 0 for no limit.
+    public handshakeTimeoutMs: u64;
+    public compression: bool;
+    /// The block's own authorization: a user and password, or a token, for websocket clients instead of the server's.
+    public user: String;
+    public pass: String;
+    public token: String;
+    /// Its timeout; 0 for the server's.
+    public authTimeoutMs: u64;
+    public noAuthUser: String;
+    /// The cookies that stand in for CONNECT's jwt, user, pass and auth_token.
+    public jwtCookie: String;
+    public userCookie: String;
+    public passCookie: String;
+    public tokenCookie: String;
+    /// Headers added to the 101 reply.
+    public headerNames: Vector<String>;
+    public headerValues: Vector<String>;
+    /// ping_interval for websocket clients; 0 for the server's.
+    public pingIntervalMs: u64;
+}
+
+public fn noWebsocket() -> WebsocketOptions => WebsocketOptions {
+    host: String.create(),
+    port: 0,
+    advertise: String.create(),
+    noTls: false,
+    tls: TlsOptions.none(),
+    sameOrigin: false,
+    allowedOrigins: Vector<String>.create(),
+    handshakeTimeoutMs: 0,
+    compression: false,
+    user: String.create(),
+    pass: String.create(),
+    token: String.create(),
+    authTimeoutMs: 0,
+    noAuthUser: String.create(),
+    jwtCookie: String.create(),
+    userCookie: String.create(),
+    passCookie: String.create(),
+    tokenCookie: String.create(),
+    headerNames: Vector<String>.create(),
+    headerValues: Vector<String>.create(),
+    pingIntervalMs: 0,
+};
+
+fn copyStrings(list: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        let _ = out.push(copyText(list[i].view()));
+    }
+    return out;
+}
+
+fn copyWebsocket(w: borrow WebsocketOptions) -> WebsocketOptions => WebsocketOptions {
+    host: copyText(w.host.view()),
+    port: w.port,
+    advertise: copyText(w.advertise.view()),
+    noTls: w.noTls,
+    tls: w.tls.copy(),
+    sameOrigin: w.sameOrigin,
+    allowedOrigins: copyStrings(borrow w.allowedOrigins),
+    handshakeTimeoutMs: w.handshakeTimeoutMs,
+    compression: w.compression,
+    user: copyText(w.user.view()),
+    pass: copyText(w.pass.view()),
+    token: copyText(w.token.view()),
+    authTimeoutMs: w.authTimeoutMs,
+    noAuthUser: copyText(w.noAuthUser.view()),
+    jwtCookie: copyText(w.jwtCookie.view()),
+    userCookie: copyText(w.userCookie.view()),
+    passCookie: copyText(w.passCookie.view()),
+    tokenCookie: copyText(w.tokenCookie.view()),
+    headerNames: copyStrings(borrow w.headerNames),
+    headerValues: copyStrings(borrow w.headerValues),
+    pingIntervalMs: w.pingIntervalMs,
+};
+
+/// Whether the block overrides the server's authorization for websocket clients (wsConfigAuth).
+fn wsAuthOverride(w: borrow WebsocketOptions) -> bool => w.user.view().length() > 0 ||
+    w.token.view().length() > 0 || w.noAuthUser.view().length() > 0;
+
+fn boolValue(v: borrow ConfValue, key: StringView) -> Result<bool, ConfError> {
+    return match (v) {
+        ConfValue.Bool(b) => Ok(*b),
+        _ => Err(configError("'", key, "' needs true or false")),
+    };
+}
+
+/// opts.go parseWebsocket.
+fn websocketBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected websocket to be a map, got ", goTypeOf(v), "")); }
+    };
+    let ws = borrow mut options.websocket;
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        let value = m.valueAt(i);
+        if (k == "listen") {
+            var port: u16 = 0;
+            hostPort(value, mut ws.host, mut port)?;
+            ws.port = port as i64;
+        } else if (k == "port") {
+            ws.port = intOf(value, k)?;
+        } else if (k == "host" || k == "net") {
+            ws.host = textValue(value, k)?;
+        } else if (k == "advertise") {
+            ws.advertise = textValue(value, k)?;
+        } else if (k == "no_tls") {
+            ws.noTls = boolValue(value, k)?;
+        } else if (k == "tls") {
+            let t = tlsOptionsOf(value, false)?;
+            let _ = serverTlsConfig(borrow t)?;
+            ws.tls = t;
+        } else if (k == "same_origin") {
+            ws.sameOrigin = boolValue(value, k)?;
+        } else if (k == "allowed_origins" || k == "allowed_origin" || k == "allow_origins" || k == "allow_origin" ||
+            k == "origins" || k == "origin") {
+            ws.allowedOrigins = match (value) {
+                ConfValue.Array(_) => textList(value, k)?,
+                _ => {
+                    var one = Vector<String>.create();
+                    let _ = one.push(textValue(value, k)?);
+                    one
+                },
+            };
+        } else if (k == "handshake_timeout") {
+            ws.handshakeTimeoutMs = match (value) {
+                ConfValue.Int(n) => (checkedTruncate<u64>(n) ?? 0) * 1000,
+                ConfValue.Str(s) => match (parseDurationMs(s.view())) {
+                    Some(ms) => ms,
+                    null => { return Err(configError("time: invalid duration ", q(s.view()).view(), "")); }
+                },
+                _ => {
+                    return Err(configError("error parsing handshake timeout: unsupported type ", goTypeOf(value), ""));
+                }
+            };
+        } else if (k == "compress" || k == "compression") {
+            ws.compression = boolValue(value, k)?;
+        } else if (k == "authorization" || k == "authentication") {
+            wsAuthorization(value, mut ws)?;
+        } else if (k == "jwt_cookie") {
+            ws.jwtCookie = textValue(value, k)?;
+        } else if (k == "user_cookie") {
+            ws.userCookie = textValue(value, k)?;
+        } else if (k == "pass_cookie") {
+            ws.passCookie = textValue(value, k)?;
+        } else if (k == "token_cookie") {
+            ws.tokenCookie = textValue(value, k)?;
+        } else if (k == "no_auth_user") {
+            ws.noAuthUser = textValue(value, k)?;
+        } else if (k == "headers") {
+            let hm = match (value) {
+                ConfValue.Map(hm) => hm,
+                _ => { return Err(configError("error parsing headers: unsupported type ", goTypeOf(value), "")); }
+            };
+            for (h in 0..hm.length()) {
+                let text = match (hm.valueAt(h)) {
+                    ConfValue.Str(s) => copyText(s.view()),
+                    _ => {
+                        return Err(error4(
+                            "error parsing header key ",
+                            hm.keyAt(h),
+                            ": unsupported type ",
+                            goTypeOf(hm.valueAt(h)),
+                        ));
+                    }
+                };
+                let _ = ws.headerNames.push(copyText(hm.keyAt(h)));
+                let _ = ws.headerValues.push(text);
+            }
+        } else if (k == "ping_interval") {
+            var notes = Vector<String>.create();
+            ws.pingIntervalMs = durationMs(value, k, mut notes)?;
+        } else {
+            return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));
+        }
+    }
+    return Ok();
+}
+
+/// parseSimpleAuth: user, password, token and timeout.
+fn wsAuthorization(v: borrow ConfValue, ws: borrow mut WebsocketOptions) -> Result<void, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(b) => b,
+        _ => { return Err(configError("Expected map to define authorization", "", "")); }
+    };
+    for (a in 0..block.length()) {
+        let ak = lowerKey(block.keyAt(a));
+        let k = ak.view();
+        let value = block.valueAt(a);
+        if (k == "user" || k == "username") {
+            ws.user = textValue(value, k)?;
+        } else if (k == "pass" || k == "password") {
+            ws.pass = textValue(value, k)?;
+        } else if (k == "token") {
+            ws.token = textValue(value, k)?;
+        } else if (k == "timeout") {
+            ws.authTimeoutMs = match (value) {
+                ConfValue.Int(n) => (checkedTruncate<u64>(n) ?? 0) * 1000,
+                ConfValue.Float(f) => saturatingTruncate<u64>(f * 1000.0),
+                _ => 1000,
+            };
+        } else {
+            return Err(configError("unknown field ", q(block.keyAt(a)).view(), ""));
+        }
+    }
+    return Ok();
+}
+
+/// validateWebsocketOptions.
+fn validateWebsocket(options: borrow ServerOptions) -> Result<void, ConfError> {
+    let ws = borrow options.websocket;
+    if (ws.port == 0) {
+        return Ok();
+    }
+    if (!ws.tls.enabled && !ws.noTls) {
+        return Err(configError("websocket requires TLS configuration", "", ""));
+    }
+    for (i in 0..ws.allowedOrigins.length) {
+        let ao = ws.allowedOrigins[i].view();
+        let u = match (parseOrigin(ao)) {
+            Some(u) => u,
+            null => {
+                return Err(
+                    configError("unable to parse allowed origin: parse ", q(ao).view(), ": invalid URI for request"),
+                );
+            }
+        };
+        if (u.scheme.view() != "http" && u.scheme.view() != "https") {
+            return Err(configError(
+                "unable to parse allowed origin ",
+                q(ao).view(),
+                ": allowed origins must be absolute URLs with http or https scheme",
+            ));
+        }
+        if (u.host.view().length() == 0) {
+            return Err(configError("unable to parse allowed origin ", q(ao).view(), ": host is required"));
+        }
+        match (hostAndPort(u.scheme.view() == "https", u.host.view())) {
+            Some(_) => {}
+            null => {
+                return Err(
+                    configError(
+                        "unable to parse allowed origin: address ",
+                        u.host.view(),
+                        ": too many colons in address",
+                    ),
+                );
+            }
+        }
+    }
+    if (ws.noAuthUser.view().length() > 0) {
+        checkNoAuthUser(options, ws.noAuthUser.view())?;
+    }
+    if (options.auth.users.length > 0) {
+        if (ws.user.view().length() > 0) {
+            return Err(
+                configError("websocket authentication username not compatible with presence of users/nkeys", "", ""),
+            );
+        }
+        if (ws.token.view().length() > 0) {
+            return Err(
+                configError("websocket authentication token not compatible with presence of users/nkeys", "", ""),
+            );
+        }
+    }
+    if (ws.jwtCookie.view().length() > 0 && options.auth.operator.isNull()) {
+        return Err(configError(
+            "trusted operators or trusted keys configuration is required for JWT authentication via cookie ",
+            q(ws.jwtCookie.view()).view(),
+            "",
+        ));
+    }
+    for (h in 0..ws.headerNames.length) {
+        let name = ws.headerNames[h].view();
+        let lower = lowerKey(name);
+        let l = lower.view();
+        if (l == "host" || l == "content-length" || l == "connection" || l == "upgrade" || l == "nats-no-masking") {
+            return Err(configError("websocket: invalid header ", q(name).view(), " not allowed"));
+        }
+        if (l.startsWith("sec-websocket-")) {
+            return Err(
+                configError("websocket: invalid header ", q(name).view(), ", \"Sec-WebSocket-\" prefix not allowed"),
+            );
+        }
+    }
+    return Ok();
+}
+
+/// The block as a reload compares it: everything but its TLS files (which a reload may change), as text.
+fn wsReloadText(w: borrow WebsocketOptions) -> String {
+    var s = String.create();
+    let _ = s.append("{");
+    let _ = s.append(w.host.view());
+    let _ = s.append(" ");
+    if (w.port < 0) {
+        let _ = s.append("-");
+    }
+    let _ = s.appendNumber(if (w.port < 0) 1 else checkedTruncate<u64>(w.port) ?? 0);
+    let parts = [
+        w.advertise.view(), w.user.view(), w.pass.view(), w.token.view(), w.noAuthUser.view(), w.jwtCookie.view(),
+        w.userCookie.view(), w.passCookie.view(), w.tokenCookie.view(),
+    ];
+    for (i in 0..parts.length) {
+        let _ = s.append(" ");
+        let _ = s.append(parts[i]);
+    }
+    let _ = s.append(if (w.noTls) " true" else " false");
+    let _ = s.append(if (w.tls.enabled) " tls" else " -");
+    let _ = s.append(if (w.sameOrigin) " true" else " false");
+    let _ = s.append(" [");
+    for (i in 0..w.allowedOrigins.length) {
+        if (i > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(w.allowedOrigins[i].view());
+    }
+    let _ = s.append("] ");
+    let _ = s.appendNumber(w.handshakeTimeoutMs);
+    let _ = s.append(" ");
+    let _ = s.appendNumber(w.authTimeoutMs);
+    let _ = s.append(" ");
+    let _ = s.appendNumber(w.pingIntervalMs);
+    let _ = s.append(" map[");
+    for (i in 0..w.headerNames.length) {
+        if (i > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(w.headerNames[i].view());
+        let _ = s.append(":");
+        let _ = s.append(w.headerValues[i].view());
+    }
+    let _ = s.append("]}");
+    return s;
+}
+
+// ---- origins ----
+
+/// An origin, as url.ParseRequestURI takes it apart: its scheme (lowercased) and its host (with the port).
+struct WsOrigin {
+    scheme: String;
+    host: String;
+}
+
+fn isAsciiLetter(b: u8) -> bool => (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8);
+
+fn lowerByte(b: u8) -> u8 => if (b >= 65u8 && b <= 90u8) b + 32u8 else b;
+
+fn lowerText(s: Slice<u8>) -> String {
+    var out = Vector<u8>.create();
+    for (b in s) {
+        let _ = out.push(lowerByte(b));
+    }
+    return copyText(StringView.fromUtf8(out.view()) ?? "");
+}
+
+/// url.ParseRequestURI for an origin: an absolute URI (`scheme:` then `//host` and a path), or an absolute path (no
+/// scheme or host); null when it is neither.
+fn parseOrigin(text: StringView) -> WsOrigin? {
+    let b = text.bytes();
+    if (b.length == 0) {
+        return null;
+    }
+    if (b[0] == 47u8) {
+        return WsOrigin { scheme: String.create(), host: String.create() };
+    }
+    var i: usize = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (c == 58u8) {
+            break;
+        }
+        let ok = isAsciiLetter(c) || (i > 0 && ((c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8));
+        if (!ok) {
+            return null;
+        }
+        i += 1;
+    }
+    if (i == 0 || i >= b.length) {
+        return null; // missing protocol scheme, or no scheme at all
+    }
+    let scheme = lowerText(b[0..i]);
+    let rest = b[i + 1..b.length];
+    if (rest.length < 2 || rest[0] != 47u8 || rest[1] != 47u8) {
+        // An opaque URI (scheme:rest) is accepted with no host; a relative one is not.
+        if (rest.length > 0 && rest[0] != 47u8) {
+            return WsOrigin { scheme: scheme, host: String.create() };
+        }
+        return if (rest.length == 0) null else WsOrigin { scheme: scheme, host: String.create() };
+    }
+    var end: usize = 2;
+    while (end < rest.length && rest[end] != 47u8 && rest[end] != 63u8 && rest[end] != 35u8) {
+        end += 1;
+    }
+    var authority = rest[2..end];
+    // userinfo@
+    var at: usize = authority.length;
+    var k: usize = 0;
+    while (k < authority.length) {
+        if (authority[k] == 64u8) {
+            at = k;
+        }
+        k += 1;
+    }
+    if (at < authority.length) {
+        authority = authority[at + 1..authority.length];
+    }
+    return WsOrigin { scheme: scheme, host: copyText(StringView.fromUtf8(authority) ?? "") };
+}
+
+/// wsGetHostAndPort: net.SplitHostPort, with the scheme's port when there is none; the host lowercased. null when the
+/// address is malformed (too many colons, a bad bracket).
+struct WsHostPort {
+    host: String;
+    port: String;
+}
+
+fn hostAndPort(tls: bool, hostport: StringView) -> WsHostPort? {
+    let b = hostport.bytes();
+    let defaultPort = if (tls) "443" else "80";
+    if (b.length > 0 && b[0] == 91u8) {
+        var close: usize = 0;
+        while (close < b.length && b[close] != 93u8) {
+            close += 1;
+        }
+        if (close >= b.length) {
+            return null;
+        }
+        let host = lowerText(b[1..close]);
+        if (close + 1 == b.length) {
+            return WsHostPort { host: host, port: copyText(defaultPort) };
+        }
+        if (b[close + 1] != 58u8) {
+            return null;
+        }
+        return WsHostPort { host: host, port: copyText(StringView.fromUtf8(b[close + 2..b.length]) ?? "") };
+    }
+    var colons: usize = 0;
+    var last: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] == 58u8) {
+            colons += 1;
+            last = i;
+        }
+    }
+    if (colons == 0) {
+        return WsHostPort { host: lowerText(b), port: copyText(defaultPort) };
+    }
+    if (colons > 1) {
+        return null;
+    }
+    return WsHostPort { host: lowerText(b[0..last]), port: copyText(StringView.fromUtf8(b[last + 1..b.length]) ?? "") };
+}
+
+/// srvWebsocket.checkOrigin: with same_origin, the origin must be this request's scheme, host and port; with
+/// allowed_origins, one of them. A request without an Origin header is let in.
+fn originAllowed(ws: borrow WebsocketOptions, request: borrow WsRequest, tls: bool) -> bool {
+    if (!ws.sameOrigin && ws.allowedOrigins.length == 0) {
+        return true;
+    }
+    var origin = request.header("origin");
+    if (origin.length() == 0) {
+        origin = request.header("sec-websocket-origin");
+    }
+    if (origin.length() == 0) {
+        return true;
+    }
+    let u = match (parseOrigin(origin)) {
+        Some(u) => u,
+        null => { return false; }
+    };
+    let o = match (hostAndPort(u.scheme.view() == "https", u.host.view())) {
+        Some(o) => o,
+        null => { return false; }
+    };
+    if (ws.sameOrigin) {
+        let r = match (hostAndPort(tls, request.host.view())) {
+            Some(r) => r,
+            null => { return false; }
+        };
+        let scheme = if (tls) "https" else "http";
+        if (o.host.view() != r.host.view() || o.port.view() != r.port.view() || u.scheme.view() != scheme) {
+            return false;
+        }
+    }
+    if (ws.allowedOrigins.length > 0) {
+        var allowed = false;
+        for (i in 0..ws.allowedOrigins.length) {
+            match (parseOrigin(ws.allowedOrigins[i].view())) {
+                Some(a) => {
+                    match (hostAndPort(a.scheme.view() == "https", a.host.view())) {
+                        Some(ahp) => {
+                            if (ahp.host.view() == o.host.view() && a.scheme.view() == u.scheme.view() &&
+                                ahp.port.view() == o.port.view()) {
+                                allowed = true;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- the HTTP request ----
+
+/// A request as net/http reads it: the request line, then the header fields (names lowercased, values trimmed).
+struct WsRequest {
+    method: String;
+    target: String;
+    /// HTTP/1.1 (else 1.0).
+    http11: bool;
+    host: String;
+    names: Vector<String>;
+    values: Vector<String>;
+}
+
+impl WsRequest {
+    /// The first value of a header (Header.Get), or "".
+    fn header(borrow this, name: StringView) -> StringView {
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() == name) {
+                return this.values[i].view();
+            }
+        }
+        return "";
+    }
+
+    /// wsHeaderContains: whether any of the header's values has `token` in its comma-separated list (case ignored).
+    fn hasToken(borrow this, name: StringView, token: StringView) -> bool {
+        let want = lowerText(token.bytes());
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() != name) {
+                continue;
+            }
+            let v = this.values[i].view().bytes();
+            var start: usize = 0;
+            var j: usize = 0;
+            while (j <= v.length) {
+                if (j == v.length || v[j] == 44u8) {
+                    let one = lowerText(trimSpace(v[start..j]));
+                    if (one.view() == want.view()) {
+                        return true;
+                    }
+                    start = j + 1;
+                }
+                j += 1;
+            }
+        }
+        return false;
+    }
+}
+
+fn trimSpace(s: Slice<u8>) -> Slice<u8> {
+    var a: usize = 0;
+    var b = s.length;
+    while (a < b && (s[a] == 32u8 || s[a] == 9u8)) {
+        a += 1;
+    }
+    while (b > a && (s[b - 1] == 32u8 || s[b - 1] == 9u8)) {
+        b -= 1;
+    }
+    return s[a..b];
+}
+
+/// Where a request's head ends: the index just past its blank line, if it has one yet.
+fn headEnd(b: Slice<u8>) -> usize? {
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        if (b[i] == 10u8) {
+            if (b[i + 1] == 10u8) {
+                return i + 2;
+            }
+            if (i + 2 < b.length && b[i + 1] == 13u8 && b[i + 2] == 10u8) {
+                return i + 3;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Why a request could not be read: net/http answers with its own 400 and closes the connection.
+enum WsBadRequest {
+    Malformed,
+    NoHost,
+    TwoHosts,
+}
+
+fn isTokenByte(c: u8) -> bool => c > 32u8 && c < 127u8 && c != 40u8 && c != 41u8 && c != 60u8 && c != 62u8 &&
+    c != 64u8 && c != 44u8 && c != 59u8 && c != 58u8 && c != 92u8 && c != 34u8 && c != 47u8 && c != 91u8 &&
+    c != 93u8 && c != 63u8 && c != 61u8 && c != 123u8 && c != 125u8;
+
+/// readRequest over a whole head.
+fn parseRequest(head: Slice<u8>) -> Result<WsRequest, WsBadRequest> {
+    var lines = Vector<Slice<u8>>.create();
+    var start: usize = 0;
+    for (i in 0..head.length) {
+        if (head[i] == 10u8) {
+            var end = i;
+            if (end > start && head[end - 1] == 13u8) {
+                end -= 1;
+            }
+            let _ = lines.push(head[start..end]);
+            start = i + 1;
+        }
+    }
+    if (lines.length == 0) {
+        return Err(WsBadRequest.Malformed);
+    }
+    let first = lines[0];
+    var sp1: usize = first.length;
+    for (i in 0..first.length) {
+        if (first[i] == 32u8) {
+            sp1 = i;
+            break;
+        }
+    }
+    if (sp1 >= first.length) {
+        return Err(WsBadRequest.Malformed);
+    }
+    var sp2: usize = first.length;
+    var j = sp1 + 1;
+    while (j < first.length) {
+        if (first[j] == 32u8) {
+            sp2 = j;
+            break;
+        }
+        j += 1;
+    }
+    if (sp2 >= first.length) {
+        return Err(WsBadRequest.Malformed);
+    }
+    let method = first[0..sp1];
+    let target = first[sp1 + 1..sp2];
+    let proto = first[sp2 + 1..first.length];
+    let http11 = proto == "HTTP/1.1".bytes();
+    if (!http11 && proto != "HTTP/1.0".bytes()) {
+        return Err(WsBadRequest.Malformed);
+    }
+    if (method.length == 0 || target.length == 0) {
+        return Err(WsBadRequest.Malformed);
+    }
+    for (c in method) {
+        if (!isTokenByte(c)) {
+            return Err(WsBadRequest.Malformed);
+        }
+    }
+    var r = WsRequest {
+        method: copyText(StringView.fromUtf8(method) ?? ""),
+        target: copyText(StringView.fromUtf8(target) ?? ""),
+        http11: http11,
+        host: String.create(),
+        names: Vector<String>.create(),
+        values: Vector<String>.create(),
+    };
+    var hosts: usize = 0;
+    for (l in 1..lines.length) {
+        let line = lines[l];
+        if (line.length == 0) {
+            break;
+        }
+        var colon: usize = line.length;
+        for (i in 0..line.length) {
+            if (line[i] == 58u8) {
+                colon = i;
+                break;
+            }
+        }
+        if (colon == 0 || colon >= line.length) {
+            return Err(WsBadRequest.Malformed);
+        }
+        for (c in line[0..colon]) {
+            if (!isTokenByte(c)) {
+                return Err(WsBadRequest.Malformed);
+            }
+        }
+        let name = lowerText(line[0..colon]);
+        let value = copyText(StringView.fromUtf8(trimSpace(line[colon + 1..line.length])) ?? "");
+        if (name.view() == "host") {
+            hosts += 1;
+            r.host = copyText(value.view());
+        }
+        let _ = r.names.push(name);
+        let _ = r.values.push(value);
+    }
+    if (hosts > 1) {
+        return Err(WsBadRequest.TwoHosts);
+    }
+    // An absolute request URI names the host.
+    let t = r.target.view();
+    let lowerTarget = lowerText(t.bytes());
+    let schemeLen: usize = if (lowerTarget.view().startsWith("http://")) 7
+        else if (lowerTarget.view().startsWith("https://")) 8
+        else 0;
+    if (schemeLen > 0) {
+        let rest = t.sliceFrom(schemeLen);
+        let hostEnd = match (rest.indexOf("/")) {
+            Some(s) => s,
+            null => rest.length(),
+        };
+        r.host = copyText(rest.sliceTo(hostEnd));
+        r.target = copyText(if (hostEnd < rest.length()) rest.sliceFrom(hostEnd) else "/");
+    } else if (http11 && hosts == 0) {
+        return Err(WsBadRequest.NoHost);
+    }
+    return Ok(r);
+}
+
+/// The request's path (EscapedPath), without the query.
+fn requestPath(r: borrow WsRequest) -> StringView {
+    let t = r.target.view();
+    return match (t.indexOf("?")) {
+        Some(q) => t.sliceTo(q),
+        null => t,
+    };
+}
+
+/// Request.Cookies: the Cookie headers' name=value pairs (quotes taken off a value).
+fn cookieValue(r: borrow WsRequest, name: StringView) -> String? {
+    if (name.length() == 0) {
+        return null;
+    }
+    var found: String? = null;
+    for (i in 0..r.names.length) {
+        if (r.names[i].view() != "cookie") {
+            continue;
+        }
+        let v = r.values[i].view().bytes();
+        var start: usize = 0;
+        var j: usize = 0;
+        while (j <= v.length) {
+            if (j == v.length || v[j] == 59u8) {
+                let part = trimSpace(v[start..j]);
+                var eq: usize = part.length;
+                for (k in 0..part.length) {
+                    if (part[k] == 61u8) {
+                        eq = k;
+                        break;
+                    }
+                }
+                if (eq < part.length && found.isNull()) {
+                    let n = trimSpace(part[0..eq]);
+                    var val = trimSpace(part[eq + 1..part.length]);
+                    if (val.length >= 2 && val[0] == 34u8 && val[val.length - 1] == 34u8) {
+                        val = val[1..val.length - 1];
+                    }
+                    if (n == name.bytes()) {
+                        found = copyText(StringView.fromUtf8(val) ?? "");
+                    }
+                }
+                start = j + 1;
+            }
+            j += 1;
+        }
+    }
+    return found;
+}
+
+const WEEKDAYS: [StringView; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+const MONTHS: [StringView; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// net/http's Date header: RFC 1123 in GMT.
+fn httpDate() -> String {
+    let secs = Clock.now().seconds;
+    let days = secs / 86400;
+    let rem = secs - days * 86400;
+    let c = civil(days);
+    var s = String.create();
+    let _ = s.append(WEEKDAYS[truncate<usize>(((days % 7) + 7) % 7)]);
+    let _ = s.append(", ");
+    pad(mut s, c.d as u64, 2);
+    let _ = s.append(" ");
+    let _ = s.append(MONTHS[(c.m - 1) as usize]);
+    let _ = s.append(" ");
+    pad(mut s, truncate<u64>(c.y), 4);
+    let _ = s.append(" ");
+    pad(mut s, truncate<u64>(rem / 3600), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>(rem / 60 % 60), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>(rem % 60), 2);
+    let _ = s.append(" GMT");
+    return s;
+}
+
+/// wsReturnHTTPError: http.Error's reply, with Sec-Websocket-Version: 13.
+fn httpError(status: StringView, text: StringView, http11: bool, close: bool) -> Vector<u8> {
+    var w = Vector<u8>.create();
+    let _ = w.extend(if (http11) "HTTP/1.1 ".bytes() else "HTTP/1.0 ".bytes());
+    let _ = w.extend(status.bytes());
+    let _ = w.extend(" ".bytes());
+    let _ = w.extend(text.bytes());
+    let _ = w.extend(
+        "\r\nContent-Type: text/plain; charset=utf-8\r\nSec-Websocket-Version: 13\r\nX-Content-Type-Options: nosniff\r\nDate: ".bytes(),
+    );
+    let date = httpDate();
+    let _ = w.extend(date.view().bytes());
+    let _ = w.extend("\r\nContent-Length: ".bytes());
+    let _ = appendDecimal(mut w, (text.length() + 1) as u64);
+    if (close && http11) {
+        let _ = w.extend("\r\nConnection: close".bytes());
+    }
+    let _ = w.extend("\r\n\r\n".bytes());
+    let _ = w.extend(text.bytes());
+    let _ = w.extend("\n".bytes());
+    return w;
+}
+
+/// net/http's reply to a request it could not read (then it closes the connection).
+fn badRequestReply(why: WsBadRequest) -> Vector<u8> {
+    let text: StringView = match (why) {
+        WsBadRequest.Malformed => "400 Bad Request",
+        WsBadRequest.NoHost => "400 Bad Request: missing required Host header",
+        WsBadRequest.TwoHosts => "400 Bad Request: too many Host headers",
+    };
+    var w = Vector<u8>.create();
+    let _ = w.extend("HTTP/1.1 ".bytes());
+    let _ = w.extend(text.bytes());
+    let _ = w.extend("\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n".bytes());
+    let _ = w.extend(text.bytes());
+    return w;
+}
+
+/// wsAcceptKey: base64 of SHA-1 of the key and the GUID.
+fn acceptKey(key: StringView) -> Vector<u8> {
+    var both = Vector<u8>.create();
+    let _ = both.extend(key.bytes());
+    let _ = both.extend(WS_GUID.bytes());
+    let digest = Sha1.of(both.view());
+    var out = Vector<u8>.create();
+    let _ = Base64.encode(digest[..], mut out);
+    return out;
+}
+
+/// A key is the standard base64 (padded) of 16 bytes.
+fn validKey(key: StringView) -> bool {
+    if (key.length() != 24) {
+        return false;
+    }
+    var decoded = Vector<u8>.create();
+    return match (Base64.decode(key.bytes(), mut decoded)) {
+        Ok() => decoded.length == 16,
+        Err(_) => false,
+    };
+}
+
+/// The cookies a websocket client brought, for CONNECT's credentials it leaves out.
+public struct WsCookies {
+    jwt: String;
+    user: String;
+    pass: String;
+    token: String;
+}
+
+fn copyCookies(c: borrow WsCookies) -> WsCookies => WsCookies {
+    jwt: copyText(c.jwt.view()),
+    user: copyText(c.user.view()),
+    pass: copyText(c.pass.view()),
+    token: copyText(c.token.view()),
+};
+
+/// A websocket connection, once upgraded.
+struct WsConn {
+    /// Whether the client masks what it sends (it does unless it asked for Nats-No-Masking).
+    maskRead: bool;
+    /// A browser: what it is sent is cut into messages of at most 4 KiB.
+    browser: bool;
+    /// permessage-deflate was agreed; and the client is Safari, whose compressed messages are sent whole.
+    compress: bool;
+    noCompressedFragments: bool;
+    cookies: WsCookies;
+}
+
+/// What a request on the websocket port came to.
+enum WsUpgraded {
+    Client(WsConn),
+    /// /leafnode: a leaf node (not accepted over websocket yet: the connection is closed, as without a leafnode port).
+    Leaf,
+    /// The connection is to be closed.
+    Closed,
+}
+
+/// wsPMCExtensionSupport: whether a Sec-WebSocket-Extensions header names permessage-deflate (its parameters are not
+/// looked at: the reply asks for no context takeover either way).
+fn offersDeflate(r: borrow WsRequest) -> bool {
+    for (i in 0..r.names.length) {
+        if (r.names[i].view() != "sec-websocket-extensions") {
+            continue;
+        }
+        let v = r.values[i].view().bytes();
+        var start: usize = 0;
+        var j: usize = 0;
+        while (j <= v.length) {
+            if (j == v.length || v[j] == 44u8 || v[j] == 59u8) {
+                let one = lowerText(trimSpace(v[start..j]));
+                if (one.view() == "permessage-deflate") {
+                    return true;
+                }
+                start = j + 1;
+            }
+            j += 1;
+        }
+    }
+    return false;
+}
+
+/// The handshake's I/O, on the plain socket or the TLS session.
+async fn wsRead(
+    plain: borrow (AsyncTcpStream?),
+    secure: borrow mut (TlsStream?),
+    buf: borrow mut Vector<u8>,
+) -> usize {
+    match (secure) {
+        Some(s) => {
+            return match (await s.read(buf.viewMut())) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+        }
+        null => {}
+    }
+    return match (plain) {
+        Some(p) => match (await p.read(buf.viewMut())) {
+            Ok(n) => n,
+            Err(_) => 0,
+        },
+        null => 0,
+    };
+}
+
+async fn wsWrite(plain: borrow (AsyncTcpStream?), secure: borrow mut (TlsStream?), bytes: Slice<u8>) -> bool {
+    match (secure) {
+        Some(s) => { return (await s.write(bytes)).isOk(); }
+        null => {}
+    }
+    return match (plain) {
+        Some(p) => (await p.write(bytes)).isOk(),
+        null => false,
+    };
+}
+
+enum WsHead {
+    Got(usize),
+    Gone,
+}
+
+/// Reads until `pending` holds a whole request head (or the connection ends, or the head is too large).
+async fn readHead(
+    plain: borrow (AsyncTcpStream?),
+    secure: borrow mut (TlsStream?),
+    pending: borrow mut Vector<u8>,
+) -> Result<WsHead, ServeError> {
+    var buf = Vector<u8>.create();
+    match (buf.resize(4096, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    loop {
+        match (headEnd(pending.view())) {
+            Some(end) => { return Ok(WsHead.Got(end)); }
+            null => {}
+        }
+        if (pending.length > WS_MAX_HEADER_BYTES) {
+            return Ok(WsHead.Got(0));
+        }
+        let n = await wsRead(plain, secure, mut buf);
+        if (n == 0) {
+            return Ok(WsHead.Gone);
+        }
+        match (pending.extend(buf.view()[0..n])) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
+}
+
+fn dropFront(v: borrow mut Vector<u8>, n: usize) {
+    var rest = Vector<u8>.create();
+    let _ = rest.extend(v.view()[n..v.length]);
+    *v = rest;
+}
+
+/// wsUpgrade, for requests until one upgrades: each refused one gets its HTTP error, and the next is read.
+async fn wsHandshake(
+    plain: borrow (AsyncTcpStream?),
+    secure: borrow mut (TlsStream?),
+    ws: borrow WebsocketOptions,
+    tls: bool,
+    hasLeaf: bool,
+) -> Result<WsUpgraded, ServeError> {
+    var pending = Vector<u8>.create();
+    loop {
+        let read = if (ws.handshakeTimeoutMs > 0) {
+            let timed: Result<WsHead, ServeError> = await Async.timeout(
+                ws.handshakeTimeoutMs,
+                ServeError.Closed,
+                async () => await readHead(plain, secure, mut pending),
+            );
+            match (timed) {
+                Ok(h) => h,
+                Err(_) => WsHead.Gone,
+            }
+        } else await readHead(plain, secure, mut pending)?;
+        let end = match (read) {
+            WsHead.Got(e) => e,
+            WsHead.Gone => { return Ok(WsUpgraded.Closed); }
+        };
+        if (end == 0) {
+            let _ = await wsWrite(
+                plain,
+                secure,
+                "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n431 Request Header Fields Too Large".bytes(),
+            );
+            return Ok(WsUpgraded.Closed);
+        }
+        let request = match (parseRequest(pending.view()[0..end])) {
+            Ok(r) => r,
+            Err(why) => {
+                let reply = badRequestReply(why);
+                let _ = await wsWrite(plain, secure, reply.view());
+                return Ok(WsUpgraded.Closed);
+            }
+        };
+        dropFront(mut pending, end);
+        // net/http closes after the reply when the client asks (Connection: close, or HTTP/1.0 without keep-alive).
+        let closeAfter = request.hasToken("connection", "close") ||
+            (!request.http11 && !request.hasToken("connection", "keep-alive"));
+        let path = requestPath(borrow request);
+        let isLeaf = path.endsWith("/leafnode");
+        let isMqtt = !isLeaf && path.endsWith("/mqtt");
+        let refusal: StringView? = if (isMqtt) "404"
+            else if (request.method.view() != "GET") "405"
+            else if (request.host.view().length() == 0) "400"
+            else if (!request.hasToken("upgrade", "websocket")) "400"
+            else if (!request.hasToken("connection", "Upgrade")) "400"
+            else if (!validKey(request.header("sec-websocket-key"))) "400"
+            else if (!request.hasToken("sec-websocket-version", "13")) "400"
+            else if (!originAllowed(ws, borrow request, tls)) "403"
+            else null;
+        match (refusal) {
+            Some(code) => {
+                let text: StringView = if (code == "404") "Not Found"
+                    else if (code == "405") "Method Not Allowed"
+                    else if (code == "403") "Forbidden"
+                    else "Bad Request";
+                // A request body is skipped, so that the next request can be read.
+                let length = request.header("content-length").parseInt<u64>() ?? 0;
+                let chunked = request.header("transfer-encoding").length() > 0;
+                let reply = httpError(code, text, request.http11, closeAfter || chunked);
+                if (!(await wsWrite(plain, secure, reply.view()))) {
+                    return Ok(WsUpgraded.Closed);
+                }
+                if (closeAfter || chunked) {
+                    return Ok(WsUpgraded.Closed);
+                }
+                var skip = length;
+                var buf = Vector<u8>.create();
+                let _ = buf.resize(4096, 0u8);
+                while (skip > 0) {
+                    if (pending.length > 0) {
+                        let k = if (skip < pending.length as u64) truncate<usize>(skip) else pending.length;
+                        dropFront(mut pending, k);
+                        skip -= k as u64;
+                        continue;
+                    }
+                    let n = await wsRead(plain, secure, mut buf);
+                    if (n == 0) {
+                        return Ok(WsUpgraded.Closed);
+                    }
+                    let _ = pending.extend(buf.view()[0..n]);
+                }
+                continue;
+            }
+            null => {}
+        }
+        // The client must not send anything before it has the reply (net/http's buffered bytes).
+        if (pending.length > 0) {
+            return Ok(WsUpgraded.Closed);
+        }
+        let noMasking = request.header("nats-no-masking") == "true";
+        let compress = ws.compression && offersDeflate(borrow request);
+        var reply = Vector<u8>.create();
+        let _ = reply.extend(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ".bytes(),
+        );
+        let accept = acceptKey(request.header("sec-websocket-key"));
+        let _ = reply.extend(accept.view());
+        let _ = reply.extend("\r\n".bytes());
+        if (compress) {
+            let _ = reply.extend(
+                "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n".bytes(),
+            );
+        }
+        if (noMasking) {
+            let _ = reply.extend("Nats-No-Masking: true\r\n".bytes());
+        }
+        for (h in 0..ws.headerNames.length) {
+            let _ = reply.extend(ws.headerNames[h].view().bytes());
+            let _ = reply.extend(": ".bytes());
+            let _ = reply.extend(ws.headerValues[h].view().bytes());
+            let _ = reply.extend("\r\n".bytes());
+        }
+        let _ = reply.extend("\r\n".bytes());
+        if (!(await wsWrite(plain, secure, reply.view()))) {
+            return Ok(WsUpgraded.Closed);
+        }
+        if (isLeaf) {
+            return Ok(if (hasLeaf) WsUpgraded.Leaf else WsUpgraded.Closed);
+        }
+        let agent = request.header("user-agent");
+        let browser = agent.startsWith("Mozilla/");
+        return Ok(WsUpgraded.Client(WsConn {
+            maskRead: !noMasking,
+            browser: browser,
+            compress: compress,
+            noCompressedFragments: browser && compress && agent.contains("Version/") && agent.contains("Safari/"),
+            cookies: WsCookies {
+                jwt: cookieValue(borrow request, ws.jwtCookie.view()) ?? String.create(),
+                user: cookieValue(borrow request, ws.userCookie.view()) ?? String.create(),
+                pass: cookieValue(borrow request, ws.passCookie.view()) ?? String.create(),
+                token: cookieValue(borrow request, ws.tokenCookie.view()) ?? String.create(),
+            },
+        }));
+    }
+}
+
+// ---- frames ----
+
+/// A frame header, final and unmasked, as the server sends (wsFillFrameHeader).
+fn frameHeader(w: borrow mut Vector<u8>, op: u8, length: usize) -> Result<void, AllocError> =>
+    frameHeaderBits(w, 128u8 | op, length);
+
+/// A frame header with its first byte as given (FIN, RSV1 and the opcode), unmasked.
+fn frameHeaderBits(w: borrow mut Vector<u8>, b0: u8, length: usize) -> Result<void, AllocError> {
+    w.push(b0)?;
+    if (length <= 125) {
+        w.push(truncate<u8>(length))?;
+    } else if (length < 65536) {
+        w.push(126u8)?;
+        w.push(truncate<u8>(length >> 8))?;
+        w.push(truncate<u8>(length))?;
+    } else {
+        w.push(127u8)?;
+        var shift: u32 = 56;
+        loop {
+            w.push(truncate<u8>((length as u64) >> (shift as u64)))?;
+            if (shift == 0) {
+                break;
+            }
+            shift -= 8;
+        }
+    }
+    return Ok();
+}
+
+/// What the client is sent, framed: one binary message, or for a browser messages of at most 4 KiB.
+fn framed(payload: Slice<u8>, browser: bool) -> Result<Vector<u8>, AllocError> {
+    var w = Vector<u8>.create();
+    if (browser && payload.length > WS_FRAME_FOR_BROWSERS) {
+        var at: usize = 0;
+        while (at < payload.length) {
+            let end = if (payload.length - at > WS_FRAME_FOR_BROWSERS) at + WS_FRAME_FOR_BROWSERS else payload.length;
+            frameHeader(mut w, WS_OP_BINARY, end - at)?;
+            w.extend(payload[at..end])?;
+            at = end;
+        }
+        return Ok(w);
+    }
+    frameHeader(mut w, WS_OP_BINARY, payload.length)?;
+    w.extend(payload)?;
+    return Ok(w);
+}
+
+/// What the client is sent, as frames: compressed when that was agreed and there is more than a little
+/// (wsCompressThreshold: 64 bytes).
+fn wsMessage(payload: Slice<u8>, conn: borrow WsConn) -> Result<Vector<u8>, AllocError> {
+    if (conn.compress && payload.length > 64) {
+        return compressedFrames(payload, conn.browser && !conn.noCompressedFragments);
+    }
+    return framed(payload, conn.browser);
+}
+
+/// The same for a connection that may not be a websocket one (the INFO and a refusal, before the transport starts).
+fn wsMessageFor(payload: Slice<u8>, conn: borrow WsConn?) -> Result<Vector<u8>, AllocError> {
+    return match (conn) {
+        Some(c) => wsMessage(payload, c),
+        null => framed(payload, false),
+    };
+}
+
+/// A compressed message: one frame with RSV1, or for a browser frames of at most 4 KiB, the first with RSV1 and the
+/// rest continuations.
+fn compressedFrames(payload: Slice<u8>, limited: bool) -> Result<Vector<u8>, AllocError> {
+    let c = deflateMessage(payload)?;
+    let p = c.view();
+    var w = Vector<u8>.create();
+    if (!limited || p.length <= WS_FRAME_FOR_BROWSERS) {
+        frameHeaderBits(mut w, 128u8 | 64u8 | WS_OP_BINARY, p.length)?;
+        w.extend(p)?;
+        return Ok(w);
+    }
+    var at: usize = 0;
+    while (at < p.length) {
+        let end = if (p.length - at > WS_FRAME_FOR_BROWSERS) at + WS_FRAME_FOR_BROWSERS else p.length;
+        let first = at == 0;
+        let last = end == p.length;
+        let b0 = (if (last) 128u8 else 0u8) | (if (first) 64u8 | WS_OP_BINARY else WS_OP_CONTINUATION);
+        frameHeaderBits(mut w, b0, end - at)?;
+        w.extend(p[at..end])?;
+        at = end;
+    }
+    return Ok(w);
+}
+
+/// wsCreateCloseMessage: the status, then the body (cut to fit a control frame, with "...").
+fn closeFrame(status: u16, body: Slice<u8>) -> Vector<u8> {
+    var text = body;
+    var cut = false;
+    if (text.length > 123) {
+        text = text[0..120];
+        cut = true;
+    }
+    var w = Vector<u8>.create();
+    let _ = frameHeader(mut w, WS_OP_CLOSE, 2 + text.length + (if (cut) 3 else 0));
+    let _ = w.push(truncate<u8>(status >> 8));
+    let _ = w.push(truncate<u8>(status));
+    let _ = w.extend(text);
+    if (cut) {
+        let _ = w.extend("...".bytes());
+    }
+    return w;
+}
+
+/// wsEnqueueCloseMessage's status for why a connection ended.
+fn closeStatus(reason: u8) -> u16 => if (reason == CLOSED_CLIENT) WS_CLOSE_NORMAL
+    else if (reason == CLOSED_AUTH_TIMEOUT || reason == CLOSED_AUTH_VIOLATION || reason == CLOSED_SLOW_CONSUMER ||
+        reason == CLOSED_MAX_ACCOUNT_CONNECTIONS || reason == CLOSED_MAX_CONTROL_LINE ||
+        reason == CLOSED_MAX_SUBSCRIPTIONS || reason == CLOSED_AUTH_EXPIRED || reason == CLOSED_REVOKED) WS_CLOSE_POLICY
+    else if (reason == CLOSED_PARSE ||
+        reason == CLOSED_PROTOCOL || reason == CLOSED_BAD_PROTOCOL_VERSION) WS_CLOSE_PROTOCOL
+    else if (reason == CLOSED_MAX_PAYLOAD) WS_CLOSE_TOO_BIG
+    else if (reason == CLOSED_READ_ERROR || reason == CLOSED_STALE) WS_CLOSE_GOING_AWAY
+    else WS_CLOSE_INTERNAL;
+
+fn reasonCloseFrame(reason: u8) -> Vector<u8> => closeFrame(closeStatus(reason), closedText(reason).bytes());
+
+/// wsIsValidCloseStatus.
+fn validCloseStatus(code: u16) -> bool {
+    if (code == 1005 || code == 1004 || code == 1006 || code == 1015) {
+        return false;
+    }
+    if (code < 1000 || code >= 5000) {
+        return false;
+    }
+    return code < 1016 || code > 2999;
+}
+
+/// What a read gave: go on, or the connection ends (the client closed, or broke the framing).
+enum WsStep {
+    Go,
+    End,
+    /// A read error (a compressed message too large or not DEFLATE): the connection ends without a close frame,
+    /// as markConnAsClosed skips the flush for ReadError.
+    Failed,
+}
+
+/// wsReadLoop's state across reads: the header being read, then the payload's remaining bytes.
+struct WsDecoder {
+    maskRead: bool;
+    header: Vector<u8>;
+    inPayload: bool;
+    remaining: u64;
+    key: [u8; 4];
+    keyPos: usize;
+    /// The control frame being read (0: a data frame), and its payload.
+    control: u8;
+    controlPayload: Vector<u8>;
+    /// Whether the last data message has had its final frame (r.ff).
+    finalSeen: bool;
+    /// permessage-deflate: whether it was agreed, whether the message being read is compressed (r.fc), and its
+    /// compressed bytes so far.
+    compress: bool;
+    compressed: bool;
+    gathered: Vector<u8>;
+    /// The client's max_payload: a message may inflate to that much, and be 8 times that compressed (at most
+    /// 64 MiB).
+    maxPayload: usize;
+}
+
+impl WsDecoder {
+    fn create(maskRead: bool, compress: bool, maxPayload: i64) -> WsDecoder => WsDecoder {
+        maskRead: maskRead,
+        header: Vector<u8>.create(),
+        inPayload: false,
+        remaining: 0,
+        key: [0u8; 4],
+        keyPos: 0,
+        control: 0,
+        controlPayload: Vector<u8>.create(),
+        finalSeen: true,
+        compress: compress,
+        compressed: false,
+        gathered: Vector<u8>.create(),
+        maxPayload: if (maxPayload <= 0) 1048576 else truncate<usize>(maxPayload),
+    };
+
+    /// The header's length, once its first two bytes say it; checks those bytes as wsReadLoop does. An error is a
+    /// close frame for the client.
+    fn headerLength(borrow mut this) -> Result<usize?, Vector<u8>> {
+        let h = this.header.view();
+        if (h.length < 1) {
+            return Ok(null);
+        }
+        let b0 = h[0];
+        let op = b0 & 15u8;
+        let fin = (b0 & 128u8) != 0;
+        let compressed = (b0 & 64u8) != 0;
+        if ((b0 & 48u8) != 0) {
+            return Err(closeFrame(WS_CLOSE_PROTOCOL, "RSV2 and RSV3 must be clear".bytes()));
+        }
+        if (compressed && !this.compress) {
+            return Err(closeFrame(
+                WS_CLOSE_PROTOCOL,
+                "compressed frame received without negotiated permessage-deflate".bytes(),
+            ));
+        }
+        if (h.length < 2) {
+            return Ok(null);
+        }
+        let b1 = h[1];
+        if (this.maskRead && (b1 & 128u8) == 0) {
+            return Err(closeFrame(WS_CLOSE_PROTOCOL, "mask bit missing".bytes()));
+        }
+        let small = (b1 & 127u8) as u64;
+        if (op == WS_OP_PING || op == WS_OP_PONG || op == WS_OP_CLOSE) {
+            if (small > WS_MAX_CONTROL_PAYLOAD) {
+                return Err(closeFrame(
+                    WS_CLOSE_PROTOCOL,
+                    "control frame length bigger than maximum allowed of 125 bytes".bytes(),
+                ));
+            }
+            if (!fin) {
+                return Err(closeFrame(WS_CLOSE_PROTOCOL, "control frame does not have final bit set".bytes()));
+            }
+            if (compressed) {
+                return Err(closeFrame(WS_CLOSE_PROTOCOL, "control frame must not be compressed".bytes()));
+            }
+        } else if (op == WS_OP_TEXT || op == WS_OP_BINARY || op == WS_OP_CONTINUATION) {
+            // Checked once the header is whole, so that the state changes only then.
+        } else {
+            var message = String.create();
+            let _ = message.append("unknown opcode ");
+            let _ = message.appendNumber(op as u64);
+            return Err(closeFrame(WS_CLOSE_PROTOCOL, message.view().bytes()));
+        }
+        let ext: usize = if (small == 126) 2 else if (small == 127) 8 else 0;
+        return Ok(2 + ext + (if ((b1 & 128u8) != 0) 4 else 0));
+    }
+
+    /// Takes in bytes read: payload bytes (unmasked) go to `data`, control frames to send back to `replies` (a close
+    /// frame last). End when the client closed or broke the framing.
+    fn feed(
+        borrow mut this,
+        bytes: Slice<u8>,
+        data: borrow mut Vector<u8>,
+        replies: borrow mut Vector<Vector<u8>>,
+    ) -> Result<WsStep, AllocError> {
+        var at: usize = 0;
+        while (at < bytes.length) {
+            if (!this.inPayload) {
+                // The header, a byte at a time until its length is known, then the rest of it.
+                this.header.push(bytes[at])?;
+                at += 1;
+                let need = match (this.headerLength()) {
+                    Ok(Some(n)) => n,
+                    Ok(null) => { continue; }
+                    Err(frame) => {
+                        replies.push(frame)?;
+                        return Ok(WsStep.End);
+                    }
+                };
+                while (this.header.length < need && at < bytes.length) {
+                    this.header.push(bytes[at])?;
+                    at += 1;
+                }
+                if (this.header.length < need) {
+                    continue;
+                }
+                match (this.startFrame()) {
+                    Some(frame) => {
+                        replies.push(frame)?;
+                        return Ok(WsStep.End);
+                    }
+                    null => {}
+                }
+                if (this.remaining == 0) {
+                    match (this.frameDone(data, replies)?) {
+                        WsStep.Go => {}
+                        other => { return Ok(other); }
+                    }
+                }
+                continue;
+            }
+            let left = (bytes.length - at) as u64;
+            let n = truncate<usize>(if (this.remaining < left) this.remaining else left);
+            for (k in 0..n) {
+                var b = bytes[at + k];
+                if (this.maskRead) {
+                    b = b ^ this.key[this.keyPos & 3];
+                    this.keyPos += 1;
+                }
+                if (this.control != 0) {
+                    this.controlPayload.push(b)?;
+                } else if (this.compressed) {
+                    this.gathered.push(b)?;
+                } else {
+                    data.push(b)?;
+                }
+            }
+            at += n;
+            this.remaining -= n as u64;
+            if (this.compressed && this.control == 0 && this.gathered.length > this.compressedLimit()) {
+                return Ok(WsStep.Failed);
+            }
+            if (this.remaining == 0) {
+                match (this.frameDone(data, replies)?) {
+                    WsStep.Go => {}
+                    other => { return Ok(other); }
+                }
+            }
+        }
+        return Ok(WsStep.Go);
+    }
+
+    /// A whole header: the frame's length and key, and the message state; a close frame when it breaks the framing.
+    fn startFrame(borrow mut this) -> Vector<u8>? {
+        let h = this.header.view();
+        let b0 = h[0];
+        let op = b0 & 15u8;
+        let fin = (b0 & 128u8) != 0;
+        let small = (h[1] & 127u8) as u64;
+        var p: usize = 2;
+        var length = small;
+        if (small == 126) {
+            length = ((h[2] as u64) << 8) | (h[3] as u64);
+            p = 4;
+        } else if (small == 127) {
+            length = 0;
+            for (k in 2usize..10) {
+                length = (length << 8) | (h[k] as u64);
+            }
+            p = 10;
+            if ((length >> 63) != 0) {
+                return closeFrame(WS_CLOSE_PROTOCOL, "invalid 64-bit payload length".bytes());
+            }
+        }
+        let rsv1 = (b0 & 64u8) != 0;
+        if (op == WS_OP_TEXT || op == WS_OP_BINARY) {
+            if (!this.finalSeen) {
+                return closeFrame(
+                    WS_CLOSE_PROTOCOL,
+                    "new message started before final frame for previous message was received".bytes(),
+                );
+            }
+            this.finalSeen = fin;
+            this.compressed = rsv1;
+        } else if (op == WS_OP_CONTINUATION) {
+            // Only a message's first frame says it is compressed.
+            if (this.finalSeen || rsv1) {
+                return closeFrame(WS_CLOSE_PROTOCOL, "invalid continuation frame".bytes());
+            }
+            this.finalSeen = fin;
+        }
+        if ((h[1] & 128u8) != 0) {
+            for (k in 0usize..4) {
+                this.key[k] = h[p + k];
+            }
+            this.keyPos = 0;
+        }
+        this.control = if (op >= WS_OP_CLOSE) op else 0;
+        this.controlPayload.clear();
+        this.remaining = length;
+        this.inPayload = true;
+        this.header.clear();
+        return null;
+    }
+
+    /// wsMaxMessageSize: how large a compressed message may be.
+    fn compressedLimit(borrow this) -> usize {
+        let limit = this.maxPayload * 8;
+        return if (limit > 67108864) 67108864 else limit;
+    }
+
+    /// A frame's payload is whole: a control frame is handled, and a compressed message's last frame inflated
+    /// (wsDecompressAndParse: at most max_payload bytes of it are read; past that, or when it is not DEFLATE, the
+    /// connection ends as a read error).
+    fn frameDone(
+        borrow mut this,
+        data: borrow mut Vector<u8>,
+        replies: borrow mut Vector<Vector<u8>>,
+    ) -> Result<WsStep, AllocError> {
+        this.inPayload = false;
+        if (this.control != 0) {
+            return this.endControl(replies);
+        }
+        if (!this.compressed || !this.finalSeen) {
+            return Ok(WsStep.Go);
+        }
+        this.compressed = false;
+        if (this.gathered.length + INFLATE_TAIL.length > this.compressedLimit()) {
+            this.gathered.clear();
+            return Ok(WsStep.Failed);
+        }
+        this.gathered.extend(INFLATE_TAIL[..])?;
+        var plain = Vector<u8>.create();
+        let result = inflateRaw(this.gathered.view(), mut plain, this.maxPayload + 1);
+        this.gathered.clear();
+        match (result) {
+            Ok() => {
+                data.extend(plain.view())?;
+                return Ok(WsStep.Go);
+            }
+            Err(InflateError.TooBig) => {
+                data.extend(plain.view()[0..this.maxPayload])?;
+            }
+            Err(InflateError.NoMemory) => { return Err(AllocError.OutOfMemory); }
+            Err(InflateError.Corrupt) => {}
+        }
+        return Ok(WsStep.Failed);
+    }
+
+    /// wsHandleControlFrame, once the control frame's payload is whole.
+    fn endControl(borrow mut this, replies: borrow mut Vector<Vector<u8>>) -> Result<WsStep, AllocError> {
+        let op = this.control;
+        this.control = 0;
+        this.inPayload = false;
+        let payload = this.controlPayload.view();
+        if (op == WS_OP_PING) {
+            var pong = Vector<u8>.create();
+            frameHeader(mut pong, WS_OP_PONG, payload.length)?;
+            pong.extend(payload)?;
+            replies.push(pong)?;
+            return Ok(WsStep.Go);
+        }
+        if (op != WS_OP_CLOSE) {
+            return Ok(WsStep.Go);
+        }
+        if (payload.length == 1) {
+            replies.push(closeFrame(WS_CLOSE_PROTOCOL, "close frame payload cannot be 1 byte".bytes()))?;
+            return Ok(WsStep.End);
+        }
+        if (payload.length == 0) {
+            // No status: an empty close frame back (1005 is never sent).
+            var empty = Vector<u8>.create();
+            frameHeader(mut empty, WS_OP_CLOSE, 0)?;
+            replies.push(empty)?;
+            return Ok(WsStep.End);
+        }
+        let status = ((payload[0] as u16) << 8) | (payload[1] as u16);
+        if (!validCloseStatus(status)) {
+            var message = String.create();
+            let _ = message.append("invalid close status code ");
+            let _ = message.appendNumber(status as u64);
+            replies.push(closeFrame(WS_CLOSE_PROTOCOL, message.view().bytes()))?;
+            return Ok(WsStep.End);
+        }
+        let body = payload[2..payload.length];
+        if (body.length > 0 && StringView.fromUtf8(body).isNull()) {
+            replies.push(closeFrame(WS_CLOSE_INVALID_PAYLOAD, "invalid utf8 body in close frame".bytes()))?;
+        } else {
+            replies.push(closeFrame(status, body))?;
+        }
+        return Ok(WsStep.End);
+    }
+}
+
+/// Hands the reader what was read, at most a chunk at a time; false when the reader has gone.
+async fn toReader(inbound: borrow Channel<Vector<u8>>, data: borrow Vector<u8>) -> bool {
+    var at: usize = 0;
+    while (at < data.length) {
+        let end = if (data.length - at > WS_INBOUND_CHUNK) at + WS_INBOUND_CHUNK else data.length;
+        var chunk = Vector<u8>.create();
+        if (!chunk.extend(data.view()[at..end]).isOk()) {
+            return false;
+        }
+        if (!(await inbound.sendAsync(chunk)).isOk()) {
+            return false;
+        }
+        at = end;
+    }
+    return true;
+}
+
+/// A plain websocket connection's reading task: frames in, payload to the reader, control frames to the writer.
+async fn wsReadPlain(
+    stream: borrow AsyncTcpStream,
+    conn: borrow WsConn,
+    maxPayload: i64,
+    inbound: borrow Channel<Vector<u8>>,
+    control: borrow Channel<Vector<u8>>,
+    endReason: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    var decoder = WsDecoder.create(conn.maskRead, conn.compress, maxPayload);
+    var buf = Vector<u8>.create();
+    match (buf.resize(32768, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    loop {
+        let n = match (await stream.read(buf.viewMut())) {
+            Ok(n) => n,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            inbound.close();
+            return Ok();
+        }
+        var data = Vector<u8>.create();
+        var replies = Vector<Vector<u8>>.create();
+        let step = match (decoder.feed(buf.view()[0..n], mut data, mut replies)) {
+            Ok(s) => s,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        if (!(await toReader(inbound, borrow data))) {
+            return Ok();
+        }
+        for (i in 0..replies.length) {
+            var frame = Vector<u8>.create();
+            if (!frame.extend(replies[i].view()).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            if (!(await control.sendAsync(frame)).isOk()) {
+                return Ok();
+            }
+        }
+        match (step) {
+            WsStep.Go => {}
+            WsStep.End => {
+                inbound.close();
+                return Ok();
+            }
+            WsStep.Failed => {
+                endReason.get().store(CLOSED_READ_ERROR as u64);
+                inbound.close();
+                return Ok();
+            }
+        }
+    }
+}
+
+enum WsOut {
+    Data(Vector<u8>),
+    Closed,
+    Control(Vector<u8>),
+    ControlClosed,
+}
+
+async fn wsOutData(out: borrow Channel<Vector<u8>>) -> Result<WsOut, ServeError> {
+    return match (await out.recvAsync()?) {
+        Some(v) => Ok(WsOut.Data(v)),
+        null => Ok(WsOut.Closed),
+    };
+}
+
+async fn wsOutControl(control: borrow Channel<Vector<u8>>) -> Result<WsOut, ServeError> {
+    return match (await control.recvAsync()?) {
+        Some(v) => Ok(WsOut.Control(v)),
+        null => Ok(WsOut.ControlClosed),
+    };
+}
+
+/// What is queued now, as one message (wsCollapsePtoNB): the first item and any others already waiting, up to 64 KiB.
+struct WsBatch {
+    frame: Vector<u8>;
+    /// How many queued bytes it holds.
+    size: u64;
+}
+
+fn collapse(first: Vector<u8>, out: borrow Channel<Vector<u8>>, conn: borrow WsConn) -> Result<WsBatch, ServeError> {
+    var batch = first;
+    var size = batch.length as u64;
+    while (batch.length < 65536) {
+        match (out.tryRecv()) {
+            Some(more) => {
+                size += more.length as u64;
+                if (!batch.extend(more.view()).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+            }
+            null => { break; }
+        }
+    }
+    return match (wsMessage(batch.view(), conn)) {
+        Ok(f) => Ok(WsBatch { frame: f, size: size }),
+        Err(_) => Err(ServeError.NoMemory),
+    };
+}
+
+/// The close frame that ends the connection: the one answering the client's (or its framing error), else the one for
+/// why the connection ended.
+fn finalClose(held: Vector<u8>?, endReason: borrow Arc<AtomicU64>) -> Vector<u8> {
+    return match (held) {
+        Some(f) => f,
+        null => {
+            let reason = truncate<u8>(endReason.get().load());
+            // markConnAsClosed's skipFlush: nothing more is sent after a read error.
+            if (reason == CLOSED_READ_ERROR) Vector<u8>.create() else reasonCloseFrame(reason)
+        }
+    };
+}
+
+fn isCloseFrame(frame: borrow Vector<u8>) -> bool => frame.length > 0 && (frame[0] & 15u8) == WS_OP_CLOSE;
+
+/// A plain websocket connection's writing task: what the client is sent, framed, and the reading task's control
+/// frames. A close frame waits until the queue closes, so that it comes last; one is always sent.
+async fn wsWritePlain(
+    stream: borrow AsyncTcpStream,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    control: borrow Channel<Vector<u8>>,
+    conn: borrow WsConn,
+    endReason: borrow Arc<AtomicU64>,
+) -> Result<void, ServeError> {
+    var held: Vector<u8>? = null;
+    var controlOpen = true;
+    loop {
+        let event = if (controlOpen) {
+            let raced: Result<Raced<WsOut>, ServeError> = await Async.race(
+                async () => await wsOutData(out),
+                async () => await wsOutControl(control),
+            );
+            let r = raced?;
+            r.value
+        } else await wsOutData(out)?;
+        match (event) {
+            WsOut.Data(bytes) => {
+                let batch = collapse(bytes, out, conn)?;
+                let written = await stream.write(batch.frame.view());
+                let _ = pending.get().fetchSub(batch.size);
+                if (!written.isOk()) {
+                    return Err(ServeError.Closed);
+                }
+            }
+            WsOut.Control(frame) => {
+                if (isCloseFrame(borrow frame)) {
+                    held = frame;
+                } else if (!(await stream.write(frame.view())).isOk()) {
+                    return Err(ServeError.Closed);
+                }
+            }
+            WsOut.ControlClosed => { controlOpen = false; }
+            WsOut.Closed => {
+                loop {
+                    match (control.tryRecv()) {
+                        Some(frame) => {
+                            if (isCloseFrame(borrow frame)) {
+                                held = frame;
+                            } else {
+                                let _ = await stream.write(frame.view());
+                            }
+                        }
+                        null => { break; }
+                    }
+                }
+                let last = finalClose(held, endReason);
+                let _ = await stream.write(last.view());
+                return Err(ServeError.Closed);
+            }
+        }
+    }
+}
+
+enum WsTlsEvent {
+    Read(usize),
+    Failed,
+    Out(Vector<u8>),
+    OutClosed,
+}
+
+async fn wsTlsRead(session: borrow mut TlsStream, buffer: borrow mut Vector<u8>) -> Result<WsTlsEvent, ServeError> {
+    return match (await session.read(buffer.viewMut())) {
+        Ok(n) => Ok(WsTlsEvent.Read(n)),
+        Err(_) => Ok(WsTlsEvent.Failed),
+    };
+}
+
+async fn wsTlsOut(out: borrow Channel<Vector<u8>>) -> Result<WsTlsEvent, ServeError> {
+    return match (await out.recvAsync()?) {
+        Some(v) => Ok(WsTlsEvent.Out(v)),
+        null => Ok(WsTlsEvent.OutClosed),
+    };
+}
+
+/// A wss connection's one task, as tlsPump: the session's read raced against the queue to send. Frames read are
+/// decoded for the reader; control frames are answered here.
+async fn wsTlsPump(
+    session: borrow mut TlsStream,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+    inbound: borrow Channel<Vector<u8>>,
+    conn: borrow WsConn,
+    endReason: borrow Arc<AtomicU64>,
+    maxPayload: i64,
+) -> Result<void, ServeError> {
+    var decoder = WsDecoder.create(conn.maskRead, conn.compress, maxPayload);
+    var buffer = Vector<u8>.create();
+    match (buffer.resize(16384, 0u8)) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    var held: Vector<u8>? = null;
+    var reading = true;
+    loop {
+        let event = if (reading) {
+            let raced: Result<Raced<WsTlsEvent>, ServeError> = await Async.race(
+                async () => await wsTlsRead(mut session, mut buffer),
+                async () => await wsTlsOut(out),
+            );
+            let r = raced?;
+            r.value
+        } else await wsTlsOut(out)?;
+        match (event) {
+            WsTlsEvent.Read(n) => {
+                if (n == 0) {
+                    reading = false;
+                    inbound.close();
+                    continue;
+                }
+                var data = Vector<u8>.create();
+                var replies = Vector<Vector<u8>>.create();
+                let step = match (decoder.feed(buffer.view()[0..n], mut data, mut replies)) {
+                    Ok(s) => s,
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                };
+                if (!(await toReader(inbound, borrow data))) {
+                    reading = false;
+                }
+                for (i in 0..replies.length) {
+                    if (isCloseFrame(borrow replies[i])) {
+                        var frame = Vector<u8>.create();
+                        let _ = frame.extend(replies[i].view());
+                        held = frame;
+                    } else if (!(await session.write(replies[i].view())).isOk()) {
+                        inbound.close();
+                        return Err(ServeError.Closed);
+                    }
+                }
+                match (step) {
+                    WsStep.Go => {}
+                    WsStep.End => {
+                        reading = false;
+                        inbound.close();
+                    }
+                    WsStep.Failed => {
+                        endReason.get().store(CLOSED_READ_ERROR as u64);
+                        reading = false;
+                        inbound.close();
+                    }
+                }
+            }
+            WsTlsEvent.Failed => {
+                reading = false;
+                inbound.close();
+            }
+            WsTlsEvent.Out(bytes) => {
+                let batch = collapse(bytes, out, conn)?;
+                let written = await session.write(batch.frame.view());
+                let _ = pending.get().fetchSub(batch.size);
+                if (!written.isOk()) {
+                    inbound.close();
+                    return Err(ServeError.Closed);
+                }
+            }
+            WsTlsEvent.OutClosed => {
+                let last = finalClose(held, endReason);
+                let _ = await session.write(last.view());
+                let closed: Result<void, TlsError> = await Async.timeout(
+                    100,
+                    TlsError.Closed,
+                    async () => await session.shutdown(),
+                );
+                let _ = closed;
+                inbound.close();
+                return Err(ServeError.Closed);
+            }
+        }
+    }
+}

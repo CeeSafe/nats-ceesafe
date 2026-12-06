@@ -1,0 +1,439 @@
+// DEFLATE (RFC 1951) for WebSocket's permessage-deflate (RFC 7692; PLAN.md, phase 5 step 2).
+//
+// Inflating decodes stored, fixed and dynamic Huffman blocks with canonical codes read a bit at a time: a code's length
+// counts and its symbols in code order are all a decoder needs (§3.2.2). Deflating finds matches through hash chains
+// over the message and codes them with the fixed Huffman codes (§3.2.6), so no code tables are sent. Each message is
+// compressed on its own, as the server_no_context_takeover and client_no_context_takeover nats-server asks for say.
+
+const MAX_BITS: usize = 15;
+const MAX_LIT_CODES: usize = 288;
+const MAX_DIST_CODES: usize = 30;
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+/// The order in which a dynamic block gives the code length code's lengths.
+const CLEN_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// Why a stream could not be inflated.
+public enum InflateError {
+    /// Not DEFLATE: a bad block type, a bad code, a distance too far back, or the input ends too soon.
+    Corrupt,
+    /// The output would pass the limit.
+    TooBig,
+    NoMemory,
+}
+
+/// A canonical Huffman code: how many codes there are of each length, and the symbols in code order.
+struct Huffman {
+    count: [u16; 16];
+    symbol: Vector<u16>;
+}
+
+impl Huffman {
+    /// The code for `lengths` (0: the symbol has no code). Err when the lengths over-subscribe the code space.
+    fn create(lengths: Slice<u8>) -> Result<Huffman, InflateError> {
+        var h = Huffman { count: [0u16; 16], symbol: Vector<u16>.create() };
+        for (l in lengths) {
+            h.count[l as usize] += 1;
+        }
+        // Over-subscribed lengths are no code; incomplete ones are allowed (a single distance code is).
+        var left: i32 = 1;
+        for (len in 1usize..16) {
+            left = left * 2 - (h.count[len] as i32);
+            if (left < 0) {
+                return Err(InflateError.Corrupt);
+            }
+        }
+        var offs = [0u16; 16];
+        for (len in 1usize..15) {
+            offs[len + 1] = offs[len] + h.count[len];
+        }
+        match (h.symbol.resize(lengths.length, 0u16)) {
+            Ok() => {}
+            Err(_) => { return Err(InflateError.NoMemory); }
+        }
+        for (s in 0..lengths.length) {
+            let l = lengths[s] as usize;
+            if (l != 0) {
+                h.symbol[offs[l] as usize] = truncate<u16>(s);
+                offs[l] += 1;
+            }
+        }
+        return Ok(h);
+    }
+}
+
+/// The input, read a bit at a time from each byte's least significant bit (§3.1.1).
+struct BitReader {
+    at: usize;
+    buf: u32;
+    count: u32;
+}
+
+impl BitReader {
+    fn bits(borrow mut this, input: Slice<u8>, n: u32) -> Result<u32, InflateError> {
+        while (this.count < n) {
+            if (this.at >= input.length) {
+                return Err(InflateError.Corrupt);
+            }
+            this.buf = this.buf | ((input[this.at] as u32) << this.count);
+            this.at += 1;
+            this.count += 8;
+        }
+        let value = if (n == 0) 0u32 else this.buf & ((1u32 << n) - 1);
+        this.buf = if (n >= 32) 0u32 else this.buf >> n;
+        this.count -= n;
+        return Ok(value);
+    }
+
+    /// One symbol of `h`: the code's bits come most significant first.
+    fn decode(borrow mut this, input: Slice<u8>, h: borrow Huffman) -> Result<u16, InflateError> {
+        // code is never below first: the codes of a length start at first.
+        var code: u32 = 0;
+        var first: u32 = 0;
+        var index: u32 = 0;
+        for (len in 1usize..16) {
+            code = code | this.bits(input, 1)?;
+            let count = h.count[len] as u32;
+            if (code < first + count) {
+                let at = (index + (code - first)) as usize;
+                if (at >= h.symbol.length) {
+                    return Err(InflateError.Corrupt);
+                }
+                return Ok(h.symbol[at]);
+            }
+            index += count;
+            first += count;
+            first = first << 1;
+            code = code << 1;
+        }
+        return Err(InflateError.Corrupt);
+    }
+}
+
+fn pushOut(out: borrow mut Vector<u8>, b: u8, limit: usize) -> Result<void, InflateError> {
+    if (out.length >= limit) {
+        return Err(InflateError.TooBig);
+    }
+    return match (out.push(b)) {
+        Ok() => Ok(),
+        Err(_) => Err(InflateError.NoMemory),
+    };
+}
+
+/// A compressed block's symbols until its end code.
+fn inflateCodes(
+    r: borrow mut BitReader,
+    input: Slice<u8>,
+    lencode: borrow Huffman,
+    distcode: borrow Huffman,
+    out: borrow mut Vector<u8>,
+    limit: usize,
+) -> Result<void, InflateError> {
+    loop {
+        let symbol = r.decode(input, lencode)? as usize;
+        if (symbol < 256) {
+            pushOut(out, truncate<u8>(symbol), limit)?;
+            continue;
+        }
+        if (symbol == 256) {
+            return Ok();
+        }
+        let li = symbol - 257;
+        if (li >= 29) {
+            return Err(InflateError.Corrupt);
+        }
+        let length = (LENGTH_BASE[li] as usize) + (r.bits(input, LENGTH_EXTRA[li] as u32)? as usize);
+        let di = r.decode(input, distcode)? as usize;
+        if (di >= 30) {
+            return Err(InflateError.Corrupt);
+        }
+        let dist = (DIST_BASE[di] as usize) + (r.bits(input, DIST_EXTRA[di] as u32)? as usize);
+        if (dist > out.length) {
+            return Err(InflateError.Corrupt);
+        }
+        for (k in 0..length) {
+            let b = out[out.length - dist];
+            pushOut(out, b, limit)?;
+        }
+    }
+}
+
+/// Inflates raw DEFLATE `input` (blocks until one marked final) onto `out`, which may hold at most `limit` bytes.
+public fn inflateRaw(input: Slice<u8>, out: borrow mut Vector<u8>, limit: usize) -> Result<void, InflateError> {
+    var r = BitReader { at: 0, buf: 0, count: 0 };
+    loop {
+        let last = r.bits(input, 1)?;
+        let kind = r.bits(input, 2)?;
+        if (kind == 0) {
+            // Stored: to the next byte, then LEN and its complement.
+            r.buf = 0;
+            r.count = 0;
+            if (r.at + 4 > input.length) {
+                return Err(InflateError.Corrupt);
+            }
+            let len = (input[r.at] as usize) | ((input[r.at + 1] as usize) << 8);
+            let nlen = (input[r.at + 2] as usize) | ((input[r.at + 3] as usize) << 8);
+            r.at += 4;
+            if (len != (nlen ^ 0xFFFF)) {
+                return Err(InflateError.Corrupt);
+            }
+            if (r.at + len > input.length) {
+                return Err(InflateError.Corrupt);
+            }
+            if (out.length + len > limit) {
+                return Err(InflateError.TooBig);
+            }
+            match (out.extend(input[r.at..r.at + len])) {
+                Ok() => {}
+                Err(_) => { return Err(InflateError.NoMemory); }
+            }
+            r.at += len;
+        } else if (kind == 1) {
+            var lengths = [0u8; 288];
+            for (s in 0usize..288) {
+                lengths[s] = if (s < 144) 8u8 else if (s < 256) 9u8 else if (s < 280) 7u8 else 8u8;
+            }
+            let lencode = Huffman.create(lengths[..])?;
+            let dists = [5u8; 30];
+            let distcode = Huffman.create(dists[..])?;
+            inflateCodes(mut r, input, borrow lencode, borrow distcode, out, limit)?;
+        } else if (kind == 2) {
+            let nlen = (r.bits(input, 5)? as usize) + 257;
+            let ndist = (r.bits(input, 5)? as usize) + 1;
+            let ncode = (r.bits(input, 4)? as usize) + 4;
+            if (nlen > 286 || ndist > 30) {
+                return Err(InflateError.Corrupt);
+            }
+            var clens = [0u8; 19];
+            for (i in 0..ncode) {
+                clens[CLEN_ORDER[i] as usize] = truncate<u8>(r.bits(input, 3)?);
+            }
+            let clcode = Huffman.create(clens[..])?;
+            var lengths = [0u8; 316];
+            var index: usize = 0;
+            while (index < nlen + ndist) {
+                let symbol = r.decode(input, borrow clcode)?;
+                if (symbol < 16) {
+                    lengths[index] = truncate<u8>(symbol);
+                    index += 1;
+                    continue;
+                }
+                var value: u8 = 0;
+                var repeat: usize = 0;
+                if (symbol == 16) {
+                    if (index == 0) {
+                        return Err(InflateError.Corrupt);
+                    }
+                    value = lengths[index - 1];
+                    repeat = 3 + (r.bits(input, 2)? as usize);
+                } else if (symbol == 17) {
+                    repeat = 3 + (r.bits(input, 3)? as usize);
+                } else {
+                    repeat = 11 + (r.bits(input, 7)? as usize);
+                }
+                if (index + repeat > nlen + ndist) {
+                    return Err(InflateError.Corrupt);
+                }
+                for (k in 0..repeat) {
+                    lengths[index] = value;
+                    index += 1;
+                }
+            }
+            if (lengths[256] == 0) {
+                return Err(InflateError.Corrupt);
+            }
+            let lencode = Huffman.create(lengths[0..nlen])?;
+            let distcode = Huffman.create(lengths[nlen..nlen + ndist])?;
+            inflateCodes(mut r, input, borrow lencode, borrow distcode, out, limit)?;
+        } else {
+            return Err(InflateError.Corrupt);
+        }
+        if (last == 1) {
+            return Ok();
+        }
+    }
+}
+
+// ---- deflate ----
+
+/// Output bits, least significant first.
+struct BitWriter {
+    out: Vector<u8>;
+    buf: u64;
+    count: u32;
+}
+
+impl BitWriter {
+    fn put(borrow mut this, value: u32, n: u32) -> Result<void, AllocError> {
+        this.buf = this.buf | ((value as u64) << (this.count as u64));
+        this.count += n;
+        while (this.count >= 8) {
+            this.out.push(truncate<u8>(this.buf))?;
+            this.buf = this.buf >> 8;
+            this.count -= 8;
+        }
+        return Ok();
+    }
+
+    /// A Huffman code of `bits` bits, most significant first.
+    fn code(borrow mut this, code: u32, bits: u32) -> Result<void, AllocError> {
+        var r: u32 = 0;
+        for (i in 0u32..bits) {
+            r = (r << 1) | ((code >> i) & 1);
+        }
+        return this.put(r, bits);
+    }
+
+    /// The fixed literal/length code of `symbol` (§3.2.6).
+    fn literal(borrow mut this, symbol: u32) -> Result<void, AllocError> {
+        if (symbol < 144) {
+            return this.code(0x30 + symbol, 8);
+        }
+        if (symbol < 256) {
+            return this.code(0x190 + symbol - 144, 9);
+        }
+        if (symbol < 280) {
+            return this.code(symbol - 256, 7);
+        }
+        return this.code(0xC0 + symbol - 280, 8);
+    }
+
+    fn length(borrow mut this, length: usize) -> Result<void, AllocError> {
+        var i: usize = 28;
+        while (LENGTH_BASE[i] as usize > length) {
+            i -= 1;
+        }
+        this.literal(truncate<u32>(257 + i))?;
+        return this.put(truncate<u32>(length - LENGTH_BASE[i] as usize), LENGTH_EXTRA[i] as u32);
+    }
+
+    fn distance(borrow mut this, dist: usize) -> Result<void, AllocError> {
+        var i: usize = 29;
+        while (DIST_BASE[i] as usize > dist) {
+            i -= 1;
+        }
+        this.code(truncate<u32>(i), 5)?;
+        return this.put(truncate<u32>(dist - DIST_BASE[i] as usize), DIST_EXTRA[i] as u32);
+    }
+}
+
+const HASH_SIZE: usize = 32768;
+const WINDOW: usize = 32768;
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+const MAX_CHAIN: u32 = 32;
+const NICE_MATCH: usize = 128;
+
+fn hash3(b: Slice<u8>, at: usize) -> usize {
+    let v = ((b[at] as usize) << 10) ^ ((b[at + 1] as usize) << 5) ^ (b[at + 2] as usize) ^ ((b[at] as usize) >> 5);
+    return v & (HASH_SIZE - 1);
+}
+
+/// Compresses `input` as one message for permessage-deflate: fixed Huffman blocks, then the empty stored block of a
+/// sync flush without its last four bytes (00 00 FF FF), as RFC 7692 §7.2.1 has the sender take them off.
+public fn deflateMessage(input: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var w = BitWriter { out: Vector<u8>.create(), buf: 0, count: 0 };
+    // A block header: not final, fixed codes.
+    w.put(0, 1)?;
+    w.put(1, 2)?;
+    // head: for each hash, the last place + 1 (0: none); prev: for each place, the one before with the same hash.
+    var head = Vector<u32>.create();
+    head.resize(HASH_SIZE, 0u32)?;
+    var prev = Vector<u32>.create();
+    prev.resize(input.length, 0u32)?;
+    var at: usize = 0;
+    while (at < input.length) {
+        var bestLen: usize = 0;
+        var bestDist: usize = 0;
+        if (at + MIN_MATCH <= input.length) {
+            let h = hash3(input, at);
+            var candidate = head[h] as usize;
+            var chain: u32 = 0;
+            let maxLen = if (input.length - at < MAX_MATCH) input.length - at else MAX_MATCH;
+            while (candidate > 0 && chain < MAX_CHAIN) {
+                let from = candidate - 1;
+                if (at - from > WINDOW) {
+                    break;
+                }
+                var len: usize = 0;
+                while (len < maxLen && input[from + len] == input[at + len]) {
+                    len += 1;
+                }
+                if (len > bestLen) {
+                    bestLen = len;
+                    bestDist = at - from;
+                    if (len >= NICE_MATCH || len == maxLen) {
+                        break;
+                    }
+                }
+                candidate = prev[from] as usize;
+                chain += 1;
+            }
+            prev[at] = head[h];
+            head[h] = truncate<u32>(at + 1);
+        }
+        if (bestLen >= MIN_MATCH) {
+            w.length(bestLen)?;
+            w.distance(bestDist)?;
+            // The places the match covers go in the chains too.
+            var k: usize = 1;
+            while (k < bestLen) {
+                let p = at + k;
+                if (p + MIN_MATCH <= input.length) {
+                    let h = hash3(input, p);
+                    prev[p] = head[h];
+                    head[h] = truncate<u32>(p + 1);
+                }
+                k += 1;
+            }
+            at += bestLen;
+        } else {
+            w.literal(input[at] as u32)?;
+            at += 1;
+        }
+    }
+    w.literal(256)?;
+    // The sync flush's empty stored block: its header, then to the byte (LEN and NLEN are what is taken off).
+    w.put(0, 3)?;
+    if (w.count > 0) {
+        w.put(0, 8 - w.count)?;
+    }
+    // Data that does not compress costs up to 9 bits a byte in fixed codes: stored blocks cost 5 bytes in 65,535.
+    let pieces = (input.length + 65534) / 65535;
+    if (w.out.length > input.length + 5 * pieces + 1) {
+        return storedMessage(input);
+    }
+    return Ok(w.out);
+}
+
+/// `input` as stored blocks (none final), then the sync flush's empty block cut to its first byte.
+fn storedMessage(input: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    var at: usize = 0;
+    while (at < input.length) {
+        let n = if (input.length - at > 65535) 65535usize else input.length - at;
+        out.push(0u8)?;
+        out.push(truncate<u8>(n))?;
+        out.push(truncate<u8>(n >> 8))?;
+        out.push(truncate<u8>(n) ^ 0xFFu8)?;
+        out.push(truncate<u8>(n >> 8) ^ 0xFFu8)?;
+        out.extend(input[at..at + n])?;
+        at += n;
+    }
+    out.push(0u8)?;
+    return Ok(out);
+}
+
+/// What permessage-deflate's receiver puts after a message: the four bytes the sender took off, then a final empty
+/// stored block (compressLastBlock), so that the message inflates as a whole stream.
+public const INFLATE_TAIL: [u8; 9] = [0x00, 0x00, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0xFF, 0xFF];

@@ -3575,12 +3575,37 @@ fit. The oracles:
 
 | Step | State | Where |
 |---|---|---|
-| 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | | |
-| 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | | |
+| 1. WebSocket clients: the `websocket` block (listen, TLS or `no_tls`), the HTTP upgrade and its refusals, frames both ways (masking, fragments, ping, pong, close), `no_masking`, `same_origin` and `allowed_origins`, the block's own auth (users, token, `no_auth_user`, `jwt_cookie`, the username, password and token cookies), /varz and /connz | **done** 2026-12-06 | `websocket.cee` (the block, the upgrade, frames, both transports), `server.cee` (the websocket listener, `Settings.ws`, the connection path), `monitor.cee`, `options.cee` |
+| 2. WebSocket compression (permessage-deflate): DEFLATE in CeeSafe, both ways | **done** 2026-12-06 | `flate.cee` (inflate: stored, fixed and dynamic blocks; deflate: hash chains, fixed codes, stored when that is smaller), `websocket.cee` (the extension's negotiation, compressed messages both ways) |
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | | |
 | 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | | |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | | |
 | 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | | |
+
+**Step 1 (WebSocket clients).** The upgrade follows nats-server and net/http to the byte: refusals in http.Error's
+form on a connection kept open, the requests net/http cannot read refused with `Connection: close`, the checks in Go's
+order. Clients are framed as nats-server frames them (a batch to a frame, a browser's in messages of at most 4 KiB),
+control frames are answered, and closes carry the status and text of the close reason. The block's authorization
+replaces the server's for its clients, cookies fill the CONNECT, and `/varz` has the `websocket` object. A reload
+that changes the block (but its TLS files) is refused, as diffOptions does; the old and new values in the message are
+in our own form, not Go's `%v` of the struct. Results:
+- the raw transcripts (`ws/raw.py`: 97 cases over eight configs, wss and `jwt_cookie` included) are the same for both
+  servers, apart from the 1002 closes for broken framing, whose timing is racy in nats-server;
+- kvcheck over `ws://` gives the same 277 lines as nats-server, which over WebSocket gives what it gives over TCP;
+- `/varz` is the same; `/connz` differs only where it already did for TCP clients (no `authorized_user`);
+- the config errors are nats-server's, apart from Go's line:col positions.
+
+Not done: cluster gossip of `ws_connect_urls`, `X-Forwarded-For`, the slow consumer's close status, and leaf nodes on the websocket port (step 3: the
+upgrade is accepted, then closed).
+
+**Step 2 (permessage-deflate).** `compression: true` offers the extension: a client that asks for it gets
+`server_no_context_takeover; client_no_context_takeover`, as from nats-server. Messages it sends with RSV1 are gathered
+and inflated whole (up to max_payload; compressed, up to eight times that, at most 64 MiB); one too large or not
+DEFLATE ends the connection as a read error, without a close frame, as markConnAsClosed skips the flush. What it is
+sent is compressed past 64 bytes, INFO included; a browser's compressed messages go in 4 KiB frames, Safari's whole.
+DEFLATE is our own (`flate.cee`), tested against zlib's streams. Results: the compression transcripts
+(`ws/comp.py`: negotiation, fragments, RSV1 misuse, bad input, the limits, browsers) are the same for both servers, and
+kvcheck over `ws://` with nats.go's `Compression(true)` gives the same 277 lines.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
