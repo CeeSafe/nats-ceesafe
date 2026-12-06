@@ -893,6 +893,8 @@ fn newNuid() -> Result<Vector<u8>, AllocError> {
 
 /// $MQTT.JSA.<node>.<kind>.… replies: a subscription of the server's own, answered to the requester's channel.
 const MQTT_REPLY: u8 = 31;
+/// Every server's replies to session saves, `$MQTT.JSA.*.SP.*.*` (processSessionPersist).
+const MQTT_SP: u8 = 32;
 
 struct MqttWait {
     slot: u32;
@@ -904,6 +906,8 @@ struct MqttHolder {
     account: u32;
     clientId: Vector<u8>;
     conn: u64;
+    /// Its session record's sequence (sess.seq).
+    seq: u64;
 }
 
 /// What a CONNECT's claim of its client ID found: whether another connection held it (it is now being closed), whether
@@ -985,7 +989,7 @@ impl Router {
             }
             null => {}
         }
-        if (!found && !this.mqttHolders.push(MqttHolder { account: account, clientId: clientId, conn: conn }).isOk()) {
+        if (!found && !this.mqttHolders.push(MqttHolder { account: account, clientId: clientId, conn: conn, seq: 0 }).isOk()) {
             return Err(RouterError.NoMemory);
         }
         var replaced = false;
@@ -1009,7 +1013,7 @@ impl Router {
         return Ok();
     }
 
-    fn mqttAccountReady(borrow mut this, account: u32) -> Result<void, RouterError> {
+    fn mqttAccountReady(borrow mut this, account: u32, node: Vector<u8>) -> Result<void, RouterError> {
         for (i in 0..this.mqttReady.length) {
             if (this.mqttReady[i] == account) {
                 return Ok();
@@ -1017,6 +1021,65 @@ impl Router {
         }
         if (!this.mqttReady.push(account).isOk()) {
             return Err(RouterError.NoMemory);
+        }
+        this.mqttNode = node;
+        // Session saves anywhere in the cluster: a client ID taken on another server (processSessionPersist).
+        let _ = this.addInternalSub(account, "$MQTT.JSA.*.SP.*.*".bytes(), MQTT_SP)?;
+        return Ok();
+    }
+
+    fn mqttSeq(borrow mut this, conn: u64, seq: u64) {
+        for (i in 0..this.mqttHolders.length) {
+            if (this.mqttHolders[i].conn == conn) {
+                this.mqttHolders[i].seq = seq;
+            }
+        }
+    }
+
+    /// processSessionPersist: another server stored a session record (`$MQTT.JSA.<node>.SP.<ID hash>.<nuid>`, the pub
+    /// ack). A connection here with that client ID, and a record no newer, gives it up: it is closed (DuplicateClientID)
+    /// without its session being cleaned up or its will sent.
+    fn mqttRemoteSession(borrow mut this, account: u32, subject: Slice<u8>, body: Slice<u8>) -> Result<void, RouterError> {
+        var tokens = Vector<Slice<u8>>.create();
+        var start: usize = 0;
+        for (i in 0..subject.length + 1) {
+            if (i == subject.length || subject[i] == 46u8) {
+                if (!tokens.push(subject[start..i]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                start = i + 1;
+            }
+        }
+        if (tokens.length != 6 || tokens[2] == this.mqttNode.view()) {
+            return Ok();
+        }
+        let hash = tokens[4];
+        let doc: JsonValue? = match (Json.parse(body)) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        if (jsOpt(borrow doc, "error").isSome() || jsOpt(borrow doc, "stream").isNull()) {
+            return Ok();
+        }
+        // No JetStream domain here: an ack from one is for another domain's sessions.
+        if (optText(borrow doc, "domain").length > 0) {
+            return Ok();
+        }
+        let seq = jsOptU64(borrow doc, "seq");
+        for (i in 0..this.mqttHolders.length) {
+            let h = borrow this.mqttHolders[i];
+            if (h.account != account || hashSize(h.clientId.view(), 8).view() != hash) {
+                continue;
+            }
+            if (seq < h.seq) {
+                return Ok();
+            }
+            let conn = h.conn;
+            let _ = this.mqttHolders.remove(i);
+            if (this.conns.get(borrow conn).isSome()) {
+                this.endClient(conn, "", CLOSED_DUPLICATE_CLIENT_ID)?;
+            }
+            return Ok();
         }
         return Ok();
     }
@@ -2277,6 +2340,11 @@ async fn mqttSave(commands: borrow Channel<Batch>, id: u64, st: borrow mut MqttS
         null => {}
     }
     st.seq = jsOptU64(borrow doc, "seq");
+    var note = Vector<Cmd>.create();
+    if (!note.push(Cmd.MqttSeq(id, st.seq)).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let _ = await commands.sendAsync(Batch { from: id, cmds: note });
     return Ok(null);
 }
 
@@ -3896,7 +3964,8 @@ async fn mqttConnect(
             null => {}
         }
         var ready = Vector<Cmd>.create();
-        if (!ready.push(Cmd.MqttReady(st.account)).isOk()) {
+        var node = Vector<u8>.create();
+        if (!node.extend(st.node.view()).isOk() || !ready.push(Cmd.MqttReady(st.account, node)).isOk()) {
             return Err(ServeError.NoMemory);
         }
         let _ = await commands.sendAsync(Batch { from: id, cmds: ready });
@@ -4032,6 +4101,16 @@ async fn mqttConnection(stream: AsyncTcpStream, id: u64, shared: Arc<Shared>, co
     return result;
 }
 
+/// mqttDetermineReplicas: 1 unless JetStream is clustered; then one for each route configured, at most 3. (Go counts
+/// the addresses a host name resolves to; here a route counts once.)
+fn mqttDetermineReplicas(s: borrow Shared) -> i64 {
+    if (!s.jetstream || s.cluster.port == 0 || s.cluster.routes.length == 0) {
+        return 1;
+    }
+    let n = truncate<i64>(s.cluster.routes.length);
+    return if (n > 3) 3 else n;
+}
+
 /// An MQTT client over WebSocket (a request on the websocket port for `/mqtt`): createMQTTClient with its websocket.
 async fn mqttWsConnection(
     plain: AsyncTcpStream?,
@@ -4164,7 +4243,7 @@ async fn mqttBody(
         keepAliveMs: 0,
         node: hashSize(s.serverName.view(), 8),
         timeoutMs: if (s.mqtt.jsApiTimeoutMs > 0) s.mqtt.jsApiTimeoutMs else 5000,
-        replicas: if (s.mqtt.streamReplicas > 0) s.mqtt.streamReplicas else 1,
+        replicas: if (s.mqtt.streamReplicas > 0) s.mqtt.streamReplicas else mqttDetermineReplicas(s),
         rejectQos2Pub: s.mqtt.rejectQos2Pub,
         downgradeQos2Sub: s.mqtt.downgradeQos2Sub,
         idHash: Vector<u8>.create(),

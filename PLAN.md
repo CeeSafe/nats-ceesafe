@@ -3580,7 +3580,7 @@ fit. The oracles:
 | 3. Leaf nodes over WebSocket: accepted on the websocket port, and `ws://`/`wss://` remotes | **done** 2026-12-06 | `websocket.cee` (`WsWire`: frames, masking, S2 around the frames; the client side's upgrade; `wsLeafPump`), `leafs.cee` (`leafWsConnection`, the solicited upgrade, `dialHost`), `routes.cee` (`RouteWire.Ws`), `options.cee` (`ws_compression`, `ws_no_masking`, the mixed-URL error) |
 | 4. MQTT: the `mqtt` block, CONNECT and CONNACK, QoS 0 publish and subscribe (topics to subjects and back), keep-alive, wills, clean and persistent sessions in `$MQTT_sess` | **done** 2026-12-06 | `mqtt.cee` (the block, packets, topics, the session, the connection), `router.cee` (`Cmd.MqttRequest`, `MqttClaim`, `MqttRelease`), `server.cee` (the MQTT listener, the reader's MQTT settings), `jetstream_api.cee` (Nats-Request-Info not stored), `monitor.cee` |
 | 5. MQTT QoS 1 and 2 (`$MQTT_msgs`, a consumer per subscription, PUBACK, PUBREC, PUBREL, PUBCOMP, redelivery, max_ack_pending) and retained messages (`$MQTT_rmsgs`) | 5a **done** 2026-12-06 (QoS 1 and 2); 5b **done** 2026-12-06 (retained messages). Step 5 **done** | `mqtt.cee` |
-| 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | 6a **done** 2026-12-06 (over WebSocket); 6b (in a cluster) next | `mqtt.cee`, `websocket.cee` |
+| 6. MQTT in a cluster (replicated MQTT streams, a session taken over on another server) and over WebSocket | 6a **done** 2026-12-06 (over WebSocket); 6b **done** 2026-12-07 (in a cluster). Step 6 done | `mqtt.cee`, `websocket.cee` |
 
 **Step 1 (WebSocket clients).** The upgrade follows nats-server and net/http to the byte: refusals in http.Error's
 form on a connection kept open, the requests net/http cannot read refused with `Connection: close`, the checks in Go's
@@ -3731,6 +3731,28 @@ Results:
 - `mqtt/wsclose.py` (the upgrade reply, then a refused client ID, a takeover, bad credentials, a payload too big, a
   second CONNECT, DISCONNECT and a malformed PUBACK, each with its close frame or none) is the same byte for byte.
 - The TCP probes (`qos.py`, `retain.py`, `raw.py`, `mon.py`, paho) are unchanged.
+
+**Step 6b (MQTT in a cluster).**
+- **Replicas.** With clustered JetStream, the MQTT streams get one replica per configured route, at most 3
+  (mqttDetermineReplicas), unless `stream_replicas` is set. Go counts the addresses a route's host name resolves to;
+  here each route counts once.
+- **Takeover on another server.** When an account first has MQTT, the router subscribes to every server's session-save
+  replies, `$MQTT.JSA.*.SP.*.*` (processSessionPersist). A pub ack from another node for a client ID held here closes
+  the connection here (Duplicate Client ID), unless its record is newer than the ack's sequence. The connection keeps
+  its record's sequence in the router after each save (Cmd.MqttSeq). The closed connection no longer holds the ID, so
+  it neither cleans up the session nor sends its will.
+- **Not done.** Go's flapper list (a client ID that keeps moving between servers is made to wait before its CONNECT)
+  and JetStream domains for MQTT (an ack from another domain is ignored, as Go does, but `mqtt { js_domain }` is not
+  supported).
+
+Results: `mqtt/cluster.py` runs a three-server cluster and checks the following. It gives the same output for
+ns,ns,ns, cs,ns,ns, ns,cs,ns, ns,ns,cs and cs,cs,cs.
+- the streams' replicas;
+- a persistent session taken over on another server, and back;
+- QoS 1 and 2 published on one server and delivered on another;
+- a retained message stored on one server and delivered on another;
+- messages kept while the client is away;
+- a clean session clearing the record.
 
 **Done when:** nats.go over WebSocket (publish, subscribe, request, JetStream) and the MQTT client (QoS 0, 1 and 2,
 retained messages, persistent sessions, wills) give the same results against both servers, alone and in a mixed
