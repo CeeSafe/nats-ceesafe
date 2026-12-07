@@ -3828,7 +3828,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 1. Logging: nats-server's line format (`[pid] date time [LVL]`), `logtime` and `logtime_utc`, `debug` and `trace` (and `-D`, `-V`, `-DV`), `log_file` with `log_size_limit` and `log_max_num`, `pid_file`, `ports_file_dir`; `syslog` and `remote_syslog` refused | Done for clients (1a, 1b) | `server.cee`, `options.cee`, `cli.cee` |
 | 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | Done on Linux | `jetstream.cee` |
 | 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | | `server.cee` |
-| 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | | a fuzz program per decoder |
+| 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | | a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | | outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
@@ -3898,6 +3898,38 @@ dynJetStreamConfig sets it. On Linux that is `/proc/meminfo`'s MemTotal, the sam
 read on a worker thread at startup. Where there is no /proc/meminfo (macOS), the limit stays at 256 MiB. A
 configured `max_memory: 0` now stays 0, as in Go, where before it fell back to the default. Go also lowers the
 figure to GOMEMLIMIT, which has no counterpart here. `memTotal` is unit-tested; the Linux figure is checked by CI.
+
+**Step 4 (fuzzing).** `tests/fuzz_tests.cee` holds one test per group of decoders. Each decoder gets its seeds,
+then mutations of them: bit flips, byte changes, inserts, cuts, repeats, splices from other seeds, and words such as
+`\r\n`, `-1`, huge numbers and JSON punctuation. A decoder may refuse an input, but it may not panic, crash, leak,
+or take over two seconds on one input. The groups:
+- the client parser, fed in random chunks with random limits;
+- the route parser, as a route, as a leaf, and in its handshake;
+- the config parser, with `applyConfig` on what it accepts;
+- CONNECT's JSON;
+- the JetStream requests: stream configs, consumer requests, pull and direct-get requests, the meta snapshot, and
+  account usage;
+- Raft's eight decoders;
+- MQTT's packet framing, CONNECT, SUBSCRIBE and UNSUBSCRIBE, and topics;
+- the websocket upgrade request and the frame decoder, masked and compressed;
+- S2 streams and blocks, DEFLATE, and file-store blocks;
+- JWTs;
+- the stream message and consumer state records.
+
+Seeds come from the fixtures (Raft and S2 vectors from Go, the config corpus, meta snapshots, JWTs) and from the
+encoders. The runs are deterministic:
+- With no settings, a test takes four seeds and eight mutations, which keeps `--sweep alloc` short.
+- `NATS_FUZZ_ROUNDS` takes every seed and that many mutations.
+- `NATS_FUZZ_SEED` changes the mutations.
+- `NATS_FUZZ_SHOW=1` prints each input before it is decoded.
+
+CI runs 5000 rounds with the run number as the seed. Two runs of 20000 rounds each (seeds 0 and 7) are clean.
+The fuzzing found two bugs, both Go arithmetic that wraps where CeeSafe's panics on overflow:
+- **Consumer state records.** `decodeConsumerState` added sequence floors and scaled times with plain arithmetic.
+  It now wraps, as Go's int64 and uint64 do.
+- **Pull requests.** A pull request with a huge `idle_heartbeat` or `expires` overflowed the deadline. A remote
+  client could send one, so it could end the server. The heartbeat check now wraps as Go's `hb*2` does. Deadlines
+  stop at the end of i64 time, since Go's `time.Time.Add` cannot overflow there.
 
 **Limits of the CeeSafe runtime (2026-12-07).** Two items need something the standard library does not offer.
 - **Signals.** `ProcessSignal` has Interrupt, Terminate and Hangup only, so SIGUSR1 and SIGUSR2 cannot be

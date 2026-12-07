@@ -1,0 +1,690 @@
+// Fuzzing (PLAN.md, phase 6 step 4): every decoder that reads what a peer or a file gives it, fed its seeds and then
+// mutations of them. A decoder may refuse an input; it may not panic, crash, leak or hang. Each input must be done
+// within two seconds.
+//
+// The run is deterministic. Without NATS_FUZZ_ROUNDS each test takes four seeds and eight mutations, so that
+// `ceesafec test --sweep alloc` stays short. With it, every seed and that many mutations:
+//   NATS_FUZZ_ROUNDS=20000 ceesafec test --filter fuzz
+// NATS_FUZZ_SEED gives other mutations. NATS_FUZZ_SHOW=1 prints each input in hex before it is decoded, so that the
+// input a panic or crash came from is the last line of the test's output.
+
+fn fuzzEnvNumber(name: StringView, fallback: u64) -> u64 {
+    let text = Environment.variable(name) ?? { return fallback; };
+    var v: u64 = 0;
+    for (c in text.bytes().iter()) {
+        if (c < 48u8 || c > 57u8) {
+            return fallback;
+        }
+        v = v.wrappingMul(10).wrappingAdd((c - 48u8) as u64);
+    }
+    return v;
+}
+
+fn fuzzHexDigit(c: u8) -> u8? {
+    if (c >= 48u8 && c <= 57u8) {
+        return Some(c - 48u8);
+    }
+    if (c >= 97u8 && c <= 102u8) {
+        return Some(c - 87u8);
+    }
+    return null;
+}
+
+/// The bytes of `text` if it is hex of even length, at least two digits.
+fn fuzzUnhex(text: StringView) -> Vector<u8>? {
+    let t = text.bytes();
+    if (t.length < 2 || t.length % 2 != 0) {
+        return null;
+    }
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i + 1 < t.length) {
+        let hi = fuzzHexDigit(t[i]) ?? { return null; };
+        let lo = fuzzHexDigit(t[i + 1]) ?? { return null; };
+        out.push((hi << 4) | lo)!;
+        i += 2;
+    }
+    return Some(out);
+}
+
+fn fuzzHexText(b: Slice<u8>, most: usize) -> String {
+    let digits = "0123456789abcdef".bytes();
+    var out = Vector<u8>.create();
+    for (i in 0..b.length) {
+        if (i == most) {
+            out.extend("...".bytes())!;
+            break;
+        }
+        out.push(digits[(b[i] >> 4) as usize])!;
+        out.push(digits[(b[i] & 15u8) as usize])!;
+    }
+    var s = String.create();
+    s.append(StringView.fromUtf8(out.view()) ?? "")!;
+    return s;
+}
+
+/// `a` with `cut` bytes at `at` replaced by `ins`.
+fn fuzzSpliced(a: Slice<u8>, at: usize, cut: usize, ins: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.extend(a[0..at])!;
+    out.extend(ins)!;
+    out.extend(a[at + cut..a.length])!;
+    return out;
+}
+
+struct Fuzz {
+    name: String;
+    seeds: Vector<Vector<u8>>;
+    words: Vector<Vector<u8>>;
+    state: u64;
+    rounds: u64;
+    /// How many seeds are taken as they are.
+    seedRounds: u64;
+    round: u64;
+    /// The seed the input came from.
+    seedAt: usize;
+    input: Vector<u8>;
+    started: u64;
+    show: bool;
+}
+
+fn fuzz(name: StringView, salt: u64) -> Fuzz {
+    let deep = Environment.variable("NATS_FUZZ_ROUNDS").isSome();
+    var title = String.create();
+    title.append(name)!;
+    var f = Fuzz {
+        name: title,
+        seeds: Vector<Vector<u8>>.create(),
+        words: Vector<Vector<u8>>.create(),
+        state: (0x9e3779b97f4a7c15u64 ^ salt).wrappingAdd(fuzzEnvNumber("NATS_FUZZ_SEED", 0).wrappingMul(0x100000001b3u64)),
+        rounds: fuzzEnvNumber("NATS_FUZZ_ROUNDS", 8),
+        seedRounds: if (deep) 0xffffffffu64 else 4,
+        round: 0,
+        seedAt: 0,
+        input: Vector<u8>.create(),
+        started: 0,
+        show: Environment.variable("NATS_FUZZ_SHOW").isSome(),
+    };
+    if (f.state == 0) {
+        f.state = 1;
+    }
+    let common = [
+        " ", "\r\n", "\n", "\t", "0", "1", "-1", "255", "65536", "4294967296", "9223372036854775807",
+        "18446744073709551616", "99999999999999999999", "{", "}", "[", "]", "\"", ":", ",", "null", "true", "1e999",
+        "\\u0000", ".", ">", "*", "$G", "/", "#", "+",
+    ];
+    for (i_w in 0..common.length) {
+        let w = common[i_w];
+        f.word(w);
+    }
+    let raw = [[0u8], [255u8], [127u8], [128u8], [0x80u8], [0xc0u8]];
+    for (i_r in 0..raw.length) {
+        let r = raw[i_r];
+        var v = Vector<u8>.create();
+        v.extend(r[..])!;
+        f.words.push(v)!;
+    }
+    return f;
+}
+
+impl Fuzz {
+    fn seed(borrow mut this, text: StringView) {
+        this.seedBytes(text.bytes());
+    }
+
+    fn seedBytes(borrow mut this, b: Slice<u8>) {
+        var v = Vector<u8>.create();
+        v.extend(b)!;
+        this.seeds.push(v)!;
+    }
+
+    fn word(borrow mut this, text: StringView) {
+        var v = Vector<u8>.create();
+        v.extend(text.bytes())!;
+        this.words.push(v)!;
+    }
+
+    /// xorshift64*.
+    fn rand(borrow mut this) -> u64 {
+        var x = this.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        this.state = x;
+        return x.wrappingMul(0x2545f4914f6cdd1du64);
+    }
+
+    fn below(borrow mut this, n: usize) -> usize {
+        if (n == 0) {
+            return 0;
+        }
+        return (this.rand() % (n as u64)) as usize;
+    }
+
+    fn coin(borrow mut this) -> bool => (this.rand() & 1) == 1;
+
+    /// The next input, until the seeds and the rounds are used up.
+    fn next(borrow mut this) -> bool {
+        let taken = if (this.seedRounds < this.seeds.length as u64) this.seedRounds else this.seeds.length as u64;
+        if (this.round >= taken + this.rounds || this.seeds.length == 0) {
+            return false;
+        }
+        if (this.round < taken) {
+            this.seedAt = this.round as usize;
+            var v = Vector<u8>.create();
+            v.extend(this.seeds[this.seedAt].view())!;
+            this.input = v;
+        } else {
+            this.mutate();
+        }
+        if (this.show) {
+            var line = String.create();
+            line.append(this.name.view())!;
+            line.append(" ")!;
+            line.append(fuzzHexText(this.input.view(), 1 << 20).view())!;
+            Console.writeLine(line.view());
+        }
+        this.round += 1;
+        this.started = Clock.monotonicNanos();
+        return true;
+    }
+
+    fn mutate(borrow mut this) {
+        this.seedAt = this.below(this.seeds.length);
+        var v = Vector<u8>.create();
+        if (this.below(16) == 0) {
+            let n = this.below(64);
+            for (i in 0..n) {
+                v.push(truncate<u8>(this.rand()))!;
+            }
+            this.input = v;
+            return;
+        }
+        v.extend(this.seeds[this.seedAt].view())!;
+        let times = 1 + this.below(4);
+        for (t in 0..times) {
+            let at = this.below(v.length + 1);
+            let op = this.below(9);
+            if (op == 0 && at < v.length) {
+                v[at] = v[at] ^ (1u8 << truncate<u8>(this.below(8) as u64));
+            } else if (op == 1 && at < v.length) {
+                v[at] = truncate<u8>(this.rand());
+            } else if (op == 2) {
+                let b = [truncate<u8>(this.rand())];
+                v = fuzzSpliced(v.view(), at, 0, b[..]);
+            } else if (op == 3) {
+                let cut = this.below(9);
+                let n = if (at + cut > v.length) v.length - at else cut;
+                v = fuzzSpliced(v.view(), at, n, "".bytes());
+            } else if (op == 4) {
+                let from = this.below(v.length + 1);
+                let len = this.below(17);
+                let end = if (from + len > v.length) v.length else from + len;
+                var piece = Vector<u8>.create();
+                piece.extend(v.view()[from..end])!;
+                v = fuzzSpliced(v.view(), at, 0, piece.view());
+            } else if (op == 5) {
+                let w = this.below(this.words.length);
+                var piece = Vector<u8>.create();
+                piece.extend(this.words[w].view())!;
+                v = fuzzSpliced(v.view(), at, 0, piece.view());
+            } else if (op == 6) {
+                v = fuzzSpliced(v.view(), at, v.length - at, "".bytes());
+            } else if (op == 7) {
+                let other = this.below(this.seeds.length);
+                var piece = Vector<u8>.create();
+                let olen = this.seeds[other].length;
+                let from = this.below(olen + 1);
+                piece.extend(this.seeds[other].view()[from..olen])!;
+                v = fuzzSpliced(v.view(), at, v.length - at, piece.view());
+            } else if (at < v.length) {
+                let interesting = [0u8, 255u8, 127u8, 128u8, 48u8, 57u8, 32u8, 13u8, 10u8, 34u8, 92u8];
+                v[at] = interesting[this.below(interesting.length)];
+            }
+        }
+        this.input = v;
+    }
+
+    /// A random length for a chunk of the input, for the decoders that read a stream.
+    fn chunk(borrow mut this) -> usize => if (this.coin()) this.input.length + 1 else 1 + this.below(24);
+
+    /// Fails if the input took too long.
+    fn done(borrow this) -> Result<void, TestFailure> {
+        let took = Clock.monotonicNanos() - this.started;
+        if (took < 2000000000) {
+            return Ok();
+        }
+        var m = String.create();
+        m.append(this.name.view())!;
+        m.append(": an input took over two seconds, round ")!;
+        m.append(decimalText(truncate<i64>(this.round)).view())!;
+        m.append(" (NATS_FUZZ_SEED as for this run): ")!;
+        m.append(fuzzHexText(this.input.view(), 512).view())!;
+        return Err(TestFailure.create(m.view()));
+    }
+
+    /// Lines of a fixture as seeds: each hex field of each line.
+    fn seedHexFields(borrow mut this, fixture: StringView, sep: StringView) {
+        let text = readFixture(fixture);
+        for (line in (StringView.fromUtf8(text.view()) ?? "").split("\n")) {
+            if (line.startsWith("#")) {
+                continue;
+            }
+            for (field in line.split(sep)) {
+                match (fuzzUnhex(field)) {
+                    Some(b) => { this.seeds.push(b)!; }
+                    null => {}
+                }
+            }
+        }
+    }
+}
+
+@test
+fn fuzzClientParser() -> Result<void, TestFailure> {
+    var f = fuzz("client parser", 1);
+    let seeds = [
+        "CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"name\":\"n\",\"lang\":\"go\",\"version\":\"1\"}\r\n",
+        "PUB a 5\r\nhello\r\n", "PUB a.b r 0\r\n\r\n", "HPUB a r 12 17\r\nNATS/1.0\r\n\r\nhello\r\n",
+        "HPUB a 22 22\r\nNATS/1.0\r\nA: b\r\n\r\n\r\n", "SUB a 1\r\n", "SUB a q 2\r\n", "UNSUB 1\r\n", "UNSUB 1 5\r\n",
+        "PING\r\nPONG\r\n", "+OK\r\n", "-ERR 'Unknown Protocol Operation'\r\n", "INFO {\"server_id\":\"x\"}\r\n",
+        "MSG a 1 5\r\nhello\r\n", "HMSG a 1 r 12 14\r\nNATS/1.0\r\n\r\nhi\r\n",
+        "SUB a 1\r\nPUB a 2\r\nhi\r\nUNSUB 1\r\nPING\r\n",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seed(s);
+    }
+    while (f.next()) {
+        var p = Parser.create();
+        p.setHeaders(f.coin());
+        p.setMaxPayload(if (f.coin()) 1048576 else truncate<i64>(f.below(64) as u64));
+        if (f.coin()) {
+            p.setMaxControlLine(8 + f.below(64));
+        }
+        var at: usize = 0;
+        while (at < f.input.length) {
+            let step = f.chunk();
+            let end = if (at + step > f.input.length) f.input.length else at + step;
+            var ops = Vector<Op>.create();
+            let piece = f.input.view()[at..end];
+            match (p.parse(piece, mut ops)) {
+                Ok() => {}
+                Err(e) => {
+                    let _ = p.refusedOp();
+                    let _ = parseErrorText(borrow p, e, piece, 0);
+                    break;
+                }
+            }
+            at = end;
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzRouteParser() -> Result<void, TestFailure> {
+    var f = fuzz("route parser", 2);
+    let seeds = [
+        "RS+ $G foo\r\nRS+ $G work q1 2\r\nRS- $G foo\r\nRS- $G work q1\r\n", "RMSG $G foo 5\r\nhello\r\n",
+        "RMSG $G foo bar 5\r\nhello\r\n", "RMSG $G foo + bar q1 q2 5\r\nhello\r\n", "RMSG $G foo | q1 5\r\nhello\r\n",
+        "HMSG $G foo 12 17\r\nNATS/1.0\r\n\r\nhello\r\n", "LS+ foo\r\nLS+ foo q 1\r\nLS- foo\r\n",
+        "LMSG foo 5\r\nhello\r\n", "LMSG foo + r q 5\r\nhello\r\n", "INFO {\"server_id\":\"S\",\"cluster\":\"C\"}\r\n",
+        "CONNECT {\"name\":\"S\"}\r\n", "PING\r\nPONG\r\n", "-ERR 'x'\r\n", "A+ foo\r\nA- foo\r\n",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seed(s);
+    }
+    while (f.next()) {
+        var p = RouteParser.create(if (f.coin()) 1048576 else truncate<i64>(f.below(64) as u64), 64 + f.below(4096));
+        let mode = f.below(3);
+        if (mode == 1) {
+            let _ = p.setLeaf("$G".bytes());
+            p.handshakeDone();
+        } else if (mode == 2) {
+            p.handshakeDone();
+        }
+        var at: usize = 0;
+        while (at < f.input.length) {
+            let step = f.chunk();
+            let end = if (at + step > f.input.length) f.input.length else at + step;
+            var ops = Vector<RouteOp>.create();
+            match (p.parse(f.input.view()[at..end], mut ops)) {
+                Ok() => {}
+                Err(_) => { break; }
+            }
+            at = end;
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzConfig() -> Result<void, TestFailure> {
+    var f = fuzz("config", 3);
+    let corpus = readFixture("conf_corpus.txt");
+    for (text in (StringView.fromUtf8(corpus.view()) ?? "").split("\n%%\n")) {
+        f.seed(text);
+    }
+    let logging = readFixture("logging.conf");
+    f.seedBytes(logging.view());
+    let words = ["include ", "=", "{", "}", "$", "'", "\"", "#", "//", "1k", "1GB", "2h", "\\", "=>"];
+    for (i_w in 0..words.length) {
+        let w = words[i_w];
+        f.word(w);
+    }
+    while (f.next()) {
+        match (parseConf(f.input.view(), "tests/fuzz-no-such-dir")) {
+            Ok(m) => {
+                var o = ServerOptions.defaults();
+                let _ = applyConfig(borrow m, mut o);
+            }
+            Err(e) => { let _ = e.text(); }
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzConnectJson() -> Result<void, TestFailure> {
+    var f = fuzz("CONNECT", 4);
+    let seeds = [
+        "{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":\"n\",\"lang\":\"go\",\"version\":\"1.2\",\"protocol\":1,\"echo\":true,\"headers\":true,\"no_responders\":true}",
+        "{\"user\":\"u\",\"pass\":\"p\",\"auth_token\":\"t\"}",
+        "{\"jwt\":\"eyJ.eyJ.sig\",\"nkey\":\"UABC\",\"sig\":\"c2ln\"}", "{}", "{\"name\":\"\\u00e9\\n\"}",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seed(s);
+    }
+    while (f.next()) {
+        let _ = parseConnect(f.input.view());
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzJetStreamRequests() -> Result<void, TestFailure> {
+    var f = fuzz("JetStream API", 5);
+    let seeds = [
+        "{\"name\":\"S\",\"subjects\":[\"a.>\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msg_size\":-1,\"storage\":\"file\",\"discard\":\"old\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"allow_direct\":true,\"subject_transform\":{\"src\":\"a.>\",\"dest\":\"b.>\"},\"republish\":{\"src\":\">\",\"dest\":\"r.>\"},\"metadata\":{\"k\":\"v\"}}",
+        "{\"name\":\"M\",\"mirror\":{\"name\":\"S\",\"opt_start_seq\":5,\"filter_subject\":\"a.b\",\"external\":{\"api\":\"$JS.x.API\",\"deliver\":\"\"}},\"storage\":\"memory\"}",
+        "{\"name\":\"A\",\"sources\":[{\"name\":\"S\",\"subject_transforms\":[{\"src\":\"a.*\",\"dest\":\"x.{{wildcard(1)}}\"}]}],\"compression\":\"s2\",\"placement\":{\"cluster\":\"C\",\"tags\":[\"t\"]}}",
+        "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"D\",\"deliver_policy\":\"by_start_sequence\",\"opt_start_seq\":3,\"ack_policy\":\"explicit\",\"ack_wait\":30000000000,\"max_deliver\":5,\"filter_subjects\":[\"a.b\",\"a.c\"],\"replay_policy\":\"instant\",\"max_ack_pending\":100,\"backoff\":[1000000000,2000000000],\"priority_groups\":[\"g\"],\"priority_policy\":\"pinned_client\"},\"action\":\"create\"}",
+        "{\"stream_name\":\"S\",\"config\":{\"deliver_subject\":\"d\",\"deliver_policy\":\"by_start_time\",\"opt_start_time\":\"2026-01-02T03:04:05.123456789Z\",\"flow_control\":true,\"idle_heartbeat\":5000000000,\"rate_limit_bps\":1000,\"headers_only\":true}}",
+        "{\"batch\":10,\"expires\":1000000000,\"no_wait\":true,\"max_bytes\":100,\"idle_heartbeat\":500000000,\"group\":\"g\",\"min_pending\":1,\"id\":\"x\"}",
+        "{\"seq\":1}", "{\"last_by_subj\":\"a.b\"}", "{\"next_by_subj\":\"a.>\",\"seq\":4,\"batch\":2,\"max_bytes\":9}",
+        "{\"multi_last\":[\"a.*\"],\"up_to_seq\":3,\"up_to_time\":\"2026-01-01T00:00:00Z\",\"start_time\":\"2026-01-01T00:00:00Z\"}",
+        "{\"offset\":0,\"subjects_filter\":\">\",\"deleted_details\":true}",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seed(s);
+    }
+    let snapshots = readFixture("meta_snapshot.txt");
+    for (line in (StringView.fromUtf8(snapshots.view()) ?? "").split("\n")) {
+        if (line.length() > 0 && !line.startsWith("#")) {
+            f.seed(line);
+        }
+    }
+    while (f.next()) {
+        let input = f.input.view();
+        let _ = decodeStreamCfg(input);
+        let _ = decodeConsumerRequest(input);
+        let _ = jsPullRequest(input, 1796000000000000000);
+        let _ = decodeDirectReq(input);
+        let _ = metaDecodeSnapshot(input);
+        let _ = decodeUsage(input);
+        let _ = goJsonError(input, "unexpected end of JSON input");
+        let _ = jsBlank(input);
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzRaftDecoders() -> Result<void, TestFailure> {
+    var f = fuzz("Raft", 6);
+    f.seedHexFields("raft_encodings.txt", "\t");
+    let groups = ["", "_meta_", "S-R3F-abcdefgh", "C-R3F-ijklmnop"];
+    while (f.next()) {
+        let input = f.input.view();
+        let _ = decodeAppendEntry(input);
+        let _ = decodeAppendEntryResponse(input);
+        let _ = decodeVoteRequest(input);
+        let _ = decodeVoteResponse(input);
+        let _ = decodePeerState(input);
+        let _ = decodeTermVote(input);
+        for (i_g in 0..groups.length) {
+            let g = groups[i_g];
+            let _ = decodeSnapshot(g, input);
+            let _ = decodeCommit(g, input);
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzMqttPackets() -> Result<void, TestFailure> {
+    var f = fuzz("MQTT", 7);
+    let seeds = [
+        // CONNECT: user, password and a clean session; then one with a QoS 1 will.
+        "101d00044d51545404c2003c00036369640001750001700001",
+        "101c00044d515454040e003c000363696400036120620002686900",
+        // SUBSCRIBE (two filters), UNSUBSCRIBE, PUBLISH at QoS 0 and 1, PUBACK, PUBREC, PUBREL, PUBCOMP, PINGREQ,
+        // DISCONNECT.
+        "820e000100036120620100012300",
+        "a2070002000361202b",
+        "3007000361206268690a",
+        "320900036120620001686921",
+        "40020001", "50020001", "62020001", "70020001", "c000", "e000",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seedBytes((fuzzUnhex(s) ?? Vector<u8>.create()).view());
+    }
+    let topics = ["a/b", "/a", "a//b", "a/+/c", "#", "a/#", "$share/g/a/+", "a.b", "a b", "+/+", ""];
+    for (i_t in 0..topics.length) {
+        let t = topics[i_t];
+        f.seed(t);
+    }
+    while (f.next()) {
+        let unlimited = f.coin();
+        let rejectQos2Will = f.coin();
+        let input = f.input.view();
+        let _ = mqttToNats(input, true);
+        let _ = mqttToNats(input, false);
+        var at: usize = 0;
+        loop {
+            match (mqttNextPacket(input, at, if (unlimited) -1 else 64)) {
+                MqttNext.Packet(p) => {
+                    if (p.end <= at || p.end > input.length) {
+                        return Check.fail("MQTT: a packet that does not move on");
+                    }
+                    let body = input[p.start..p.end];
+                    let _ = mqttFlagsError(p.first);
+                    let kind = p.first >> 4;
+                    if (kind == 1u8) {
+                        let _ = mqttParseConnect(body, rejectQos2Will);
+                    } else if (kind == 8u8 || kind == 10u8) {
+                        var pi: u16 = 0;
+                        var filters = Vector<MqttFilter>.create();
+                        let _ = mqttParseFilters(body, kind == 8u8, mut pi, mut filters);
+                    }
+                    at = p.end;
+                }
+                _ => { break; }
+            }
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzWebsocketRequests() -> Result<void, TestFailure> {
+    var f = fuzz("websocket request", 8);
+    let seeds = [
+        "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /leafnode HTTP/1.1\r\nHost: h:4222\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\nOrigin: https://example.com:8080\r\nCookie: jwt=abc; user=u; pass=p\r\nNats-No-Masking: true\r\n\r\n",
+        "POST / HTTP/1.0\r\n\r\n",
+    ];
+    for (i_s in 0..seeds.length) {
+        let s = seeds[i_s];
+        f.seed(s);
+    }
+    while (f.next()) {
+        let _ = parseRequest(f.input.view());
+        let _ = parseOrigin(StringView.fromUtf8(f.input.view()) ?? "");
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzWebsocketFrames() -> Result<void, TestFailure> {
+    var f = fuzz("websocket frames", 9);
+    let payloads = ["PING\r\n", "PUB a 5\r\nhello\r\n", ""];
+    for (i_p in 0..payloads.length) {
+        let p = payloads[i_p];
+        let plain = framed(p.bytes(), false)!;
+        let masked = maskedFrame(plain.view())!;
+        f.seedBytes(masked.view());
+        let packed = compressedFrames(p.bytes(), false)!;
+        let maskedPacked = maskedFrame(packed.view())!;
+        f.seedBytes(maskedPacked.view());
+    }
+    let closing = closeFrame(1000, "bye".bytes());
+    let maskedClose = maskedFrame(closing.view())!;
+    f.seedBytes(maskedClose.view());
+    let ping = [0x89u8, 0x80u8, 1u8, 2u8, 3u8, 4u8];
+    f.seedBytes(ping[..]);
+    let long = [0x82u8, 0xfeu8, 0x01u8, 0x00u8, 0u8, 0u8, 0u8, 0u8];
+    f.seedBytes(long[..]);
+    while (f.next()) {
+        var d = WsDecoder.create(f.below(4) != 0, f.coin(), if (f.coin()) 1048576 else 64);
+        var at: usize = 0;
+        while (at < f.input.length) {
+            let step = f.chunk();
+            let end = if (at + step > f.input.length) f.input.length else at + step;
+            var data = Vector<u8>.create();
+            var replies = Vector<Vector<u8>>.create();
+            match (d.feed(f.input.view()[at..end], mut data, mut replies)) {
+                Ok(WsStep.Go) => {}
+                _ => { break; }
+            }
+            at = end;
+        }
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzCompression() -> Result<void, TestFailure> {
+    var f = fuzz("compression", 10);
+    f.seedHexFields("s2_streams.txt", " ");
+    let text = "PUB a 5\r\nhello\r\nPUB a 5\r\nhello\r\nPUB a 5\r\nhello\r\n";
+    var block = Vector<u8>.create();
+    let _ = s2EncodeBlock(text.bytes(), mut block)!;
+    f.seedBytes(block.view());
+    var stream = Vector<u8>.create();
+    s2Stream(text.bytes(), true, mut stream)!;
+    f.seedBytes(stream.view());
+    // DEFLATE: a stored block, a fixed-Huffman "hello", and a dynamic-Huffman block of the text.
+    let deflates = ["010500faff68656c6c6f", "cb48cdc9c90700"];
+    for (i_h in 0..deflates.length) {
+        let h = deflates[i_h];
+        f.seedBytes((fuzzUnhex(h) ?? Vector<u8>.create()).view());
+    }
+    let packed = compressedFrames(text.bytes(), false)!;
+    if (packed.length > 2) {
+        f.seedBytes(packed.view()[2..packed.length]);
+    }
+    while (f.next()) {
+        var data = Vector<u8>.create();
+        data.extend(f.input.view())!;
+        let input = data.view();
+        var r = S2Reader.create();
+        var at: usize = 0;
+        while (at < input.length) {
+            let step = f.chunk();
+            let end = if (at + step > input.length) input.length else at + step;
+            var out = Vector<u8>.create();
+            match (r.feed(input[at..end], mut out)) {
+                Ok() => {}
+                Err(_) => { break; }
+            }
+            at = end;
+        }
+        var out1 = Vector<u8>.create();
+        let _ = s2DecodeBlock(input, 1 << 16, mut out1);
+        var out2 = Vector<u8>.create();
+        let _ = inflateRaw(input, mut out2, 1 << 16);
+        var copy = Vector<u8>.create();
+        copy.extend(input)!;
+        let _ = fsDecodeBlock(copy);
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzJwts() -> Result<void, TestFailure> {
+    var f = fuzz("JWT", 11);
+    let newer = readFixture("newer_c.jwt");
+    f.seedBytes(newer.view());
+    let users = readFixture("jwt_users.txt");
+    for (line in (StringView.fromUtf8(users.view()) ?? "").split("\n")) {
+        if (line.startsWith("#")) {
+            continue;
+        }
+        for (field in line.split(" ")) {
+            if (field.startsWith("eyJ")) {
+                f.seed(field);
+            }
+        }
+    }
+    let words = ["eyJ", "e30", ".", "=", "-", "_", "A"];
+    for (i_w in 0..words.length) {
+        let w = words[i_w];
+        f.word(w);
+    }
+    while (f.next()) {
+        let input = f.input.view();
+        let _ = decodeJwt(input);
+        let _ = decodeGenericJwt(input);
+        let _ = decodeUnverified(input);
+        f.done()?;
+    }
+    return Ok();
+}
+
+@test
+fn fuzzStoreRecords() -> Result<void, TestFailure> {
+    var f = fuzz("store records", 12);
+    let e1 = encodeStreamMsg("r.a".bytes(), "_INBOX.r".bytes(), "".bytes(), "one".bytes(), 0, 1234, false)!;
+    f.seedBytes(e1.view());
+    let e2 = encodeStreamMsg("a".bytes(), "".bytes(), "NATS/1.0\r\nA: b\r\n\r\n".bytes(), "x".bytes(), 7, -1, true)!;
+    f.seedBytes(e2.view());
+    let states = [
+        "16020000060605bacdf9b00d01010e03030e04040e05050e06060e00", "16020101020201b2cdf9b00d01010600",
+    ];
+    for (i_h in 0..states.length) {
+        let h = states[i_h];
+        f.seedBytes((fuzzUnhex(h) ?? Vector<u8>.create()).view());
+    }
+    while (f.next()) {
+        let input = f.input.view();
+        let _ = decodeStreamMsg(input);
+        let _ = decodeConsumerState(input);
+        f.done()?;
+    }
+    return Ok();
+}
