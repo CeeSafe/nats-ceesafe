@@ -3825,8 +3825,8 @@ needs, and proof that it holds up. The production items come first, then the gat
 
 | Step | State | Where |
 |---|---|---|
-| 1. Logging: nats-server's line format (`[pid] date time [LVL]`), `logtime` and `logtime_utc`, `debug` and `trace` (and `-D`, `-V`, `-DV`), `log_file` with `log_size_limit` and `log_max_num`, `pid_file`, `ports_file_dir`; `syslog` and `remote_syslog` refused | | `server.cee`, `options.cee`, `cli.cee` |
-| 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | | `jetstream.cee` |
+| 1. Logging: nats-server's line format (`[pid] date time [LVL]`), `logtime` and `logtime_utc`, `debug` and `trace` (and `-D`, `-V`, `-DV`), `log_file` with `log_size_limit` and `log_max_num`, `pid_file`, `ports_file_dir`; `syslog` and `remote_syslog` refused | Done for clients (1a, 1b) | `server.cee`, `options.cee`, `cli.cee` |
+| 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | Done on Linux | `jetstream.cee` |
 | 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | | `server.cee` |
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | | a fuzz program per decoder |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | | a kill loop outside the tree |
@@ -3865,6 +3865,39 @@ Differences kept:
 - A listener on 0.0.0.0 shows as 0.0.0.0 in the ports file. The runtime cannot list interfaces, which Go does.
 - "error opening file" has no date in front, where Go's log.Fatalf adds one.
 - `jetstream { strict: false }` is still accepted and ignored. Found here; strict mode is always on.
+
+**Step 1b (client debug and trace lines).** `trace.cee` follows client.go's.
+- **Labels.** Every line names its connection: `<ip>:<port> - cid:<n>` (`wid` for websocket, `mid` and `mid_ws`
+  for MQTT). After the first CONNECT, Go's `"v<version>:<lang>:<name>"` and `"<account>/<user label>"` follow,
+  each quoted.
+- **Debug.** "Client connection created", and "Client connection closed: <reason>" with the reason connz gives.
+- **Trace in.** `<<- [OP args]` for each operation the client sends, then `<<- MSG_PAYLOAD: [%q]`. A PUB, HPUB,
+  SUB or UNSUB that is refused is traced before its error, as Go does.
+- **Trace out.** `->> [MSG …]`, `[HMSG …]`, `[PONG]`, `[PING]`, `[OK]` and `[-ERR text]`, then the payload. When
+  trace is on, a relay task sits between the connection's queue and its writer and traces what passes. With trace
+  off, the writer reads the queue directly as before.
+- **DELSUB.** `<-> [DELSUB sid]` is written for an UNSUB of a live subscription, and at close for the subscriptions
+  left.
+- **Errors.** Parse errors are logged with Go's texts. An unknown operation gets "Client parser ERROR, state=…,
+  i=…: proto='…'..." with Go's state numbers and its 32-byte snippet. The others are "processPub Parse Error: %q",
+  "maximum payload exceeded: n vs max", "maximum control line exceeded" and "message headers not supported".
+- **Quoting.** `goQuoteFull` is strconv.Quote, which Go's %q uses.
+
+Results: `nats-ceesafe-probes/trace/session.py` runs nine client sessions with `-DV` against each server. Per
+connection, the lines are the same as nats-server's.
+
+Differences kept:
+- The `->>` lines come from the relay, so they can sit a line or two away from where Go writes them, relative to
+  the `<<-` lines.
+- An UNSUB with a maximum gets no DELSUB when the maximum is reached. The reader cannot see deliveries.
+- Client ids start at 1. In nats-server the internal clients take the first ids.
+- MQTT packets are not traced, and routes, gateways and leaf connections have no debug or trace lines yet.
+
+**Step 2 (the memory limit).** With no `max_memory`, JetStream's limit is 75% of the machine's memory, as
+dynJetStreamConfig sets it. On Linux that is `/proc/meminfo`'s MemTotal, the same figure as Go's sysinfo, and it is
+read on a worker thread at startup. Where there is no /proc/meminfo (macOS), the limit stays at 256 MiB. A
+configured `max_memory: 0` now stays 0, as in Go, where before it fell back to the default. Go also lowers the
+figure to GOMEMLIMIT, which has no counterpart here. `memTotal` is unit-tested; the Linux figure is checked by CI.
 
 **Limits of the CeeSafe runtime (2026-12-07).** Two items need something the standard library does not offer.
 - **Signals.** `ProcessSignal` has Interrupt, Terminate and Hangup only, so SIGUSR1 and SIGUSR2 cannot be

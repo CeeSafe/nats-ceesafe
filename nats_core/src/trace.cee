@@ -1,0 +1,619 @@
+// A client connection's debug and trace lines (PLAN.md phase 6 step 1b), as nats-server's client.go writes them:
+// "<ip>:<port> - cid:<n>" in front of each (c.ncs), "<<- [OP args]" for what the client sent, "->> [OP args]" for
+// what it was sent, and MSG_PAYLOAD lines with Go's %q of the message.
+
+/// A connection's label in log lines (client.ncs): its address and id, then, after the first CONNECT, the client's
+/// version, language and name, and its account and user. The reader and the outbound relay share it.
+public struct ConnLog {
+    label: Mutex<String>;
+    /// A traced connection's subscriptions, for its DELSUB lines.
+    sids: Mutex<SidSet>;
+    /// Whether any line is wanted: the logger's debug or trace was on when the connection began.
+    public debug: bool;
+    public trace: bool;
+}
+
+/// `<ip>:<port> - <kind>:<id>`, the address as net.JoinHostPort writes it.
+public fn connLog(
+    logger: borrow Logger,
+    ip: StringView,
+    port: u16,
+    kind: StringView,
+    id: u64,
+    traceable: bool,
+) -> Result<Arc<ConnLog>, ServeError> {
+    var label = String.create();
+    let v6 = ip.contains(":");
+    let made = (!v6 || label.append("[").isOk()) && label.append(ip).isOk() && (!v6 || label.append("]").isOk()) &&
+        label.append(":").isOk() && label.appendNumber(port as u64).isOk() && label.append(" - ").isOk() &&
+        label.append(kind).isOk() && label.append(":").isOk() && label.appendNumber(id).isOk();
+    if (!made) {
+        return Err(ServeError.NoMemory);
+    }
+    let lock = match (Mutex<String>.create(label)) {
+        Ok(m) => m,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let sids = match (Mutex<SidSet>.create(sidSet())) {
+        Ok(m) => m,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    return match (Arc<ConnLog>.create(
+        ConnLog { label: lock, sids: sids, debug: logger.debugOn(), trace: traceable && logger.traceOn() },
+    )) {
+        Ok(a) => Ok(a),
+        Err(_) => Err(ServeError.NoMemory),
+    };
+}
+
+impl ConnLog {
+    fn labelCopy(borrow this) -> String {
+        loop {
+            match (this.label.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    return copyText(guard.data().view());
+                }
+                null => {}
+            }
+        }
+    }
+
+    fn setLabel(borrow this, label: String) {
+        loop {
+            match (this.label.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    let held = guard.data();
+                    held.clear();
+                    let _ = held.append(label.view());
+                    return;
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// processConnect, on the first CONNECT: `"<v><version>:<lang>:<name>"` and `"<account>/<user label>"` after
+    /// the address, each quoted, when there is something to show.
+    public fn connected(borrow this, o: borrow ConnectOptions, account: StringView, jwtKey: StringView) {
+        if (!this.debug && !this.trace) {
+            return;
+        }
+        var ncs = String.create();
+        if (o.version.view().length() > 0) {
+            let _ = ncs.append("v");
+            let _ = ncs.append(o.version.view());
+        }
+        if (o.lang.view().length() > 0) {
+            if (ncs.view().length() > 0) {
+                let _ = ncs.append(":");
+            }
+            let _ = ncs.append(o.lang.view());
+        }
+        if (o.name.view().length() > 0) {
+            if (ncs.view().length() > 0) {
+                let _ = ncs.append(":");
+            }
+            let _ = ncs.append(o.name.view());
+        }
+        // getAuthUserLabel, shown only with a user to show (getRawAuthUser).
+        var user = String.create();
+        if (o.nkey.view().length() > 0) {
+            let _ = user.append("nkey:");
+            let _ = user.append(o.nkey.view());
+        } else if (o.user.view().length() > 0) {
+            let _ = user.append("user:");
+            let _ = user.append(o.user.view());
+        } else if (o.jwt.view().length() > 0 && jwtKey.length() > 0) {
+            let _ = user.append("jwt:");
+            let _ = user.append(jwtKey);
+        } else if (o.authToken.view().length() > 0) {
+            let _ = user.append("token");
+        }
+        var acs = String.create();
+        if (user.view().length() > 0 && account.length() > 0) {
+            let _ = acs.append(account);
+            let _ = acs.append("/");
+            let _ = acs.append(user.view());
+        }
+        if (ncs.view().length() == 0 && acs.view().length() == 0) {
+            return;
+        }
+        var label = Vector<u8>.create();
+        let _ = label.extend(this.labelCopy().view().bytes());
+        if (ncs.view().length() > 0) {
+            let _ = label.extend(" - ".bytes());
+            goQuoteFull(mut label, ncs.view().bytes());
+        }
+        if (acs.view().length() > 0) {
+            let _ = label.extend(" - ".bytes());
+            goQuoteFull(mut label, acs.view().bytes());
+        }
+        var text = String.create();
+        appendLossy(mut text, label.view());
+        this.setLabel(text);
+    }
+
+    /// `[LVL] <label> - <text>`.
+    public fn line(borrow this, level: StringView, text: Slice<u8>) -> String {
+        var l = String.create();
+        let _ = l.append(level);
+        let _ = l.append(this.labelCopy().view());
+        let _ = l.append(" - ");
+        appendLossy(mut l, text);
+        let _ = l.append("\n");
+        return l;
+    }
+}
+
+/// A line for this connection, when its level is on.
+public async fn connLine(logger: borrow Logger, conn: borrow ConnLog, level: StringView, text: Slice<u8>) {
+    let on = if (level == "[TRC] ") conn.trace else if (level == "[DBG] ") conn.debug else true;
+    if (on) {
+        await logTo(logger, conn.line(level, text).view());
+    }
+}
+
+/// strconv.Quote, as %q writes a byte slice: printable runes as they are, `"` and `\` escaped, the C escapes,
+/// `\xNN` for bytes that are not UTF-8 and for other control bytes, `\uNNNN` for runes that are not printable.
+public fn goQuoteFull(out: borrow mut Vector<u8>, b: Slice<u8>) {
+    let _ = out.extend("\"".bytes());
+    var i: usize = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (c < 128u8) {
+            if (c == 34u8) {
+                let _ = out.extend("\\\"".bytes());
+            } else if (c == 92u8) {
+                let _ = out.extend("\\\\".bytes());
+            } else if (c >= 32u8 && c < 127u8) {
+                let _ = out.push(c);
+            } else if (c == 7u8) {
+                let _ = out.extend("\\a".bytes());
+            } else if (c == 8u8) {
+                let _ = out.extend("\\b".bytes());
+            } else if (c == 12u8) {
+                let _ = out.extend("\\f".bytes());
+            } else if (c == 10u8) {
+                let _ = out.extend("\\n".bytes());
+            } else if (c == 13u8) {
+                let _ = out.extend("\\r".bytes());
+            } else if (c == 9u8) {
+                let _ = out.extend("\\t".bytes());
+            } else if (c == 11u8) {
+                let _ = out.extend("\\v".bytes());
+            } else {
+                hexEscape(mut out, "\\x", c as u32, 2);
+            }
+            i += 1;
+            continue;
+        }
+        // A UTF-8 sequence: its length from the lead byte, then the continuation bytes checked.
+        let n: usize = if (c >= 194u8 && c < 224u8) 2 else if (c >= 224u8 && c < 240u8) 3
+            else if (c >= 240u8 && c < 245u8) 4 else 0;
+        var valid = n > 0 && i + n <= b.length;
+        var r: u32 = 0;
+        if (valid) {
+            r = if (n == 2) (c as u32) & 31 else if (n == 3) (c as u32) & 15 else (c as u32) & 7;
+            for (k in 1..n) {
+                let cb = b[i + k];
+                if (cb < 128u8 || cb >= 192u8) {
+                    valid = false;
+                    break;
+                }
+                r = (r << 6) | ((cb as u32) & 63);
+            }
+            // Overlong forms, surrogates and runes past U+10FFFF are not valid.
+            if (valid && ((n == 3 && r < 2048) || (n == 4 && (r < 65536 || r > 1114111)) ||
+                (r >= 55296 && r <= 57343))) {
+                valid = false;
+            }
+        }
+        if (!valid) {
+            hexEscape(mut out, "\\x", c as u32, 2);
+            i += 1;
+            continue;
+        }
+        // unicode.IsPrint, near enough: the C1 controls, the soft hyphen and the line and paragraph separators
+        // are not printable.
+        let printable = !(r < 160 || r == 173 || r == 8232 || r == 8233 || r == 65279);
+        if (printable) {
+            let _ = out.extend(b[i..i + n]);
+        } else if (r < 65536) {
+            hexEscape(mut out, "\\u", r, 4);
+        } else {
+            hexEscape(mut out, "\\U", r, 8);
+        }
+        i += n;
+    }
+    let _ = out.extend("\"".bytes());
+}
+
+fn hexEscape(out: borrow mut Vector<u8>, prefix: StringView, v: u32, digits: u32) {
+    let _ = out.extend(prefix.bytes());
+    let hex = "0123456789abcdef".bytes();
+    var shift = digits * 4;
+    while (shift > 0) {
+        shift -= 4;
+        let _ = out.push(hex[((v >> shift) & 15) as usize]);
+    }
+}
+
+/// `<<- MSG_PAYLOAD: [%q]` or `->> …` (traceMsgInternal, no max_traced_msg_len): nothing for an empty message.
+fn payloadLine(arrow: StringView, msg: Slice<u8>) -> Vector<u8>? {
+    if (msg.length == 0) {
+        return null;
+    }
+    var t = Vector<u8>.create();
+    let _ = t.extend(arrow.bytes());
+    let _ = t.extend(" MSG_PAYLOAD: [".bytes());
+    goQuoteFull(mut t, msg);
+    let _ = t.extend("]".bytes());
+    return t;
+}
+
+/// traceInOp for an operation the client sent: `<<- [OP args]`, then its message.
+public async fn traceIn(logger: borrow Logger, conn: borrow ConnLog, op: borrow Op) {
+    if (!conn.trace) {
+        return;
+    }
+    var t = Vector<u8>.create();
+    let _ = t.extend("<<- [".bytes());
+    var msg: Vector<u8>? = null;
+    match (op) {
+        Op.Connect(json) => {
+            let _ = t.extend("CONNECT ".bytes());
+            let _ = t.extend(json.view());
+        }
+        Op.Info(json) => {
+            let _ = t.extend("INFO ".bytes());
+            let _ = t.extend(json.view());
+        }
+        Op.Ping => { let _ = t.extend("PING".bytes()); }
+        Op.Pong => { let _ = t.extend("PONG".bytes()); }
+        Op.Ok => { let _ = t.extend("+OK".bytes()); }
+        Op.Err(m) => {
+            let _ = t.extend("-ERR ".bytes());
+            let _ = t.extend(m.view());
+        }
+        Op.Sub(subject, queue, sid) => {
+            let _ = t.extend("SUB ".bytes());
+            let _ = t.extend(subject.view());
+            match (queue) {
+                Some(q) => {
+                    let _ = t.extend(" ".bytes());
+                    let _ = t.extend(q.view());
+                }
+                null => {}
+            }
+            let _ = t.extend(" ".bytes());
+            let _ = t.extend(sid.view());
+        }
+        Op.Unsub(sid, max) => {
+            let _ = t.extend("UNSUB ".bytes());
+            let _ = t.extend(sid.view());
+            if (max >= 0) {
+                let _ = t.extend(" ".bytes());
+                let _ = appendDecimal(mut t, truncate<u64>(max));
+            }
+        }
+        Op.Pub(subject, reply, hdr, message) => {
+            let _ = t.extend((if (hdr >= 0) "HPUB " else "PUB ").bytes());
+            let _ = t.extend(subject.view());
+            match (reply) {
+                Some(r) => {
+                    let _ = t.extend(" ".bytes());
+                    let _ = t.extend(r.view());
+                }
+                null => {}
+            }
+            if (hdr >= 0) {
+                let _ = t.extend(" ".bytes());
+                let _ = appendDecimal(mut t, truncate<u64>(hdr));
+            }
+            let _ = t.extend(" ".bytes());
+            let _ = appendDecimal(mut t, message.length as u64);
+            msg = payloadLine("<<-", message.view());
+        }
+    }
+    let _ = t.extend("]".bytes());
+    await connLine(logger, conn, "[TRC] ", t.view());
+    match (msg) {
+        Some(m) => { await connLine(logger, conn, "[TRC] ", m.view()); }
+        null => {}
+    }
+}
+
+/// The sids a traced connection has: unsubscribe's `<-> [DELSUB sid]` is written only for one that exists.
+public struct SidSet {
+    sids: Vector<Vector<u8>>;
+}
+
+public fn sidSet() -> SidSet => SidSet { sids: Vector<Vector<u8>>.create() };
+
+impl SidSet {
+    public fn add(borrow mut this, sid: Slice<u8>) {
+        for (i in 0..this.sids.length) {
+            if (compareBytes(this.sids[i].view(), sid) == 0) {
+                return;
+            }
+        }
+        var s = Vector<u8>.create();
+        if (s.extend(sid).isOk()) {
+            let _ = this.sids.push(s);
+        }
+    }
+
+    /// Removed, and whether it was there.
+    public fn remove(borrow mut this, sid: Slice<u8>) -> bool {
+        for (i in 0..this.sids.length) {
+            if (compareBytes(this.sids[i].view(), sid) == 0) {
+                let last = this.sids.length - 1;
+                this.sids.swap(i, last);
+                let _ = this.sids.pop();
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// What the outbound relay has seen of the byte stream: a control line in progress, or a message's payload.
+struct OutTrace {
+    line: Vector<u8>;
+    /// The payload bytes still to come, its closing CRLF included; 0 between operations.
+    need: usize;
+    payload: Vector<u8>;
+}
+
+impl OutTrace {
+    /// The trace lines for these bytes, in order.
+    fn feed(borrow mut this, bytes: Slice<u8>, lines: borrow mut Vector<Vector<u8>>) {
+        var i: usize = 0;
+        while (i < bytes.length) {
+            if (this.need > 0) {
+                let take = if (bytes.length - i < this.need) bytes.length - i else this.need;
+                let _ = this.payload.extend(bytes[i..i + take]);
+                this.need -= take;
+                i += take;
+                if (this.need == 0) {
+                    let n = if (this.payload.length >= 2) this.payload.length - 2 else 0;
+                    match (payloadLine("->>", this.payload.view()[0..n])) {
+                        Some(l) => { let _ = lines.push(l); }
+                        null => {}
+                    }
+                    this.payload.clear();
+                }
+                continue;
+            }
+            let c = bytes[i];
+            i += 1;
+            if (c != 10u8) {
+                let _ = this.line.push(c);
+                continue;
+            }
+            var n = this.line.length;
+            if (n > 0 && this.line[n - 1] == 13u8) {
+                n -= 1;
+            }
+            let l = replace(mut this.line, Vector<u8>.create());
+            this.control(l.view()[0..n], mut lines);
+        }
+    }
+
+    /// traceOutOp for one control line; a MSG or HMSG then waits for its payload.
+    fn control(borrow mut this, l: Slice<u8>, lines: borrow mut Vector<Vector<u8>>) {
+        var t = Vector<u8>.create();
+        let _ = t.extend("->> [".bytes());
+        if (startsWith(l, "MSG ") || startsWith(l, "HMSG ")) {
+            let _ = t.extend(l);
+            // The last argument is the size of what follows (HMSG's total).
+            var start = l.length;
+            while (start > 0 && l[start - 1] != 32u8) {
+                start -= 1;
+            }
+            let size = parseSize(l[start..l.length]);
+            if (size >= 0) {
+                this.need = truncate<usize>(size) + 2;
+            }
+        } else if (startsWith(l, "PING")) {
+            let _ = t.extend("PING".bytes());
+        } else if (startsWith(l, "PONG")) {
+            let _ = t.extend("PONG".bytes());
+        } else if (startsWith(l, "+OK")) {
+            let _ = t.extend("OK".bytes());
+        } else if (startsWith(l, "-ERR ")) {
+            // sendErr's text, without the quotes it goes out in.
+            var a: usize = 5;
+            var b = l.length;
+            if (b > a && l[a] == 39u8) {
+                a += 1;
+            }
+            if (b > a && l[b - 1] == 39u8) {
+                b -= 1;
+            }
+            let _ = t.extend("-ERR ".bytes());
+            let _ = t.extend(l[a..b]);
+        } else {
+            // INFO, which nats-server does not trace.
+            return;
+        }
+        let _ = t.extend("]".bytes());
+        let _ = lines.push(t);
+    }
+}
+
+/// Between what the server queues for a traced client and the task that writes it: each operation traced on its
+/// way through. It ends when the queue closes, and closes the writer's side then.
+public async fn traceRelay(
+    logger: borrow Logger,
+    conn: borrow ConnLog,
+    out: borrow Channel<Vector<u8>>,
+    wire: borrow Channel<Vector<u8>>,
+) -> Result<void, ServeError> {
+    var state = OutTrace { line: Vector<u8>.create(), need: 0, payload: Vector<u8>.create() };
+    loop {
+        let bytes = match (await out.recvAsync()) {
+            Ok(Some(b)) => b,
+            _ => { break; }
+        };
+        var lines = Vector<Vector<u8>>.create();
+        state.feed(bytes.view(), mut lines);
+        for (i in 0..lines.length) {
+            await connLine(logger, conn, "[TRC] ", lines[i].view());
+        }
+        match (await wire.sendAsync(bytes)) {
+            Ok() => {}
+            Err(_) => { break; }
+        }
+    }
+    wire.close();
+    out.close();
+    return Ok();
+}
+
+/// The bytes as text; when they are not valid UTF-8, Go's escapes stand in for what is not.
+fn appendLossy(out: borrow mut String, b: Slice<u8>) {
+    match (StringView.fromUtf8(b)) {
+        Some(v) => {
+            let _ = out.append(v);
+            return;
+        }
+        null => {}
+    }
+    var safe = Vector<u8>.create();
+    var q = Vector<u8>.create();
+    goQuoteFull(mut q, b);
+    // Go's quoting is valid UTF-8: printable runes kept, the rest escaped; the quotes are dropped.
+    let inner = q.view()[1..q.length - 1];
+    let _ = safe.extend(inner);
+    let _ = out.append(StringView.fromUtf8(safe.view()) ?? "?");
+}
+
+/// closeConnection's `Client connection closed: <reason>`.
+public async fn connClosed(logger: borrow Logger, conn: borrow ConnLog, reason: u8) {
+    if (conn.debug) {
+        var t = Vector<u8>.create();
+        let _ = t.extend("Client connection closed: ".bytes());
+        let _ = t.extend(closedText(reason).bytes());
+        await connLine(logger, conn, "[DBG] ", t.view());
+    }
+    // closeConnection unsubscribes what is left.
+    if (conn.trace) {
+        var left = Vector<Vector<u8>>.create();
+        loop {
+            match (conn.sids.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    left = replace(mut guard.data().sids, Vector<Vector<u8>>.create());
+                    break;
+                }
+                null => {}
+            }
+        }
+        for (i in 0..left.length) {
+            await delsub(logger, conn, left[i].view());
+        }
+    }
+}
+
+/// unsubscribe's `<-> [DELSUB sid]`: for an UNSUB without a pending maximum, of a subscription the client has.
+public async fn traceSids(logger: borrow Logger, conn: borrow ConnLog, op: borrow Op) {
+    var removed = false;
+    match (op) {
+        Op.Sub(_, _, sid) => {
+            loop {
+                match (conn.sids.tryLock()) {
+                    Some(g) => {
+                        var guard = g;
+                        guard.data().add(sid.view());
+                        break;
+                    }
+                    null => {}
+                }
+            }
+        }
+        Op.Unsub(sid, max) => {
+            if (max <= 0) {
+                loop {
+                    match (conn.sids.tryLock()) {
+                        Some(g) => {
+                            var guard = g;
+                            removed = guard.data().remove(sid.view());
+                            break;
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    match (op) {
+        Op.Unsub(sid, _) => {
+            if (removed) {
+                await delsub(logger, conn, sid.view());
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn delsub(logger: borrow Logger, conn: borrow ConnLog, sid: Slice<u8>) {
+    var t = Vector<u8>.create();
+    let _ = t.extend("<-> [DELSUB ".bytes());
+    let _ = t.extend(sid);
+    let _ = t.extend("]".bytes());
+    await connLine(logger, conn, "[TRC] ", t.view());
+}
+
+/// The error nats-server logs when parsing stops: the parser's own report for an unknown operation (with
+/// protoSnippet's 32 bytes), else the error's text.
+public fn parseErrorText(parser: borrow Parser, e: ParseError, buf: Slice<u8>, at: usize) -> Vector<u8> {
+    var t = Vector<u8>.create();
+    match (e) {
+        ParseError.UnknownOperation => {
+            let i = at + parser.errorAt();
+            let _ = t.extend("Client parser ERROR, state=".bytes());
+            let _ = appendDecimal(mut t, parser.goState());
+            let _ = t.extend(", i=".bytes());
+            let _ = appendDecimal(mut t, i as u64);
+            let _ = t.extend(": proto='".bytes());
+            if (i >= buf.length) {
+                let _ = t.extend("\"\"".bytes());
+            } else {
+                var stop = i + 32;
+                if (stop > buf.length) {
+                    stop = buf.length - 1;
+                }
+                goQuoteFull(mut t, buf[i..stop]);
+            }
+            let _ = t.extend("...'".bytes());
+        }
+        ParseError.MaxControlLine => { let _ = t.extend("maximum control line exceeded".bytes()); }
+        ParseError.MaxPayload(size) => {
+            let _ = t.extend("maximum payload exceeded: ".bytes());
+            let _ = t.extend(decimalText(size).view());
+            let _ = t.extend(" vs ".bytes());
+            let _ = t.extend(decimalText(parser.maxPayloadLimit()).view());
+        }
+        ParseError.HeadersNotSupported => { let _ = t.extend("message headers not supported".bytes()); }
+        ParseError.BadArguments => {
+            let _ = t.extend(parser.badArgumentsProc().bytes());
+            let _ = t.extend(" Parse Error: ".bytes());
+            goQuoteFull(mut t, parser.badArguments());
+        }
+        ParseError.NoMemory => {}
+    }
+    return t;
+}
+
+fn decimalText(n: i64) -> Vector<u8> {
+    var t = Vector<u8>.create();
+    if (n < 0) {
+        let _ = t.push(45u8);
+    }
+    let _ = appendDecimal(mut t, truncate<u64>(if (n < 0) -n else n));
+    return t;
+}
