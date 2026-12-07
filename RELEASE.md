@@ -60,7 +60,9 @@ These are the things that stand between this tree and something another person c
    before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed. Asked
    2026-12-05: Veeran Puthumkara (Murshisoft LLP) wrote to trademarks@linuxfoundation.org asking whether
    "nats-ceesafe" is acceptable for the repository, the binary and the Docker image, and if not, whether a name of
-   our own described as "compatible with NATS" is. Waiting for their answer.
+   our own described as "compatible with NATS" is. Decided 2026-12-07: the Linux Foundation has not replied, and
+   the trademark registration has not completed, so the name stays nats-ceesafe without waiting for an answer.
+   The README and release notes keep saying it is not affiliated with or endorsed by the NATS project.
 3. **Dependencies that build anywhere.** Every manifest points at `../../../CeeSafeLibs` by path, and `tls`'s
    manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
    dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
@@ -129,7 +131,8 @@ they need a home of their own: a separate repository published next to this one.
 ## Decisions for the owner
 
 1. **Clustered JetStream in 0.1:** shipped as experimental (recommended), or refused at startup until 0.2.
-2. **The name**, after the trademark check (asked the Linux Foundation 2026-12-05; waiting for the answer).
+2. **The name.** Decided 2026-12-07: nats-ceesafe stays (no reply from the Linux Foundation; the trademark
+   registration has not completed).
 3. **The license headers:** a header in every file, or the NOTICE alone (it points at `modules.json`).
 4. **Whether the probe scripts get a repository of their own.**
 5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.

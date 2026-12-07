@@ -3818,6 +3818,30 @@ Still open from phase 5:
   - replicas counting a route host's resolved addresses;
   - MQTT connection log lines.
 
+## Phase 6: toward 1.0
+
+0.3.0 holds phases 1 to 5. 1.0 adds nothing to the protocol: RELEASE.md's 1.0 gates are what a production user
+needs, and proof that it holds up. The production items come first, then the gates that test robustness.
+
+| Step | State | Where |
+|---|---|---|
+| 1. Logging: nats-server's line format (`[pid] date time [LVL]`), `logtime` and `logtime_utc`, `debug` and `trace` (and `-D`, `-V`, `-DV`), `log_file` with `log_size_limit` and `log_max_num`, `pid_file`, `ports_file_dir`; `syslog` and `remote_syslog` refused | | `server.cee`, `options.cee`, `cli.cee` |
+| 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | | `jetstream.cee` |
+| 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | | `server.cee` |
+| 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | | a fuzz program per decoder |
+| 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | | a kill loop outside the tree |
+| 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | | outside the tree |
+| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
+| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
+
+**Limits of the CeeSafe runtime (2026-12-07).** Two items need something the standard library does not offer.
+- **Signals.** `ProcessSignal` has Interrupt, Terminate and Hangup only, so SIGUSR1 and SIGUSR2 cannot be
+  received. Step 3 needs them added to the runtime (`lib/std/host.cee` in the CeeSafe repository), or another
+  trigger for lame-duck mode.
+- **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
+  RAM) is `/proc/meminfo`'s MemTotal, which plain file reads give. Linux is what the Docker image runs. macOS
+  (`sysctl hw.memsize`) needs a runtime call, or keeps today's 256 MiB default.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
