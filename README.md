@@ -18,14 +18,14 @@ for each step, is in [PLAN.md](PLAN.md).
 |---|---|
 | **Core NATS:** the client protocol, subjects and wildcards, queue groups, headers, request and reply, PING and PONG, slow consumers, `max_payload`, `max_pending` | done |
 | **Security:** users and passwords (bcrypt), tokens, nkeys, permissions, accounts with imports and exports, operator mode with JWTs (memory and directory resolvers, claims updates), TLS and verified client certificates | done |
-| **Operations:** the config file format, config reload, the monitoring endpoints (`/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz`; not yet `/routez`, `/leafz`, `/gatewayz`), the system account and its requests | done |
+| **Operations:** the config file format, config reload, the monitoring endpoints (`/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz`; not yet `/routez`, `/leafz`, `/gatewayz`), the system account and its requests, logging to a file (SIGUSR1 reopens it), lame duck mode (SIGUSR2) | done |
 | **Clustering:** routes, leaf nodes, gateways, mixed with nats-server nodes | done |
 | **JetStream on one server:** memory and file stores (compression, encryption at rest), streams, consumers (push and pull, every ack policy), direct get, subject transforms, republish, message TTLs, mirrors and sources, the KV and object stores | done |
 | **Clustered JetStream:** the meta group, replicated streams and consumers, leader stepdowns, scaling, peer removal, server removal and evacuation, META.RESCUE, in clusters mixed with nats-server | done, experimental |
 | **JetStream, the rest:** stream snapshots and restore (alone and clustered), JetStream limits from config and JWTs (with tiers), domains over leaf nodes | done |
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server (sessions taken over across servers) | done |
-| **Not yet:** auth callout, subject mappings, message tracing, lame-duck mode, MQTT's `js_domain`, consumer pause and priority groups | |
+| **Not yet:** auth callout, subject mappings, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
 
 RELEASE.md lists every known gap and kept difference.
 

@@ -25,6 +25,10 @@ public struct ServerOptions {
     public maxControlLine: usize;
     public pingIntervalMs: u64;
     public maxPingsOut: u64;
+    /// lame_duck_duration and lame_duck_grace_period (milliseconds): how long lame duck mode spreads the clients'
+    /// closing over, and how long it waits before the first.
+    public lameDuckDurationMs: u64;
+    public lameDuckGraceMs: u64;
     public workers: u32;
     /// A single user or a token (--user/--pass, --auth); none by default.
     public auth: AuthConfig;
@@ -89,6 +93,8 @@ public struct ServerOptions {
         maxControlLine: MAX_CONTROL_LINE,
         pingIntervalMs: 120000,
         maxPingsOut: 2,
+        lameDuckDurationMs: 120000,
+        lameDuckGraceMs: 10000,
         workers: 1,
         auth: AuthConfig.none(),
         authTimeoutMs: 2000,
@@ -246,6 +252,27 @@ fn knownUrls(shared: borrow Shared) -> Vector<String>? {
                 }
                 var out = Vector<String>.create();
                 for (i in 0..state.urls.length) {
+                    let _ = out.push(copyText(state.urls[i].view()));
+                }
+                return out;
+            }
+            null => {}
+        }
+    }
+}
+
+/// The other servers' client URLs (clientConnectURLsMap), for lame duck mode's INFO; null when there are none.
+fn otherUrls(shared: borrow Shared) -> Vector<String>? {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                if (state.urls.length < 2) {
+                    return null;
+                }
+                var out = Vector<String>.create();
+                for (i in 1..state.urls.length) {
                     let _ = out.push(copyText(state.urls[i].view()));
                 }
                 return out;
@@ -791,6 +818,20 @@ fn infoLine(
     connectInfo: bool,
     account: StringView,
     nonce: Slice<u8>,
+) -> Result<Vector<u8>, AllocError> =>
+    infoLineWith(shared, cfg, clientId, clientIp, connectInfo, account, nonce, false);
+
+/// The client INFO; with `ldm`, lame duck mode's (sendLDMToClients): `"ldm":true`, and connect_urls only the other
+/// servers' (none: left out).
+fn infoLineWith(
+    shared: borrow Shared,
+    cfg: borrow Settings,
+    clientId: u64,
+    clientIp: Slice<u8>,
+    connectInfo: bool,
+    account: StringView,
+    nonce: Slice<u8>,
+    ldm: bool,
 ) -> Result<Vector<u8>, AllocError> {
     var w = Vector<u8>.create();
     w.extend("INFO {\"server_id\":".bytes())?;
@@ -836,7 +877,9 @@ fn infoLine(
         jsonString(mut w, clusterName(shared).view().bytes())?;
         infoDomain(mut w, shared)?;
         // A websocket client's connect_urls are the cluster's websocket URLs (not gossiped yet: none).
-        match (if (shared.cluster.noAdvertise || cfg.isWs) null else knownUrls(shared)) {
+        let listed = if (shared.cluster.noAdvertise || cfg.isWs) null else if (ldm) otherUrls(shared)
+            else knownUrls(shared);
+        match (listed) {
             Some(urls) => {
                 w.extend(",\"connect_urls\":[".bytes())?;
                 for (i in 0..urls.length) {
@@ -855,6 +898,9 @@ fn infoLine(
         infoDomain(mut w, shared)?;
     } else {
         infoDomain(mut w, shared)?;
+    }
+    if (ldm) {
+        w.extend(",\"ldm\":true".bytes())?;
     }
     if (connectInfo) {
         w.extend(",\"connect_info\":true,\"remote_account\":".bytes())?;
@@ -880,8 +926,11 @@ public struct InfoParts {
     public tail: Vector<u8>;
 }
 
-fn asyncInfoParts(shared: borrow Shared, cfg: borrow Settings) -> Result<InfoParts, AllocError> {
-    var whole = infoLine(shared, cfg, 0, "".bytes(), false, "$G", "".bytes())?;
+fn asyncInfoParts(shared: borrow Shared, cfg: borrow Settings) -> Result<InfoParts, AllocError> =>
+    infoParts(shared, cfg, false);
+
+fn infoParts(shared: borrow Shared, cfg: borrow Settings, ldm: bool) -> Result<InfoParts, AllocError> {
+    var whole = infoLineWith(shared, cfg, 0, "".bytes(), false, "$G", "".bytes(), ldm)?;
     let text = whole.view();
     let marker = ",\"client_id\":0,\"client_ip\":\"\"".bytes();
     var at: usize = 0;
@@ -2506,7 +2555,11 @@ async fn acceptLoop(
     commands: borrow Channel<Batch>,
 ) -> Result<void, ServeError> {
     loop {
-        let stream = await listener.accept()?;
+        // Ended by lame duck mode (stopAccepting).
+        let stream = match (await listener.accept()) {
+            Err(AsyncError.Closed) => { return Ok(); }
+            r => r?,
+        };
         let id = shared.get().clientIds.fetchAdd(1);
         let mine = commands.clone();
         let sharedHere = shared.clone();
@@ -2522,7 +2575,11 @@ async fn wsAcceptLoop(
     commands: borrow Channel<Batch>,
 ) -> Result<void, ServeError> {
     loop {
-        let stream = await listener.accept()?;
+        // Ended by lame duck mode (stopAccepting).
+        let stream = match (await listener.accept()) {
+            Err(AsyncError.Closed) => { return Ok(); }
+            r => r?,
+        };
         let id = shared.get().clientIds.fetchAdd(1);
         let mine = commands.clone();
         let sharedHere = shared.clone();
@@ -3256,7 +3313,17 @@ public struct Server {
                     async (set) => await implicitRoutes(set, borrow shared, borrow commands),
                 ),
             );
-            s.spawn(async () => await control(borrow shared, borrow commands, args, options, borrow claims));
+            s.spawn(async () => await control(
+                borrow shared,
+                borrow commands,
+                args,
+                options,
+                borrow claims,
+                listener,
+                borrow wsListener,
+                borrow mqttListener,
+                borrow leafListener,
+            ));
             s.spawn(async () => await ticks(borrow commands));
         })?;
         return Ok();
@@ -3314,9 +3381,6 @@ async fn waitClaim(claims: borrow Channel<ClaimRequest>) -> Result<Control, Serv
     });
 }
 
-/// The server's control task, which owns the options in force: the process's signals (nats-server's handleSignals:
-/// SIGHUP reloads the config, SIGINT and SIGTERM end the server), and the directory resolver's claims updates and
-/// deletes, which change the store and the accounts.
 /// The cluster's name for the events (clusterName, which a local of the server's start shadows there).
 fn eventClusterName(shared: borrow Shared) -> String => clusterName(shared);
 
@@ -3345,20 +3409,84 @@ async fn announceShutdown(commands: borrow Channel<Batch>) {
     }
 }
 
+/// How the control task's loop ended.
+enum Stop {
+    /// SIGINT, or SIGTERM outside lame duck mode: the server shuts down.
+    Exit,
+    /// SIGUSR2: lame duck mode.
+    LameDuck,
+    /// The claims channel closed: the server is ending.
+    Done,
+}
+
+/// The server's control task, which owns the options in force: the process's signals (nats-server's handleSignals:
+/// SIGHUP reloads the config, SIGUSR1 reopens the log file, SIGUSR2 starts lame duck mode, SIGINT and SIGTERM end the
+/// server), and the directory resolver's claims updates and deletes, which change the store and the accounts.
 async fn control(
     shared: borrow Arc<Shared>,
     commands: borrow Channel<Batch>,
     args: borrow Vector<String>,
     first: borrow ServerOptions,
     claims: borrow Channel<ClaimRequest>,
+    client: borrow AsyncTcpListener,
+    ws: borrow AsyncTcpListener?,
+    mqtt: borrow AsyncTcpListener?,
+    leaf: borrow AsyncTcpListener?,
 ) -> Result<void, ServeError> {
     let subscription: ProcessSignals? = match (ProcessSignals.subscribe()) {
         Ok(s) => s,
         Err(_) => null, // another subscription (an embedding program) or no signals here
     };
     var latest: ServerOptions? = null;
+    let stop = await controlLoop(shared, commands, args, first, claims, borrow subscription, mut latest, false)?;
+    match (stop) {
+        Stop.Exit => {}
+        Stop.Done => { return Ok(); }
+        Stop.LameDuck => {
+            let options = match (borrow latest) {
+                Some(o) => o,
+                null => first,
+            };
+            let durationMs = options.lameDuckDurationMs;
+            let graceMs = options.lameDuckGraceMs;
+            let raced: Result<Raced<Stop>, ServeError> = await Async.race(
+                async () => await lameDuck(shared, commands, client, ws, mqtt, leaf, durationMs, graceMs),
+                async () => await controlLoop(
+                    shared,
+                    commands,
+                    args,
+                    first,
+                    claims,
+                    borrow subscription,
+                    mut latest,
+                    true,
+                ),
+            );
+            let won = raced?;
+            match (won.value) {
+                Stop.Done => { return Ok(); }
+                _ => {}
+            }
+        }
+    }
+    await shutdown(shared.get(), commands, first);
+    return Ok();
+}
+
+/// The signals and claims, until the server is to stop or (outside it) go into lame duck mode. In lame duck mode
+/// SIGTERM and SIGUSR2 are only logged.
+async fn controlLoop(
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+    args: borrow Vector<String>,
+    first: borrow ServerOptions,
+    claims: borrow Channel<ClaimRequest>,
+    subscription: borrow ProcessSignals?,
+    latest: borrow mut (ServerOptions?),
+    ldm: bool,
+) -> Result<Stop, ServeError> {
     loop {
-        let event = match (borrow subscription) {
+        let event = match (subscription) {
             Some(sub) => {
                 let raced: Result<Raced<Control>, ServeError> = await Async.race(
                     async () => await waitSignal(sub),
@@ -3370,43 +3498,34 @@ async fn control(
             null => await waitClaim(claims)?,
         };
         match (event) {
-            Control.Signal(ProcessSignal.Hangup) => {
-                let current = match (borrow latest) {
-                    Some(o) => o,
-                    null => first,
-                };
-                match (await reload(shared.get(), commands, args, current)) {
-                    Some(applied) => { latest = applied; }
-                    null => {}
-                }
-            }
             Control.Signal(signal) => {
-                // handleSignal, then Shutdown: the other servers hear of it (sendShutdownEvent), and the routes get a
-                // moment to send it; the ports file is removed (deletePortsFile).
                 let logger = borrow shared.get().logger;
-                await log(logger, if (signal == ProcessSignal.Interrupt) "[INF] Trapped \"interrupt\" signal\n"
-                    else "[INF] Trapped \"terminated\" signal\n");
-                await log(logger, "[INF] Initiating Shutdown...\n");
-                if (first.jetstream.enabled) {
-                    await log(logger, "[INF] Initiating JetStream Shutdown...\n");
-                }
-                await announceShutdown(commands);
-                if (first.jetstream.enabled) {
-                    await log(logger, "[INF] JetStream Shutdown\n");
-                }
-                if (first.logging.portsFileDir.view().length() > 0) {
-                    let path = portsFilePath(first.logging.portsFileDir.view());
-                    let removed: bool = await Async.blocking(() => File.remove(path.view()).isOk());
-                    if (!removed) {
-                        var line = String.create();
-                        let _ = line.append("[ERR] Error cleaning up ports file ");
-                        let _ = line.append(path.view());
-                        let _ = line.append("\n");
-                        await log(logger, line.view());
+                await log(logger, trappedLine(signal));
+                match (signal) {
+                    ProcessSignal.Hangup => {
+                        let reloaded = match (latest) {
+                            Some(o) => await reload(shared.get(), commands, args, o),
+                            null => await reload(shared.get(), commands, args, first),
+                        };
+                        match (reloaded) {
+                            Some(applied) => { latest = applied; }
+                            null => {}
+                        }
                     }
+                    ProcessSignal.User1 => { await reopenLogFile(logger); }
+                    ProcessSignal.User2 => {
+                        if (!ldm) {
+                            return Ok(Stop.LameDuck);
+                        }
+                    }
+                    ProcessSignal.Terminate => {
+                        // Shutdown unless graceful shutdown already in progress.
+                        if (!ldm) {
+                            return Ok(Stop.Exit);
+                        }
+                    }
+                    _ => { return Ok(Stop.Exit); }
                 }
-                await log(logger, "[INF] Server Exiting..\n");
-                Process.exit(0);
             }
             Control.Claim(request) => {
                 if (latest.isNull()) {
@@ -3420,14 +3539,204 @@ async fn control(
                         Err(_) => { continue; }
                     }
                 }
-                match (borrow mut latest) {
+                match (latest) {
                     Some(current) => { await claim(shared.get(), commands, mut current, request); }
                     null => {}
                 }
             }
-            Control.Done => { return Ok(); }
+            Control.Done => { return Ok(Stop.Done); }
         }
     }
+}
+
+/// handleSignal's first line: the signal as Go names it.
+fn trappedLine(signal: ProcessSignal) -> StringView => match (signal) {
+    ProcessSignal.Interrupt => "[INF] Trapped \"interrupt\" signal\n",
+    ProcessSignal.Terminate => "[INF] Trapped \"terminated\" signal\n",
+    ProcessSignal.Hangup => "[INF] Trapped \"hangup\" signal\n",
+    ProcessSignal.User1 => "[INF] Trapped \"user defined signal 1\" signal\n",
+    ProcessSignal.User2 => "[INF] Trapped \"user defined signal 2\" signal\n",
+    _ => "[INF] Trapped signal\n",
+};
+
+/// ReOpenLogFile.
+async fn reopenLogFile(logger: borrow Logger) {
+    match (await reopenLog(logger)) {
+        Ok(Reopened.NotAFile) => { await log(logger, "[INF] File log re-open ignored, not a file logger\n"); }
+        Ok(Reopened.Opened(over)) => {
+            if (over) {
+                await log(logger, "[INF] Rotating logfile...\n");
+            }
+            await log(logger, "[INF] File log re-opened\n");
+        }
+        Err(LogError.Open(text)) => {
+            var line = String.create();
+            let _ = line.append("[ERR] ");
+            let _ = line.append(text.view());
+            let _ = line.append("\n");
+            await log(logger, line.view());
+        }
+        Err(LogError.NoMemory) => {}
+    }
+}
+
+/// Shutdown, then the process ends: the other servers hear of it (sendShutdownEvent), and the routes get a moment to
+/// send it; the ports file is removed (deletePortsFile).
+async fn shutdown(shared: borrow Shared, commands: borrow Channel<Batch>, first: borrow ServerOptions) {
+    let logger = borrow shared.logger;
+    await log(logger, "[INF] Initiating Shutdown...\n");
+    if (first.jetstream.enabled) {
+        await log(logger, "[INF] Initiating JetStream Shutdown...\n");
+    }
+    await announceShutdown(commands);
+    if (first.jetstream.enabled) {
+        await log(logger, "[INF] JetStream Shutdown\n");
+    }
+    if (first.logging.portsFileDir.view().length() > 0) {
+        let path = portsFilePath(first.logging.portsFileDir.view());
+        let removed: bool = await Async.blocking(() => File.remove(path.view()).isOk());
+        if (!removed) {
+            var line = String.create();
+            let _ = line.append("[ERR] Error cleaning up ports file ");
+            let _ = line.append(path.view());
+            let _ = line.append("\n");
+            await log(logger, line.view());
+        }
+    }
+    await log(logger, "[INF] Server Exiting..\n");
+    Process.exit(0);
+}
+
+/// One batch of commands for the router.
+async fn tell(commands: borrow Channel<Batch>, cmd: Cmd) -> bool {
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(cmd).isOk()) {
+        return false;
+    }
+    return (await commands.sendAsync(Batch { from: 0, cmds: cmds })).isOk();
+}
+
+/// enterLameDuckMode and runLameDuckMode: no new clients; the other servers told; JetStream's leaders handed over;
+/// then the clients and leaf connections told (an INFO with `ldm`, naming only the other servers) and, after the
+/// grace period, closed one by one over the rest of the duration, in random order. Ends with `Stop.Exit`.
+async fn lameDuck(
+    shared: borrow Arc<Shared>,
+    commands: borrow Channel<Batch>,
+    client: borrow AsyncTcpListener,
+    ws: borrow AsyncTcpListener?,
+    mqtt: borrow AsyncTcpListener?,
+    leaf: borrow AsyncTcpListener?,
+    durationMs: u64,
+    graceMs: u64,
+) -> Result<Stop, ServeError> {
+    let logger = borrow shared.get().logger;
+    await log(logger, "[INF] Entering lame duck mode, stop accepting new clients\n");
+    let heard = match (Channel<bool>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var js = false;
+    if (await tell(commands, Cmd.LameDuckEvent(heard.clone()))) {
+        let answer: Result<bool, ServeError> = await Async.timeout(
+            2000,
+            ServeError.Closed,
+            async () => match (await heard.recvAsync()) {
+                Ok(Some(b)) => Ok(b),
+                _ => Ok(false),
+            },
+        );
+        js = answer.ok() ?? false;
+    }
+    // The client, websocket, MQTT and leaf node listeners close.
+    let _ = client.stopAccepting();
+    match (ws) {
+        Some(l) => { let _ = l.stopAccepting(); }
+        null => {}
+    }
+    match (mqtt) {
+        Some(l) => { let _ = l.stopAccepting(); }
+        null => {}
+    }
+    match (leaf) {
+        Some(l) => { let _ = l.stopAccepting(); }
+        null => {}
+    }
+    if (js) {
+        // transferRaftLeaders: a moment for the new leaders to be elected.
+        await Timer.sleep(1000)?;
+    }
+    let settings = settingsOf(shared.get());
+    let parts = match (infoParts(shared.get(), settings.get(), true)) {
+        Ok(p) => p,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let found = match (Channel<Vector<u64>>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (!await tell(commands, Cmd.LameDuck(parts, found.clone()))) {
+        return Ok(Stop.Exit);
+    }
+    var ids = match (await found.recvAsync()) {
+        Ok(Some(v)) => v,
+        _ => { return Ok(Stop.Exit); }
+    };
+    let n = ids.length;
+    if (n == 0) {
+        return Ok(Stop.Exit);
+    }
+    // sendLDMToRoutes: the routes' servers take this server's client URLs away from their clients.
+    var me = routeSelf(shared.get());
+    me.ldm = true;
+    var line = Vector<u8>.create();
+    if (routeInfoJson(borrow me, mut line).isOk()) {
+        let _ = await tell(commands, Cmd.ToRoutes(line));
+    }
+    // The closing is spread over the duration less the grace period: an interval between closes (at most a second),
+    // or a batch closed at each millisecond when there are more clients than milliseconds.
+    var spread = if (durationMs > graceMs) durationMs - graceMs else 1000;
+    if (spread == 0) {
+        spread = 1000;
+    }
+    let count = n as u64;
+    var interval = spread / count;
+    var batch: u64 = 1;
+    if (interval < 1) {
+        interval = 1;
+        batch = count / spread;
+    } else if (interval > 1000) {
+        interval = 1000;
+    }
+    // Shuffled (Fisher-Yates), so that clients that reconnect spread over the other servers.
+    var i = n;
+    while (i > 1) {
+        let j = truncate<usize>(Random.below(i as u64).ok() ?? 0);
+        i -= 1;
+        let a = ids[i];
+        ids[i] = ids[j];
+        ids[j] = a;
+    }
+    if (graceMs > 0) {
+        await Timer.sleep(graceMs)?;
+    }
+    await log(logger, "[INF] Closing existing clients\n");
+    for (k in 0..n) {
+        if (!await tell(commands, Cmd.CloseClient(ids[k]))) {
+            return Ok(Stop.Exit);
+        }
+        if (k == n - 1) {
+            break;
+        }
+        if (batch == 1 || (k as u64) % batch == 0) {
+            // A random interval, at least half of it.
+            var wait = Random.below(interval).ok() ?? 0;
+            if (wait < interval / 2) {
+                wait = interval / 2;
+            }
+            await Timer.sleep(wait)?;
+        }
+    }
+    return Ok(Stop.Exit);
 }
 
 /// A claims request applied off the async thread (it reads and writes the store); when it changed the accounts,
@@ -3586,6 +3895,17 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
     }
     if (old.serverName.view() != new.serverName.view()) {
         return refusal("ServerName", old.serverName.view(), new.serverName.view());
+    }
+    // reload.go has no option for these: its default case refuses them.
+    if (old.lameDuckDurationMs != new.lameDuckDurationMs) {
+        let o = goDurationText(truncate<i64>(old.lameDuckDurationMs));
+        let n = goDurationText(truncate<i64>(new.lameDuckDurationMs));
+        return refusal("LameDuckDuration", o.view(), n.view());
+    }
+    if (old.lameDuckGraceMs != new.lameDuckGraceMs) {
+        let o = goDurationText(truncate<i64>(old.lameDuckGraceMs));
+        let n = goDurationText(truncate<i64>(new.lameDuckGraceMs));
+        return refusal("LameDuckGracePeriod", o.view(), n.view());
     }
     if (old.httpHost.view() != new.httpHost.view()) {
         return refusal("HTTPHost", old.httpHost.view(), new.httpHost.view());

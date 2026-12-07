@@ -3827,7 +3827,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 |---|---|---|
 | 1. Logging: nats-server's line format (`[pid] date time [LVL]`), `logtime` and `logtime_utc`, `debug` and `trace` (and `-D`, `-V`, `-DV`), `log_file` with `log_size_limit` and `log_max_num`, `pid_file`, `ports_file_dir`; `syslog` and `remote_syslog` refused | Done for clients (1a, 1b) | `server.cee`, `options.cee`, `cli.cee` |
 | 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | Done on Linux | `jetstream.cee` |
-| 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | | `server.cee` |
+| 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | Done | `server.cee`, `routes.cee`, `logging.cee` |
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | | a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | | outside the tree |
@@ -3931,10 +3931,33 @@ The fuzzing found two bugs, both Go arithmetic that wraps where CeeSafe's panics
   client could send one, so it could end the server. The heartbeat check now wraps as Go's `hb*2` does. Deadlines
   stop at the end of i64 time, since Go's `time.Time.Add` cannot overflow there.
 
-**Limits of the CeeSafe runtime (2026-12-07).** Two items need something the standard library does not offer.
-- **Signals.** `ProcessSignal` has Interrupt, Terminate and Hangup only, so SIGUSR1 and SIGUSR2 cannot be
-  received. Step 3 needs them added to the runtime (`lib/std/host.cee` in the CeeSafe repository), or another
-  trigger for lame-duck mode.
+**Step 3 (signals and lame duck mode).** ceesafec 0.95.66 (ADR 0326) added SIGUSR1 and SIGUSR2 to
+`ProcessSignal`; CI, the Docker workflow and the Dockerfile now pin it. Every signal is logged as nats-server logs
+it (`Trapped "user defined signal 2" signal`).
+- **SIGUSR1** reopens `log_file` at its path, for log rotation tools. Without a log file the server logs
+  `File log re-open ignored, not a file logger`.
+- **SIGUSR2** starts lame duck mode, as `enterLameDuckMode` and `runLameDuckMode` do:
+  - The client, websocket, MQTT and leaf listeners close, and `$SYS.SERVER.<id>.LAMEDUCK` is published.
+  - JetStream's leaders step down, and every Raft node becomes an observer that never campaigns (nodes made later
+    too). The server then waits a second for new leaders. Go waits only when a leader handed over.
+  - With no clients or leaf connections the server shuts down at once. Otherwise the routes get an INFO with
+    `"ldm":true` and the clients one that lists only the other servers' URLs.
+  - After `lame_duck_grace_period` (default 10s) the clients close (`Server Shutdown`, websocket status 1001) one
+    at a time in random order. The intervals spread them over `lame_duck_duration` (default 2m) less the grace
+    period, at most a second apart. Intervals are counted in milliseconds, where Go's are in nanoseconds.
+  - Then the normal shutdown runs.
+  - During lame duck mode SIGTERM is ignored and SIGINT ends the server at once; SIGHUP still reloads.
+- A route's server sending `"ldm":true` has its client URLs removed from this server's INFO, and the clients are
+  told, as `processRouteInfo` does.
+- The options take a duration or a number of seconds. A duration under 30 seconds, or a grace period not shorter
+  than the duration, is refused with nats-server's messages. A reload that changes either is refused.
+
+Unit tests are in `tests/lameduck_tests.cee`. Probes ran real signals against built servers:
+- one server with a log file that was moved away;
+- two routed servers, where B's client lost A's URL while A was still up;
+- a three-node JetStream cluster, where the R3 stream's leadership left the lame duck server within half a second.
+
+**Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
   RAM) is `/proc/meminfo`'s MemTotal, which plain file reads give. Linux is what the Docker image runs. macOS
   (`sysctl hw.memsize`) needs a runtime call, or keeps today's 256 MiB default.

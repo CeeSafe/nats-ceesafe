@@ -122,6 +122,8 @@ public const CLOSED_AUTH_EXPIRED: u8 = 13;
 public const CLOSED_MAX_ACCOUNT_CONNECTIONS: u8 = 14;
 public const CLOSED_REVOKED: u8 = 15;
 public const CLOSED_DUPLICATE_CLIENT_ID: u8 = 16;
+/// ServerShutdown: lame duck mode closing the clients.
+public const CLOSED_SERVER_SHUTDOWN: u8 = 17;
 
 /// The router's reason for closing a connection, left where its tasks keep theirs, unless they have one already.
 fn noteEnd(endReason: borrow (Arc<AtomicU64>?), reason: u8) {
@@ -189,6 +191,7 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_MAX_ACCOUNT_CONNECTIONS) "Maximum Account Connections Exceeded"
     else if (reason == CLOSED_REVOKED) "Credentials Revoked"
     else if (reason == CLOSED_DUPLICATE_CLIENT_ID) "Duplicate Client ID"
+    else if (reason == CLOSED_SERVER_SHUTDOWN) "Server Shutdown"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -509,6 +512,14 @@ public enum Cmd {
     Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
     Reload(Arc<Settings>),
+    /// Lame duck mode begins (enterLameDuckMode): $SYS.SERVER.<id>.LAMEDUCK for the other servers, and JetStream's
+    /// leaders hand over (transferRaftLeaders); answered once JetStream has been told, with whether it runs.
+    LameDuckEvent(Channel<bool>),
+    /// runLameDuckMode's notice: the clients and leaf connections to close (their ids, in no order), and the
+    /// clients' INFO with `ldm` (sendLDMToClients).
+    LameDuck(InfoParts, Channel<Vector<u64>>),
+    /// A client or leaf connection closed by lame duck mode (ServerShutdown).
+    CloseClient(u64),
 }
 
 public struct Batch {
@@ -1811,6 +1822,23 @@ public struct Router {
         var body = Vector<u8>.create();
         let ok = subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(id.view().bytes()).isOk() &&
             subject.extend(".SHUTDOWN".bytes()).isOk() && this.serverInfo(mut body).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.publish(SYSTEM_CONN, subject.view(), Vector<u8>.create(), -1, body.view())?;
+        return Ok();
+    }
+
+    /// sendLDMShutdownEventLocked: $SYS.SERVER.<id>.LAMEDUCK, the server's info, for the other servers.
+    fn lameDuckEvent(borrow mut this) -> Result<void, RouterError> {
+        let id = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => { return Ok(); }
+        };
+        var subject = Vector<u8>.create();
+        var body = Vector<u8>.create();
+        let ok = subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(id.view().bytes()).isOk() &&
+            subject.extend(".LAMEDUCK".bytes()).isOk() && this.serverInfo(mut body).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
@@ -5111,6 +5139,33 @@ public struct Router {
             }
             Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
             Cmd.AsyncInfo(parts) => { this.asyncInfo(borrow parts)?; }
+            Cmd.LameDuckEvent(done) => {
+                this.lameDuckEvent()?;
+                let js = match (borrow this.jsWork) {
+                    Some(w) => {
+                        let _ = w.trySend(jsLameDuckWork());
+                        true
+                    }
+                    null => false,
+                };
+                let _ = done.trySend(js);
+            }
+            Cmd.LameDuck(parts, reply) => {
+                var ids = Vector<u64>.create();
+                for (i in 0..this.conns.length()) {
+                    let c = this.conns.valueAt(i);
+                    let id = this.conns.keyAt(i);
+                    // s.clients and s.leafs: every client (websocket and MQTT ones too) and leaf connection.
+                    if (id != SYSTEM_CONN && c.live && !c.route && !c.gwOut && !c.gwIn) {
+                        if (!ids.push(id).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                }
+                this.asyncInfo(borrow parts)?;
+                let _ = reply.trySend(ids);
+            }
+            Cmd.CloseClient(id) => { this.endClient(id, "", CLOSED_SERVER_SHUTDOWN)?; }
             Cmd.ForwardInfo(from, json) => {
                 // forEachRemote: once to each other server, on its first pool connection (not an account's).
                 var line = Vector<u8>.create();
