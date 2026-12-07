@@ -171,6 +171,8 @@ struct Shared {
     /// Routes to dial: servers met through a route's INFO (processImplicitRoute), and pools' other connections.
     implicit: Channel<SolicitRequest>;
     maxPayload: i64;
+    /// max_pending, for the slow consumer's line (a reload may not change it).
+    maxPending: u64;
     /// Whether JetStream is on, which routes' INFO says, and its domain (leafs' INFO and CONNECT say it).
     jetstream: bool;
     jsDomain: String;
@@ -978,6 +980,8 @@ fn ownBytes(b: Slice<u8>) -> Result<Vector<u8>, ServeError> {
 /// What the reader of one connection keeps.
 struct Session {
     id: u64;
+    /// Milliseconds stalled since the last read (producer.in.tst): at most STALL_TOTAL_MS per read.
+    stallMs: u64;
     verbose: bool;
     pedantic: bool;
     protocol: i64;
@@ -1029,8 +1033,13 @@ fn violation(out: borrow Channel<Vector<u8>>, pending: borrow Arc<AtomicU64>) {
     let _ = sendText(out, pending, "-ERR 'Authorization Violation'\r\n");
 }
 
+/// stallTotalAllowed: how long a reader may be stalled between two reads, in all.
+const STALL_TOTAL_MS: u64 = 10;
+
 /// Hands the router what the reader has gathered and waits for its answer; when the answer names a subscriber
-/// that is far behind, waits (up to 2 s) for it to drain to half of STALL_PENDING: nats-server's stall.
+/// that is far behind, waits for it to drain to half of STALL_PENDING, as nats-server's stalledWait does: a
+/// millisecond at a time, at most STALL_TOTAL_MS between two reads, so a subscriber that does not read costs its
+/// publishers that and no more, and is cut off at max_pending.
 async fn flush(
     session: borrow mut Session,
     commands: borrow Channel<Batch>,
@@ -1048,10 +1057,9 @@ async fn flush(
         Some(reply) => {
             match (reply) {
                 Some(target) => {
-                    var waited: u64 = 0;
-                    while (target.get().load() > STALL_PENDING / 2 && waited < 2000) {
+                    while (target.get().load() > STALL_PENDING / 2 && session.stallMs < STALL_TOTAL_MS) {
                         await Timer.sleep(1)?;
-                        waited += 1;
+                        session.stallMs += 1;
                     }
                 }
                 null => {}
@@ -1507,6 +1515,7 @@ async fn reader(
     parser.setMaxControlLine(settings.get().maxControlLine);
     var session = Session {
         id: id,
+        stallMs: 0,
         verbose: true,
         pedantic: true,
         protocol: 0,
@@ -1539,6 +1548,7 @@ async fn reader(
     }
     var ending = false;
     while (!ending) {
+        session.stallMs = 0;
         // A plain connection's socket, or what a TLS connection's task decrypted (at most 16 KiB at a time).
         let n = match (stream) {
             Some(s) => match (await s.read(buf.viewMut())) {
@@ -1717,7 +1727,9 @@ async fn reader(
     }
     let _ = await commands.sendAsync(Batch { from: id, cmds: gone });
     // Why, for a websocket client's close frame (the pinger may have said already).
-    if (session.closeReason != CLOSED_CLIENT) {
+    // The first reason stands (markConnAsClosed): a slow consumer's read error after the router cut it off is
+    // not why it ended.
+    if (session.closeReason != CLOSED_CLIENT && endReason.get().load() == CLOSED_CLIENT as u64) {
         endReason.get().store(session.closeReason as u64);
     }
     out.close();
@@ -2500,7 +2512,7 @@ async fn connectionBody(
         Ok() => { let _ = await commands.sendAsync(Batch { from: id, cmds: gone }); }
         Err(_) => {}
     }
-    await connClosed(borrow s.logger, clog.get(), truncate<u8>(endReason.get().load()));
+    await connClosed(borrow s.logger, clog.get(), truncate<u8>(endReason.get().load()), s.maxPending);
     return Ok();
 }
 
@@ -2824,6 +2836,7 @@ public struct Server {
             mqttPort: mqttPort,
             clientIds: AtomicU64.create(1),
             maxPayload: options.maxPayload,
+            maxPending: options.maxPending,
             jetstream: options.jetstream.enabled,
             jsDomain: copyText(options.jetstream.domain.view()),
             leafClusterName: copyText(
