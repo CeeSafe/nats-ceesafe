@@ -64,7 +64,7 @@ These are the things that stand between this tree and something another person c
    manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
    dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
    per platform (pkg-config or a documented path).
-4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.49 now, pinned in CI)
+4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.64 now, pinned in CI and the Dockerfile)
    in the README and the release notes.
 5. **The executable.** The package is named `nats_ceesafe`, so a plain `ceesafec build` writes `out/nats_ceesafe`;
    CI and the README build with `-o out/nats-ceesafe`, the released name. `-v` and `--version` print

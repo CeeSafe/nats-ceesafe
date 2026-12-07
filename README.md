@@ -31,7 +31,7 @@ RELEASE.md lists every known gap and kept difference.
 
 ## Building
 
-You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.49 or later, OpenSSL 3 (`libssl-dev` on Debian and
+You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.64 or later, OpenSSL 3 (`libssl-dev` on Debian and
 Ubuntu, `openssl@3` from Homebrew on macOS), and [CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs) checked out
 next to the directory that holds this repository:
 
