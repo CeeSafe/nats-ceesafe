@@ -17,6 +17,11 @@ const FS_HASH: usize = 8;
 const FS_HBIT: u32 = 0x80000000;
 const FS_EBIT: u64 = 0x8000000000000000;
 const FS_TBIT: u64 = 0x4000000000000000;
+/// A rewrite's marker in msgs: "<blocks> <keys>", written once the new blocks and keys are all written aside.
+const FS_REWRITE: StringView = "rewrite.cnt";
+/// A recovered last block that is compressed: its length taken as past any block size, so the next record starts
+/// a new block instead of being appended to the compressed one.
+const FS_SEALED: u64 = 0x4000000000000000;
 
 /// What went wrong on disk.
 public enum DiskError {
@@ -229,6 +234,110 @@ fn fsReplaceFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> 
     };
 }
 
+/// A file cut to `length` bytes.
+fn fsTruncate(path: StringView, length: u64) -> Result<void, DiskError> {
+    var f = match (File.openReadWrite(path)) {
+        Ok(f) => f,
+        Err(_) => { return Err(DiskError.Io); }
+    };
+    return match (f.setLength(length)) {
+        Ok() => Ok(),
+        Err(_) => Err(DiskError.Io),
+    };
+}
+
+/// A block or key file's number ("12.blk": 12), for the suffix given.
+fn fsFileNumber(name: StringView, suffix: StringView) -> u64? {
+    if (!name.endsWith(suffix) || name.length() <= suffix.length()) {
+        return null;
+    }
+    return jsDecimal(name.bytes()[0..name.length() - suffix.length()]);
+}
+
+/// A rewrite ended (DiskOp.Rewrite, or at start after a crash): with its marker there, the files written aside are
+/// renamed into place, the old blocks and keys past the new counts removed, and the marker last; without it (or
+/// with one cut short), what was written aside is removed and the old blocks stay. Either way no N.blk.tmp is left.
+fn fsFinishRewrite(msgs: StringView) -> Result<void, DiskError> {
+    let marker = fsJoin(msgs, FS_REWRITE)?;
+    var blocks: u64 = 0;
+    var keys: u64 = 0;
+    var done = false;
+    var found = false;
+    match (fsReadFile(marker.view())) {
+        Ok(text) => {
+            found = true;
+            let t = text.view();
+            var sp: usize = 0;
+            while (sp < t.length && t[sp] != 32u8) {
+                sp += 1;
+            }
+            if (sp < t.length) {
+                match (jsDecimal(t[0..sp])) {
+                    Some(b) => {
+                        match (jsDecimal(t[sp + 1..t.length])) {
+                            Some(k) => {
+                                blocks = b;
+                                keys = k;
+                                done = b > 0;
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        Err(DiskError.NoMemory) => { return Err(DiskError.NoMemory); }
+        Err(_) => {}
+    }
+    let names = match (Directory.list(msgs)) {
+        Ok(n) => n,
+        Err(_) => { return Err(DiskError.Io); }
+    };
+    for (i in 0..names.length) {
+        let n = names[i].view();
+        if (n.endsWith(".blk.tmp") || n.endsWith(".key.tmp")) {
+            let full = fsJoin(msgs, n)?;
+            if (done) {
+                let target = fsJoin(msgs, StringView.fromUtf8(n.bytes()[0..n.length() - 4]) ?? "")?;
+                match (File.rename(full.view(), target.view())) {
+                    Ok() => {}
+                    Err(_) => { return Err(DiskError.Io); }
+                }
+            } else {
+                let _ = File.remove(full.view());
+            }
+        }
+    }
+    if (done) {
+        let after = match (Directory.list(msgs)) {
+            Ok(n) => n,
+            Err(_) => { return Err(DiskError.Io); }
+        };
+        for (i in 0..after.length) {
+            let n = after[i].view();
+            let past = match (fsFileNumber(n, ".blk")) {
+                Some(b) => b > blocks,
+                null => match (fsFileNumber(n, ".key")) {
+                    Some(k) => k > keys,
+                    null => false,
+                },
+            };
+            if (past) {
+                let full = fsJoin(msgs, n)?;
+                let _ = File.remove(full.view());
+            }
+        }
+    }
+    if (found) {
+        match (File.remove(marker.view())) {
+            Ok() => {}
+            Err(_) => { return Err(DiskError.Io); }
+        }
+    }
+    return Ok();
+}
+
 fn fsReadFile(path: StringView) -> Result<Vector<u8>, DiskError> {
     var file = match (File.open(path)) {
         Ok(f) => f,
@@ -436,7 +545,9 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                 }
             }
             DiskOp.Rewrite(msgs, blocks, keys) => {
-                // Written aside, the old blocks and keys removed, the new ones renamed into place.
+                // Written aside, then the marker (every new file whole), then renamed into place and the old ones
+                // past the new count removed: a crash anywhere leaves either the old blocks or, at the next start,
+                // the new ones (fsFinishRewrite).
                 for (b in 0..blocks.length) {
                     let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
                     fsWriteFile(tmp.view(), blocks[b].view())?;
@@ -445,32 +556,15 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key.tmp")?;
                     fsWriteFile(tmp.view(), keys[b].view())?;
                 }
-                let names = match (Directory.list(msgs.view())) {
-                    Ok(n) => n,
-                    Err(_) => { return Err(DiskError.Io); }
-                };
-                for (k in 0..names.length) {
-                    if (names[k].view().endsWith(".blk") || names[k].view().endsWith(".key")) {
-                        let old = fsJoin(msgs.view(), names[k].view())?;
-                        let _ = File.remove(old.view());
-                    }
+                var counts = Vector<u8>.create();
+                let ok = appendDecimal(mut counts, blocks.length as u64).isOk() && counts.push(32u8).isOk() &&
+                    appendDecimal(mut counts, keys.length as u64).isOk();
+                if (!ok) {
+                    return Err(DiskError.NoMemory);
                 }
-                for (b in 0..keys.length) {
-                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key.tmp")?;
-                    let path = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key")?;
-                    match (File.rename(tmp.view(), path.view())) {
-                        Ok() => {}
-                        Err(_) => { return Err(DiskError.Io); }
-                    }
-                }
-                for (b in 0..blocks.length) {
-                    let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
-                    let path = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk")?;
-                    match (File.rename(tmp.view(), path.view())) {
-                        Ok() => {}
-                        Err(_) => { return Err(DiskError.Io); }
-                    }
-                }
+                let marker = fsJoin(msgs.view(), FS_REWRITE)?;
+                fsWriteFile(marker.view(), counts.view())?;
+                fsFinishRewrite(msgs.view())?;
             }
             DiskOp.WriteAt(path, offset, bytes0, key) => {
                 // A compressed block is decompressed, changed and compressed again (atomicOverwriteFile); an
@@ -1241,6 +1335,8 @@ public fn recoverStreamDir(
     let msgsDir = fsJoin(dir, "msgs")?;
     let stateFile = fsJoin(msgsDir.view(), "index.db")?;
     let _ = File.remove(stateFile.view());
+    // A rewrite a crash cut short is finished (or undone) first.
+    fsFinishRewrite(msgsDir.view())?;
     let names = match (Directory.list(msgsDir.view())) {
         Ok(n) => n,
         Err(_) => { return Err(DiskError.Io); }
@@ -1290,8 +1386,8 @@ public fn recoverStreamDir(
             }
             null => { rec.convertBlocks = rec.convertBlocks || crypt.isSome(); }
         }
+        let packed = fsIsCompressed(blockRaw.view());
         let buf = fsDecodeBlock(blockRaw)?;
-        rec.lastBlockBytes = buf.length as u64;
         var hh = match (fsBlockHash(name, block)) {
             Ok(h) => h,
             Err(_) => { return Err(DiskError.NoMemory); }
@@ -1305,35 +1401,61 @@ public fn recoverStreamDir(
             let rl = truncate<usize>(rlRaw & 0x7fffffff);
             let slen = truncate<usize>(fsGet(b, index + 20, 2));
             let shlen = if (hasHeaders) slen + 4 else slen;
-            if (rl < FS_MSG_HDR + FS_HASH || shlen > rl - FS_MSG_HDR - FS_HASH || index + rl > buf.length) {
-                // A bad record ends the block (the rest is lost, as a crash would leave it).
-                break;
-            }
-            let data = b[index + FS_MSG_HDR..index + rl - FS_HASH];
-            let subject = data[0..slen];
-            var hdr = b[0..0];
-            var msg = data[slen..data.length];
-            if (hasHeaders) {
-                let hl = truncate<usize>(fsGet(data, slen, 4));
-                if (slen + 4 + hl > data.length) {
-                    break;
-                }
-                hdr = data[slen + 4..slen + 4 + hl];
-                msg = data[slen + 4 + hl..data.length];
-            }
-            hh.reset();
-            hh.write(b[index + 4..index + 20]);
-            hh.write(subject);
-            if (hasHeaders) {
-                hh.write(hdr);
-            }
-            hh.write(msg);
-            if (hh.sum64() != fsGet(b, index + rl - FS_HASH, 8)) {
+            if (rl < FS_MSG_HDR + FS_HASH || index + rl > buf.length) {
+                // A record cut short ends the block: an append the crash interrupted (truncated below, so what
+                // is appended next follows the last whole record).
                 break;
             }
             let rawSeq = fsGet(b, index + 4, 8);
             let ts = truncate<i64>(fsGet(b, index + 12, 8));
+            let data = b[index + FS_MSG_HDR..index + rl - FS_HASH];
+            var sound = shlen <= data.length;
+            var subject = data[0..0];
+            var hdr = data[0..0];
+            var msg = data[0..0];
+            if (sound) {
+                subject = data[0..slen];
+                msg = data[slen..data.length];
+                if (hasHeaders) {
+                    let hl = truncate<usize>(fsGet(data, slen, 4));
+                    if (slen + 4 + hl > data.length) {
+                        sound = false;
+                    } else {
+                        hdr = data[slen + 4..slen + 4 + hl];
+                        msg = data[slen + 4 + hl..data.length];
+                    }
+                }
+            }
+            if (sound) {
+                hh.reset();
+                hh.write(b[index + 4..index + 20]);
+                hh.write(subject);
+                if (hasHeaders) {
+                    hh.write(hdr);
+                }
+                hh.write(msg);
+                sound = hh.sum64() == fsGet(b, index + rl - FS_HASH, 8);
+            }
             rec.records = true;
+            if (!sound) {
+                // A whole record that does not check: an erase in place the crash cut short (its message was being
+                // removed), so taken as erased; the records after it are whole.
+                let seq = rawSeq & ((FS_EBIT | FS_TBIT) ^ 0xffffffffffffffff);
+                if ((rawSeq & FS_TBIT) == 0 && seq != 0) {
+                    if (!rec.events.push(fsErasedEvent(seq, ts, rl)?).isOk()) {
+                        return Err(DiskError.NoMemory);
+                    }
+                    if (seq > rec.lastSeq) {
+                        rec.lastSeq = seq;
+                        rec.lastTime = ts;
+                    }
+                    if (seq > last) {
+                        last = seq;
+                    }
+                }
+                index += rl;
+                continue;
+            }
             if ((rawSeq & FS_TBIT) != 0) {
                 let seq = rawSeq & (FS_TBIT ^ 0xffffffffffffffff);
                 match (rec.locs.remove(borrow seq)) {
@@ -1371,21 +1493,10 @@ public fn recoverStreamDir(
                     return Err(DiskError.NoMemory);
                 }
             } else {
-                // An erased message keeps its record's length: replayed as a message of that size, so the limits
-                // count it until its tombstone, as they did.
-                var ev = FsEvent {
-                    kind: if (rl > FS_MSG_HDR + FS_HASH && seq != 0) FS_EVENT_ERASED else FS_EVENT_SKIP,
+                let ev = if (rl > FS_MSG_HDR + FS_HASH && seq != 0) fsErasedEvent(seq, ts, rl)? else FsEvent {
+                    kind: FS_EVENT_SKIP,
                     msg: fsEmptyMsg(seq, ts),
                 };
-                if (ev.kind == FS_EVENT_ERASED) {
-                    let n = rl - FS_MSG_HDR - FS_HASH - 1;
-                    let ok = ev.msg.subject.push(95u8).isOk();
-                    for (k in 0..n) {
-                        if (!ok || !ev.msg.msg.push(0u8).isOk()) {
-                            return Err(DiskError.NoMemory);
-                        }
-                    }
-                }
                 if (!rec.events.push(ev).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
@@ -1395,8 +1506,28 @@ public fn recoverStreamDir(
             }
             index += rl;
         }
+        if (index < buf.length && !packed) {
+            fsTruncate(path.view(), index as u64)?;
+        }
+        rec.lastBlockBytes = if (packed) FS_SEALED else index as u64;
     }
     return Ok(rec);
+}
+
+/// An erased message keeps its record's length: replayed as a message of that size, so the limits count it until
+/// its tombstone, as they did.
+fn fsErasedEvent(seq: u64, ts: i64, rl: usize) -> Result<FsEvent, DiskError> {
+    var ev = FsEvent { kind: FS_EVENT_ERASED, msg: fsEmptyMsg(seq, ts) };
+    let n = rl - FS_MSG_HDR - FS_HASH - 1;
+    if (!ev.msg.subject.push(95u8).isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    for (k in 0..n) {
+        if (!ev.msg.msg.push(0u8).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+    }
+    return Ok(ev);
 }
 
 /// The recovered history into a store in the file store's mode, in the order it was written: a message stored at its

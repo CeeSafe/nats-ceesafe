@@ -1,0 +1,207 @@
+// Tests of the file store's recovery after a crash (PLAN.md phase 6 step 5): what a process killed in the middle of
+// a disk operation leaves (a record cut short at a block's end, an erase in place cut short, a rewrite cut short),
+// and what the next start makes of it. The kill loop in the probes found the first: appends after a torn record were
+// lost at every start after.
+
+/// Every record here is "a" and "hello": 22 + 1 + 5 + 8 bytes.
+const CRASH_RL: u64 = 36;
+
+fn crashDir(root: StringView, name: StringView) -> String {
+    var out = String.create();
+    out.append(root)!;
+    out.append("/")!;
+    out.append(name)!;
+    return out;
+}
+
+fn crashPath(dir: StringView, file: StringView) -> String {
+    var out = String.create();
+    out.append(dir)!;
+    out.append("/msgs/")!;
+    out.append(file)!;
+    return out;
+}
+
+fn crashRead(path: StringView) -> Vector<u8> {
+    var file = File.open(path)!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            return out;
+        }
+        out.extend(buffer[0..n])!;
+    }
+}
+
+fn crashWrite(path: StringView, bytes: Slice<u8>) {
+    var f = File.create(path)!;
+    f.write(bytes)!;
+}
+
+fn crashExists(path: StringView) -> bool => File.open(path).isOk();
+
+/// A new stream directory with blocks of `blkSize`, and messages 1..n in it.
+fn crashStream(dir: StringView, blkSize: u64, n: u64) -> StreamDisk {
+    let none: StoreCrypt? = null;
+    let _ = fsRemoveAll(dir);
+    var ops = Vector<DiskOp>.create();
+    var disk = StreamDisk.create(mut ops, dir, "S", "$G", "{}".bytes(), blkSize, borrow none)!;
+    for (s in 1..n + 1) {
+        disk.appendMsg(mut ops, s, "a".bytes(), "".bytes(), "hello".bytes(), 1000 + truncate<i64>(s))!;
+    }
+    runDiskOps(borrow ops)!;
+    return disk;
+}
+
+/// The directory recovered into a file-mode store, and the disk opened to write on.
+fn crashRecover(dir: StringView, blkSize: u64, ms: borrow mut MemStore) -> StreamDisk {
+    let none: StoreCrypt? = null;
+    var rec = recoverStreamDir(dir, "S", "$G", borrow none)!;
+    replayInto(ms, mut rec)!;
+    var ignored = false;
+    let _ = ms.takeRemovals(mut ignored);
+    return StreamDisk.open(dir, "S", "$G", mut rec, blkSize, borrow none)!;
+}
+
+fn crashStore() -> MemStore {
+    var ms = MemStore.create(StoreConfig.unlimited());
+    ms.fileSized = true;
+    return ms;
+}
+
+fn crashHas(ms: borrow MemStore, seq: u64) -> bool => ms.loadMsg(seq).isOk();
+
+// An append the kill cut short: the record's length says more than the block holds. The next start cuts the block
+// there, so the messages appended after it are read back at the start after that.
+@test
+fn tornAppendIsCutOff() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "torn");
+    let _ = crashStream(dir.view(), 4096, 3);
+    let blk = crashPath(dir.view(), "1.blk");
+    var f = File.openAppend(blk.view())!;
+    f.write([64u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8][..])!;
+    var ms = crashStore();
+    var disk = crashRecover(dir.view(), 4096, mut ms);
+    Check.equalU64(ms.msgCountNow(), 3)?;
+    Check.equalU64(ms.indexState().lastSeq, 3)?;
+    Check.equalU64(crashRead(blk.view()).length as u64, 3 * CRASH_RL)?;
+    var ops = Vector<DiskOp>.create();
+    disk.appendMsg(mut ops, 4, "a".bytes(), "".bytes(), "hello".bytes(), 1004)!;
+    runDiskOps(borrow ops)!;
+    var again = crashStore();
+    let _ = crashRecover(dir.view(), 4096, mut again);
+    Check.equalU64(again.msgCountNow(), 4)?;
+    Check.isTrue(crashHas(borrow again, 4), "message 4 read back")?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+// An erase in place the kill cut short: a whole record whose hash does not check. Its message is taken as erased
+// (it was being removed); the records after it in the block are still read.
+@test
+fn tornEraseKeepsTheRest() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "erase");
+    let _ = crashStream(dir.view(), 4096, 3);
+    let blk = crashPath(dir.view(), "1.blk");
+    var bytes = crashRead(blk.view());
+    let at = truncate<usize>(CRASH_RL) + 22 + 2;
+    bytes[at] = bytes[at] ^ 255u8;
+    crashWrite(blk.view(), bytes.view());
+    var ms = crashStore();
+    let _ = crashRecover(dir.view(), 4096, mut ms);
+    Check.equalU64(ms.msgCountNow(), 2)?;
+    Check.isTrue(crashHas(borrow ms, 1), "message 1")?;
+    Check.isTrue(!crashHas(borrow ms, 2), "message 2 erased")?;
+    Check.isTrue(crashHas(borrow ms, 3), "message 3 after it")?;
+    Check.equalU64(ms.indexState().lastSeq, 3)?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+/// A rewrite of a 5-message stream (2 per block) down to message 5, its files written aside; with `marker`, its
+/// marker too and the first renamed: where a kill can leave it.
+fn crashRewrite(dir: StringView, marker: bool) -> Result<void, TestFailure> {
+    var disk = crashStream(dir, 2 * CRASH_RL, 5);
+    var ms = crashStore();
+    let _ = crashRecover(dir, 2 * CRASH_RL, mut ms);
+    for (s in 1u64..5u64) {
+        let _ = ms.removeMsg(s, false);
+    }
+    var ops = Vector<DiskOp>.create();
+    disk.rewrite(mut ops, borrow ms)!;
+    Check.equalU64(ops.length as u64, 1)?;
+    match (borrow ops[0]) {
+        DiskOp.Rewrite(_, blocks, _) => {
+            Check.equalU64(blocks.length as u64, 1)?;
+            let tmp = crashPath(dir, "1.blk.tmp");
+            crashWrite(tmp.view(), blocks[0].view());
+        }
+        _ => { return Check.fail("not a rewrite"); }
+    }
+    if (marker) {
+        let m = crashPath(dir, "rewrite.cnt");
+        crashWrite(m.view(), "1 0".bytes());
+    }
+    return Ok();
+}
+
+// Cut short before its marker: the old blocks stay, what was written aside goes.
+@test
+fn rewriteWithoutMarkerIsUndone() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "undo");
+    crashRewrite(dir.view(), false)?;
+    var ms = crashStore();
+    let _ = crashRecover(dir.view(), 2 * CRASH_RL, mut ms);
+    Check.equalU64(ms.msgCountNow(), 5)?;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "1.blk.tmp").view()), "the block written aside removed")?;
+    Check.isTrue(crashExists(crashPath(dir.view(), "3.blk").view()), "the old blocks kept")?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+// Cut short after its marker: the next start finishes it.
+@test
+fn rewriteWithMarkerIsFinished() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "finish");
+    crashRewrite(dir.view(), true)?;
+    var ms = crashStore();
+    let _ = crashRecover(dir.view(), 2 * CRASH_RL, mut ms);
+    Check.equalU64(ms.msgCountNow(), 1)?;
+    Check.isTrue(crashHas(borrow ms, 5), "message 5")?;
+    Check.equalU64(ms.indexState().lastSeq, 5)?;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "2.blk").view()), "the old blocks past it removed")?;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "rewrite.cnt").view()), "the marker removed")?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+// The whole rewrite, run: the same end, nothing left aside.
+@test
+fn rewriteRunLeavesNothingAside() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "run");
+    var disk = crashStream(dir.view(), 2 * CRASH_RL, 5);
+    var ms = crashStore();
+    let _ = crashRecover(dir.view(), 2 * CRASH_RL, mut ms);
+    for (s in 1u64..5u64) {
+        let _ = ms.removeMsg(s, false);
+    }
+    var ops = Vector<DiskOp>.create();
+    disk.rewrite(mut ops, borrow ms)!;
+    runDiskOps(borrow ops)!;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "rewrite.cnt").view()), "no marker")?;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "1.blk.tmp").view()), "nothing aside")?;
+    Check.isTrue(!crashExists(crashPath(dir.view(), "2.blk").view()), "one block")?;
+    var again = crashStore();
+    let _ = crashRecover(dir.view(), 2 * CRASH_RL, mut again);
+    Check.equalU64(again.msgCountNow(), 1)?;
+    Check.isTrue(crashHas(borrow again, 5), "message 5")?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
