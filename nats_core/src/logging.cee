@@ -1,0 +1,596 @@
+// Logging (PLAN.md, phase 6 step 1): nats-server's logger package (logger/log.go) and server/log.go's
+// ConfigureLogger.
+//
+// A line is `[pid] date time [LVL] text`:
+// - the pid always;
+// - the time unless `logtime` is false: local, or UTC with `logtime_utc`, to the microsecond;
+// - the label coloured when the lines go to standard error and it is a terminal.
+// With `log_file` the lines go to that file, opened for appending (0640). Past `log_size_limit` it is renamed with
+// the time as a suffix and started again, and past `log_max_num` files the oldest backups are removed.
+// `debug` and `trace` let [DBG] and [TRC] lines through. syslog is refused.
+
+/// The logging options (opts.go's Debug, Trace, TraceVerbose, Logtime, LogtimeUTC, LogFile, LogSizeLimit,
+/// LogMaxFiles, PidFile, PortsFileDir).
+public struct LogOptions {
+    public time: bool;
+    public utc: bool;
+    public debug: bool;
+    public trace: bool;
+    public traceVerbose: bool;
+    public file: String;
+    public sizeLimit: i64;
+    public maxNum: i64;
+    public pidFile: String;
+    public portsFileDir: String;
+}
+
+/// nats-server's defaults: the time on (`-T` defaults to true), nothing else.
+public fn defaultLogOptions() -> LogOptions => LogOptions {
+    time: true,
+    utc: false,
+    debug: false,
+    trace: false,
+    traceVerbose: false,
+    file: String.create(),
+    sizeLimit: 0,
+    maxNum: 0,
+    pidFile: String.create(),
+    portsFileDir: String.create(),
+};
+
+/// processConfigFileLine's logging keys: true when `k` is one of them.
+fn logConfigKey(
+    k: StringView,
+    key: StringView,
+    v: borrow ConfValue,
+    o: borrow mut LogOptions,
+) -> Result<bool, ConfError> {
+    if (k == "debug") {
+        o.debug = boolValue(v, key)?;
+    } else if (k == "trace") {
+        o.trace = boolValue(v, key)?;
+    } else if (k == "trace_verbose") {
+        o.traceVerbose = boolValue(v, key)?;
+        o.trace = o.traceVerbose;
+    } else if (k == "logtime") {
+        o.time = boolValue(v, key)?;
+    } else if (k == "logtime_utc") {
+        o.utc = boolValue(v, key)?;
+    } else if (k == "log_file" || k == "logfile") {
+        o.file = textValue(v, key)?;
+    } else if (k == "log_size_limit") {
+        o.sizeLimit = intOf(v, key)?;
+    } else if (k == "log_max_num") {
+        o.maxNum = intOf(v, key)?;
+    } else if (k == "pid_file") {
+        o.pidFile = textValue(v, key)?;
+    } else if (k == "ports_file_dir") {
+        o.portsFileDir = textValue(v, key)?;
+    } else if (k == "syslog") {
+        if (boolValue(v, key)?) {
+            return Err(configError("'", key, "' is not supported yet"));
+        }
+    } else if (k == "remote_syslog") {
+        if (textValue(v, key)?.view().length() > 0) {
+            return Err(configError("'", key, "' is not supported yet"));
+        }
+    } else {
+        return Ok(false);
+    }
+    return Ok(true);
+}
+
+/// The log file, its size so far, and its limits (fileLogger).
+struct LogSink {
+    file: File;
+    path: String;
+    size: u64;
+    /// 0: never rotated.
+    limit: u64;
+    maxNum: u64;
+}
+
+/// The server's logger: made once at start, shared by every task.
+public struct Logger {
+    time: bool;
+    utc: bool;
+    debug: bool;
+    trace: bool;
+    colors: bool;
+    /// "[pid] ".
+    pid: String;
+    sink: AsyncMutex<LogSink>?;
+    /// The file was already past its limit when opened: the first line is "Rotating logfile..." (setLimit).
+    public rotateNow: bool;
+}
+
+public enum LogError {
+    NoMemory,
+    /// The log file could not be opened: NewFileLogger's fatal "error opening file".
+    Open(String),
+}
+
+impl Logger {
+    /// ConfigureLogger: the file logger with `log_file`, else standard error.
+    public fn create(o: borrow LogOptions) -> Result<Logger, LogError> {
+        var pid = String.create();
+        let made = pid.append("[").isOk() && pid.appendNumber(Process.id()).isOk() && pid.append("] ").isOk();
+        if (!made) {
+            return Err(LogError.NoMemory);
+        }
+        var sink: AsyncMutex<LogSink>? = null;
+        var rotateNow = false;
+        if (o.file.view().length() > 0) {
+            let path = o.file.view();
+            let file = match (File.openWith(path, OpenOptions.of().write().append().create(0o640))) {
+                Ok(f) => f,
+                Err(e) => { return Err(LogError.Open(openFailure(path, e))); }
+            };
+            let size = match (File.status(path)) {
+                Ok(s) => s.size,
+                Err(e) => { return Err(LogError.Open(openFailure(path, e))); }
+            };
+            let limit: u64 = if (o.sizeLimit > 0) truncate<u64>(o.sizeLimit) else 0;
+            rotateNow = limit > 0 && size > limit;
+            let s = LogSink {
+                file: file,
+                path: copyText(path),
+                size: size,
+                limit: limit,
+                maxNum: if (o.maxNum > 0) truncate<u64>(o.maxNum) else 0,
+            };
+            sink = match (AsyncMutex<LogSink>.create(s)) {
+                Ok(m) => m,
+                Err(_) => { return Err(LogError.NoMemory); }
+            };
+        }
+        return Ok(Logger {
+            time: o.time,
+            utc: o.utc,
+            debug: o.debug,
+            trace: o.trace,
+            // Colours only on a terminal, and never in a file (NewStdLogger's colors).
+            colors: sink.isNull() && Console.isTerminal(ConsoleStream.Error),
+            pid: pid,
+            sink: sink,
+            rotateNow: rotateNow,
+        });
+    }
+
+    public fn debugOn(borrow this) -> bool => this.debug;
+    public fn traceOn(borrow this) -> bool => this.trace;
+
+    /// `text`'s lines, each as `[LVL] message` (a line without a label keeps the one before it, [INF] at first),
+    /// formatted; [DBG] and [TRC] lines only when they are on.
+    fn format(borrow this, text: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+        var out = Vector<u8>.create();
+        var label: Slice<u8> = "INF".bytes();
+        var start: usize = 0;
+        for (i in 0..text.length + 1) {
+            if (i < text.length && text[i] != 10u8) {
+                continue;
+            }
+            var line = text[start..i];
+            start = i + 1;
+            if (line.length == 0) {
+                continue;
+            }
+            if (line.length >= 5 && line[0] == 91u8 && line[4] == 93u8) {
+                label = line[1..4];
+                line = if (line.length > 5 && line[5] == 32u8) line[6..line.length] else line[5..line.length];
+            }
+            if ((label == "DBG".bytes() && !this.debug) || (label == "TRC".bytes() && !this.trace)) {
+                continue;
+            }
+            out.extend(this.pid.view().bytes())?;
+            if (this.time) {
+                logTime(mut out, this.utc)?;
+            }
+            this.appendLabel(mut out, label)?;
+            out.extend(line)?;
+            out.push(10u8)?;
+        }
+        return Ok(out);
+    }
+
+    fn appendLabel(borrow this, out: borrow mut Vector<u8>, label: Slice<u8>) -> Result<void, AllocError> {
+        if (!this.colors) {
+            out.push(91u8)?;
+            out.extend(label)?;
+            out.extend("] ".bytes())?;
+            return Ok();
+        }
+        // setColoredLabelFormats
+        let colour = if (label == "INF".bytes()) "32" else if (label == "DBG".bytes()) "36"
+            else if (label == "WRN".bytes()) "0;93" else if (label == "ERR".bytes() || label == "FTL".bytes()) "31"
+            else if (label == "TRC".bytes()) "33" else "0";
+        out.push(91u8)?;
+        out.push(27u8)?;
+        out.push(91u8)?;
+        out.extend(colour.bytes())?;
+        out.push(109u8)?;
+        out.extend(label)?;
+        out.push(27u8)?;
+        out.extend("[0m] ".bytes())?;
+        return Ok();
+    }
+}
+
+/// Writes `text` (lines of `[LVL] message`) to the server's log.
+public async fn logTo(logger: borrow Logger, text: StringView) {
+    let out = match (logger.format(text.bytes())) {
+        Ok(o) => o,
+        Err(_) => { return; }
+    };
+    if (out.length == 0) {
+        return;
+    }
+    match (borrow logger.sink) {
+        Some(m) => {
+            match (await m.lock()) {
+                Ok(g) => {
+                    var guard = g;
+                    let sink = guard.data();
+                    let bytes = out.view();
+                    let done: bool = await Async.blocking(() => {
+                        logger.writeFile(mut sink, bytes);
+                        return true;
+                    });
+                    let _ = done;
+                }
+                Err(_) => {}
+            }
+        }
+        null => { let _ = await AsyncConsole.writeError(StringView.fromUtf8(out.view()) ?? ""); }
+    }
+}
+
+impl Logger {
+    /// fileLogger.Write: appended; past the limit, the file is renamed `<file>.YYYY.MM.DD.hh.mm.ss.nnnnnnnnn` (the
+    /// local time), a new one started with a line naming the backup, and the oldest backups past log_max_num removed.
+    fn writeFile(borrow this, sink: borrow mut LogSink, bytes: Slice<u8>) {
+        // A line at a time, as log.Logger writes them, so that a rotation falls between two lines.
+        var start: usize = 0;
+        for (i in 0..bytes.length) {
+            if (bytes[i] == 10u8) {
+                this.writeLine(mut sink, bytes[start..i + 1]);
+                start = i + 1;
+            }
+        }
+        if (start < bytes.length) {
+            this.writeLine(mut sink, bytes[start..bytes.length]);
+        }
+    }
+
+    fn writeLine(borrow this, sink: borrow mut LogSink, bytes: Slice<u8>) {
+        if (sink.file.write(bytes).isErr()) {
+            return;
+        }
+        sink.size += bytes.length as u64;
+        if (sink.limit == 0 || sink.size <= sink.limit) {
+            return;
+        }
+        var backup = copyText(sink.path.view());
+        if (!backupSuffix(mut backup)) {
+            return;
+        }
+        if (File.rename(sink.path.view(), backup.view()).isErr()) {
+            // Go renames and carries on whatever happened; the size is counted again from here.
+            sink.size = 0;
+            return;
+        }
+        match (File.openWith(sink.path.view(), OpenOptions.of().write().append().create(0o640))) {
+            Ok(f) => { sink.file = f; }
+            Err(_) => { return; }
+        }
+        var text = String.create();
+        let _ = text.append("Rotated log, backup saved as ");
+        let _ = text.append(quotedBytes(backup.view().bytes()).view());
+        let n = this.direct(mut sink, "INF", text.view());
+        sink.size = n;
+        if (sink.maxNum > 0) {
+            this.purge(mut sink);
+        }
+    }
+
+    /// logDirect: a line written to the file at once, ended with CR LF as nats-server's are; its length.
+    fn direct(borrow this, sink: borrow mut LogSink, label: StringView, text: StringView) -> u64 {
+        var out = Vector<u8>.create();
+        let made = out.extend(this.pid.view().bytes()).isOk() &&
+            (!this.time || logTime(mut out, this.utc).isOk()) && out.push(91u8).isOk() &&
+            out.extend(label.bytes()).isOk() && out.extend("] ".bytes()).isOk() && out.extend(text.bytes()).isOk() &&
+            out.extend("\r\n".bytes()).isOk();
+        if (!made || sink.file.write(out.view()).isErr()) {
+            return 0;
+        }
+        return out.length as u64;
+    }
+
+    /// logPurge: the backups (`<base>.<timestamp>` in the file's directory), oldest first by name, removed until
+    /// log_max_num - 1 are left.
+    fn purge(borrow this, sink: borrow mut LogSink) {
+        let pathCopy = copyText(sink.path.view());
+        let path = pathCopy.view().bytes();
+        var slash: usize? = null;
+        for (i in 0..path.length) {
+            if (path[i] == 47u8) {
+                slash = i;
+            }
+        }
+        let dir = match (slash) {
+            Some(s) => if (s == 0) "/".bytes() else path[0..s],
+            null => ".".bytes(),
+        };
+        let base = match (slash) {
+            Some(s) => path[s + 1..path.length],
+            null => path,
+        };
+        let dirText = StringView.fromUtf8(dir) ?? ".";
+        let names = match (Directory.list(dirText)) {
+            Ok(n) => n,
+            Err(_) => {
+                var t = String.create();
+                let _ = t.append("Unable to read directory ");
+                let _ = t.append(quotedBytes(dir).view());
+                let _ = t.append(" for log purge, will attempt next rotation");
+                let _ = this.direct(mut sink, "ERR", t.view());
+                return;
+            }
+        };
+        var backups = Vector<String>.create();
+        for (i in 0..names.length) {
+            let n = names[i].view().bytes();
+            if (n.length > base.length + 1 && n[0..base.length] == base && n[base.length] == 46u8 &&
+                isBackupStamp(n[base.length + 1..n.length])) {
+                if (backups.push(copyText(names[i].view())).isErr()) {
+                    return;
+                }
+            }
+        }
+        backups.sortBy((a, b) => compareBytes(a.view().bytes(), b.view().bytes()));
+        let keep = sink.maxNum - 1;
+        if ((backups.length as u64) <= keep) {
+            return;
+        }
+        let excess = backups.length - keep as usize;
+        for (i in 0..excess) {
+            var full = String.create();
+            let _ = full.append(dirText);
+            let _ = full.append("/");
+            let _ = full.append(backups[i].view());
+            var t = String.create();
+            if (File.remove(full.view()).isErr()) {
+                let _ = t.append("Unable to remove backup log file ");
+                let _ = t.append(quotedBytes(backups[i].view().bytes()).view());
+                let _ = t.append(", will attempt next rotation");
+                let _ = this.direct(mut sink, "ERR", t.view());
+                return;
+            }
+            let _ = t.append("Purged log file ");
+            let _ = t.append(quotedBytes(backups[i].view().bytes()).view());
+            let _ = this.direct(mut sink, "INF", t.view());
+        }
+    }
+}
+
+fn openFailure(path: StringView, e: IoError) -> String {
+    var s = String.create();
+    let _ = s.append("error opening file: open ");
+    let _ = s.append(path);
+    let _ = s.append(": ");
+    let _ = s.append(ioErrorText(e));
+    return s;
+}
+
+/// Go's syscall error texts for the failures an open meets.
+fn ioErrorText(e: IoError) -> StringView => match (e) {
+    IoError.NotFound => "no such file or directory",
+    IoError.PermissionDenied => "permission denied",
+    IoError.IsDirectory => "is a directory",
+    _ => "input/output error",
+};
+
+fn compareBytes(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    let n = if (a.length < b.length) a.length else b.length;
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return if (a[i] < b[i]) -1 else 1;
+        }
+    }
+    return if (a.length < b.length) -1 else if (a.length > b.length) 1 else 0;
+}
+
+/// A backup's stamp, `YYYY.MM.DD.hh.mm.ss` with an optional fraction of up to nine digits (logPurge's time.Parse).
+fn isBackupStamp(s: Slice<u8>) -> bool {
+    let widths = [4usize, 2, 2, 2, 2, 2];
+    var at: usize = 0;
+    for (p in 0..6) {
+        for (k in 0..widths[p]) {
+            if (at + k >= s.length || s[at + k] < 48u8 || s[at + k] > 57u8) {
+                return false;
+            }
+        }
+        at += widths[p];
+        if (p < 5) {
+            if (at >= s.length || s[at] != 46u8) {
+                return false;
+            }
+            at += 1;
+        }
+    }
+    if (at == s.length) {
+        return true;
+    }
+    if (s[at] != 46u8 || s.length - at - 1 < 1 || s.length - at - 1 > 9) {
+        return false;
+    }
+    for (i in at + 1..s.length) {
+        if (s[i] < 48u8 || s[i] > 57u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The local date and time as nats-server's log has them: `2006/01/02 15:04:05.000000 ` (LstdFlags|Lmicroseconds,
+/// LUTC with logtime_utc).
+fn logTime(out: borrow mut Vector<u8>, utc: bool) -> Result<void, AllocError> {
+    let now = Clock.now();
+    let seconds = now.seconds + (if (utc) 0i64 else Clock.localOffset(now) as i64);
+    let days = (if (seconds >= 0) seconds else seconds - 86399) / 86400;
+    let c = civil(days);
+    let inDay = seconds - days * 86400;
+    var s = String.create();
+    pad(mut s, truncate<u64>(c.y), 4);
+    let _ = s.append("/");
+    pad(mut s, c.m as u64, 2);
+    let _ = s.append("/");
+    pad(mut s, c.d as u64, 2);
+    let _ = s.append(" ");
+    pad(mut s, truncate<u64>((inDay / 3600)), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>((inDay / 60 % 60)), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>((inDay % 60)), 2);
+    let _ = s.append(".");
+    pad(mut s, (now.nanoseconds / 1000) as u64, 6);
+    let _ = s.append(" ");
+    return out.extend(s.view().bytes());
+}
+
+/// `.YYYY.MM.DD.hh.mm.ss.nnnnnnnnn` in local time, appended to a backup's name.
+fn backupSuffix(name: borrow mut String) -> bool {
+    let now = Clock.now();
+    let seconds = now.seconds + Clock.localOffset(now) as i64;
+    let days = (if (seconds >= 0) seconds else seconds - 86399) / 86400;
+    let c = civil(days);
+    let inDay = seconds - days * 86400;
+    let _ = name.append(".");
+    pad(mut name, truncate<u64>(c.y), 4);
+    let _ = name.append(".");
+    pad(mut name, c.m as u64, 2);
+    let _ = name.append(".");
+    pad(mut name, c.d as u64, 2);
+    let _ = name.append(".");
+    pad(mut name, truncate<u64>((inDay / 3600)), 2);
+    let _ = name.append(".");
+    pad(mut name, truncate<u64>((inDay / 60 % 60)), 2);
+    let _ = name.append(".");
+    pad(mut name, truncate<u64>((inDay % 60)), 2);
+    let _ = name.append(".");
+    pad(mut name, now.nanoseconds as u64, 9);
+    return true;
+}
+
+/// logPid: the pid, as decimal text, written to `pid_file` (0660).
+public fn writePidFile(path: StringView) -> Result<void, String> {
+    var text = String.create();
+    let _ = text.appendNumber(Process.id());
+    var f = match (File.openWith(path, OpenOptions.of().write().truncate().create(0o660))) {
+        Ok(f) => f,
+        Err(e) => { return Err(openFailure(path, e)); }
+    };
+    return match (f.write(text.view().bytes())) {
+        Ok() => Ok(),
+        Err(e) => Err(openFailure(path, e)),
+    };
+}
+
+/// PortsInfo's lists (Ports: nats, monitoring, cluster, websocket; no profiler here).
+public struct PortsUrls {
+    nats: Vector<String>;
+    monitoring: Vector<String>;
+    cluster: Vector<String>;
+    websocket: Vector<String>;
+}
+
+/// formatURL for one listener: `<scheme>://host:port`. nats-server lists every interface's address for a
+/// listener on 0.0.0.0; the runtime has no way to list them, so the address stays 0.0.0.0 here.
+fn portUrl(
+    into: borrow mut Vector<String>,
+    scheme: StringView,
+    host: Slice<u8>,
+    port: u16,
+) -> Result<void, ServeError> {
+    var u = String.create();
+    let h = StringView.fromUtf8(host) ?? "";
+    let v6 = h.bytes().length > 0 && h.contains(":");
+    let made = u.append(scheme).isOk() && u.append("://").isOk() && (!v6 || u.append("[").isOk()) &&
+        u.append(h).isOk() && (!v6 || u.append("]").isOk()) && u.append(":").isOk() &&
+        u.appendNumber(port as u64).isOk() && into.push(u).isOk();
+    return if (made) Ok() else Err(ServeError.NoMemory);
+}
+
+/// `<ports_file_dir>/<program's base name>_<pid>.ports` (portFile).
+public fn portsFilePath(dir: StringView) -> String {
+    let program = Process.argument(0) ?? "nats-ceesafe";
+    let b = program.bytes();
+    var start: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] == 47u8) {
+            start = i + 1;
+        }
+    }
+    var path = String.create();
+    let _ = path.append(dir);
+    let _ = path.append("/");
+    let _ = path.append(StringView.fromUtf8(b[start..b.length]) ?? "nats-ceesafe");
+    let _ = path.append("_");
+    let _ = path.appendNumber(Process.id());
+    let _ = path.append(".ports");
+    return path;
+}
+
+fn portsList(out: borrow mut String, key: StringView, urls: borrow Vector<String>) {
+    if (urls.length == 0) {
+        return;
+    }
+    if (out.view().length() > 1) {
+        let _ = out.append(",");
+    }
+    let _ = out.append("\"");
+    let _ = out.append(key);
+    let _ = out.append("\":[");
+    for (i in 0..urls.length) {
+        if (i > 0) {
+            let _ = out.append(",");
+        }
+        let _ = out.append("\"");
+        let _ = out.append(urls[i].view());
+        let _ = out.append("\"");
+    }
+    let _ = out.append("]");
+}
+
+/// logPorts: the JSON written (0666); the error line's text when it cannot be.
+fn writePortsFile(dir: StringView, urls: borrow PortsUrls) -> Result<void, String> {
+    var json = String.create();
+    let _ = json.append("{");
+    portsList(mut json, "nats", borrow urls.nats);
+    portsList(mut json, "monitoring", borrow urls.monitoring);
+    portsList(mut json, "cluster", borrow urls.cluster);
+    portsList(mut json, "websocket", borrow urls.websocket);
+    let _ = json.append("}");
+    let path = portsFilePath(dir);
+    var f = match (File.openWith(path.view(), OpenOptions.of().write().truncate().create(0o666))) {
+        Ok(f) => f,
+        Err(e) => {
+            var t = String.create();
+            let _ = t.append("Error writing ports file (");
+            let _ = t.append(path.view());
+            let _ = t.append("): ");
+            let _ = t.append(openFailure(path.view(), e).view());
+            return Err(t);
+        }
+    };
+    return match (f.write(json.view().bytes())) {
+        Ok() => Ok(),
+        Err(_) => {
+            var t = String.create();
+            let _ = t.append("Error writing ports file (");
+            let _ = t.append(path.view());
+            let _ = t.append(")");
+            Err(t)
+        }
+    };
+}

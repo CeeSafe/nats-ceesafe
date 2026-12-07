@@ -3834,6 +3834,38 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
 
+**Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
+- **Lines.** Every line is `[pid] YYYY/MM/DD hh:mm:ss.uuuuuu [LVL] text`. The time is local, UTC with
+  `logtime_utc`, and left out with `logtime: false` or `-T=false`. Labels are coloured only when standard error is a
+  terminal. [DBG] and [TRC] lines pass only with `debug` and `trace` (`-D`, `-V`, `-VV`, `-DV`, `-DVV`).
+- **The log file.** `log_file` (or `-l`) is appended with mode 0640, and a file that cannot be opened ends the
+  server ("error opening file: …"). Past `log_size_limit` it is renamed `<file>.YYYY.MM.DD.hh.mm.ss.nnnnnnnnn` and
+  started again with a "Rotated log, backup saved as" line (CR LF, as Go's). Past `log_max_num`, the oldest
+  backups are purged. Lines are written one at a time, so a rotation falls between two lines as in Go.
+- **Other files.** `pid_file` (or `-P`) gets the pid, and a write failure is fatal. `ports_file_dir` gets
+  `<program>_<pid>.ports` with the listeners' URLs (nats, monitoring, cluster, websocket), which is removed at
+  shutdown.
+- **Refused.** `syslog: true`, `remote_syslog`, `-s` and `-r` are refused at startup.
+- **Messages.** The startup banner, "Starting http monitor on", "Listening for client connections on", "Server is
+  ready", the JetStream banner with its limits and "Took … to start JetStream", and the shutdown lines ("Trapped
+  … signal", "Initiating Shutdown...", the JetStream shutdown lines) are nats-server's. Config warnings now go
+  through the logger as [WRN] lines.
+
+Results:
+- Side by side with nats-server, the startup and shutdown logs differ only in the banner's name and version (ours
+  is "Starting nats-ceesafe", `0.3.0 (NATS server 2.16.0)`, and has no Git line).
+- Three restarts with a 400-byte limit and `log_max_num: 3` leave the same files, with the same lines in each.
+- The pid file and the ports file are the same.
+- `tests/logging_tests.cee` checks the config keys and the flags.
+
+Differences kept:
+- No `(sha256:…)` config digest after "Using configuration file". Go's is SHA-256 over its JSON encoding of the
+  parsed config.
+- The JetStream banner comes from the JetStream task once its limits are known, so it can follow "Server is ready".
+- A listener on 0.0.0.0 shows as 0.0.0.0 in the ports file. The runtime cannot list interfaces, which Go does.
+- "error opening file" has no date in front, where Go's log.Fatalf adds one.
+- `jetstream { strict: false }` is still accepted and ignored. Found here; strict mode is always on.
+
 **Limits of the CeeSafe runtime (2026-12-07).** Two items need something the standard library does not offer.
 - **Signals.** `ProcessSignal` has Interrupt, Terminate and Hangup only, so SIGUSR1 and SIGUSR2 cannot be
   received. Step 3 needs them added to the runtime (`lib/std/host.cee` in the CeeSafe repository), or another
