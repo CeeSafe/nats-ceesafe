@@ -70,7 +70,8 @@ docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe
 The image runs as a non-root user on distroless, with JetStream on (its file store in the `/data` volume) and
 monitoring on 8222. Arguments after the image name replace those flags, for example
 `-c /etc/nats/nats.conf` with a config file mounted there. To build it yourself, see the top of the
-[Dockerfile](Dockerfile).
+[Dockerfile](Dockerfile). [docs/examples/alerts](docs/examples/alerts) is a worked example: one server with TLS,
+per-machine users and permissions, explicit JetStream limits and a hardened Compose file.
 
 ## How it is checked
 
@@ -96,6 +97,7 @@ server/         the nats-ceesafe executable
 conformance/    the conformance suites and their configs and certificates
 modules/, app/  the 404 pure-logic units the port started from (modules/README.md)
 spikes/         phase-0 experiments
+docs/examples/  deployment examples
 ```
 
 ## License
