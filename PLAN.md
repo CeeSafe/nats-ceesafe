@@ -3829,7 +3829,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 2. The real memory limit: JetStream's `max_memory` default as nats-server's (75% of the system's memory) | Done on Linux | `jetstream.cee` |
 | 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | Done | `server.cee`, `routes.cee`, `logging.cee` |
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
-| 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | | a kill loop outside the tree |
+| 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | | outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
@@ -3956,6 +3956,90 @@ Unit tests are in `tests/lameduck_tests.cee`. Probes ran real signals against bu
 - one server with a log file that was moved away;
 - two routed servers, where B's client lost A's URL while A was still up;
 - a three-node JetStream cluster, where the R3 stream's leadership left the lame duck server within half a second.
+
+**Step 5 (crash recovery).** A kill loop (`crash/killloop.py` in the probes) runs one server on a file store over
+and over.
+- **Each round:**
+  1. Start the server; 15% of the time it is killed again within 0.3 s of starting.
+  2. Check what came back:
+     - every acknowledged message that was not deleted is there, with its payload, which carries a CRC32;
+     - `last_seq` is at least the highest acknowledged sequence;
+     - deleted messages stay deleted;
+     - the durable consumer's ack floor is at least its last AckSync'd sequence.
+  3. Work for 0.05 to 1.5 s:
+     - 85% pipelined publishes, up to 64 in flight, of up to 200 KB;
+     - 7% message deletes, erased or not;
+     - 8% a pull and an AckSync.
+  4. SIGKILL the server.
+- **Streams:** three on file storage: plain, S2-compressed, and one with `max_msgs: 300`. The `key` runs encrypt the
+  store.
+- **Where it ran:** macOS locally, and a Linux box (Debian 13, 8 cores).
+
+The first Linux run lost acknowledged messages, which macOS never showed. A SIGKILL in the middle of a block append
+left a record cut short at the block's end. Recovery stopped reading the block there, but the next appends went after
+the garbage, so every later start lost them too. A tombstone among them also brought a deleted message back. The
+fixes, in `filestore.cee`, tested in `tests/crash_tests.cee`:
+- A block is cut at a record cut short, as nats-server truncates, so the next append follows the last whole record.
+- A whole record whose hash does not check is taken as erased: it is an erase in place that was cut short. The
+  records after it are still read.
+- A recovered last block that is compressed is not appended to: the next record starts a new block.
+- A rewrite (bulk removals, compaction, a Raft WAL compacted or truncated) is crash-safe:
+  1. the new blocks and keys are written aside;
+  2. a marker, `msgs/rewrite.cnt`, is written;
+  3. the new files are renamed into place.
+
+  The next start finishes a rewrite cut short after the marker and undoes one cut short before it. Before, a kill
+  between removing the old blocks and renaming the new ones left the stream empty.
+
+Results (0 failures means every check above held, every round):
+
+| Server | Store | Rounds | Acknowledged messages | Failures |
+|---|---|---|---|---|
+| nats-ceesafe, macOS | plain | 250 | 144,306 | 0 |
+| nats-ceesafe, macOS | encrypted | 150 | about 85,000 | 0 |
+| nats-ceesafe before the fix, Linux | plain | 459 | about 195,000 | about 290 messages lost (rounds 238–241), 1 delete undone |
+| nats-ceesafe before the fix, Linux | encrypted | 350 | 190,164 | 0 |
+| nats-ceesafe with the fix, Linux | plain | 500 | 248,936 | 0 in the rounds; the final check cut short (below) |
+| nats-ceesafe with the fix, Linux | encrypted | 400 (the box was rebooted) | 237,147 | 0 |
+| nats-ceesafe with the faster replay, Linux | plain | 500 | over 236,000 | 0 in the rounds; the final check cut short (below) |
+| nats-ceesafe with the faster replay, Linux | encrypted | 500 | 315,356 | 0 in the rounds; the final check cut short (below) |
+| nats-ceesafe, all fixes, Linux | plain | 300 | 153,660 | 0, the final check included |
+| nats-ceesafe, all fixes, Linux | encrypted | 300 | 172,566 | 0, the final check included |
+| nats-server 4d4596372, Linux, the same probe | plain | 297 | 159,958 | 167 consumer ack floors; JetStream's start took 30.1 s at round 297, past the probe's wait, so no final check |
+| nats-server 4d4596372, macOS | plain | 275 | about 155,000 | 190 consumer ack floors |
+| nats-server 4d4596372, Linux | plain | 265 | about 120,000 | 151 consumer ack floors |
+
+- **nats-server loses consumer acks.** It loses AckSync'd acks on SIGKILL: its consumer state is written by a flush
+  loop after the reply. This server writes it before the reply. Neither lost an acknowledged message or a delete.
+- **Start time.** Every start after a kill rebuilds from the blocks, on both servers.
+  - nats-server's took 31.8 s at round 265, past the probe's 30 s wait, which ended that run.
+  - Ours grew faster than the store, to 93 s at 723 MB. `replayInto` took each record from the front of a vector,
+    which is quadratic. Taking them in order made a 439 MB store start JetStream in 1.7 s, down from 18.1 s;
+    nats-server takes 16–20 s at that size.
+- **The final check cut short.** The final check of every acknowledged message got no answers after about 7,000
+  (55,990 to 68,977 "gone: None" lines), and the probe's connection broke. That is not data loss.
+  - The probe sent the whole check's requests at once, up to 80,000 per stream, with replies up to 200 KB. The
+    replies passed `max_pending` (64 MB), so the server cut the probe off as a slow consumer, as nats-server does.
+    The probe now keeps 256 requests in flight.
+  - It also showed that this server cut slow consumers off silently. It now logs nats-server's [INF] line,
+    `Slow Consumer Detected: MaxPending of <n> Exceeded`. The reader's read error after the cut-off no longer
+    replaces the reason: the first close reason stands, as in `markConnAsClosed`.
+  - A publisher feeding a slow subscriber waited up to 2 s per batch. nats-server's `stalledWait` allows 10 ms in
+    all between two reads, and this server now does the same.
+- **Clients during recovery.** The client listener accepted connections while JetStream was still recovering, so a
+  client's API requests waited behind it. nats-server enables JetStream before it accepts clients. Now the client,
+  websocket, MQTT and leaf listeners wait for a gate the JetStream task closes once its streams are back. The
+  "Listening for client connections" and "Server is ready" lines still come before JetStream's, where nats-server
+  prints them after.
+- **What this covers.** Neither server syncs a block on each write, so this is a process crash, not a power loss.
+
+Gaps found on the way, for later:
+- Config parse errors print `<file>: parse error:` with no text. nats-server prints `Parse error on line N: '...'`;
+  `conf_lex.cee`'s `emitErr` pushes an empty value.
+- `-t`, which tests a config and exits, is missing.
+- `copyText` (`router.cee`) gives an empty string when its allocation fails. The allocation sweep showed what that
+  did in the file store, where the stream's name keys the record hashes: records hashed under the wrong key. The file
+  store now copies with `fsCopyText`, which fails instead. About 390 other uses remain, to be checked one by one.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
