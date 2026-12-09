@@ -3831,7 +3831,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
-| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a JetStream publishes done | outside the tree |
+| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a, 7b JetStream publishes done; core throughput behind on Linux | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
@@ -4124,6 +4124,48 @@ The conformance suites and kvcheck on cs,cs,cs, ns,cs,ns and cs,ns,ns give the s
 R3 at a third of nats-server's rate, the figures on the Linux box with load from another machine, and memory: a
 file stream keeps every message in memory as well as on disk (the file store is built on the memory store's
 index), and a restart reads every record before it replays them, which about doubles the peak.
+
+**Step 7b, on the Linux box** (2026-12-09; Debian 13, 8 cores, idle; client and servers on the box; probes
+`perf/memb.sh`, `perf/r3b.sh`, `perf/core.sh`, `perf/r3prof.sh`, and `perf record` with DWARF call graphs).
+Profiles showed nearly all the work on one thread: the router, the JetStream task and every connection share the
+executor (`--workers 1` by default), and the second thread is the disk pool. With `--workers 4` an R3 cluster went
+from 45k to 63k messages a second; one server did not change. So the work per message is what counts. Fixed:
+- **HighwayHash** loaded each 64-bit word a checked byte at a time (about 30 instructions a word). One checked
+  8-byte window lets the compiler drop the checks. R3: 42–51k to 49–66k a second.
+- **A block's path** was built again for every record, and every record was built in a buffer of its own and then
+  copied into the batch. The path is kept per block and the record is written into the batch's bytes.
+- **The router** looked a subscriber's connection up three times to learn its kind (gateway, leaf, route); once now.
+- **A route read's operations** were taken from the front of a vector (quadratic in a read); taken in order now.
+
+JetStream publishes, 128 bytes, 256 in flight (messages a second):
+
+| | 0.4.0 | 7a | now | nats-server |
+|---|---|---|---|---|
+| One server, file stream | 21.8k | 117k | 135–137k | 159–160k |
+| R3, three of ours | 4.2k | 38–45k | 49–66k | 95–104k |
+
+R3 runs vary with where the stream's leader lands. Memory on Linux: 200,000 messages filled one server to 79 MB
+resident (nats-server 43 MB), and a restart came back at 79 MB: the doubling seen on macOS is its allocator's.
+
+Phase 0's core comparison (`perf/core.sh`: natsbench, 128 bytes, millions of deliveries a second; the slowest
+process's time in brackets):
+
+| | nats-server | nats-ceesafe, 1 worker | nats-ceesafe, 4 workers |
+|---|---|---|---|
+| 1 process, 1 subscriber, 1M messages | 1.41 | 0.53 | 0.53 |
+| 1 process, 10 subscribers × 100k | 1.91 | 1.68 | 1.65 |
+| 2 processes | 2.69 (744 ms) | 1.89 (1,206 ms) | 1.95 (1,029 ms) |
+| 4 processes | 3.74 (1,099 ms) | 1.63 (2,468 ms) | 1.93 (2,095 ms) |
+| 6 processes | 4.05 (1,536 ms) | 1.61 (3,738 ms) | 2.36 (2,410 ms) |
+
+This reverses phase 0's Mac result, where one CeeSafe thread kept up with nats-server: on this box nats-server
+uses its cores and the single router task does not. One subscriber gets 0.53M against 1.41M. What is left
+(profiles): subject matching and its cache (SipHash, about 10%), buffers grown a push at a time (about 12%), the
+store's copies of each message, and above all one router task for all traffic. Sharding the router, or matching
+in the readers against a read-mostly copy of the subscriptions (phase 0's two options), is the remaining large
+step. With 4 workers, 25 rounds of six processes delivered everything.
+Checks: the unit tests, every conformance suite, kvcheck on cs,cs,cs, ns,cs,ns and cs,ns,ns (the same as
+nats-server's), and the kill loop for 150 rounds plain and 150 encrypted on the box, 0 failures.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
