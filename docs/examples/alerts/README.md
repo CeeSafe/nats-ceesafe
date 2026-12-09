@@ -41,8 +41,11 @@ The config was checked with nats.go v1.55 against nats-ceesafe and nats-server 2
 
 - **The inbox prefix.** Each user may receive replies only on `_INBOX.<user>.>`, so no box reads another's replies.
   Set the client's custom inbox prefix to `_INBOX.<user>`: `nats.CustomInboxPrefix("_INBOX.hanan")` in nats.go,
-  `inbox_prefix=b"_INBOX.hanan"` in nats-py, `Options.CustomInboxPrefix` in NATS.Client for .NET. Without it, every
-  JetStream publish waits for an acknowledgement it is not allowed to receive, and times out.
+  `inbox_prefix=b"_INBOX.hanan"` in nats-py, `Options.CustomInboxPrefix` in NATS.Client for .NET. Without it, the
+  client's subscription to its reply inbox is refused when it is made: the server answers the SUB with
+  `-ERR 'Permissions Violation for Subscription to "_INBOX...."'`. Clients report that as an asynchronous error
+  (nats.go's error handler, nats-py's `error_cb`), and each JetStream publish then times out waiting for its
+  acknowledgement. Watch for that error rather than the timeouts.
 - **A publisher that loses nothing.** Write each state change as a line to a local file first. A publisher reads the
   file from its saved offset, publishes each line with JetStream (so the server acknowledges it), and saves the
   offset after the acknowledgement. Give each message a `Nats-Msg-Id` made from the line (the box, the file and the
