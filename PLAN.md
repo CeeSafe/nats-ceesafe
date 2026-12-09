@@ -3832,7 +3832,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a–7c done; the remaining gap recorded for 1.0 (RELEASE.md, Known limits) | outside the tree |
-| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
+| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); the 10-pass loops run on the release commit | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
 - **Lines.** Every line is `[pid] YYYY/MM/DD hh:mm:ss.uuuuuu [LVL] text`. The time is local, UTC with
@@ -4196,6 +4196,28 @@ streams are held in memory and shrink their overhead where cheap (a disk-backed 
   RELEASE.md (Known limits for 1.0) say so.
 - **Checks:** the unit tests, every conformance suite, kvcheck R3 on cs,cs,cs, ns,cs,ns and cs,ns,ns and R1 on cs,cs,cs
   (the same as nats-server's), and the kill loop for 150 rounds plain and 150 encrypted on the box, 0 failures.
+
+**Step 8a, the `nats` CLI and `nsc` smoke runs** (2026-12-10). Both installed (natscli v0.5.2, nsc from
+`nats-io/nsc/v2@latest`) into the probes' `bin`; `smoke/natscli.sh` and `smoke/nsc.sh` run the same commands against
+both servers and compare the lines, times and ids set aside. natscli: pub/sub, request/reply, a file stream,
+`stream get`, a pull consumer and `consumer next`, KV (put, get, history, delete, ls), the object store (put and get
+of 300 KB, compared), purge and delete, `account info`, `bench pub`, `server ping` and `server list`. nsc: an
+operator with a full (nats) resolver as `nsc generate config` writes it, `push -A`, `pull -A`, `push -D`, creds,
+JetStream limits from the JWT, an account's limits changed and pushed while it runs, and `push -R`. Found and fixed:
+- **The CLI's consumers were refused:** it sends `"pause_until":"0001-01-01T00:00:00Z"`, Go's zero time, which was
+  taken as a pause. Now it is no pause and is echoed back, as nats-server does (`ConsumerCfg.pauseZero`).
+- **The CLI's object stores were refused:** it sends `"placement":{"cluster":""}`, refused on one server as
+  placement. A placement naming no cluster, tag or preferred server is now dropped, as nats-server drops it.
+- **A claims update ended every import** (since phase 2 step 8e): `copyAuth` copied everything but the imports, so
+  the router took an empty list after any `nsc push`: every account lost its system imports (`$SYS.REQ.USER.INFO`
+  and the rest gave no responders) and its JWT imports, until a restart. The case "updates: a new account" now
+  asks USER.INFO as the new account's user, which 318c6fa fails.
+- **`--conns 0` let clients in:** nsc writes a zero limit by leaving `conn` out, which nats-server reads as Go's 0;
+  a missing `conn` in an account's limits is now 0, not unlimited.
+- **`nsc pull` timed out:** `$SYS.REQ.CLAIMS.PACK` had no answer. It now answers as DirAccResolver does: an empty
+  message when the asker's hash is the store's (each JWT's SHA-256, xored), else each JWT as `<key>|<jwt>` in
+  key order, one a message, then an empty one. (This server still sends no PACK requests of its own.)
+- **USER.INFO's `user_name`:** a JWT user's name is now carried to its connection and given, as nats-server does.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total

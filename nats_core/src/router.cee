@@ -256,6 +256,8 @@ const ACCOUNT_CONNS: u8 = 19;
 /// The directory resolver's requests (DirAccResolver.Start).
 const CLAIMS_LOOKUP: u8 = 20;
 const CLAIMS_LIST: u8 = 21;
+/// $SYS.REQ.CLAIMS.PACK: the store's JWTs, one message each, unless the asker's hash is the store's.
+const CLAIMS_PACK: u8 = 33;
 /// Claims updates and deletes, which the server's control task applies (it owns the store and the options).
 public const CLAIMS_UPDATE: u8 = 22;
 public const CLAIMS_UPDATE_ANY: u8 = 23;
@@ -337,6 +339,8 @@ public struct ConnOptions {
     announce: bool;
     /// A JWT user's issuer (for events), and its subscription limit (-1: the server's).
     issuerKey: String;
+    /// A JWT user's name (USER.INFO's user_name).
+    userName: String;
     maxSubscriptions: i64;
     /// The account's connection limit (an account JWT's conn), -1 for none.
     accountConnections: i64;
@@ -579,6 +583,7 @@ struct Conn {
     closeReason: u8;
     endReason: Arc<AtomicU64>?;
     issuerKey: String;
+    userName: String;
     /// The connection's own subscription limit (a JWT user's), -1 for none.
     maxSubs: i64;
     /// The JWT a refused CONNECT offered, for its disconnect event.
@@ -1326,6 +1331,7 @@ public struct Router {
             let claimSubjects = [
                 "$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP", "$SYS.REQ.CLAIMS.LIST", "$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE",
                 "$SYS.ACCOUNT.*.CLAIMS.UPDATE", "$SYS.REQ.CLAIMS.UPDATE", "$SYS.REQ.CLAIMS.DELETE",
+                "$SYS.REQ.CLAIMS.PACK",
             ];
             let claimKinds = [
                 CLAIMS_LOOKUP,
@@ -1334,6 +1340,7 @@ public struct Router {
                 CLAIMS_UPDATE,
                 CLAIMS_UPDATE_ANY,
                 CLAIMS_DELETE,
+                CLAIMS_PACK,
             ];
             for (i in 0..claimSubjects.length) {
                 if (!subjects.push(copyText(claimSubjects[i])).isOk() || !kinds.push(claimKinds[i]).isOk()) {
@@ -3916,6 +3923,10 @@ public struct Router {
                 if (req.reply.length == 0) {
                     continue;
                 }
+                if (req.kind == CLAIMS_PACK) {
+                    this.claimsPack(req)?;
+                    continue;
+                }
                 match (this.answer(req)) {
                     Ok(Some(body)) => {
                         // sendInternalResponse gives an empty reply, as an event has: the two spaces show when the
@@ -3934,6 +3945,56 @@ public struct Router {
             }
         }
         return Ok();
+    }
+
+    /// The directory resolver's pack request (DirAccResolver.Start, DirJWTStore.PackWalk with one JWT a message): an
+    /// empty message when the asker sent the store's hash (each JWT's SHA-256, xored), else each JWT as
+    /// `<key>|<jwt>` in the files' order, then an empty message.
+    fn claimsPack(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        var hash = [0u8; 32];
+        for (i in 0..this.storedJwts.length) {
+            let sum = Sha256.of(this.storedJwts[i].view().bytes());
+            for (b in 0..32) {
+                hash[b] = hash[b] ^ sum[b];
+            }
+        }
+        let direct = !(req.reply.length > 4 && req.reply.view()[0..4] == "_R_.".bytes());
+        if (req.body.view() != hash[..]) {
+            var order = Vector<usize>.create();
+            for (i in 0..this.storedKeys.length) {
+                if (!order.push(i).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            for (i in 1..order.length) {
+                var j = i;
+                while (j > 0 && bytesLess(
+                    this.storedKeys[order[j]].view().bytes(),
+                    this.storedKeys[order[j - 1]].view().bytes(),
+                )) {
+                    order.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+            for (k in 0..order.length) {
+                let i = order[k];
+                var line = Vector<u8>.create();
+                let ok = line.extend(this.storedKeys[i].view().bytes()).isOk() && line.push(124u8).isOk() &&
+                    line.extend(this.storedJwts[i].view().bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.claimSend(req.reply.view(), line, direct)?;
+            }
+        }
+        return this.claimSend(req.reply.view(), Vector<u8>.create(), direct);
+    }
+
+    fn claimSend(borrow mut this, reply: Slice<u8>, body: Vector<u8>, direct: bool) -> Result<void, RouterError> {
+        if (direct) {
+            return this.systemPublish(reply, body);
+        }
+        return this.systemAnswer(reply, body);
     }
 
     /// The account a per-account request names ($SYS.REQ.ACCOUNT.<acc>.<kind>, $SYS.REQ.USER.<acc>.INFO), or null.
@@ -4570,6 +4631,10 @@ public struct Router {
                 jsonText(mut out, account)?;
                 jsonKey(mut out, "account_name", false)?;
                 jsonText(mut out, this.tagOf(c.account))?;
+                if (c.userName.view().length() > 0) {
+                    jsonKey(mut out, "user_name", false)?;
+                    jsonText(mut out, c.userName.view().bytes())?;
+                }
                 match (borrow c.permissions) {
                     Some(p) => {
                         jsonKey(mut out, "permissions", false)?;
@@ -4872,6 +4937,7 @@ public struct Router {
                     connected: false,
                     closeReason: CLOSED_CLIENT,
                     issuerKey: String.create(),
+                    userName: String.create(),
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
                     route: false,
@@ -4963,6 +5029,7 @@ public struct Router {
                         c.permissions = o.permissions;
                         c.connected = true;
                         c.issuerKey = o.issuerKey;
+                        c.userName = o.userName;
                         c.maxSubs = o.maxSubscriptions;
                         c.protocol = o.protocol;
                     }

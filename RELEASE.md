@@ -102,8 +102,8 @@ Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them w
    nodes, gateways, JetStream), every case the same as nats-server's, **looped 10 times** (single passes have hidden
    timing faults and nats-server's random delivery order before).
 3. **Clients:** the nats.go programs from each phase's done-when (core, the 10 security scenarios, the 15
-   topologies, the JetStream and KV and object store programs) give the same lines against both servers. The `nats`
-   CLI and `nsc` were never tried, because neither is installed here: install them and add a smoke run of each.
+   topologies, the JetStream and KV and object store programs) give the same lines against both servers; so do the
+   `nats` CLI and `nsc` smoke runs (`smoke/natscli.sh`, `smoke/nsc.sh`, from phase 6 step 8a).
 4. **Clustered JetStream:** the step 7 regression (`f10/reg7q.sh`, or its successor), with no difference beyond
    those recorded in PLAN.md.
 5. **Data across servers:** a file store directory (plain, compressed, encrypted) written by each server is read
