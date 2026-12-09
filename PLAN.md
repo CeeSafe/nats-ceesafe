@@ -3830,7 +3830,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 3. Signals and lame-duck mode: `lame_duck_duration`, `lame_duck_grace_period`, closing clients over the duration, the LDM INFO, and SIGUSR1 (reopen the log) and SIGUSR2 (lame duck) | Done | `server.cee`, `routes.cee`, `logging.cee` |
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
-| 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | | outside the tree |
+| 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
 
@@ -4040,6 +4040,61 @@ Gaps found on the way, for later:
 - `copyText` (`router.cee`) gives an empty string when its allocation fails. The allocation sweep showed what that
   did in the file store, where the stream's name keys the record hashes: records hashed under the wrong key. The file
   store now copies with `fsCopyText`, which fails instead. About 390 other uses remain, to be checked one by one.
+
+**Step 6 (soak).** A probe (`soak/soak.py` in the probes) runs a three-server cluster for hours.
+- **Streams,** all R3:
+  - P, on file, with a durable AckAll consumer D;
+  - Z, on file with S2;
+  - M, in memory, at most 50,000 messages;
+  - L, on file, at most 300 messages;
+  - the KV bucket K.
+- **Load:** 100 publishes a second across the streams, with message deletes and KV updates mixed in, and AckSyncs on
+  D. Every payload carries its key and a CRC32.
+- **Kills:** every 6 to 14 minutes one server is killed, with SIGKILL or SIGTERM, and restarted 15 to 85 s later.
+- **Checks:** every hour, under each leader in turn (by stepping the leaders down):
+  - the last 1,000 and 2,000 random acknowledged sequences of each stream, with their payloads;
+  - deleted messages stay deleted;
+  - each KV key's last acknowledged revision;
+  - D's ack floor.
+
+  At the end, every acknowledged sequence is read, then samples again under five more leader changes. A server that
+  exits when not killed, or does not come back, is a failure too.
+
+Short runs on macOS found two bugs in clustered streams, both fixed:
+- **A restarted member wrote alone** (89efde8). A server restarting while it held a replicated stream that had no
+  group yet took it for a single replica being scaled up, and wrote to it outside Raft. Its copy then diverged.
+  Only a stream whose config has one replica is now taken that way.
+- **Delete ranges read as empty** (2dc28ff). Go encodes a catch-up's run of deleted messages as
+  `{"First":…,"Num":…}`, and decodes JSON keys without regard to case. Our lookups need lowercase keys, so every
+  range read as empty. A follower catching up past two or more consecutive deleted messages refused the range and
+  never caught up. Since a catching-up node never campaigns, a memory stream could be left without a leader.
+
+The probe had bugs of its own: connections shared reply subjects (fixed with a per-connection inbox), and a delete
+answered with an error but applied anyway was taken as not done. nats-server does the same: such deletes are
+applied, so the probe now counts a delete answered with anything but success or "not found" as uncertain.
+
+The 24-hour runs, on the Linux box (Debian 13, 8 cores), at 2dc28ff:
+
+| Cluster | Kills | Publishes | Deletes | KV updates | Failures |
+|---|---|---|---|---|---|
+| nats-ceesafe ×3 | 143 | 8,318,608 | 256,696 | 848,243 | 0 |
+| nats-ceesafe, nats-server, nats-ceesafe | 144 | 8,292,531 | 255,563 | 849,918 | 9, all deletes the probe did not count (below) |
+
+- **The mixed run's 9.** The probe there predated its delete fix. Its failures were 7 Z sequences and 1 M sequence
+  "acknowledged but gone", one Z of them seen under two leaders. Five of the Z sequences fall within 50 s of a kill of
+  Z's leader. The cluster was then restarted from its stores, and Z's leadership moved to each server in turn. Every
+  replica, nats-server's included, had the same state (400,000 messages, first 1657294, last 2074464, 17,171
+  deleted), and all seven Z sequences were gone on each. So these were deletes applied by every replica, not a
+  divergence or a loss. M is in memory, so its one sequence could not be read again.
+- **Memory.** At the end each nats-ceesafe held about 1.4 GB resident, against 609 MB for nats-server in the same
+  cluster. That is for step 7.
+
+The release checks after the soak found two more bugs, both fixed before 0.4.0:
+- **Variables were refused as fields** (ab7e7de). A key used only as a variable (`$PERMS`) is not an unknown field
+  in nats-server. We refused it.
+- **WebSocket 1009** (fd246a2). A compressed message inflating past max_payload has to close with 1009, as
+  nats-server does. Since 0.3.0 the read error had won over the parser's reason. The parser's reason now replaces a
+  read error, because the frame reader hands over its data before it fails.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total

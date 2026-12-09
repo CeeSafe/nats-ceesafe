@@ -1,8 +1,9 @@
 # Release plan
 
 Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7q). 0.1.0 was released on
-2026-12-05 (tag `v0.1.0`, image `vkuttyp/nats-ceesafe:0.1.0`), and 0.3.0, holding phases 4 and 5, on 2026-12-07 (tag
-`v0.3.0`, image `vkuttyp/nats-ceesafe:0.3.0`; there is no 0.2.0). This plan says what each release holds, what has to change in the
+2026-12-05 (tag `v0.1.0`, image `vkuttyp/nats-ceesafe:0.1.0`), 0.3.0, holding phases 4 and 5, on 2026-12-07 (tag
+`v0.3.0`, image `vkuttyp/nats-ceesafe:0.3.0`; there is no 0.2.0), and 0.4.0, holding phase 6's steps 1 to 6, on
+2026-12-09 (tag `v0.4.0`, image `vkuttyp/nats-ceesafe:0.4.0`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -17,6 +18,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **0.1.0, preview** | Phases 1 to 3 (core NATS, security and operations, routes, leaf nodes, gateways) and JetStream on one server (phase 4 steps 1 to 5: memory and file stores, compression, encryption, streams, consumers, direct get, transforms, TTLs, mirrors and sources, KV and object store). Clustered JetStream ships **marked experimental**. | The repository work below is done and the gates pass. Recommended: right after step 7q. |
 | **0.2.0** | Clustered JetStream complete: the rest of step 7 (reconcilePeerAssignments, the removed server's assets, ephemerals that lose all their peers, META.RESCUE) and step 8 (snapshots and restore, JetStream in operator mode, domains over leaf nodes). | Phase 4's done-when holds: nats.go's JetStream API gives the same results against both servers on one server and in a mixed cluster, and a stream directory moves between them. |
 | **0.3.0** | MQTT and WebSocket (phase 5). | Phase 5's done-when. |
+| **0.4.0** | Phase 6's operational steps (logging, signals and lame duck mode, the memory limit) and the fixes from its fuzzing, crash and soak gates. | Phase 6 step 6 done. Decided 2026-12-09, for a first deployment that needs those fixes. |
 | **1.0.0** | Nothing new: the open items of phases 1 and 2 that a production user needs, performance, and time in service. | The 1.0 gates below pass. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
