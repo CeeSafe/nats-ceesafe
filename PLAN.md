@@ -3831,7 +3831,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
-| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | | outside the tree |
+| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a JetStream publishes done | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
@@ -4095,6 +4095,35 @@ The release checks after the soak found two more bugs, both fixed before 0.4.0:
 - **WebSocket 1009** (fd246a2). A compressed message inflating past max_payload has to close with 1009, as
   nats-server does. Since 0.3.0 the read error had won over the parser's reason. The parser's reason now replaces a
   read error, because the frame reader hands over its data before it fails.
+
+**Step 7a, JetStream publishes** (2026-12-09). A probe (`perf/jsfill` in the probes) fills a file stream with
+pipelined acknowledged publishes (256 in flight, 128 bytes) and reports the rate; `perf/r3.sh` does the same on a
+three-server cluster with an R3 stream, for any mix of servers. On the Mac at 0.4.0, one server took 7–15k
+messages a second where nats-server took 163k, and an R3 cluster of ours 1.9k where nats-server's took 136k.
+- **One message per turn.** The JetStream task handled one piece of work per turn of its loop, and each turn ended
+  with a hop to a worker thread for the disk and a batch to the router. Messages already waiting are now handled
+  in the same turn, up to 256. Other work (an API request, interest changes, lame duck, settings) ends the batch
+  and keeps a turn of its own, as does work that leaves something for the steps after it (a push consumer's
+  watch, a restore, a group to open, a campaign's interest). A message is still on disk before its PubAck goes.
+- **One open per append.** Each message's append opened, wrote and closed its block. Appends to one block that
+  follow each other are now one write.
+- **One append entry per proposal.** A stream group's leader sent each message to its followers as an append entry
+  of its own. The turn's messages are now queued on the node (`proposeLater`) and sent together at the end of the
+  turn, in append entries of at most 256 KB (maxBatch). Any other proposal, or a leader transfer, on the node sends
+  the queue first, so the order holds; a node that stopped leading drops it.
+
+Results on the Mac (busy, so the two servers were run side by side):
+
+| | 0.4.0 | now | nats-server |
+|---|---|---|---|
+| One server, file stream | 7–15k/s | 162–175k/s (idle), 70k/s (loaded) | 163k/s (idle), 67k/s (loaded) |
+| R3, three of ours | 1.9k/s | 45k/s | 136k/s |
+| R3, our leader with nats-server followers | | 59k/s | |
+
+The conformance suites and kvcheck on cs,cs,cs, ns,cs,ns and cs,ns,ns give the same results as before. Still open:
+R3 at a third of nats-server's rate, the figures on the Linux box with load from another machine, and memory: a
+file stream keeps every message in memory as well as on disk (the file store is built on the memory store's
+index), and a restart reads every record before it replays them, which about doubles the peak.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total

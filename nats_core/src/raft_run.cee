@@ -9,6 +9,9 @@ const AE_REPLAY: u8 = 2;
 
 fn rnEmptyPeer(id: Vector<u8>) -> RaftPeer => RaftPeer { id: id, ts: 0, li: 0, ci: 0 };
 
+/// The most bytes of entries the leader sends in one append entry (maxBatch).
+const RAFT_MAX_BATCH: usize = 262144;
+
 impl RaftNode {
     /// initRaftNode: the log (recovered or created), the term and vote, the last snapshot, the peers, the commit
     /// file, then the log replayed. `bootstrap` is the peer state to start with when the directory has none.
@@ -107,6 +110,7 @@ impl RaftNode {
             committed: Vector<RaftCommitted>.create(),
             out: Vector<Cmd>.create(),
             ops: ops,
+            queued: Vector<Vector<u8>>.create(),
             voteInterest: -1,
             needInterest: false,
         };
@@ -2037,9 +2041,54 @@ impl RaftNode {
         if (this.state != RAFT_LEADER) {
             return Ok(false);
         }
+        let _ = this.flushQueued(now)?;
         var entries = Vector<RaftEntry>.create();
         if (!entries.push(RaftEntry { kind: ENTRY_NORMAL, data: data }).isOk()) {
             return Err(RaftError.NoMemory);
+        }
+        this.sendAppendEntry(entries, now)?;
+        return Ok(true);
+    }
+
+    /// Propose, queued: one normal entry, sent with the others proposed in this turn when flushQueued runs (or
+    /// before any other proposal); false when this node does not lead.
+    public fn proposeLater(borrow mut this, data: Vector<u8>) -> Result<bool, RaftError> {
+        if (this.state != RAFT_LEADER) {
+            return Ok(false);
+        }
+        if (!this.queued.push(data).isOk()) {
+            return Err(RaftError.NoMemory);
+        }
+        return Ok(true);
+    }
+
+    /// The queued proposals sent, as append entries of at most RAFT_MAX_BATCH bytes each (maxBatch); false when
+    /// there were none. A node that no longer leads drops them, as its proposal queue is dropped.
+    public fn flushQueued(borrow mut this, now: i64) -> Result<bool, RaftError> {
+        if (this.queued.length == 0) {
+            return Ok(false);
+        }
+        var data = replace(mut this.queued, Vector<Vector<u8>>.create());
+        if (this.state != RAFT_LEADER) {
+            return Ok(false);
+        }
+        var entries = Vector<RaftEntry>.create();
+        var bytes: usize = 0;
+        for (i in 0..data.length) {
+            let d = replace(mut data[i], Vector<u8>.create());
+            let size = d.length;
+            if (entries.length > 0 && bytes + size > RAFT_MAX_BATCH) {
+                let full = replace(mut entries, Vector<RaftEntry>.create());
+                this.sendAppendEntry(full, now)?;
+                bytes = 0;
+                if (this.state != RAFT_LEADER) {
+                    return Ok(true);
+                }
+            }
+            if (!entries.push(RaftEntry { kind: ENTRY_NORMAL, data: d }).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+            bytes += size;
         }
         this.sendAppendEntry(entries, now)?;
         return Ok(true);
@@ -2050,6 +2099,7 @@ impl RaftNode {
         if (this.state != RAFT_LEADER) {
             return Ok(false);
         }
+        let _ = this.flushQueued(now)?;
         var entries = Vector<RaftEntry>.create();
         var d = data;
         while (d.length > 0) {
@@ -2074,6 +2124,7 @@ impl RaftNode {
         if (this.state != RAFT_LEADER) {
             return Ok(false);
         }
+        let _ = this.flushQueued(now)?;
         var pick: usize? = null;
         if (preferred.length > 0 && preferred != this.id.view()) {
             match (this.peerAt(preferred)) {
@@ -2180,6 +2231,7 @@ impl RaftNode {
 
     /// ProposeAddPeer and ProposeRemovePeer, as the leader, one change at a time; false when not proposed.
     public fn proposeAddPeer(borrow mut this, peer: Slice<u8>, now: i64) -> Result<bool, RaftError> {
+        let _ = this.flushQueued(now)?;
         if (this.state != RAFT_LEADER || this.membChange.isSome() || this.isPeer(peer)) {
             return Ok(false);
         }
@@ -2192,6 +2244,7 @@ impl RaftNode {
     }
 
     public fn proposeRemovePeer(borrow mut this, peer: Slice<u8>, now: i64) -> Result<bool, RaftError> {
+        let _ = this.flushQueued(now)?;
         if (this.state != RAFT_LEADER || this.membChange.isSome() || !this.isPeer(peer) || this.peers.length < 2) {
             return Ok(false);
         }

@@ -527,6 +527,8 @@ async fn jetStreamTask(
     }
     // The first report at once (statsz carries it, and a cluster's placement needs it: nodeInfo.selectable).
     state.reportAt = truncate<i64>(nowNs());
+    // Work taken from the channel while batching that has to start a turn of its own.
+    var held: JsWork? = null;
     loop {
         // The next inactive consumer's or stream expiry's time bounds the wait.
         let deletion = state.nextDeletion();
@@ -537,8 +539,10 @@ async fn jetStreamTask(
         let next1 = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
         let next2 = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
         let next = if (next2 == 0 || state.reportAt < next2) state.reportAt else next2;
-        var got: JsWork? = null;
-        if (next == 0) {
+        var got: JsWork? = replace(mut held, null);
+        if (!got.isNull()) {
+            // Taken already.
+        } else if (next == 0) {
             got = match (await work.recvAsync()) {
                 Ok(Some(w)) => w,
                 Ok(null) => {
@@ -716,6 +720,25 @@ async fn jetStreamTask(
                     }
                     null => {}
                 }
+                // Messages already waiting are handled in this turn too, so their disk writes go in one batch and
+                // their answers in one batch after it. Other work, or work that left something for the steps below,
+                // ends the batch: those keep a turn of their own, in order.
+                var taken: u32 = 0;
+                while (taken < JS_BATCH && state.jsBatchable()) {
+                    let more = match (work.tryRecv()) {
+                        Some(n) => n,
+                        null => { break; }
+                    };
+                    if (more.api || more.interest != -1) {
+                        held = more;
+                        break;
+                    }
+                    match (state.handle(borrow more)) {
+                        Ok() => {}
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                    taken += 1;
+                }
             }
             null => {}
         }
@@ -786,7 +809,11 @@ async fn jetStreamTask(
                 Err(_) => { return Err(ServeError.NoMemory); }
             }
         }
-        // Replicated consumers' proposals, queued by the work above.
+        // Replicated streams' and consumers' proposals, queued by the work above.
+        match (state.jsFlushStreamProposals()) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
         match (state.jcFlushProposals()) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -811,6 +838,9 @@ async fn jetStreamTask(
 }
 
 const NOT_ENABLED: StringView = "JetStream not enabled for account";
+
+/// The most messages the JetStream task handles in one turn after the work that woke it.
+const JS_BATCH: u32 = 256;
 
 /// isJSONObjectOrArray: a request body with options.
 fn jsHasOptions(body: Slice<u8>) -> bool {
@@ -1044,6 +1074,11 @@ impl JetStream {
     public fn setMaxPending(borrow mut this, n: u64) {
         this.jsMaxPending = checkedTruncate<i64>(n) ?? 67108864;
     }
+
+    /// Whether the JetStream task may handle more work in this turn: nothing is left for the steps that follow the
+    /// work (a push consumer's watch, a restore's disk work, a group to open, a campaign's interest).
+    fn jsBatchable(borrow this) -> bool => this.pushHint.isNull() && this.jsWatchQueue.length == 0 &&
+        this.restoreJobs.length == 0 && this.jsGroupOpens.length == 0 && this.jsGroupWantsInterest().isNull();
 
     public fn handle(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
         if (w.interest == JS_LAME_DUCK) {
