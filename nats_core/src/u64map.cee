@@ -1,0 +1,195 @@
+// U64Map: lib/std's HashMap (ADR 0052) for u64 keys, with a cheap mixer in place of keyed SipHash. For keys no one
+// chooses against the server: connection ids and stream sequences the server assigns, and the subscription index's
+// keys, which are themselves a keyed hash. SipHash on every lookup was a fifth of the core message path's time.
+
+/// splitmix64's finalizer: a bijection whose low 32 bits (the home slot and the fingerprint) depend on every key bit.
+fn u64Mix(key: u64) -> u64 {
+    var z = key.wrappingAdd(0x9E3779B97F4A7C15u64);
+    z = (z ^ (z >> 30)).wrappingMul(0xBF58476D1CE4E5B9u64);
+    z = (z ^ (z >> 27)).wrappingMul(0x94D049BB133111EBu64);
+    return z ^ (z >> 31);
+}
+
+/// A map from u64 keys to values. Iteration (`keyAt`, `valueAt` for 0..length) is in insertion order, except that a
+/// removal moves the last entry into the removed one's place. Only `put` allocates; a failed `put` leaves the map as
+/// it was.
+public struct U64Map<V> {
+    keys: Vector<u64>;
+    values: Vector<V>;
+    // 0: empty; else the hash's low 32 bits (its home slot and a fingerprint) above the entry's index plus one. The
+    // length is 0 or a power of two.
+    slots: Vector<u64>;
+
+    public fn create() -> U64Map<V> => U64Map {
+        keys: Vector<u64>.create(),
+        values: Vector<V>.create(),
+        slots: Vector<u64>.create(),
+    };
+
+    /// How many entries.
+    public fn length(borrow this) -> usize => this.keys.length;
+
+    /// The slot holding `key`'s entry, or none; when it is not there, `empty` is where it would go.
+    fn probe(borrow this, key: u64, hash: u64, empty: borrow mut usize) -> usize? {
+        if (this.slots.length == 0) {
+            return null;
+        }
+        let mask = this.slots.length - 1;
+        let tag = (hash & 0xFFFFFFFFu64) << 32;
+        var i = truncate<usize>(hash & 0xFFFFFFFFu64) & mask;
+        loop {
+            let slot = this.slots[i];
+            if (slot == 0) {
+                *empty = i;
+                return null;
+            }
+            if ((slot & 0xFFFFFFFF00000000u64) == tag) {
+                let entry = truncate<usize>((slot & 0xFFFFFFFFu64) - 1);
+                if (this.keys[entry] == key) {
+                    return i;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn entryAt(borrow this, slot: usize) -> usize => truncate<usize>((this.slots[slot] & 0xFFFFFFFFu64) - 1);
+
+    /// The value of `key`, if it is there.
+    public fn get(borrow this, key: borrow u64) -> borrow(this) V? {
+        var empty: usize = 0;
+        let slot = this.probe(*key, u64Mix(*key), mut empty)?;
+        return borrow this.values[this.entryAt(slot)];
+    }
+
+    /// The same, to change it.
+    public fn getMut(borrow mut this, key: borrow u64) -> borrow mut(this) V? {
+        var empty: usize = 0;
+        let slot = this.probe(*key, u64Mix(*key), mut empty)?;
+        let entry = this.entryAt(slot);
+        return borrow mut this.values[entry];
+    }
+
+    /// Whether `key` is there.
+    public fn contains(borrow this, key: borrow u64) -> bool {
+        var empty: usize = 0;
+        return this.probe(*key, u64Mix(*key), mut empty) != null;
+    }
+
+    /// The key of entry `i` (0 ≤ i < length).
+    public fn keyAt(borrow this, i: usize) -> borrow(this) u64 => borrow this.keys[i];
+
+    /// The value of entry `i` (0 ≤ i < length).
+    public fn valueAt(borrow this, i: usize) -> borrow(this) V => borrow this.values[i];
+
+    /// Puts slot word `word` in the first free slot from its home; the table has room.
+    fn place(slots: borrow mut Vector<u64>, word: u64) {
+        let mask = slots.length - 1;
+        var i = truncate<usize>(word >> 32) & mask;
+        while (slots[i] != 0) {
+            i = (i + 1) & mask;
+        }
+        slots[i] = word;
+    }
+
+    /// A table twice as large (at least 8), built before it replaces the old one.
+    fn grow(borrow mut this) -> Result<void, AllocError> {
+        let size = if (this.slots.length == 0) 8 else this.slots.length * 2;
+        var slots = Vector<u64>.withCapacity(size)?;
+        for (k in 0..size) {
+            slots.push(0)?;
+        }
+        for (k in 0..this.slots.length) {
+            let word = this.slots[k];
+            if (word != 0) {
+                U64Map<V>.place(mut slots, word);
+            }
+        }
+        this.slots = slots;
+        return Ok();
+    }
+
+    /// Puts `value` at `key`: the old value if the key was there, else null. A failure leaves the map as it was.
+    public fn put(borrow mut this, key: u64, value: V) -> Result<V?, AllocError> {
+        let hash = u64Mix(key);
+        var empty: usize = 0;
+        match (this.probe(key, hash, mut empty)) {
+            Some(slot) => {
+                let entry = this.entryAt(slot);
+                this.values.push(value)?;
+                let last = this.values.length - 1;
+                this.values.swap(entry, last);
+                return Ok(this.values.pop());
+            }
+            null => {}
+        }
+        if (this.keys.length >= 0xFFFFFFFF) {
+            return Err(AllocError.OutOfMemory);
+        }
+        let grows = (this.keys.length + 1) * 4 > this.slots.length * 3;
+        if (grows) {
+            this.grow()?;
+        }
+        this.keys.push(key)?;
+        match (this.values.push(value)) {
+            Ok() => {}
+            Err(e) => {
+                this.keys.pop();
+                return Err(e);
+            }
+        }
+        let word = ((hash & 0xFFFFFFFFu64) << 32) | this.keys.length as u64;
+        if (grows) {
+            U64Map<V>.place(mut this.slots, word);
+        } else {
+            this.slots[empty] = word;
+        }
+        return Ok(null);
+    }
+
+    /// Takes `key` out: its value, or null. The last entry moves into its place.
+    public fn remove(borrow mut this, key: borrow u64) -> V? {
+        let hash = u64Mix(*key);
+        var empty: usize = 0;
+        let found = this.probe(*key, hash, mut empty)?;
+        let entry = this.entryAt(found);
+        // Backward-shift deletion: no tombstones.
+        let mask = this.slots.length - 1;
+        var hole = found;
+        this.slots[hole] = 0;
+        var i = (hole + 1) & mask;
+        while (this.slots[i] != 0) {
+            let home = truncate<usize>(this.slots[i] >> 32) & mask;
+            let within = if (hole <= i) home > hole && home <= i else home > hole || home <= i;
+            if (!within) {
+                this.slots[hole] = this.slots[i];
+                this.slots[i] = 0;
+                hole = i;
+            }
+            i = (i + 1) & mask;
+        }
+        // The last entry moves into `entry`'s place, and its slot is renumbered.
+        let last = this.keys.length - 1;
+        if (entry != last) {
+            let lastHash = u64Mix(this.keys[last]);
+            var j = truncate<usize>(lastHash & 0xFFFFFFFFu64) & mask;
+            while ((this.slots[j] & 0xFFFFFFFFu64) != last as u64 + 1) {
+                j = (j + 1) & mask;
+            }
+            this.slots[j] = (this.slots[j] & 0xFFFFFFFF00000000u64) | (entry as u64 + 1);
+        }
+        this.keys.swap(entry, last);
+        let _ = this.keys.pop();
+        this.values.swap(entry, last);
+        return this.values.pop();
+    }
+
+    /// Takes every entry out; the table keeps its size.
+    public fn clear(borrow mut this) {
+        this.keys.clear();
+        this.values.clear();
+        for (k in 0..this.slots.length) {
+            this.slots[k] = 0;
+        }
+    }
+}

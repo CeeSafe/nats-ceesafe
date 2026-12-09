@@ -3831,7 +3831,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 4. Fuzzing: the client protocol parser, the config lexer and parser, JSON API requests, and the Raft, route and MQTT decoders, fed random and mutated input; no crash, no hang | Done | `tests/fuzz_tests.cee`, CI |
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
-| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a, 7b JetStream publishes done; core throughput behind on Linux | outside the tree |
+| 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a–7c done; the remaining gap recorded for 1.0 (RELEASE.md, Known limits) | outside the tree |
 | 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | | |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
@@ -4166,6 +4166,36 @@ in the readers against a read-mostly copy of the subscriptions (phase 0's two op
 step. With 4 workers, 25 rounds of six processes delivered everything.
 Checks: the unit tests, every conformance suite, kvcheck on cs,cs,cs, ns,cs,ns and cs,ns,ns (the same as
 nats-server's), and the kill loop for 150 rounds plain and 150 encrypted on the box, 0 failures.
+
+**Step 7c, SipHash off the hot maps** (2026-12-09). The owner's decisions (2026-12-09): cut the work per message
+without changing the architecture, then record the gap for 1.0 (no router split before 1.0); document that file
+streams are held in memory and shrink their overhead where cheap (a disk-backed file store after 1.0).
+- **U64Map** (`u64map.cee`): lib/std's HashMap for u64 keys with splitmix64's finalizer in place of keyed SipHash,
+  the same layout and insertion order (`tests/u64map_tests.cee` runs 20,000 random operations on both and compares
+  them). It holds the router's connections, the sublist's index (whose keys are already a keyed hash of the token,
+  so SipHash ran twice), and the stores' sequence maps (messages and their block locations). Its keys are not
+  chosen by clients: connection ids and sequences are the server's, and the index's keys are keyed hashes.
+- **Results on the box:**
+
+| Core (millions of deliveries a second) | 7b | 7c | nats-server |
+|---|---|---|---|
+| 1 process, 1 subscriber | 0.54 | 0.71 | 1.41 |
+| 1 process, 10 subscribers | 1.68 | 2.65 | 1.91 |
+| 2 processes | 1.66 | 3.00 | 2.69 |
+| 4 processes | 1.60 | 2.73 | 3.74 |
+| 6 processes | 1.68 | 2.56 | 4.05 |
+
+  One JetStream server: 136k to 149k messages a second (nats-server 159k). Server CPU for the core rows: 9 s to 6 s
+  (nats-server 14 s).
+- **What is left** on the one-subscriber path: the router, reader and parser themselves, and subject matching
+  (13%, mostly the keyed hash of each token, which has to stay: clients choose subjects). nats-server's subject
+  cache would take most of the matching; past that, the single router task is the limit.
+- **Memory per message** (about 360 bytes for 128-byte messages): the payload's allocation (about 144), the
+  message's entries in the store's two maps (about 150) and the subject's allocation (about 32). None of it shrinks
+  without restructuring the stored message, which is not cheap; it waits for the disk-backed file store. README and
+  RELEASE.md (Known limits for 1.0) say so.
+- **Checks:** the unit tests, every conformance suite, kvcheck R3 on cs,cs,cs, ns,cs,ns and cs,ns,ns and R1 on cs,cs,cs
+  (the same as nats-server's), and the kill loop for 150 rounds plain and 150 encrypted on the box, 0 failures.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total

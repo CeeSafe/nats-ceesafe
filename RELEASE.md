@@ -84,6 +84,15 @@ These are the things that stand between this tree and something another person c
 8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). `v0.1.0`
    was tagged on 2026-12-05, with release notes on its GitHub release.
 
+## Known limits for 1.0
+
+Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them with the performance figures.
+- **File streams are held in memory too.** The file store is built on the memory store's index, so every message
+  of a file stream is in memory as well as on disk: about 360 bytes per 128-byte message, against nats-server's
+  index and cache. Documented in the README; a disk-backed file store comes after 1.0.
+- **One router task.** All core message routing runs in one task, so past one busy core nats-server delivers more
+  (on 8 cores, about 4M deliveries a second against 2.6M for many clients). Sharding the router comes after 1.0.
+
 ## Gates
 
 **Every release.** Each runs on every platform shipped, with the binary built from the tagged commit.

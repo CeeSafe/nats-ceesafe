@@ -29,6 +29,12 @@ for each step, is in [PLAN.md](PLAN.md).
 
 RELEASE.md lists every known gap and kept difference.
 
+**File streams live in memory as well.** A file-backed stream is written to disk, but each server also keeps
+every message it holds in memory. nats-server keeps only an index and a cache, so a file stream here must fit in the
+server's memory, as a memory stream must: about 360 bytes per small message (200,000 messages of 128 bytes: 79 MB
+resident, against nats-server's 43 MB). Size `max_bytes` and `max_msgs` on file streams with that in mind. A file
+store that keeps messages on disk is planned after 1.0.
+
 ## Building
 
 You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.64 or later, OpenSSL 3 (`libssl-dev` on Debian and
