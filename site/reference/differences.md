@@ -54,7 +54,11 @@ characters, but it is random rather than an nkey.
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
-- **Routes, gateways and leaf nodes** write fewer and different log lines, and no debug or trace lines.
+- **Routes, gateways and leaf nodes** write nats-server's lines as each link opens, registers and closes, and when a
+  dial fails. Their other lines differ, and there are no debug or trace lines for them. Their ids (`rid`, `gid`,
+  `lid`) are large numbers, not nats-server's small ones.
+- **A leaf node's redial.** After losing its hub, a leaf node dials its configured URLs again, where nats-server also
+  tries the URLs the hub advertised.
 
 ## Monitoring and system events
 

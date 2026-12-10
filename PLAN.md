@@ -4389,6 +4389,18 @@ with `consumers`, each stream's direct consumers (the ones its mirrors and sourc
 (and of what shares its report) counted the direct consumers; like nats-server's, it now leaves them out. Checked:
 the probe `release/jszdirect.sh` (6 queries, a stream with a mirror, a source and a consumer of its own).
 
+**Step 11: the link lines.** Routes, gateways and leaf nodes write nats-server's info lines as they open and close
+(createRoute, createGateway, createLeafNode, closeConnection's Noticef): "Route connection created [(url)]",
+"Creating outbound gateway connection", "Outbound/Inbound gateway connection ... registered", "Processing inbound
+gateway connection", "Leafnode connection created[ for account: A (url)] ", and "<Kind> connection closed: <reason> -
+Remote: <name>[, Host: <url>]" with "Duplicate Route" for a duplicate. The failed dials are errors too
+("Error trying to connect to route", "Connecting to"/"Error connecting to explicit gateway", "Error trying to connect
+as leafnode"), reported as shouldReportConnectErr reports them. A route that is not dialed takes on the URL of a
+solicited duplicate (handleDuplicateRoute's upgradeRouteToSolicited), for its closing line's Host. Checked: the
+probe `release/linklog.sh` (a hub with a route, a gateway and a leaf, the others stopped one by one; the lines
+compared as a set) and the soliciting leaf's lines by hand. Left: after losing its hub, a leaf dials its configured
+URLs, not those the hub advertised.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

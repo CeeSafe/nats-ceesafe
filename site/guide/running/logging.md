@@ -99,6 +99,25 @@ user when it has them, are added in quotes.
 
 Parse errors are logged too, such as `maximum payload exceeded` or `Client parser ERROR`.
 
+## Routes, gateways and leaf nodes
+
+Links to other servers are logged at the info level as they open and close, whatever `debug` is set to. Each line
+names the link as `rid` (route), `gid` (gateway) or `lid` (leaf node). A closing line gives the reason, the remote
+server's name and, for a link this server dialed, the URL it dialed:
+
+```text
+[INF] 127.0.0.1:6222 - rid:281474976710660 - Route connection created (127.0.0.1:6222)
+[INF] 127.0.0.1:7222 - gid:281474976710659 - Creating outbound gateway connection to "east" (127.0.0.1:7222)
+[INF] 127.0.0.1:7222 - gid:281474976710659 - Outbound gateway connection to "east" (NCHG...) registered
+[INF] 127.0.0.1:50311 - lid:281474976710661 - Leafnode connection created 
+[INF] 127.0.0.1:50311 - lid:281474976710661 - Leafnode connection closed: Client Closed - Remote: spoke
+[INF] 127.0.0.1:6222 - rid:281474976710660 - Router connection closed: Client Closed - Remote: b, Host: 127.0.0.1:6222
+```
+
+A dial that fails is an error: `Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:6222: connect:
+connection refused`, with matching lines for gateways and leaf nodes. Until a link has been up once, only the first
+failure and every 3600th after it are logged; once it has been up, every failure is logged.
+
 What is not traced:
 
 - **MQTT packets.** The packets MQTT clients send and receive are not traced.

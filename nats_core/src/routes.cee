@@ -100,6 +100,10 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
     // The server this URL reached last: while a route to it is up (it may be the one it solicited), there is no
     // need to dial it again.
     var reached = String.create();
+    // connectToRoute's attempts since the last connection, and whether there was one (shouldReportConnectErr:
+    // before the first, the 1st and every 3600th failure is an error; after it, every one).
+    var attempts: u64 = 0;
+    var connected = false;
     loop {
         if (reached.view().length() > 0 && hasRoute(shared.get(), reached.view())) {
             await Timer.sleep(1000)?;
@@ -107,6 +111,8 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
         }
         match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
             Ok(stream) => {
+                attempts = 0;
+                connected = true;
                 let id = shared.get().nextRoute.fetchAdd(1);
                 let again = RouteUrl {
                     host: copyText(url.host.view()),
@@ -126,7 +132,12 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
                     Err(_) => {}
                 }
             }
-            Err(_) => {}
+            Err(e) => {
+                attempts += 1;
+                if (attempts == 1 || connected || attempts % 3600 == 0) {
+                    await routeDialFailed(shared.get(), borrow url, attempts, borrow e);
+                }
+            }
         }
         // reConnectToRoute: up to 100ms besides the delay, so that two servers that dialed each other at once (and
         // each closed the other's route as a duplicate) do not keep doing so.
@@ -392,6 +403,104 @@ async fn routeWrites(
 fn autoWriterLevel(rttNs: u64, thresholds: borrow Vector<u64>) -> u64 =>
     writerLevel(autoLevel((rttNs + 999999) / 1000000, thresholds));
 
+/// What a route's, gateway's or leaf's closing line says (closeConnection's Noticef): why it closed, the remote
+/// server's name, and the URL it was dialed at (solicited ones only).
+struct LinkEnd {
+    reason: String;
+    remote: String;
+    host: String;
+}
+
+fn linkEnd(host: StringView) -> LinkEnd => LinkEnd {
+    reason: copyText("Client Closed"),
+    remote: String.create(),
+    host: copyText(host),
+};
+
+/// A link's line as nats-server's client logger writes it: "[INF] <ip:port> - rid:<id> - <text>".
+async fn linkLine(
+    logger: borrow Logger,
+    level: StringView,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    text: StringView,
+) {
+    var ip = Vector<u8>.create();
+    var port: u16 = 0;
+    match (address) {
+        Ok(a) => {
+            let _ = appendIp(mut ip, *a);
+            port = match (*a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
+        }
+        Err(_) => {}
+    }
+    var line = String.create();
+    let _ = line.append(level);
+    let _ = line.append(StringView.fromUtf8(ip.view()) ?? "");
+    let _ = line.append(":");
+    let _ = line.appendNumber(port as u64);
+    let _ = line.append(" - ");
+    let _ = line.append(tag);
+    let _ = line.append(":");
+    let _ = line.appendNumber(id);
+    let _ = line.append(" - ");
+    let _ = line.append(text);
+    let _ = line.append("\n");
+    await log(logger, line.view());
+}
+
+/// closeConnection's line for a route, gateway or leaf: "<Kind> connection closed: <reason>[ - Remote: <name>][,
+/// Host: <host:port>]".
+async fn linkClosed(
+    logger: borrow Logger,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    kind: StringView,
+    end: borrow LinkEnd,
+) {
+    var text = String.create();
+    let _ = text.append(kind);
+    let _ = text.append(" connection closed: ");
+    let _ = text.append(end.reason.view());
+    var sep = " - ";
+    if (end.remote.view().length() > 0) {
+        let _ = text.append(sep);
+        let _ = text.append("Remote: ");
+        let _ = text.append(end.remote.view());
+        sep = ", ";
+    }
+    if (end.host.view().length() > 0) {
+        let _ = text.append(sep);
+        let _ = text.append("Host: ");
+        let _ = text.append(end.host.view());
+    }
+    await linkLine(logger, "[INF] ", address, tag, id, text.view());
+}
+
+/// Go's dial error for a connection that could not be made: "dial tcp <host>:<port>: connect: connection refused".
+fn dialError(host: StringView, port: u16, e: borrow AsyncError) -> String {
+    var s = String.create();
+    let _ = s.append("dial tcp ");
+    let _ = s.append(host);
+    let _ = s.append(":");
+    let _ = s.appendNumber(port as u64);
+    let _ = s.append(": ");
+    let _ = s.append(match (e) {
+        AsyncError.Io(IoError.ConnectionRefused) => "connect: connection refused",
+        AsyncError.Io(IoError.HostUnreachable) => "connect: no route to host",
+        AsyncError.Io(IoError.NetworkUnreachable) => "connect: network is unreachable",
+        AsyncError.Io(IoError.TimedOut) => "i/o timeout",
+        AsyncError.TimedOut => "i/o timeout",
+        _ => "connect: connection failed",
+    });
+    return s;
+}
+
 /// One route: the handshake, then its operations to the router until it ends.
 async fn routeConnection(
     stream: AsyncTcpStream,
@@ -405,11 +514,31 @@ async fn routeConnection(
     // A pool place taken during the handshake and not yet the route's: given back however the handshake ends.
     var reserved: String? = null;
     let here = shared.clone();
-    let ended = await routeConnectionBody(stream, id, shared, commands, url, poolIdx, account, mut reserved);
+    // createRoute's line, and closeConnection's when it ends (the solicited one names the URL it dialed).
+    let address = stream.peerAddress();
+    var dialed = String.create();
+    match (borrow url) {
+        Some(u) => {
+            let _ = dialed.append(u.host.view());
+            let _ = dialed.append(":");
+            let _ = dialed.appendNumber(u.port as u64);
+        }
+        null => {}
+    }
+    var created = copyText("Route connection created");
+    if (dialed.view().length() > 0) {
+        let _ = created.append(" (");
+        let _ = created.append(dialed.view());
+        let _ = created.append(")");
+    }
+    await linkLine(borrow here.get().logger, "[INF] ", borrow address, "rid", id, created.view());
+    var end = linkEnd(dialed.view());
+    let ended = await routeConnectionBody(stream, id, shared, commands, url, poolIdx, account, mut reserved, mut end);
     match (reserved) {
         Some(key) => { releaseRoute(here.get(), key.view()); }
         null => {}
     }
+    await linkClosed(borrow here.get().logger, borrow address, "rid", id, "Router", borrow end);
     return ended;
 }
 
@@ -422,6 +551,7 @@ async fn routeConnectionBody(
     poolIdx: u32,
     account: String,
     reserved: borrow mut (String?),
+    end: borrow mut LinkEnd,
 ) -> Result<RouteEnd, ServeError> {
     let _ = stream.setNoDelay(true);
     let address = stream.peerAddress();
@@ -497,6 +627,9 @@ async fn routeConnectionBody(
                                     // A full pool: its connections become solicited (and configured) as this
                                     // one is, before it closes (addRoute's upgradeRouteToSolicited).
                                     await tellDuplicate(shared.get(), borrow commands, p.id.view(), true, u.configured);
+                                    adoptRouteHost(shared.get(), p.id.view(), true, end.host.view());
+                                    end.remote = copyText(p.name.view());
+                                    end.reason = copyText("Duplicate Route");
                                     return Ok(RouteEnd.Closed(copyText(p.id.view())));
                                 }
                             }
@@ -617,6 +750,7 @@ async fn routeConnectionBody(
         Some(p) => p,
         null => { return Ok(RouteEnd.Closed(String.create())); }
     };
+    end.remote = copyText(peer.name.view());
     // processRouteInfo: a route to this server itself ends; one to another cluster too, but that a made-up name
     // gives way to the peer's; and a second route to a server is the duplicate (addRoute).
     if (peer.id.view() == me.id.view()) {
@@ -669,15 +803,22 @@ async fn routeConnectionBody(
         };
         if (main && pooled && solicited) {
             await tellDuplicate(shared.get(), borrow commands, peerId.view(), true, explicit);
-        } else if (solicited || explicit) {
+            adoptRouteHost(shared.get(), peerId.view(), true, end.host.view());
+        } else if (solicited) {
+            adoptRouteHost(shared.get(), key.view(), false, end.host.view());
+        }
+        if (!(main && pooled && solicited) && (solicited || explicit)) {
             var k = Vector<u8>.create();
             var cmds = Vector<Cmd>.create();
             if (k.extend(key.view().bytes()).isOk() && cmds.push(Cmd.RouteDuplicate(k, solicited, explicit)).isOk()) {
                 let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
             }
         }
+        end.reason = copyText("Duplicate Route");
         return Ok(RouteEnd.Closed(peerId));
     }
+    // A solicited route's own URL (an accepted one may take one on later).
+    adoptRouteHost(shared.get(), key.view(), false, end.host.view());
     if (routeAccount.view().length() > 0) {
         match (parser.setAccount(routeAccount.view().bytes())) {
             Ok() => {}
@@ -868,6 +1009,8 @@ async fn routeConnectionBody(
             RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
         ) else null,
     );
+    // The URL it was dialed at, or took on from a solicited duplicate, for its closing line.
+    end.host = routeHostOf(shared.get(), key.view());
     releaseRoute(shared.get(), key.view());
     if (main && learnUrls(shared.get(), borrow urls, false)) {
         await announceUrls(shared.get(), borrow commands);
@@ -1237,11 +1380,26 @@ async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Bat
                 let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create());
                 return Ok();
             }
-            Err(_) => {}
+            Err(e) => {
+                if (attempt == 0) {
+                    await routeDialFailed(shared.get(), borrow url, 1, borrow e);
+                }
+            }
         }
         await Timer.sleep(1000)?;
     }
     return Ok();
+}
+
+/// connectToRoute's error: "Error trying to connect to route (attempt n): dial tcp ...".
+async fn routeDialFailed(shared: borrow Shared, url: borrow RouteUrl, attempts: u64, e: borrow AsyncError) {
+    var line = String.create();
+    let _ = line.append("[ERR] Error trying to connect to route (attempt ");
+    let _ = line.appendNumber(attempts);
+    let _ = line.append("): ");
+    let _ = line.append(dialError(url.host.view(), url.port, e).view());
+    let _ = line.append("\n");
+    await log(borrow shared.logger, line.view());
 }
 
 /// A pool place's key: the server's id, then /k past the first.
