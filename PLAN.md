@@ -4425,6 +4425,17 @@ getting IP for explicit gateway", `lookup for host "x": lookup x: no such host`)
 name (the same three lines), a unit test (`bindHostResolvesNames`). Left: the client port's start error is a plain
 message, not nats-server's `[FTL]` line.
 
+**Step 14: the client port's fatal error.** A client port that cannot be opened no longer stops the server before
+anything is logged, with a message of its own. As in nats-server's Start, the banner and the listeners before the
+client accept loop come first, then `[FTL] Error listening on port: <host>:<port>, "<Go's error>"` and exit status 1:
+`listen tcp 0.0.0.0:4222: bind: address already in use`, `listen tcp: lookup x: no such host`, `permission denied`,
+and (in Linux's words) `cannot assign requested address`. `main.cee` binds as before and hands `serve` the result.
+Checked: a busy port and an unknown name against nats-server, the whole output the same but for the documented
+lines (the server's name, the configuration digest); a unit test (`listenErrorText`).
+Also fixed: step 13 looked up an IPv6 URL host with its brackets (`[2001:db8::1]`), which fails, so a leaf, route or
+gateway URL with an IPv6 address did not connect; the brackets are taken off first (url.Hostname). Found by the
+leafredial and linklog probes once the test machine had a global IPv6 address that the hub advertised.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

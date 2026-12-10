@@ -50,9 +50,6 @@ characters, but it is random rather than an nkey.
 - **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
 - **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
 - **"error opening file"** for a log file that cannot be opened has no date in front.
-- **A client port that cannot be opened** (in use, or a host name with no address) stops the server with
-  `nats-ceesafe: cannot listen on that address and port` on standard error. nats-server logs
-  `[FTL] Error listening on port: <host>:<port>, "<the error>"`.
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
