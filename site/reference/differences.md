@@ -44,10 +44,10 @@ characters, but it is random rather than an nkey.
 
 ## Logging
 
-- **No log line for refused clients.** nats-server writes an `[ERR]` line for a failed login (`authentication error`)
-  and for a permissions violation (for example `Publish Violation - Subject "orders.secret"`). nats-ceesafe sends the client the
-  same `-ERR` but writes no `[ERR]` line. With `-D` a failed login shows as
-  `Client connection closed: Authentication Failure`, and with `-V` the `-ERR` sent is traced.
+- **Refused clients are logged as nats-server logs them**: `authentication error - User "bob"` for a failed login,
+  `Publish Violation - Subject "orders.secret"` and `Subscription Violation - Subject "...", SID 1` for a permissions
+  violation. One exception: a publish refused by `allow_responses` (a reply the client was not given) gets its `-ERR`
+  but no `[ERR]` line.
 - **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
 - **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
 - **"error opening file"** for a log file that cannot be opened has no date in front.

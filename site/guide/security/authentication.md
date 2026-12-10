@@ -13,8 +13,9 @@ configuration file and on the command line. Operator mode, where users are JWTs,
 3. If the credentials match, the session goes on. If not, the server sends `-ERR 'Authorization Violation'` and
    closes the connection.
 
-The server does not write an `[ERR]` log line for a failed login. With `debug` on (`-D`), the close is logged as
-`Client connection closed: Authentication Failure`; with `trace` on (`-V`), the `-ERR` line is traced as well.
+A failed login is logged as nats-server logs it, for example `[ERR] 127.0.0.1:52144 - cid:5 - authentication error - User "bob"`.
+With `debug` on (`-D`), the close is logged as `Client connection closed: Authentication Failure`; with `trace` on
+(`-V`), the `-ERR` line is traced as well.
 
 ## Token
 

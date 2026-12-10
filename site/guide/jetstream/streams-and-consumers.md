@@ -107,9 +107,8 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 
 | Field | What happens |
 |---|---|
-| `allow_msg_counter` | Accepted. A message with a `Nats-Incr` header is refused with `message counters is disabled` (10168). |
-| `allow_msg_schedules` | Accepted. A message with a `Nats-Schedule` header is refused with `message schedules is disabled` (10188). |
-| `allow_atomic`, `allow_batched` | Accepted, but atomic and batch publishing are not implemented. |
+| `allow_msg_counter`, `allow_msg_schedules` | `true` is refused: `stream allow_msg_counter is not supported yet`. A stream nats-server stored with one still loads, and a message with a `Nats-Incr` or `Nats-Schedule` header is refused (`message counters is disabled`, 10168; `message schedules is disabled`, 10188). |
+| `allow_atomic`, `allow_batched` | `true` is refused: `stream allow_atomic is not supported yet`. |
 | `pedantic` (in the request) | `true` is refused: `stream pedantic is not supported yet`. |
 
 ### Publishing headers
@@ -173,8 +172,8 @@ A published message can carry these headers, checked in the same order as nats-s
 | `idle_heartbeat` | Send a heartbeat status after this long without messages. At least 100 ms. |
 | `flow_control` | Send flow-control messages that the client must answer. |
 | `headers_only` | Deliver the headers and a `Nats-Msg-Size` header, without the payload. |
-| `rate_limit_bps` | Accepted and reported. In 1.0 it does not throttle deliveries. |
-| `replay_policy` | `instant` or `original`. `original` is accepted and reported, but in 1.0 messages are delivered as fast as for `instant`. |
+| `rate_limit_bps` | Refused on a push consumer: `consumer rate_limit_bps is not supported yet`. A pull consumer gets nats-server's own error. |
+| `replay_policy` | `instant`. `original` is refused: `consumer replay_policy original is not supported yet`. |
 
 ```sh
 nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
@@ -192,7 +191,8 @@ A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, 
 
 ### Not supported
 
-- **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` requests get no answer (`nats consumer pause` times out).
+- **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) is answered with `consumer pause is not supported yet`.
+- **Rate limits and original replay.** `rate_limit_bps` and `replay_policy: original` are refused.
 - **Priority groups.** `priority_groups`, `priority_policy` and `priority_timeout` are refused.
 - **Start by time.** `opt_start_time` is refused.
 

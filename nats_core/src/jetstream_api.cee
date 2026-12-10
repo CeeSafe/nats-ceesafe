@@ -429,11 +429,26 @@ async fn jetStreamTask(
     let found = await Async.blocking(() => findStreams(root.view(), borrow accounts, borrow crypt));
     match (found) {
         Ok(list) => {
-            var streams = list;
+            var streams = list.streams;
+            // nats-server's "Error recovering stream ..." warnings: a stream left out is said, not dropped quietly.
+            for (i in 0..list.failed.length) {
+                var line = String.create();
+                if (line.append("[WRN]   ").isOk() && line.append(list.failed[i].view()).isOk() &&
+                    line.append("\n").isOk()) {
+                    await log(borrow shared.get().logger, line.view());
+                }
+            }
             while (streams.length > 0) {
                 let f = streams.remove(0);
                 match (state.jsAdoptStream(f)) {
-                    Ok() => {}
+                    Ok(null) => {}
+                    Ok(Some(why)) => {
+                        var line = String.create();
+                        if (line.append("[WRN]   ").isOk() && line.append(why.view()).isOk() &&
+                            line.append("\n").isOk()) {
+                            await log(borrow shared.get().logger, line.view());
+                        }
+                    }
                     Err(_) => { return Err(ServeError.NoMemory); }
                 }
             }
@@ -1611,6 +1626,23 @@ impl JetStream {
         if (this.jsClustered && given.unsupported.view() == "placement") {
             // A cluster places with it (createGroupForStream).
             given.unsupported.clear();
+        }
+        // Settings a request may carry that this server would keep but not carry out (atomic and batched publishes,
+        // counters, schedules): refused here, not at decoding, so a stream read back from a store still loads.
+        if (given.unsupported.view().length() == 0) {
+            let unapplied: StringView? = if (given.allowAtomic) Some("allow_atomic")
+                else if (given.allowBatched) Some("allow_batched")
+                else if (given.allowMsgCounter) Some("allow_msg_counter")
+                else if (given.allowSchedules) Some("allow_msg_schedules") else null;
+            match (unapplied) {
+                Some(u) => {
+                    given.unsupported = match (jsDup(u)) {
+                        Ok(t) => t,
+                        Err(_) => { return Err(jsNoMemory()); }
+                    };
+                }
+                null => {}
+            }
         }
         // The account's streams, which a mirror or a source looks at.
         var others = Vector<StreamCfg>.create();
@@ -3188,8 +3220,9 @@ impl JetStream {
     }
 
     /// A stream directory read at start (recoverStreams): its configuration checked again, its messages into a store
-    /// in the file store's mode, its subjects subscribed. One that does not hold together is left out.
-    public fn jsAdoptStream(borrow mut this, found: FoundStream) -> Result<void, RouterError> {
+    /// in the file store's mode, its subjects subscribed. One that does not hold together is left out, and the line
+    /// that says why is returned for the log.
+    public fn jsAdoptStream(borrow mut this, found: FoundStream) -> Result<String?, RouterError> {
         let account = found.account;
         var rec = found.rec;
         var consumers = found.consumers;
@@ -3198,7 +3231,7 @@ impl JetStream {
         // As stored: recoverStream sets no metadata of its own.
         var given = match (decodeStreamCfg(rec.meta.view())) {
             Ok(c) => c,
-            Err(_) => { return Ok(); }
+            Err(e) => { return Ok(this.jsAdoptFailed(account, name, e.description.view())); }
         };
         // A clustered stream carries its placement (the meta leader's to act on).
         if (this.jsClustered && given.unsupported.view() == "placement") {
@@ -3206,14 +3239,14 @@ impl JetStream {
         }
         let cfg = match (checkStreamCfg(borrow given)) {
             Ok(c) => c,
-            Err(_) => { return Ok(); }
+            Err(e) => { return Ok(this.jsAdoptFailed(account, name, e.description.view())); }
         };
         var store = MemStore.create(jsStoreConfig(borrow cfg));
         store.fileSized = true;
         match (replayInto(mut store, mut rec)) {
             Ok() => {}
             Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
-            Err(_) => { return Ok(); }
+            Err(_) => { return Ok(this.jsAdoptFailed(account, name, "its messages could not be read back")); }
         }
         var ignored = false;
         let _ = store.takeRemovals(mut ignored);
@@ -3231,7 +3264,7 @@ impl JetStream {
             borrow this.jsCrypt,
         )) {
             Ok(d) => d,
-            Err(_) => { return Ok(); }
+            Err(_) => { return Ok(this.jsAdoptFailed(account, name, "its files could not be opened")); }
         };
         disk.compress = cfg.compressionS2;
         if (disk.needsConversion()) {
@@ -3289,7 +3322,17 @@ impl JetStream {
             this.jsAdoptConsumer(index, fc)?;
         }
         this.jsRecoverSourceState(index)?;
-        return this.jsSyncStart(index);
+        this.jsSyncStart(index)?;
+        return Ok(null);
+    }
+
+    /// The log line for a stream jsAdoptStream leaves out (nats-server's "Error recreating stream" warning).
+    fn jsAdoptFailed(borrow this, account: u32, name: StringView, why: StringView) -> String? {
+        var t = String.create();
+        let ok = t.append("stream \"").isOk() && t.append(name).isOk() && t.append("\" of account \"").isOk() &&
+            t.append(this.jsNames[account as usize].view()).isOk() && t.append("\" left out: ").isOk() &&
+            t.append(why).isOk();
+        return if (ok) Some(t) else null;
     }
 }
 

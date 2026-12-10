@@ -132,8 +132,15 @@ nats: error: nats: permissions violation: Permissions Violation for Publish to "
 
 A refused publish gets no `+OK`, even in verbose mode.
 
-**Logging.** nats-ceesafe does not write an `[ERR]` line for a permissions violation, where nats-server writes one
-naming the user and the subject. With `trace` on (`-V`), the `-ERR` sent to the client is traced:
+**Logging.** Each violation is logged as nats-server logs it:
+
+```text
+[ERR] 127.0.0.1:53828 - cid:1 - "v1.56.0:go:NATS CLI Version v0.5.2" - "$G/user:bob" - Publish Violation - Subject "orders.secret"
+[ERR] 127.0.0.1:53830 - cid:2 - "v1.56.0:go:NATS CLI Version v0.5.2" - "$G/user:bob" - Subscription Violation - Subject "foo", SID 1
+```
+
+A publish refused by `allow_responses` (a reply the client was not given) is the one exception: it gets its `-ERR`
+but no `[ERR]` line. With `trace` on (`-V`), the `-ERR` sent to the client is traced:
 
 ```text
 [TRC] 127.0.0.1:53828 - cid:1 - "v1.56.0:go:NATS CLI Version v0.5.2" - ->> [-ERR Permissions Violation for Publish to "orders.secret"]

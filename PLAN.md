@@ -4266,6 +4266,29 @@ programs are cross-built on the Mac. The kvcheck reference is nats-server's own 
   RAM) is `/proc/meminfo`'s MemTotal, which plain file reads give. Linux is what the Docker image runs. macOS
   (`sysctl hw.memsize`) needs a runtime call, or keeps today's 256 MiB default.
 
+## After 1.0: the documentation's gaps (2026-12-10)
+
+Writing the documentation site listed what 1.0 accepts and does not carry out, or does without saying. These are
+fixed in order: the small ones, then configuration reload, then monitoring.
+
+**Step 1: the small ones.**
+- **`$JS.API.CONSUMER.PAUSE`** is answered (`consumer pause is not supported yet`, 500/10012, as `pause_until`
+  is), alone and clustered (by the meta leader); `nats consumer pause` timed out.
+- **Settings kept but not carried out are refused** at create and update, as other unsupported settings are:
+  a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter` and `allow_msg_schedules`; a push consumer's
+  `rate_limit_bps` (a pull consumer keeps nats-server's own error), and `replay_policy: original`. Only requests:
+  a stream or consumer read back from a store (written by nats-server) still loads. `persist_mode: async` stays
+  accepted: storing before the acknowledgement is the stronger guarantee.
+- **A stream left out at start is logged**: `[WRN]   stream "K" of account "$G" left out: <why>`, for a metafile
+  the key cannot open, a configuration that no longer checks, files that cannot be read. It was dropped quietly.
+- **Refused clients are logged** in nats-server's words: `authentication error - User "bob"` (Nkey, JWT User,
+  Token "[REDACTED]"), `Publish Violation - Subject "..."`, `Subscription Violation - Subject "...", [Queue: "...",]
+  SID n`. The connection's label (`"<version>:<lang>:<name>" - "<account>/user:<name>"`) is now built at every
+  level, not only with debug or trace, so the lines are nats-server's but for the cid. Not done: a publish refused
+  by `allow_responses` (the router decides it, and has no logger).
+- Checked: the unit tests (3 new, in `refusals_tests.cee`), one pass of every conformance suite, and the probe
+  `release/gaps.sh` (11 checks).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

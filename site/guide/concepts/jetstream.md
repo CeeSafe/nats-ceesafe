@@ -73,7 +73,7 @@ On a single server, nats-ceesafe 1.0 supports:
 
 Clustered JetStream (replicated streams and consumers, in clusters of nats-ceesafe servers or mixed with nats-server) is also supported and marked experimental. See [clustered JetStream](/guide/jetstream/clustered).
 
-Some features are refused with an error that names them, rather than silently ignored. The main ones are consumer pause, priority groups, the `flow_control` ack policy, `opt_start_time`, stream placement on a single server, and the `pedantic` flag. Message counters and message schedules can be configured on a stream, but a message that uses them is refused. [Streams and consumers](/guide/jetstream/streams-and-consumers) has the details, and [not supported](/reference/not-supported) has the full list.
+Some features are refused with an error that names them, rather than silently ignored. The main ones are consumer pause, priority groups, the `flow_control` ack policy, `opt_start_time`, stream placement on a single server, the `pedantic` flag, a consumer's rate limit and original replay, and a stream's message counters, schedules, atomic and batch publishing. [Streams and consumers](/guide/jetstream/streams-and-consumers) has the details, and [not supported](/reference/not-supported) has the full list.
 
 One limit matters for sizing: a file stream is held in memory as well as on disk. See [enabling JetStream](/guide/jetstream/enabling#memory-use-of-file-streams).
 

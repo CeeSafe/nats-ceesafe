@@ -58,7 +58,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `leafnodes { authorization { nkey } }` | Refused |
 | `cluster { authorization { ... } }` keys other than `user`, `password` and `timeout` | Refused |
 | `gateway { authorization { ... } }` keys other than `user`, `password` and `timeout` | Refused |
-| a log line for a failed login or a permissions violation | Not done; see [Differences](/reference/differences#logging) |
+| a log line for a permissions violation on a reply under `allow_responses` | Not done; see [Differences](/reference/differences#logging) |
 
 ### Accounts
 
@@ -143,7 +143,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `jetstream { max_concurrent_io }` | Refused |
 | an account's `jetstream { cluster_traffic }` | Refused |
 | `jetstream { strict, sync, sync_interval }` | Accepted, no effect (strict mode is always on) |
-| a stream whose key files neither `key` nor `prev_key` opens | Not loaded, and nothing is logged; keep the old key until a rotation is complete |
+| a stream whose key files neither `key` nor `prev_key` opens | Not loaded; a `[WRN]` line at start names it (`stream "K" of account "$G" left out: ...`). Keep the old key until a rotation is complete |
 | `max_memory_store` default on macOS | 256 MiB, as the server cannot read the machine's memory size there. On Linux it is three quarters of the memory, as in nats-server. |
 
 ### Streams and consumers
@@ -157,10 +157,10 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `opt_start_time` and `consumer` in a stream's sources or mirror | Refused (API) |
 | `pedantic` in stream and consumer create requests | Refused (API) |
 | a stream `placement` on a single server | Refused (API); a cluster places by it |
-| `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) | Not answered: the request times out |
-| a consumer's `rate_limit_bps`, `replay_policy: original` | Accepted and kept in its configuration, not applied: delivery is not rate limited and replays at once |
-| a stream's `persist_mode: async`, `allow_atomic`, `allow_batched` | Accepted and kept in its configuration, not applied: every publish is stored before its acknowledgement, and batch headers are not handled |
-| a stream's `allow_msg_counter`, `allow_msg_schedules` | Accepted, but every publish that uses counters or schedules is refused |
+| `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) | Refused (API): `consumer pause is not supported yet` |
+| a consumer's `rate_limit_bps`, `replay_policy: original` | Refused (API) at create and update: `consumer rate_limit_bps is not supported yet` |
+| a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_atomic is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused |
+| a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |
 | message scheduling | Not done |
 | extending a JetStream over a leaf node (observer mode) | Not done |
 | `default_js_domain` | Refused as an unknown field |
