@@ -126,8 +126,8 @@ Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them w
 - **Phase 1 and 2 open items** a production user needs: lame-duck mode and signals, logging options, the real
   memory limit.
 
-The probe and comparison scripts the gates run live outside the repository
-(`~/dev/CeeSafeApps/nats-ceesafe-probes`), because this tree is pure CeeSafe. For anyone else to re-run the gates,
+The probe and comparison scripts the gates run are not in the repository, because this tree is pure CeeSafe: they
+sit in `tools/` in the maintainer's checkout, which `.gitignore` and `.dockerignore` leave out. For anyone else to re-run the gates,
 they need a home of their own: a separate repository published next to this one.
 
 ## Cutting a release
