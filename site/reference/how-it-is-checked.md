@@ -24,7 +24,7 @@ that runs out of memory must fail cleanly: return an error, close a connection, 
 or crash. At 1.0.0 the sweep makes about 17,000 runs, clean on macOS and Linux.
 
 CI also runs `ceesafec check` and `ceesafec fmt --check` on each package, and the tests of the 404 ported units in
-`modules/` and `app/` that the port started from.
+`history/modules/` and `history/app/` that the port started from.
 
 ## Conformance suites
 

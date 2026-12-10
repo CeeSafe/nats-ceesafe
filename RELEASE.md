@@ -57,7 +57,7 @@ These are the things that stand between this tree and something another person c
 1. **License and notices.** Decided 2026-12-04: the Apache License 2.0, as nats-server. `LICENSE` and `NOTICE`
    (crediting nats-server and The NATS Authors, naming the commit ported from) are in the root. Still to do:
    Apache-2.0 section 4 asks that modified files carry a notice of the change; a header line in each `.cee` file
-   that names its Go source is the simplest way (`modules.json` already maps every unit to its Go file). Check how
+   that names its Go source is the simplest way (`history/modules.json` already maps every unit to its Go file). Check how
    CeeSafeLibs' `tls` and `pkey`, which link OpenSSL 3 (Apache-2.0), are licensed, and carry their notices too.
 2. **The name.** NATS is a CNCF project and its name is a trademark. Check the CNCF and NATS trademark guidance
    before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed. Asked
@@ -79,7 +79,7 @@ These are the things that stand between this tree and something another person c
 6. **Platforms.** Everything so far ran on macOS (arm64). Build and run the gates on Linux x86-64 and arm64; for
    0.1, ship the platforms that pass.
 7. **The README for users.** Done 2026-12-04: what nats-ceesafe is, its state by area, building, running and how
-   it is checked; the unit tables moved to `modules/README.md`. CI (`.github/workflows/ci.yml`, macOS and Linux)
+   it is checked; the unit tables moved to `modules/README.md` (now `history/README.md`). CI (`.github/workflows/ci.yml`, macOS and Linux)
    runs the unit tests, the alloc sweep, the ported units and the single-server conformance suites against
    nats-server built from the commit the port follows.
 8. **A remote and tags.** The repository is github.com/CeeSafe/nats-ceesafe (public, made 2026-12-04). `v0.1.0`
@@ -98,7 +98,7 @@ Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them w
 
 **Every release.** Each runs on every platform shipped, with the binary built from the tagged commit.
 1. **Unit tests:** `ceesafec test --sweep alloc` in `nats_core`, no failures; `ceesafec test` in each module and in
-   `app` (their smoke tests have known sweep failures, PLAN.md phase 6 step 8d; they are not in the server).
+   `app` under `history/` (their smoke tests have known sweep failures, PLAN.md phase 6 step 8d; they are not in the server).
    `ceesafec fmt --check` lists no file.
 2. **Conformance:** every suite (`imp/full.sh`: core, auth, accounts, operator mode, TLS, limits, routes, leaf
    nodes, gateways, JetStream), every case the same as nats-server's, **looped 10 times** (single passes have hidden
@@ -148,7 +148,7 @@ they need a home of their own: a separate repository published next to this one.
 1. **Clustered JetStream in 0.1:** shipped as experimental (recommended), or refused at startup until 0.2.
 2. **The name.** Decided 2026-12-07: nats-ceesafe stays (no reply from the Linux Foundation; the trademark
    registration has not completed).
-3. **The license headers:** a header in every file, or the NOTICE alone (it points at `modules.json`).
+3. **The license headers:** a header in every file, or the NOTICE alone (it points at `history/modules.json`).
 4. **Whether the probe scripts get a repository of their own.**
 5. **Platforms for 0.1:** macOS arm64 only, or Linux as well.
 6. **Binaries as well as the Docker image** for the preview releases, or the image only.

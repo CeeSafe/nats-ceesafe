@@ -98,8 +98,8 @@ for p in nats_core server conformance; do (cd "$p" && ceesafec check && ceesafec
 # Fuzzing: 5000 rounds, as CI runs it
 (cd nats_core && NATS_FUZZ_ROUNDS=5000 NATS_FUZZ_SEED=1 ceesafec test --filter fuzz --timeout 1200)
 
-# The ported units
-for p in modules/*/ app; do (cd "$p" && ceesafec check && ceesafec test); done
+# The ported units (history/, not part of the server)
+for p in history/modules/*/ history/app; do (cd "$p" && ceesafec check && ceesafec test); done
 ```
 
 ## Building and running the conformance suite
@@ -142,10 +142,10 @@ nats_core/      the server, as a library package: protocol, routing, authenticat
                 monitoring, clustering, JetStream, Raft; tests/ and tests/fixtures/
 server/         the nats-ceesafe executable (src/main.cee) and its manifest
 conformance/    the conformance suites, with their configs and certificates
-modules/, app/  the 404 pure-logic units the port started from (modules/README.md)
-spikes/         phase 0 experiments
 docs/examples/  deployment examples
 site/           this documentation site
+history/        not part of the server: the 404 pure-logic units the port started from (modules/, app/,
+                modules.json) and phase 0's experiments (spikes/); history/README.md
 ```
 
 The project's notes are at the top level: [README.md](https://github.com/CeeSafe/nats-ceesafe/blob/main/README.md),

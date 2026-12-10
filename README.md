@@ -101,9 +101,9 @@ nats_core/      the server, a library package (protocol, routing, auth, config, 
                 Raft); tests/ and tests/fixtures/
 server/         the nats-ceesafe executable
 conformance/    the conformance suites and their configs and certificates
-modules/, app/  the 404 pure-logic units the port started from (modules/README.md)
-spikes/         phase-0 experiments
 docs/examples/  deployment examples
+history/        not part of the server: the 404 pure-logic units the port started from (modules/, app/,
+                modules.json) and phase 0's experiments (spikes/); history/README.md
 ```
 
 ## License

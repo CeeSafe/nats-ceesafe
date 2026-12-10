@@ -13,11 +13,11 @@ The Docker image carries the licence and the notice in `/usr/share/doc/nats-cees
 ## A modified port of nats-server
 
 nats-ceesafe is a modified port of [nats-server](https://github.com/nats-io/nats-server), which is Copyright The
-NATS Authors and licensed under the Apache License 2.0. The server in `nats_core/` and the units in `modules/` were
-rewritten in CeeSafe from nats-server's Go sources at commit
+NATS Authors and licensed under the Apache License 2.0. The server in `nats_core/` and the units in
+`history/modules/` were rewritten in CeeSafe from nats-server's Go sources at commit
 [`4d459637232a0d157265aaf4d3ccddaa7fb0b98c`](https://github.com/nats-io/nats-server/commit/4d459637232a0d157265aaf4d3ccddaa7fb0b98c),
-and changed from them. [modules.json](https://github.com/CeeSafe/nats-ceesafe/blob/main/modules.json) names the Go
-file or files each unit in `modules/` came from.
+and changed from them. [modules.json](https://github.com/CeeSafe/nats-ceesafe/blob/main/history/modules.json) names
+the Go file or files each unit in `history/modules/` came from.
 
 The [NOTICE](https://github.com/CeeSafe/nats-ceesafe/blob/main/NOTICE) file records this. Under the Apache License,
 anyone who redistributes nats-ceesafe must pass the NOTICE file on with it.
