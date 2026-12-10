@@ -3832,7 +3832,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a–7c done; the remaining gap recorded for 1.0 (RELEASE.md, Known limits) | outside the tree |
-| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); the 10-pass loops run on the release commit | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
+| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); 8b the 10-pass loops **done** 2026-12-10 (dd3e135, macOS and Linux, no failures) | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
 - **Lines.** Every line is `[pid] YYYY/MM/DD hh:mm:ss.uuuuuu [LVL] text`. The time is local, UTC with
@@ -4218,6 +4218,11 @@ JetStream limits from the JWT, an account's limits changed and pushed while it r
   message when the asker's hash is the store's (each JWT's SHA-256, xored), else each JWT as `<key>|<jwt>` in
   key order, one a message, then an empty one. (This server still sends no PACK requests of its own.)
 - **USER.INFO's `user_name`:** a JWT user's name is now carried to its connection and given, as nats-server does.
+
+**Step 8b, the 10-pass conformance loops** (2026-12-10, on dd3e135). Every suite of `conf/run.sh` (the full
+conformance run against nats-server, each case's lines compared) looped 10 times in a row on macOS arm64 and on the
+Linux x86-64 box: `loop: 10 passes, 0 failed` on both, about 1,130 s a pass on each. No case differed in any pass,
+so no flaky case is left to set aside.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
