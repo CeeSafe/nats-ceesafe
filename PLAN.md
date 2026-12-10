@@ -4436,6 +4436,16 @@ Also fixed: step 13 looked up an IPv6 URL host with its brackets (`[2001:db8::1]
 gateway URL with an IPv6 address did not connect; the brackets are taken off first (url.Hostname). Found by the
 leafredial and linklog probes once the test machine had a global IPv6 address that the hub advertised.
 
+**Step 15: IPv6 addresses as Go writes them.** An IPv6 address is no longer written in full (`0:0:0:0:0:0:0:1`):
+as net.IP.String, the longest run of two or more zero groups is `::` (`::1`, `2001:db8:0:1::1`), and an IPv4-mapped
+address is written as IPv4. This is the text of a client's address in INFO (`client_ip`), `/connz`, `/routez` and
+the log lines. The start lines of the client, monitoring, route, leaf and gateway listeners join host and port as
+net.JoinHostPort does (`[::]:4222`, was `:::4222`); websocket's and MQTT's stay `ws://:::8080`, as nats-server's.
+Checked: a unit test against Go's text for ten addresses (`ipv6Text`), a client over `::1` (its log line,
+`client_ip` and `/connz` `ip` the same as nats-server's), and every listener on `::` (the seven lines the same).
+Found, not changed here: the listeners' start lines come in another order than nats-server's (monitor, gateway,
+websocket, leaf, MQTT, client, route).
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
