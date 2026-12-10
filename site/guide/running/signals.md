@@ -121,6 +121,7 @@ one counts; the same block written again does not. Restart the server to change 
 
 - the log file and the files the server writes: `log_file`, `log_size_limit`, `log_max_num`, `pid_file`,
   `ports_file_dir`;
+- `max_closed_clients` (nats-server refuses this one too);
 - `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`;
 - `operator`, `resolver`, `resolver_preload`, `system_account`, `no_system_account`;
 - `websocket` and `mqtt`, including their TLS files and the `mqtt` fields above.

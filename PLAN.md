@@ -4365,6 +4365,15 @@ reload, the same as nats-server's), and the reload unit test.
 line. The router now leaves the refused subject in the connection's PermitSlot, and the reader writes
 pubPermissionViolation's line after its batch is answered. Checked: the probe `release/respviolation.sh`.
 
+**Step 8: closed connections in /connz.** The router keeps nats-server's closedRingBuffer: each client or leaf
+connection as it was when it closed (saveClosedClient: counters, subscriptions with their details, the user, a refused
+login's user included, the stop time and the reason), the last `max_closed_clients` of them (10,000; the option is
+now known, and a reload refuses changing it). `/connz` reads `state` (`closed`, `any`/`all`), sorts by `stop` and
+`reason`, and gives a closed connection's uptime and idle time as they were when it closed. On the way: `/connz`,
+`/varz` `connections` and the system CONNZ listed and counted route and gateway connections as clients; they now
+leave them out, and give a leaf connection kind `Leafnode` without a `type`, as nats-server does. Checked: the
+probes `release/connzclosed.sh` (14 queries) and `release/connzkinds.sh`, and the connz unit tests.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

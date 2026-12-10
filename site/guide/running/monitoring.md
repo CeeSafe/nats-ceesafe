@@ -80,8 +80,9 @@ $ curl -s 'http://127.0.0.1:8222/accountz?acc=NOPE'
 Account NOPE does not exist
 ```
 
-`/connz` reads nats-server's query parameters (`sort`, `offset`, `limit`, `cid`, `acc`, `user`, `auth`, `subs`) for
-open connections; closed connections are not kept, so `state=closed` is refused. `/jsz` reads its options too
+`/connz` reads nats-server's query parameters (`sort`, `offset`, `limit`, `cid`, `acc`, `user`, `auth`, `subs`,
+`state`). Like nats-server, it keeps the last 10,000 closed client and leaf connections (`max_closed_clients`), with
+when and why each closed, for `state=closed` and `state=any`. `/jsz` reads its options too
 (`accounts`, `streams`, `consumers`, `config`, `acc` and the rest). `/varz` and `/healthz` read none. The
 [reference](/reference/monitoring#http-endpoints) lists exactly what each endpoint reads.
 

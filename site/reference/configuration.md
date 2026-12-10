@@ -10,7 +10,7 @@ This page lists every key the server reads from a configuration file, block by b
 - **Many keys have aliases.** They are listed with the key, separated by a slash: `max_connections` / `max_conn`.
 - **A key the server does not know stops it.** The server exits with status 1 and a message such as
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
-  does not, such as `prof_port`, `max_closed_clients`, `allow_non_tls`, `ocsp` and `default_js_domain`.
+  does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
   exits with a message such as `'mappings' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
@@ -48,6 +48,7 @@ This page lists every key the server reads from a configuration file, block by b
 | `max_control_line` | size | `4096` | The longest protocol line (such as a `PUB` or `SUB` line) a client may send. Values above 2,147,483,647 are refused. |
 | `max_connections` / `max_conn` | integer | `65536` | The most client connections at once. `0` means the default; a negative value refuses every client. |
 | `max_subscriptions` / `max_subs` | integer | `0` (no limit) | The most subscriptions one connection may hold. |
+| `max_closed_clients` | integer | `10000` | How many closed connections `/connz?state=closed` keeps. A reload cannot change it. |
 | `ping_interval` | duration | `"2m"` | How often the server pings an idle client. |
 | `ping_max` | integer | `2` | How many pings may go unanswered before the server closes the connection. |
 | `no_auth_user` | string | none | The user that a client which sends no credentials is logged in as. It must be one of the configured `users` (by name or nkey). See [Authentication](/guide/security/authentication). |

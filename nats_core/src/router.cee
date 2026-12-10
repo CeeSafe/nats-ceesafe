@@ -418,6 +418,62 @@ public struct ConnInfo {
     public account: u32;
     public user: String;
     public issuerKey: String;
+    /// A leaf node's connection (Leafnode), which /connz lists and /varz does not count.
+    public leaf: bool;
+    /// A closed connection's (saveClosedClient): when it closed (0 while open), why, and its subscriptions then.
+    public stopNs: u64;
+    public reason: String;
+    public closedSubs: Vector<SubEntry>;
+}
+
+fn copyEntry(e: borrow SubEntry) -> SubEntry => SubEntry {
+    space: e.space,
+    account: e.account,
+    subject: copyText(e.subject.view()),
+    queue: copyText(e.queue.view()),
+    sid: copyText(e.sid.view()),
+    msgs: e.msgs,
+    max: e.max,
+    cid: e.cid,
+};
+
+fn copyConnInfo(c: borrow ConnInfo) -> ConnInfo {
+    var subjects = Vector<String>.create();
+    for (i in 0..c.subjects.length) {
+        let _ = subjects.push(copyText(c.subjects[i].view()));
+    }
+    var entries = Vector<SubEntry>.create();
+    for (i in 0..c.closedSubs.length) {
+        let _ = entries.push(copyEntry(borrow c.closedSubs[i]));
+    }
+    return ConnInfo {
+        cid: c.cid,
+        ip: copyText(c.ip.view()),
+        port: c.port,
+        startNs: c.startNs,
+        lastNs: c.lastNs,
+        pendingBytes: c.pendingBytes,
+        inMsgs: c.inMsgs,
+        inBytes: c.inBytes,
+        outMsgs: c.outMsgs,
+        outBytes: c.outBytes,
+        subscriptions: c.subscriptions,
+        name: copyText(c.name.view()),
+        lang: copyText(c.lang.view()),
+        version: copyText(c.version.view()),
+        subjects: subjects,
+        rttNs: c.rttNs,
+        ws: c.ws,
+        mqtt: c.mqtt,
+        mqttClient: copyText(c.mqttClient.view()),
+        account: c.account,
+        user: copyText(c.user.view()),
+        issuerKey: copyText(c.issuerKey.view()),
+        leaf: c.leaf,
+        stopNs: c.stopNs,
+        reason: copyText(c.reason.view()),
+        closedSubs: entries,
+    };
 }
 
 /// getRawAuthUser: the user or nkey a client became, "[REDACTED]" for a token, empty for none.
@@ -446,6 +502,8 @@ public struct Snapshot {
     public outBytes: u64;
     public slowConsumers: u64;
     public subscriptions: u64;
+    /// The closed connections kept (oldest first), when asked for.
+    public closed: Vector<ConnInfo>;
 }
 
 fn nowNs() -> u64 {
@@ -557,7 +615,7 @@ public enum Cmd {
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
     Shutdown(Channel<bool>),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
-    Stats(Channel<Snapshot>, bool),
+    Stats(Channel<Snapshot>, bool, bool),
     /// conn, its subscribe deny list: from now on, nothing matching it is delivered to that connection
     /// (loadMsgDenyFilter, for a wildcard subscription that takes in a denied subject)
     DenyFilter(u64, Vector<String>),
@@ -1098,6 +1156,10 @@ public struct Router {
     scratch: Vector<u8>;
     /// max_subscriptions per connection (0 and -1: none; below -1, nats-server refuses every SUB).
     maxSubscriptions: i64;
+    /// The closed clients kept for /connz (closedRingBuffer): at most maxClosed, the next to replace at closedHead.
+    closed: Vector<ConnInfo>;
+    closedHead: usize;
+    maxClosed: usize;
     /// The system account (NO_SYSTEM: none), its server info, and the sequence of its messages.
     system: u32;
     sysInfo: SystemInfo?;
@@ -1294,6 +1356,9 @@ public struct Router {
             madeResponses: 0,
             scratch: Vector<u8>.create(),
             maxSubscriptions: 0,
+            closed: Vector<ConnInfo>.create(),
+            closedHead: 0,
+            maxClosed: 10000,
             system: NO_SYSTEM,
             sysInfo: null,
             remoteConns: HashMap<Vector<u8>, u64>.create(),
@@ -1547,6 +1612,74 @@ public struct Router {
     /// max_subscriptions: how many subscriptions a connection may have (0: no limit).
     public fn limitSubscriptions(borrow mut this, max: i64) {
         this.maxSubscriptions = max;
+    }
+
+    /// max_closed_clients: how many closed clients /connz keeps (0: nats-server's 10,000).
+    public fn keepClosed(borrow mut this, max: i64) {
+        this.maxClosed = if (max <= 0) 10000 else truncate<usize>(max);
+    }
+
+    /// saveClosedClient: the client as it was when it closed, into the ring.
+    fn saveClosed(borrow mut this, id: u64, why: u8, refused: Slice<u8>) {
+        let record = match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.route || c.gwIn || c.gwOut || id == SYSTEM_CONN) {
+                    return;
+                }
+                var subjects = Vector<String>.create();
+                var entries = Vector<SubEntry>.create();
+                for (k in 0..c.sids.length()) {
+                    let s = borrow this.subs[c.sids.valueAt(k) as usize];
+                    let _ = subjects.push(bytesText(s.subject.view()));
+                    let _ = entries.push(SubEntry {
+                        space: s.account,
+                        account: c.account,
+                        subject: bytesText(s.subject.view()),
+                        queue: bytesText(if (s.hasQueue) s.queue.view() else []),
+                        sid: bytesText(s.sid.view()),
+                        msgs: s.delivered,
+                        max: s.max,
+                        cid: id,
+                    });
+                }
+                ConnInfo {
+                    cid: id,
+                    ip: copyText(c.ip.view()),
+                    port: c.port,
+                    startNs: c.startNs,
+                    lastNs: c.lastNs,
+                    pendingBytes: c.pending.get().load(),
+                    inMsgs: c.inMsgs,
+                    inBytes: c.inBytes,
+                    outMsgs: c.outMsgs,
+                    outBytes: c.outBytes,
+                    subscriptions: c.sids.length() as u64,
+                    name: copyText(c.name.view()),
+                    lang: copyText(c.lang.view()),
+                    version: copyText(c.version.view()),
+                    subjects: subjects,
+                    rttNs: c.rttNs,
+                    ws: c.ws,
+                    mqtt: c.mqtt,
+                    mqttClient: copyText(StringView.fromUtf8(c.mqttClient.view()) ?? ""),
+                    account: c.account,
+                    // A login refused keeps the user it tried (getRawAuthUser reads the CONNECT's).
+                    user: if (c.credentials.isSome()) rawAuthUser(borrow c.credentials) else bytesText(refused),
+                    issuerKey: copyText(c.issuerKey.view()),
+                    leaf: c.leaf,
+                    stopNs: nowNs(),
+                    reason: copyText(closedText(why)),
+                    closedSubs: entries,
+                }
+            }
+            null => { return; }
+        };
+        if (this.closed.length < this.maxClosed) {
+            let _ = this.closed.push(record);
+        } else {
+            this.closed[this.closedHead] = record;
+            this.closedHead = (this.closedHead + 1) % this.maxClosed;
+        }
     }
 
     /// reloadAuthorization for the connected clients, with the new settings:
@@ -4681,7 +4814,7 @@ public struct Router {
         };
         let info = monitor.get();
         if (kind == SERVER_VARZ) {
-            let snapshot = this.snapshot(false);
+            let snapshot = this.snapshot(false, false);
             return match (varzJson(info, borrow snapshot, now, false)) {
                 Ok(data) => Ok(this.wrapped("data", data.view())?),
                 Err(_) => Err(AllocError.OutOfMemory),
@@ -4998,7 +5131,7 @@ public struct Router {
                 Some(a) => c.account == a,
                 null => !unknown,
             };
-            if (id != SYSTEM_CONN && inAccount && c.connected) {
+            if (id != SYSTEM_CONN && inAccount && c.connected && !c.route && !c.gwIn && !c.gwOut) {
                 ids.push(id)?;
             }
         }
@@ -5038,7 +5171,10 @@ public struct Router {
             }
             out.extend("{\"cid\":".bytes())?;
             jsonNumber(mut out, ids[k])?;
-            out.extend(",\"kind\":\"Client\",\"type\":\"nats\"".bytes())?;
+            out.extend(
+                (if (c.leaf) ",\"kind\":\"Leafnode\""
+                    else ",\"kind\":\"Client\",\"type\":\"nats\"").bytes(),
+            )?;
             jsonKey(mut out, "ip", false)?;
             jsonText(mut out, c.ip.view().bytes())?;
             jsonKey(mut out, "port", false)?;
@@ -5413,8 +5549,8 @@ public struct Router {
                 let report = this.subsReport(withSubs);
                 let _ = reply.trySend(report);
             }
-            Cmd.Stats(reply, withSubjects) => {
-                let snapshot = this.snapshot(withSubjects);
+            Cmd.Stats(reply, withSubjects, withClosed) => {
+                let snapshot = this.snapshot(withSubjects, withClosed);
                 let _ = reply.trySend(snapshot);
             }
             Cmd.Sub(id, subject, queue, sid, verbose, valid) => {
@@ -6057,14 +6193,19 @@ public struct Router {
 
     fn forget(borrow mut this, id: u64, reason: u8, user: Vector<u8>) -> Result<void, RouterError> {
         var slots = Vector<u32>.create();
+        var why = reason;
         match (this.conns.get(borrow id)) {
             Some(c) => {
                 for (i in 0..c.sids.length()) {
                     let _ = slots.push(c.sids.valueAt(i));
                 }
+                if (c.closeReason != CLOSED_CLIENT) {
+                    why = c.closeReason;
+                }
             }
             null => { return Ok(); }
         }
+        this.saveClosed(id, why, user.view());
         for (i in 0..slots.length) {
             this.endSubscription(slots[i]);
         }
@@ -6110,7 +6251,6 @@ public struct Router {
                     if (c.connected && c.account != 0) {
                         this.connsEvent(c.account)?;
                     }
-                    let why = if (c.closeReason != CLOSED_CLIENT) c.closeReason else reason;
                     if (why == CLOSED_AUTH_VIOLATION) {
                         this.authErrorEvent(id, borrow c, user.view())?;
                     }
@@ -7115,7 +7255,7 @@ public struct Router {
         return SubsReport { subs: subs, spaces: spaces };
     }
 
-    fn snapshot(borrow this, withSubjects: bool) -> Snapshot {
+    fn snapshot(borrow this, withSubjects: bool, withClosed: bool) -> Snapshot {
         var list = Vector<ConnInfo>.create();
         var subscriptions: u64 = 0;
         for (i in 0..this.conns.length()) {
@@ -7123,6 +7263,10 @@ public struct Router {
                 continue; // an internal client: /connz and /varz count clients only
             }
             let c = this.conns.valueAt(i);
+            // Connz's clients and leaf nodes: not the routes or gateways.
+            if (c.route || c.gwIn || c.gwOut) {
+                continue;
+            }
             var subjects = Vector<String>.create();
             if (withSubjects) {
                 for (k in 0..c.sids.length()) {
@@ -7130,7 +7274,9 @@ public struct Router {
                     let _ = subjects.push(copyText(StringView.fromUtf8(this.subs[slot as usize].subject.view()) ?? ""));
                 }
             }
-            subscriptions += c.sids.length() as u64;
+            if (!c.leaf) {
+                subscriptions += c.sids.length() as u64;
+            }
             let _ = list.push(ConnInfo {
                 cid: this.conns.keyAt(i),
                 ip: copyText(c.ip.view()),
@@ -7154,7 +7300,20 @@ public struct Router {
                 account: c.account,
                 user: rawAuthUser(borrow c.credentials),
                 issuerKey: copyText(c.issuerKey.view()),
+                leaf: c.leaf,
+                stopNs: 0,
+                reason: String.create(),
+                closedSubs: Vector<SubEntry>.create(),
             });
+        }
+        var closed = Vector<ConnInfo>.create();
+        if (withClosed) {
+            // closedClients: oldest first, from the ring's head once it has wrapped.
+            let n = this.closed.length;
+            let head = if (n < this.maxClosed) 0 else this.closedHead;
+            for (k in 0..n) {
+                let _ = closed.push(copyConnInfo(borrow this.closed[(head + k) % n]));
+            }
         }
         return Snapshot {
             connections: list,
@@ -7165,6 +7324,7 @@ public struct Router {
             outBytes: this.outBytes,
             slowConsumers: this.slowConsumers,
             subscriptions: subscriptions,
+            closed: closed,
         };
     }
 

@@ -183,7 +183,6 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.KICK`, `.LDM`, `.RELOAD`, `.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `$SYS.REQ.ACCOUNT.<acc>.NSUBS` | Not served |
-| `/connz` `state=closed` or `state=any` (closed connections), `sort=stop`, `sort=reason` | Refused (400): closed connections are not kept |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 | `/jsz`'s `direct-consumers` | Not read: direct consumers are not listed |
 | the system `JSZ` request's `direct_consumer` | Not read: direct consumers are not listed |
