@@ -4455,6 +4455,19 @@ Checked: every listener on `::`, with and without clustered JetStream (the lines
 against nats-server for a plaintext user, a bcrypt one, an nkey user, an account's user, no users, and `--pass`.
 Left: clustered JetStream's `Waiting for routing to be established...`.
 
+**Step 17: the machine's addresses for 0.0.0.0 and ::.** A port on all interfaces is advertised at the machine's
+addresses, as getNonLocalIPsIfHostIsIPAny does (`NetworkInterfaces.addresses`, the global unicast ones, by
+interface in index order). The client port's own `connect_urls` are all of them: a cluster's clients were told
+`0.0.0.0:4222`, which reaches no other machine. The gateway is advertised at the first (its INFO's `host` and
+`gateway_url`, `/gatewayz`'s `host`), with nats-server's `Address for gateway "g" is ...` line; a leafnode hub's INFO
+`host` and `leafnode_urls` too (a hub on 0.0.0.0 advertised none). The `[DBG] Get non local IPs` lines, and the
+`[ERR]` lines when the machine has no such address, as nats-server's. The ports file lists every address of every
+interface for such a listener (resolveHostPorts). `ClusterState` counts its own URLs, which were one.
+Checked against nats-server on this Mac (11 global addresses on 5 interfaces): a server with client, leaf and
+gateway ports on 0.0.0.0 and debug on (31 lines: INFO hosts and URLs, /gatewayz, the address lines, the same); a
+two-server cluster's connect_urls (22, the same; the previous build gave 0.0.0.0 twice); the ports file with
+listeners on 0.0.0.0 and [::] (27 URLs each, the same); a unit test (`nonLocalAddressesForIpAny`).
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

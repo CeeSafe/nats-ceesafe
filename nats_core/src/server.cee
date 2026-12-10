@@ -211,6 +211,8 @@ const ROUTE_IDS: u64 = 0x1000000000000;
 struct ClusterState {
     name: String;
     urls: Vector<String>;
+    /// How many of `urls`, at the front, are this server's own (one for each address it is advertised at).
+    ownUrls: usize;
     advertised: bool;
     routeIds: Vector<String>;
     /// Beside each route's key, the URL it was dialed at (host:port), or that it took on from a solicited duplicate
@@ -282,11 +284,11 @@ fn otherUrls(shared: borrow Shared) -> Vector<String>? {
             Some(g) => {
                 var guard = g;
                 let state = guard.data();
-                if (state.urls.length < 2) {
+                if (state.urls.length <= state.ownUrls) {
                     return null;
                 }
                 var out = Vector<String>.create();
-                for (i in 1..state.urls.length) {
+                for (i in state.ownUrls..state.urls.length) {
                     let _ = out.push(copyText(state.urls[i].view()));
                 }
                 return out;
@@ -336,7 +338,7 @@ fn learnUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) -> b
                     }
                     match (at) {
                         Some(i) => {
-                            if (!add && i > 0) {
+                            if (!add && i >= held.ownUrls) {
                                 let _ = held.urls.remove(i);
                                 changed = true;
                             }
@@ -2872,12 +2874,75 @@ public struct Server {
             serverId.view(),
         )?;
         await log(borrow logger, banner.view());
+        // getNonLocalIPsIfHostIsIPAny: a port on 0.0.0.0 or :: is advertised at the machine's addresses, the client
+        // port's connect_urls at all of them, the gateway's and leafnode port's at the first. Their lines are logged
+        // after each port's own, where nats-server's Start logs them.
+        let debugOn = options.logging.debug;
+        var clientAddressLines = String.create();
+        var gatewayAddressLines = String.create();
+        var leafAddressLines = String.create();
+        let clientListenHost = if (options.host.view().length() == 0) "0.0.0.0" else options.host.view();
         var ownUrls = Vector<String>.create();
-        var mine = String.create();
-        let _ = mine.append(if (options.host.view().length() == 0) "0.0.0.0" else options.host.view());
-        let _ = mine.append(":");
-        let _ = mine.appendNumber(port as u64);
-        let _ = ownUrls.push(mine);
+        match (nonLocalAddresses(clientListenHost, true, debugOn, mut clientAddressLines)) {
+            Some(ips) => {
+                for (i in 0..ips.length) {
+                    let _ = ownUrls.push(joinHostPort(ips[i].view(), port));
+                }
+                if (ips.length == 0) {
+                    let _ = clientAddressLines.append("[ERR] Address \"");
+                    let _ = clientAddressLines.append(clientListenHost);
+                    let _ = clientAddressLines.append("\" can not be resolved properly\n");
+                }
+            }
+            null => {}
+        }
+        if (ownUrls.length == 0) {
+            let _ = ownUrls.push(joinHostPort(clientListenHost, port));
+        }
+        let ownCount = ownUrls.length;
+        var gatewayCopy = copyGateway(borrow options.gateway);
+        if (options.gateway.port != 0) {
+            let listenHost = if (options.gateway.host.view().length() == 0) "0.0.0.0" else options.gateway.host.view();
+            match (nonLocalAddresses(listenHost, false, debugOn, mut gatewayAddressLines)) {
+                Some(ips) => {
+                    if (ips.length > 0) {
+                        gatewayCopy.host = copyText(ips[0].view());
+                    } else {
+                        let _ = gatewayAddressLines.append("[ERR] Could not find any non-local IP for gateway \"");
+                        let _ = gatewayAddressLines.append(options.gateway.name.view());
+                        let _ = gatewayAddressLines.append("\" with listen specification \"");
+                        let _ = gatewayAddressLines.append(listenHost);
+                        let _ = gatewayAddressLines.append("\"\n");
+                    }
+                }
+                null => {}
+            }
+            let _ = gatewayAddressLines.append("[INF] Address for gateway \"");
+            let _ = gatewayAddressLines.append(options.gateway.name.view());
+            let _ = gatewayAddressLines.append("\" is ");
+            let _ = gatewayAddressLines.append(ownGatewayUrl(borrow gatewayCopy).view());
+            let _ = gatewayAddressLines.append("\n");
+        }
+        var leafCopy = copyLeafnodes(borrow options.leafnodes);
+        if (options.leafnodes.port != 0) {
+            let listenHost =
+                if (options.leafnodes.host.view().length() == 0) "0.0.0.0" else options.leafnodes.host.view();
+            match (nonLocalAddresses(listenHost, false, debugOn, mut leafAddressLines)) {
+                Some(ips) => {
+                    if (ips.length > 0) {
+                        leafCopy.host = copyText(ips[0].view());
+                    } else {
+                        let _ = leafAddressLines.append(
+                            "[ERR] Could not find any non-local IP for leafnode's listen specification \"",
+                        );
+                        let _ = leafAddressLines.append(listenHost);
+                        let _ = leafAddressLines.append("\"\n");
+                    }
+                }
+                null => {}
+            }
+        }
+        let gatewayStart = newGatewayState(borrow gatewayCopy);
         // With a pool, the system account has a route of its own too (nats-server's default).
         var clusterCopy = copyCluster(borrow options.cluster);
         if (clusterCopy.poolSize > 0 && options.auth.system != NO_SYSTEM) {
@@ -3009,14 +3074,15 @@ public struct Server {
             clusterDynamic: clusterDynamic,
             cluster: clusterCopy,
             routeTls: routeTls,
-            leafnodes: copyLeafnodes(borrow options.leafnodes),
+            leafnodes: leafCopy,
             leafTls: leafTls,
-            gateway: copyGateway(borrow options.gateway),
+            gateway: gatewayCopy,
             gatewayTls: gatewayTls,
             gatewayHash: gatewayHash(options.gateway.name.view().bytes()),
             clusterState: match (Mutex<ClusterState>.create(ClusterState {
                 name: clusterName,
                 urls: ownUrls,
+                ownUrls: ownCount,
                 advertised: false,
                 routeIds: Vector<String>.create(),
                 routeHosts: Vector<String>.create(),
@@ -3024,7 +3090,7 @@ public struct Server {
                 Ok(m) => m,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
-            gatewayState: match (Mutex<GatewayState>.create(newGatewayState(borrow options.gateway))) {
+            gatewayState: match (Mutex<GatewayState>.create(gatewayStart)) {
                 Ok(m) => m,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
@@ -3084,7 +3150,9 @@ public struct Server {
         router.setGateway(
             options.gateway.name.view().bytes(),
             shared.get().serverId.view(),
-            (if (options.gateway.host.view().length() == 0) "0.0.0.0" else options.gateway.host.view()).bytes(),
+            // gw.info.Host: the address it is advertised at.
+            (if (shared.get().gateway.host.view().length() == 0) "0.0.0.0"
+                else shared.get().gateway.host.view()).bytes(),
             options.gateway.port,
         );
         // JetStream: its own task, fed by the router's subscriptions (jetstream_api.cee).
@@ -3329,6 +3397,7 @@ public struct Server {
             let _ = line.append("[INF] Listening for gateways connections on ");
             let _ = line.append(joinHostPort(gwHost, options.gateway.port).view());
             let _ = line.append("\n");
+            let _ = line.append(gatewayAddressLines.view());
             await log(borrow shared.get().logger, line.view());
         }
         if (wsLines.view().length() > 0) {
@@ -3350,6 +3419,7 @@ public struct Server {
             let _ = line.append("[INF] Listening for leafnode connections on ");
             let _ = line.append(joinHostPort(leafHost, options.leafnodes.port).view());
             let _ = line.append("\n");
+            let _ = line.append(leafAddressLines.view());
             await log(borrow shared.get().logger, line.view());
         }
         if (mqttLines.view().length() > 0) {
@@ -3375,6 +3445,7 @@ public struct Server {
             let _ = line.append("[INF] Listening for client connections on ");
             let _ = line.append(joinHostPort(StringView.fromUtf8(shared.get().host.view()) ?? "", port).view());
             let _ = line.append("\n");
+            let _ = line.append(clientAddressLines.view());
             await log(borrow shared.get().logger, line.view());
         }
         // The cluster port (startRouteAcceptLoop), after the client port: StartRouting waits for it.

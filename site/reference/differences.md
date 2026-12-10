@@ -94,10 +94,6 @@ characters, but it is random rather than an nkey.
 
 - **Duplicate system routes.** nats-server asks a peer without route pools for a dedicated `$SYS` route once and is
   refused. nats-ceesafe closes that second connection as a duplicate.
-- **Advertised addresses.** A gateway listening on `0.0.0.0` advertises `0.0.0.0:<port>`, and a leaf node hub on
-  `0.0.0.0` advertises no `leafnode_urls`. nats-server lists the machine's addresses.
-- **Ports file.** A listener on `0.0.0.0` is written as `0.0.0.0` in the ports file; nats-server lists each
-  interface.
 - **A replicated stream with a failed expected-last-id check.** nats-server stops the stream when an applied message
   fails its expected last message id on every member. nats-ceesafe counts it and goes on.
 

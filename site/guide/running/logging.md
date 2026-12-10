@@ -195,12 +195,13 @@ The pid file is not removed at shutdown.
 `nats-ceesafe_7104.ports`, with the URLs of the listeners:
 
 ```text
-{"nats":["nats://0.0.0.0:4222"],"monitoring":["http://0.0.0.0:8222"]}
+{"nats":["nats://127.0.0.1:4222","nats://192.168.1.20:4222"],"monitoring":["http://127.0.0.1:8222","http://192.168.1.20:8222"]}
 ```
 
 The keys are `nats`, `monitoring`, `cluster` and `websocket`; a listener that is not configured is left out. The
 schemes follow the configuration: `tls` for clients or routes with TLS, `ws` or `wss` for WebSocket. A listener on
-all interfaces is shown as `0.0.0.0`; the server does not list each interface's address as nats-server does.
+all interfaces (`0.0.0.0` or `::`) is listed once for each of the machine's addresses, loopback included, as
+nats-server lists them.
 
 The file is written when the server is ready and removed at shutdown. If it cannot be written, the server logs an
 `[ERR]` line and carries on.
