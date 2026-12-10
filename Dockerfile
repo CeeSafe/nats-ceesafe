@@ -21,8 +21,8 @@ RUN set -eu; \
     case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) echo "no ceesafec for $TARGETARCH" >&2; exit 1 ;; esac; \
     base="https://github.com/CeeSafe/CeeSafe/releases/download/$CEESAFE_VERSION"; \
     cd /tmp; \
-    curl -fsSLO "$base/ceesafec-linux-$arch.tar.gz"; \
-    curl -fsSLO "$base/SHA256SUMS"; \
+    curl -fsSLO --retry 5 --retry-all-errors --retry-delay 10 "$base/ceesafec-linux-$arch.tar.gz"; \
+    curl -fsSLO --retry 5 --retry-all-errors --retry-delay 10 "$base/SHA256SUMS"; \
     grep " ceesafec-linux-$arch.tar.gz\$" SHA256SUMS | sha256sum -c -; \
     tar -xzf "ceesafec-linux-$arch.tar.gz" -C /usr/local/bin ceesafec; \
     ceesafec --version
