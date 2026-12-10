@@ -455,6 +455,8 @@ public enum Cmd {
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
     LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool, bool),
+    /// What /leafz says of a leaf connection (its remote server, compression, websocket).
+    LeafAbout(u64, LeafzAbout),
     /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
     RouteOrigin(u64, Vector<u8>),
     /// JetStream's: an answer published in an account (no reply), and a stream's subject subscribed or not.
@@ -496,9 +498,15 @@ public enum Cmd {
     Jsz(bool, String, String, Channel<Vector<u8>?>),
     /// /jsz with its options (monitor.cee), and JetStream's task's part of an answer (the request's token).
     JszWith(JszQuery, Channel<JszReply>),
+    /// A duplicate route closed (its pool key; whether it was solicited, and to a configured route): the route
+    /// that stays takes those on (handleDuplicateRoute).
+    RouteDuplicate(Vector<u8>, bool, bool),
+    /// /routez, /leafz or /gatewayz (LINKZ_*), with its subscription option and account filter (acc), answered
+    /// compact.
+    Linkz(LinkzAsk, Channel<Vector<u8>>),
     JszDetail(u64, JszExtra),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
-    GatewayUp(u64, bool, Vector<u8>),
+    GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool),
     /// A line for every route (forwardNewGatewayToLocalCluster).
     ToRoutes(Vector<u8>),
     /// The server is exiting: the shutdown event goes out, then the channel hears it has.
@@ -634,12 +642,19 @@ struct Conn {
     lnoc: bool;
     /// isIsolatedLeafNode: it hears no other leaf's interest.
     isolated: bool;
+    /// What /leafz says of a leaf beyond the rest: the remote server's name, the compression, websocket.
+    leafAbout: LeafzAbout?;
     /// A gateway connection: outbound (it carries this server's messages to the remote cluster, whose interest it
     /// hears; with that cluster's hash) or inbound (it is told this cluster's interest, which it keeps count of).
     gwOut: bool;
     gwIn: bool;
     gwHash: Vector<u8>;
     gwMap: HashMap<Vector<u8>, i64>;
+    /// A gateway's remote cluster (its gateway name), its server's id, and whether it is a configured gateway (not
+    /// implicit), for /gatewayz.
+    gwRemote: Vector<u8>;
+    gwPeer: Vector<u8>;
+    gwConfigured: bool;
     /// trackGWReply: replies this client was given without their _GR_ prefix, for two seconds; its publish to one
     /// goes back as the routed subject.
     gwReplies: Vector<GwReply>;
@@ -1014,6 +1029,9 @@ public struct Router {
     gwIns: Vector<u64>;
     gwOuts: Vector<u64>;
     gwName: Vector<u8>;
+    /// The gateway's host and port as its INFO gives them (Gatewayz's host and port).
+    gwHost: Vector<u8>;
+    gwPort: u16;
     gwHash: Vector<u8>;
     fromGateway: u64;
     /// This server's hash in a _GR_ reply, and the subscriptions made in the last two seconds (the gateway's rsubs:
@@ -1056,6 +1074,8 @@ public struct Router {
     jsWork: Channel<JsWork>?;
     /// /jsz requests waiting for JetStream's task's details, by token.
     jszWaiting: Vector<JszWait>;
+    /// handleDuplicateRoute's flags for a route not yet up (1: solicited, 2: configured), by its pool key.
+    routeAdopted: HashMap<Vector<u8>, u64>;
     jszNext: u64;
     /// enableAllJetStreamServiceImportsAndMappings: an account's $JS.API requests go to the system account's
     /// subscription (sysSubscribe), shared, with a reply mapped back (false: no system account, each account's own).
@@ -1209,6 +1229,8 @@ public struct Router {
             gwIns: Vector<u64>.create(),
             gwOuts: Vector<u64>.create(),
             gwName: Vector<u8>.create(),
+            gwHost: Vector<u8>.create(),
+            gwPort: 0,
             gwHash: Vector<u8>.create(),
             fromGateway: 0,
             gwServerHash: Vector<u8>.create(),
@@ -1238,6 +1260,7 @@ public struct Router {
             internalQueue: Vector<InternalRequest>.create(),
             jsWork: null,
             jszWaiting: Vector<JszWait>.create(),
+            routeAdopted: HashMap<Vector<u8>, u64>.create(),
             jszNext: 1,
             jsImport: false,
             jsBlocked: Vector<bool>.create(),
@@ -2379,10 +2402,170 @@ public struct Router {
             }
             null => { return Ok(); }
         }
+        // A duplicate of this route closed before it was up: its flags.
+        let key = routeKeyOf(id, borrow this.conns);
+        match (this.routeAdopted.get(borrow key)) {
+            Some(bits) => {
+                let b = *bits;
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        match (borrow mut c.peer) {
+                            Some(p) => {
+                                p.didSolicit = p.didSolicit || (b & 1) != 0;
+                                p.configured = p.configured || (b & 2) != 0;
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+                let _ = this.routeAdopted.remove(borrow key);
+            }
+            null => {}
+        }
+        this.routePoolSolicited(id);
         if (!this.routes.push(id).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return this.sendAllInterest(id);
+    }
+
+    /// addRoute's upgradeRouteToSolicited: a pool's connections to one server (not an account's own) are all
+    /// solicited once one is, taking on that one's configured; a connection joining a pool with a solicited one
+    /// is too.
+    fn routePoolSolicited(borrow mut this, id: u64) {
+        var peerId = String.create();
+        var solicited = false;
+        var configured = false;
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                match (borrow c.peer) {
+                    Some(p) => {
+                        if (p.poolSize <= 0 || p.account.view().length() > 0) {
+                            return;
+                        }
+                        peerId = copyText(p.id.view());
+                        solicited = p.didSolicit;
+                        configured = p.configured;
+                    }
+                    null => { return; }
+                }
+            }
+            null => { return; }
+        }
+        var others = Vector<u64>.create();
+        for (i in 0..this.routes.length) {
+            let other = this.routes[i];
+            if (other == id) {
+                continue;
+            }
+            match (this.conns.get(borrow other)) {
+                Some(c) => {
+                    match (borrow c.peer) {
+                        Some(p) => {
+                            if (p.id.view() == peerId.view() && p.account.view().length() == 0) {
+                                if (!others.push(other).isOk()) {
+                                    return;
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        if (solicited) {
+            // This one solicits: the others are upgraded to it.
+            for (k in 0..others.length) {
+                match (this.conns.getMut(borrow others[k])) {
+                    Some(c) => {
+                        match (borrow mut c.peer) {
+                            Some(p) => {
+                                p.didSolicit = true;
+                                p.configured = p.configured || configured;
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            return;
+        }
+        // hasSolicitedRoute: the first solicited one of the pool.
+        for (k in 0..others.length) {
+            var found = false;
+            var explicit = false;
+            match (this.conns.get(borrow others[k])) {
+                Some(c) => {
+                    match (borrow c.peer) {
+                        Some(p) => {
+                            found = p.didSolicit;
+                            explicit = p.configured;
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (found) {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        match (borrow mut c.peer) {
+                            Some(p) => {
+                                p.didSolicit = true;
+                                p.configured = p.configured || explicit;
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+                return;
+            }
+        }
+    }
+
+    fn routeDuplicate(
+        borrow mut this,
+        key: Vector<u8>,
+        solicited: bool,
+        configured: bool,
+    ) -> Result<void, RouterError> {
+        if (!solicited && !configured) {
+            return Ok();
+        }
+        for (i in 0..this.routes.length) {
+            let id = this.routes[i];
+            if (routeKeyOf(id, borrow this.conns).view() != key.view()) {
+                continue;
+            }
+            match (this.conns.getMut(borrow id)) {
+                Some(c) => {
+                    match (borrow mut c.peer) {
+                        Some(p) => {
+                            p.didSolicit = p.didSolicit || solicited;
+                            p.configured = p.configured || configured;
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            // The rest of its pool, as a solicited connection joining it upgrades them.
+            this.routePoolSolicited(id);
+            return Ok();
+        }
+        let bits: u64 = (if (solicited) 1u64 else 0u64) | (if (configured) 2u64 else 0u64);
+        let before = match (this.routeAdopted.get(borrow key)) {
+            Some(b) => *b,
+            null => 0,
+        };
+        if (!this.routeAdopted.put(key, before | bits).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
     }
 
     fn accountNamed(borrow this, name: Slice<u8>) -> u32? {
@@ -2587,9 +2770,12 @@ public struct Router {
     }
 
     /// This cluster's gateway, before the gateways start.
-    public fn setGateway(borrow mut this, name: Slice<u8>, serverId: Slice<u8>) {
+    public fn setGateway(borrow mut this, name: Slice<u8>, serverId: Slice<u8>, host: Slice<u8>, port: u16) {
         this.gwName.clear();
         let _ = this.gwName.extend(name);
+        this.gwHost.clear();
+        let _ = this.gwHost.extend(host);
+        this.gwPort = port;
         this.gwHash = gatewayHash(name);
         this.gwServerHash = gatewayHash(serverId);
     }
@@ -4249,25 +4435,103 @@ public struct Router {
             };
             return Ok(this.wrapped("data", body.view())?);
         }
-        if (kind == SERVER_ROUTEZ ||
-            kind == SERVER_GATEWAYZ || kind == SERVER_LEAFZ || kind == ACCOUNT_LEAFZ) {
-            var data = Vector<u8>.create();
-            data.extend("{\"server_id\":".bytes())?;
-            jsonText(mut data, id.view().bytes())?;
-            if (kind == SERVER_ROUTEZ) {
-                jsonKey(mut data, "server_name", false)?;
-                match (borrow this.sysInfo) {
-                    Some(info) => { jsonText(mut data, info.name.view().bytes())?; }
-                    null => { jsonText(mut data, [])?; }
+        if (kind == SERVER_ROUTEZ) {
+            // RoutezEventOptions: subscriptions, subscriptions_detail.
+            var subs = LINKZ_SUBS_NONE;
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("subscriptions")) {
+                        Some(v) => {
+                            if (v.asBool() ?? false) {
+                                subs = LINKZ_SUBS_LIST;
+                            }
+                        }
+                        null => {}
+                    }
+                    match (o.get("subscriptions_detail")) {
+                        Some(v) => {
+                            if (v.asBool() ?? false) {
+                                subs = LINKZ_SUBS_DETAIL;
+                            }
+                        }
+                        null => {}
+                    }
                 }
+                null => {}
             }
-            jsonKey(mut data, "now", false)?;
-            jsonText(mut data, formatTime(now).view().bytes())?;
-            data.extend(
-                if (kind == SERVER_ROUTEZ) ",\"num_routes\":0,\"routes\":[]}".bytes()
-                    else if (kind == SERVER_GATEWAYZ) ",\"outbound_gateways\":{},\"inbound_gateways\":{}}".bytes()
-                    else ",\"leafnodes\":0,\"leafs\":[]}".bytes(),
-            )?;
+            var data = Vector<u8>.create();
+            this.routezJson(mut data, subs)?;
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        if (kind == SERVER_LEAFZ || kind == ACCOUNT_LEAFZ) {
+            // LeafzEventOptions: subscriptions, account; an account's request is for the subject's account.
+            var subs = false;
+            var account = Vector<u8>.create();
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("subscriptions")) {
+                        Some(v) => { subs = v.asBool() ?? false; }
+                        null => {}
+                    }
+                    match (o.get("account")) {
+                        Some(v) => { account.extend((v.asStr() ?? "").bytes())?; }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (kind == ACCOUNT_LEAFZ) {
+                account.clear();
+                account.extend(Router.fourthToken(req.subject.view()))?;
+            }
+            var data = Vector<u8>.create();
+            this.leafzJson(mut data, subs, account.view())?;
+            return Ok(this.wrapped("data", data.view())?);
+        }
+        if (kind == SERVER_GATEWAYZ) {
+            // GatewayzEventOptions: name, accounts, account_name, subscriptions, subscriptions_detail.
+            var ask = LinkzAsk {
+                kind: LINKZ_GATEWAYZ,
+                subs: LINKZ_SUBS_NONE,
+                account: Vector<u8>.create(),
+                name: Vector<u8>.create(),
+                accounts: false,
+            };
+            match (borrow options) {
+                Some(o) => {
+                    match (o.get("name")) {
+                        Some(v) => { ask.name.extend((v.asStr() ?? "").bytes())?; }
+                        null => {}
+                    }
+                    match (o.get("account_name")) {
+                        Some(v) => { ask.account.extend((v.asStr() ?? "").bytes())?; }
+                        null => {}
+                    }
+                    match (o.get("accounts")) {
+                        Some(v) => { ask.accounts = v.asBool() ?? false; }
+                        null => {}
+                    }
+                    match (o.get("subscriptions")) {
+                        Some(v) => {
+                            if (v.asBool() ?? false) {
+                                ask.subs = LINKZ_SUBS_LIST;
+                            }
+                        }
+                        null => {}
+                    }
+                    match (o.get("subscriptions_detail")) {
+                        Some(v) => {
+                            if ((v.asBool() ?? false) && ask.subs == LINKZ_SUBS_NONE) {
+                                ask.subs = LINKZ_SUBS_DETAIL;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            var data = Vector<u8>.create();
+            this.gatewayzJson(mut data, borrow ask)?;
             return Ok(this.wrapped("data", data.view())?);
         }
         if (kind == ACCOUNT_JSZ) {
@@ -4982,10 +5246,14 @@ public struct Router {
                     leafCluster: Vector<u8>.create(),
                     lnoc: false,
                     isolated: false,
+                    leafAbout: null,
                     gwOut: false,
                     gwIn: false,
                     gwHash: Vector<u8>.create(),
                     gwMap: HashMap<Vector<u8>, i64>.create(),
+                    gwRemote: Vector<u8>.create(),
+                    gwPeer: Vector<u8>.create(),
+                    gwConfigured: false,
                     gwReplies: Vector<GwReply>.create(),
                     protocol: 0,
                     buf: Vector<u8>.create(),
@@ -5194,6 +5462,17 @@ public struct Router {
             }
             Cmd.JsReport(r) => { this.jsReport = Some(r); }
             Cmd.JszWith(q, answer) => { this.jszRequest(q, answer)?; }
+            Cmd.Linkz(ask, answer) => {
+                var body = Vector<u8>.create();
+                if (ask.kind == LINKZ_ROUTEZ) {
+                    let _ = this.routezJson(mut body, ask.subs);
+                } else if (ask.kind == LINKZ_LEAFZ) {
+                    let _ = this.leafzJson(mut body, ask.subs != LINKZ_SUBS_NONE, ask.account.view());
+                } else {
+                    let _ = this.gatewayzJson(mut body, borrow ask);
+                }
+                let _ = answer.trySend(body);
+            }
             Cmd.JszDetail(token, extra) => { this.jszAnswer(token, borrow extra); }
             Cmd.Jsz(raft, account, group, answer) => {
                 let body = this.jszBody(raft, account.view(), group.view());
@@ -5231,7 +5510,20 @@ public struct Router {
             Cmd.MqttRelease(account, clientId, id, answer) => {
                 let _ = answer.trySend(this.mqttRelease(account, clientId.view(), id));
             }
-            Cmd.GatewayUp(id, outbound, name) => { this.gatewayUp(id, outbound, name.view())?; }
+            Cmd.GatewayUp(id, outbound, name, peer, configured) => {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        c.gwRemote.clear();
+                        c.gwPeer.clear();
+                        if (!c.gwRemote.extend(name.view()).isOk() || !c.gwPeer.extend(peer.view()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                        c.gwConfigured = configured;
+                    }
+                    null => {}
+                }
+                this.gatewayUp(id, outbound, name.view())?;
+            }
             Cmd.ToRoutes(line) => {
                 for (i in 0..this.routes.length) {
                     let route = this.routes[i];
@@ -5248,6 +5540,13 @@ public struct Router {
                 let _ = done.trySend(true);
             }
             Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
+            Cmd.LeafAbout(id, about) => {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => { c.leafAbout = about; }
+                    null => {}
+                }
+            }
+            Cmd.RouteDuplicate(key, solicited, configured) => { this.routeDuplicate(key, solicited, configured)?; }
             Cmd.AsyncInfo(parts) => { this.asyncInfo(borrow parts)?; }
             Cmd.LameDuckEvent(done) => {
                 this.lameDuckEvent()?;
@@ -6900,4 +7199,31 @@ fn jsAckDeliverIdx(reply: Slice<u8>) -> usize? {
         }
     }
     return null;
+}
+
+/// A route connection's pool key, as the route tasks claim it: the server's id, then "#account" for an account's
+/// own route or "/index" past the pool's first place.
+fn routeKeyOf(id: u64, conns: borrow U64Map<Conn>) -> Vector<u8> {
+    var key = Vector<u8>.create();
+    match (conns.get(borrow id)) {
+        Some(c) => {
+            match (borrow c.peer) {
+                Some(p) => {
+                    let _ = key.extend(p.id.view().bytes());
+                    if (p.account.view().length() > 0) {
+                        let _ = key.push(35u8);
+                        let _ = key.extend(p.account.view().bytes());
+                    } else if (p.poolIdx > 0) {
+                        let _ = key.push(47u8);
+                        var n = String.create();
+                        let _ = n.appendNumber(p.poolIdx as u64);
+                        let _ = key.extend(n.view().bytes());
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return key;
 }

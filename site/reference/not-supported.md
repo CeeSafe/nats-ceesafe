@@ -179,12 +179,10 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 
 | Item | Status |
 |---|---|
-| `/routez`, `/leafz`, `/gatewayz` | Not served (404) |
 | `/stacksz`, `/ipqueuesz`, `/accstatz`, `/debug/vars`, and the `/` index page | Not served (404) |
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.KICK`, `.LDM`, `.RELOAD`, `.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `$SYS.REQ.ACCOUNT.<acc>.NSUBS` | Not served |
-| `$SYS.REQ.SERVER.PING.ROUTEZ`, `.GATEWAYZ`, `.LEAFZ` (and the per-server and account forms) | Answered with empty lists, also in a cluster |
 | `/connz` `state=closed` or `state=any` (closed connections), `sort=stop`, `sort=reason` | Refused (400): closed connections are not kept |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 | `/jsz`'s `direct-consumers` | Not read: direct consumers are not listed |

@@ -30,9 +30,12 @@ example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are 
 | `/subsz`, `/subscriptionsz` | `subs` (boolean), `offset`, `limit`, `acc` (one account), `test` (a literal subject: only subscriptions that match it) | A `test` that is not a valid publish subject is a `400`. |
 | `/accountz` | `acc` | Without `acc`: the list of account names and the system account. With it: that account's detail. An unknown account is a `400`: `Account X does not exist`. |
 | `/jsz` | `acc`, `accounts`, `streams`, `consumers`, `config`, `offset`, `limit`, `leader-only`, `raft`, `stream-leader-only` | JetStream totals, `config`, `limits`, `api` counters, the meta group in a cluster, and with the options `account_details`: each account's usage and API counts, its streams (`stream_detail`: cluster, config, state, mirror and sources) and their consumers (`consumer_detail`). Accounts are listed in name order. Not read: `direct-consumers` (direct consumers are not listed). |
+| `/routez` | `subs` (`1`/`true`: subjects; `detail`) | The routes, each pooled connection and each account's own route apart: `remote_id`, `remote_name`, `did_solicit`, `is_configured`, address, times, counters, the interest the route sent, `account` and `compression` (the mode the two servers settled on). |
+| `/leafz` | `subs` (boolean), `acc` | The leaf node connections: `name` (the remote server), `is_spoke`, `is_isolated`, `account`, address, `rtt`, counters, the interest the leaf sent, `compression`, `websocket`. |
+| `/gatewayz` | `gw_name`, `accs`, `acc_name`, `subs` (`1`/`true`, `detail`) | This cluster's gateway (`name`, `host`, `port`), `outbound_gateways` by remote cluster (`configured`, `connection`) and `inbound_gateways` (a list per remote cluster). With `accs` or `acc_name`, each account: always `Interest-Only` (this server switches every account at once, as nats-server does), and on outbound connections the interest heard (`num_subs`, `num_queue_subs`, the subscriptions with `subs`). `host` is the listen host as configured (`0.0.0.0` when none), where nats-server gives one of the machine's addresses. |
 | `/raftz` | `acc`, `group` | The Raft groups of the account (the system account by default), or one group. `404 No Raft nodes registered` when the server has no Raft group, as on a single server. |
 
-Not served: `/routez`, `/leafz`, `/gatewayz`, `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz`, `/profilez` and the
+Not served: `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz`, `/profilez` and the
 index page at `/`.
 
 ## System account requests
@@ -56,7 +59,7 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 | `RAFTZ` | as `/raftz`; options `account`, `group` |
 | `HEALTHZ` | health |
 | `IDZ` | name, host and id |
-| `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | answered with empty lists (`"routes":[]`, empty gateway maps, `"leafs":[]`) |
+| `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | as `/routez`, `/gatewayz` and `/leafz`, with nats-server's options (`subscriptions`, `subscriptions_detail`; `name`, `accounts`, `account_name`; `account`) |
 
 ### Account requests
 
@@ -69,7 +72,7 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 | `JSZ` | the account's JetStream usage |
 | `INFO` | the account's details |
 | `STATZ` | the account's statistics; nothing for an account without connections unless `"include_unused":true` (the `PING` form also reads `accounts`, a list of names) |
-| `LEAFZ` | an empty list of leaf nodes |
+| `LEAFZ` | the account's leaf node connections |
 | `CONNS` | subscribed for the servers' exchange of connection counts |
 
 ### Requests any account may make

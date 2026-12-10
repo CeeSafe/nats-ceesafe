@@ -81,7 +81,9 @@ async fn solicitRoutes(
 ) -> Result<void, ServeError> {
     for (r in 0..routes.length) {
         match (parseRouteUrl(routes[r].view())) {
-            Some(url) => {
+            Some(parsed) => {
+                var url = parsed;
+                url.configured = true;
                 let mine = commands.clone();
                 let sharedHere = shared.clone();
                 await set.spawnSend(async move () => await solicitRoute(url, sharedHere, mine))?;
@@ -111,6 +113,7 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
                     port: url.port,
                     user: copyText(url.user.view()),
                     pass: copyText(url.pass.view()),
+                    configured: url.configured,
                 };
                 match (await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create())) {
                     Ok(RouteEnd.Itself) => { return Ok(); }
@@ -455,6 +458,7 @@ async fn routeConnectionBody(
     let configured = me.compression;
     let thresholds = copyU64s(borrow shared.get().cluster.rttThresholds);
     var level: u64 = 0;
+    var settled = String.create();
     var info = Vector<u8>.create();
     match (routeInfoJson(borrow me, mut info)) {
         Ok() => {}
@@ -476,6 +480,7 @@ async fn routeConnectionBody(
                     return Ok(RouteEnd.Closed(String.create()));
                 }
             };
+            settled = copyText(compressionName(chosen));
             me.compression = infoCompression(configured, chosen);
             // addRoute: a solicited connection of a pool takes its first free place (named in this server's INFO);
             // with none free, it is the duplicate.
@@ -488,7 +493,12 @@ async fn routeConnectionBody(
                                     me.poolIdx = k;
                                     *reserved = poolKey(p.id.view(), k);
                                 }
-                                null => { return Ok(RouteEnd.Closed(copyText(p.id.view()))); }
+                                null => {
+                                    // A full pool: its connections become solicited (and configured) as this
+                                    // one is, before it closes (addRoute's upgradeRouteToSolicited).
+                                    await tellDuplicate(shared.get(), borrow commands, p.id.view(), true, u.configured);
+                                    return Ok(RouteEnd.Closed(copyText(p.id.view())));
+                                }
                             }
                         }
                     }
@@ -579,6 +589,7 @@ async fn routeConnectionBody(
                     return Ok(RouteEnd.Closed(String.create()));
                 }
             };
+            settled = copyText(compressionName(chosen));
             if (writerLevel(chosen) == 0) {
                 json
             } else {
@@ -651,6 +662,20 @@ async fn routeConnectionBody(
     if (mine) {
         *reserved = null;
     } else if (!claimRoute(shared.get(), key.view())) {
+        // The duplicate: the route that stays takes on whether this one was solicited, and configured.
+        let explicit = match (borrow url) {
+            Some(u) => u.configured,
+            null => false,
+        };
+        if (main && pooled && solicited) {
+            await tellDuplicate(shared.get(), borrow commands, peerId.view(), true, explicit);
+        } else if (solicited || explicit) {
+            var k = Vector<u8>.create();
+            var cmds = Vector<Cmd>.create();
+            if (k.extend(key.view().bytes()).isOk() && cmds.push(Cmd.RouteDuplicate(k, solicited, explicit)).isOk()) {
+                let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+            }
+        }
         return Ok(RouteEnd.Closed(peerId));
     }
     if (routeAccount.view().length() > 0) {
@@ -721,6 +746,12 @@ async fn routeConnectionBody(
     };
     let peerGateway = copyText(peer.gatewayUrl.view());
     var routed = peer;
+    routed.didSolicit = solicited;
+    routed.settled = settled;
+    routed.configured = match (borrow url) {
+        Some(u) => u.configured,
+        null => false,
+    };
     routed.poolIdx = routeIdx;
     routed.account = copyText(routeAccount.view());
     let failed = !register.push(Cmd.Register(id, handle)).isOk() || !register.push(Cmd.RouteUp(id, routed)).isOk() ||
@@ -1201,6 +1232,7 @@ async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Bat
                     port: url.port,
                     user: copyText(url.user.view()),
                     pass: copyText(url.pass.view()),
+                    configured: url.configured,
                 };
                 let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create());
                 return Ok();
@@ -1239,7 +1271,34 @@ fn copyUrl(u: borrow RouteUrl) -> RouteUrl => RouteUrl {
     port: u.port,
     user: copyText(u.user.view()),
     pass: copyText(u.pass.view()),
+    configured: u.configured,
 };
+
+/// A pool's first connection this server dialed closed as the duplicate: the routes there take on that it was
+/// solicited, its accounts' own routes too, which this server dials whatever its first connection does
+/// (solicitRoutes), and which would be duplicates in turn.
+async fn tellDuplicate(
+    here: borrow Shared,
+    commands: borrow Channel<Batch>,
+    peerId: StringView,
+    solicited: bool,
+    configured: bool,
+) {
+    var cmds = Vector<Cmd>.create();
+    var k = Vector<u8>.create();
+    if (!k.extend(peerId.bytes()).isOk() || !cmds.push(Cmd.RouteDuplicate(k, solicited, configured)).isOk()) {
+        return;
+    }
+    for (a in 0..here.cluster.accounts.length) {
+        var ka = Vector<u8>.create();
+        let built = ka.extend(peerId.bytes()).isOk() && ka.push(35u8).isOk() &&
+            ka.extend(here.cluster.accounts[a].view().bytes()).isOk();
+        if (!built || !cmds.push(Cmd.RouteDuplicate(ka, solicited, configured)).isOk()) {
+            return;
+        }
+    }
+    let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+}
 
 /// Another connection of a pool this server dialed (its place, or the account it is for): dialed again while the
 /// pool's first connection to that server is up.
@@ -1259,14 +1318,27 @@ async fn extraRoute(
         let _ = key.append("/");
         let _ = key.appendNumber(idx as u64);
     }
+    // Whether the route that holds the place was told this server solicits it: nats-server dials the place anyway,
+    // and that duplicate makes the route there solicited (handleDuplicateRoute); this tells the router instead.
+    var told = false;
     loop {
         if (!hasRoute(shared.get(), peerId.view())) {
             return Ok();
         }
         if (hasRoute(shared.get(), key.view())) {
+            if (!told) {
+                told = true;
+                var k = Vector<u8>.create();
+                var cmds = Vector<Cmd>.create();
+                if (k.extend(key.view().bytes()).isOk() &&
+                    cmds.push(Cmd.RouteDuplicate(k, true, url.configured)).isOk()) {
+                    let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+                }
+            }
             await Timer.sleep(1000)?;
             continue;
         }
+        told = false;
         match (await AsyncTcpStream.connect(url.host.view(), url.port)) {
             Ok(stream) => {
                 let id = shared.get().nextRoute.fetchAdd(1);

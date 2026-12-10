@@ -56,8 +56,11 @@ Every endpoint answers `GET` only (anything else gets `405 Method Not Allowed`) 
 | `/accountz` | the accounts, and the detail of one |
 | `/jsz` | JetStream's configuration, usage, API counters and, in a cluster, the meta group |
 | `/raftz` | the Raft groups this server takes part in, in a cluster with JetStream |
+| `/routez` | the route connections to the other servers of the cluster: which server, who dialed, counters, subscriptions |
+| `/leafz` | the leaf node connections: the remote server, its account, whether it is a spoke, counters, subscriptions |
+| `/gatewayz` | the gateway connections, outbound and inbound, by remote cluster, and each account's interest |
 
-`/routez`, `/leafz` and `/gatewayz` are not served yet; they, and any other path, return `404 page not found`.
+Any other path returns `404 page not found`.
 
 ### Examples
 
@@ -128,9 +131,8 @@ Each server answers these on `$SYS.REQ.SERVER.PING.<kind>` (every server replies
 | Kind | Answer |
 |---|---|
 | `STATSZ` | server statistics, as `nats server list` shows them (also `$SYS.REQ.SERVER.PING` on its own) |
-| `VARZ`, `CONNZ`, `SUBSZ`, `ACCOUNTZ`, `JSZ`, `RAFTZ`, `HEALTHZ` | the same reports as the HTTP endpoints |
+| `VARZ`, `CONNZ`, `SUBSZ`, `ACCOUNTZ`, `JSZ`, `RAFTZ`, `HEALTHZ`, `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | the same reports as the HTTP endpoints |
 | `IDZ` | the server's name, host and id |
-| `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | answered, but always with empty lists |
 
 The request body is JSON options, as for nats-server. `PING` requests can be narrowed to some servers with
 `server_name`, `host` or `tags`.

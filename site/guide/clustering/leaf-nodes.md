@@ -259,4 +259,4 @@ kind on either side.
   want it to use in `urls`.
 - Queue groups: a queue group with members on both sides is served on the publisher's side. Members across the link
   are used only when there is none locally.
-- `/leafz` is not served yet.
+- `/leafz` shows the leaf connections, on the hub and on the leaf.

@@ -83,8 +83,6 @@ stream groups as nats-server. See [Clustered JetStream](/guide/jetstream/cluster
 
 ## What is not there yet
 
-- The monitoring endpoints `/routez`, `/gatewayz` and `/leafz` are not served. See
-  [Monitoring and the system account](/guide/running/monitoring).
 - Some tuning keys in the `cluster`, `gateway` and `leafnodes` blocks are accepted but not acted on; nats-server's
   defaults apply. Each page in this section lists them.
 - The log lines for routes and gateways differ from nats-server's.

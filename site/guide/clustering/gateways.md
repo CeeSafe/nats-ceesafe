@@ -154,5 +154,5 @@ super-clusters.
   server's `gateways`, so that gossip does not hand out an address nobody can reach.
 - This server does not send later INFO updates on its inbound gateway connections. What the other cluster learns
   about this cluster's gateway URLs comes when the connection opens, and through gossip.
-- `/gatewayz` is not served yet.
+- `/gatewayz` shows the gateway connections. Its `host` is the listen host as configured, `0.0.0.0` when none.
 - The log lines for gateways differ from nats-server's.

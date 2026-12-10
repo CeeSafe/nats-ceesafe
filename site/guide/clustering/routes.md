@@ -219,7 +219,7 @@ size, the pinned accounts and the route credentials.
 
 - The system account works across the cluster: its requests and events reach every server. See
   [Monitoring and the system account](/guide/running/monitoring).
-- `/routez` is not served yet. Use `/varz` and `/connz` to see a server's state.
+- `/routez` shows the route connections, one entry for each pooled connection and each account's own route.
 - The log lines for routes differ from nats-server's.
 - To run JetStream in the cluster, every server also needs `server_name` and the cluster a `name`. See
   [Clustered JetStream](/guide/jetstream/clustered).

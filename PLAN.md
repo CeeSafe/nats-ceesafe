@@ -4322,6 +4322,24 @@ clustered asset a group). Checked: a unit test, the probe `release/jsz.sh` (17 q
 nats-server's, the stream and consumer configs included), and a 3-node cluster of each server (the same keys,
 consumer groups and leader counts).
 
+**Step 4: /routez, /leafz, /gatewayz.** They were not served, and the system ROUTEZ, GATEWAYZ and LEAFZ requests
+answered with empty lists. Now the router writes all three (linkz.cee), for the endpoints and the system requests
+alike, with nats-server's options (`subs`, `acc`, `gw_name`, `accs`, `acc_name`; the requests' JSON options, and an
+account's LEAFZ for the subject's account). What they needed that the router did not keep:
+- Routes: whether this server dialed the route and whether it is a configured one, and the compression mode the two
+  settled on. nats-server's flags also move between connections: a duplicate that closes passes them to the route
+  that stays (handleDuplicateRoute), and a pool's connections are all solicited once one is
+  (upgradeRouteToSolicited). The route tasks tell the router (Cmd.RouteDuplicate), also for a place this server
+  would have dialed but finds taken, and for the accounts' own routes when its first connection loses; the router
+  keeps flags for a route not yet up.
+- Leafs: the remote server's name, the compression mode, websocket (Cmd.LeafAbout).
+- Gateways: the remote cluster, its server's id, configured or implicit, and the gateway's host and port.
+Fixed on the way: a configured gateway with the cluster's own name (a configuration shared by every cluster) was
+dialed, so each server had a gateway to itself; it is skipped now, as newGateway does. Checked: probes against
+nats-server (`release/routez.sh`, a 3-node cluster, 14 queries with the dialed and configured flags of the links that
+do not hang on gossip timing; `release/leafz.sh`, as hub and as leaf, 17; `release/gatewayz.sh`, two clusters, 19),
+the same answers apart from per-run values and the system account's own subscriptions.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

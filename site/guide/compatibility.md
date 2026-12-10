@@ -42,7 +42,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 |---|---|
 | **Core NATS:** the client protocol, subjects and wildcards, queue groups, headers, request and reply, PING and PONG, slow consumers, `max_payload`, `max_pending` | done |
 | **Security:** users and passwords (bcrypt), tokens, nkeys, permissions, accounts with imports and exports, operator mode with JWTs (memory and directory resolvers, claims updates), TLS and verified client certificates | done |
-| **Operations:** the config file format, config reload, the monitoring endpoints `/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz` (not `/routez`, `/leafz`, `/gatewayz`), the system account and its requests, logging to a file (SIGUSR1 reopens it), lame duck mode (SIGUSR2) | done |
+| **Operations:** the config file format, config reload, the monitoring endpoints `/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz`, `/routez`, `/leafz`, `/gatewayz`, the system account and its requests, logging to a file (SIGUSR1 reopens it), lame duck mode (SIGUSR2) | done |
 | **Clustering:** routes, leaf nodes, gateways, mixed with nats-server nodes | done |
 | **JetStream on one server:** memory and file stores (compression, encryption at rest), streams, consumers (push and pull, every ack policy), direct get, subject transforms, republish, message TTLs, mirrors and sources, the KV and object stores | done |
 | **Clustered JetStream:** the meta group, replicated streams and consumers, leader stepdowns, scaling, peer removal, server removal and evacuation, META.RESCUE, in clusters mixed with nats-server | done, experimental |
