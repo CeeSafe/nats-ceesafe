@@ -266,8 +266,13 @@ What the server reads from a user JWT:
   and leaves out `STANDARD` is refused.
 
 Users with `src` (source networks) or `times` (time-of-day windows) restrictions are refused, since the server does
-not check those restrictions yet. Users with `proxy_required` are refused too. The user `data` limit and the
-account `leaf` limit are not read.
+not check those restrictions yet. Users with `proxy_required` are refused too.
+
+The account's `leaf` limit caps the leaf nodes that log in to the account. A leaf over it is refused with
+`-ERR 'maximum account active connections exceeded'`, and the server logs that line as an error, as nats-server does.
+Lowering the limit refuses new leafs only; leafs already connected stay, as on nats-server. This server counts its
+own leafs; nats-server also counts the account's leafs on other servers of its cluster. The user `data` limit is
+not read, by nats-server either.
 
 ## Scoped signing keys
 

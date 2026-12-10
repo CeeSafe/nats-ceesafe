@@ -4374,6 +4374,24 @@ now known, and a reload refuses changing it). `/connz` reads `state` (`closed`, 
 leave them out, and give a leaf connection kind `Leafnode` without a `type`, as nats-server does. Checked: the
 probes `release/connzclosed.sh` (14 queries) and `release/connzkinds.sh`, and the connz unit tests.
 
+**Step 9: the account JWT's leaf limit.** The account JWT's `limits.leaf` is read (0 when the limits leave it out, as
+Go's zero value; -1 for none). A leaf node logging in to an account at its limit is refused before the server sends it
+the account's INFO, as registerWithAccount refuses it in nats-server's JWT login (reportErrRegisterAccount):
+`-ERR 'maximum account active connections exceeded'` and that line logged as an error. The leaf's task asks the
+router how many leafs the account has (Cmd.LeafCount). As on nats-server, lowering the limit by a JWT update closes
+no leaf already connected (updateAccountClaims checks the `conn` limit only). Not done: the other servers' leafs
+(nats-server's nrleafs, from their CONNS events). The user `data` limit stays unread, as nats-server leaves it.
+Checked: the probe `release/leaflimit.sh` at limits 1 and 2 (nsc, two spokes, then the limit pushed down to 0).
+
+**Step 10: /jsz's direct consumers.** `/jsz` reads `direct-consumers` and the system JSZ request `direct_consumer`:
+with `consumers`, each stream's direct consumers (the ones its mirrors and sources sync through) come as
+`direct_consumer_detail`, as accountDetail lists getDirectConsumers. On the way: the `consumers` total of `/jsz`
+(and of what shares its report) counted the direct consumers; like nats-server's, it now leaves them out. Checked:
+the probe `release/jszdirect.sh` (6 queries, a stream with a mirror, a source and a consumer of its own).
+
+With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
+not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

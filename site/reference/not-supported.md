@@ -93,7 +93,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | user JWTs with `src` or `times` restrictions | Refused at login |
 | user JWTs with `proxy_required` | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
-| the account JWT `leaf` limit and the user `data` limit | Not done |
+| the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
 ### TLS
@@ -184,8 +184,6 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `$SYS.REQ.SERVER.<id>.KICK`, `.LDM`, `.RELOAD`, `.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `$SYS.REQ.ACCOUNT.<acc>.NSUBS` | Not served |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
-| `/jsz`'s `direct-consumers` | Not read: direct consumers are not listed |
-| the system `JSZ` request's `direct_consumer` | Not read: direct consumers are not listed |
 
 ## Logging
 
