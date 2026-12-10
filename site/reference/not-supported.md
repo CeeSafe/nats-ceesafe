@@ -77,6 +77,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | a literal subject imported onto a wildcard subject | Refused |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
 | adding, removing or changing accounts, exports or imports by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
+| a reload that changes logging, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
 
 ### Operator mode and JWTs
 
@@ -184,7 +185,8 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `$SYS.REQ.SERVER.<id>.KICK`, `.LDM`, `.RELOAD`, `.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `$SYS.REQ.ACCOUNT.<acc>.NSUBS` | Not served |
 | `$SYS.REQ.SERVER.PING.ROUTEZ`, `.GATEWAYZ`, `.LEAFZ` (and the per-server and account forms) | Answered with empty lists, also in a cluster |
-| `/connz`'s `offset`, `limit`, `sort`, `state`, `cid` and other filters | Not read: every connection is listed |
+| `/connz` `state=closed` or `state=any` (closed connections), `sort=stop`, `sort=reason` | Refused (400): closed connections are not kept |
+| `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 | `/jsz`'s query parameters (`acc`, `streams`, `consumers` and the rest) | Not read |
 
 ## Logging

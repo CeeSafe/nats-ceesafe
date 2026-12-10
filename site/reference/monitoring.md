@@ -26,7 +26,7 @@ example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are 
 |---|---|---|
 | `/healthz` | none | Always `{"status":"ok"}` while the server runs. nats-server's `js-enabled-only` and similar options are not read. |
 | `/varz` | none | Identity, settings and counters. `version` is the protocol version (`2.16.0`), not nats-ceesafe's own. |
-| `/connz` | `subs` (`1`, `true` or `detail`: include each connection's subscriptions) | Lists every client connection; `offset`, `limit`, `sort`, `state`, `cid` and the other filters are not read. |
+| `/connz` | `subs` (`1`/`true`: subjects; `detail`: sid, queue, messages), `sort` (`cid`, `start`, `subs`, `pending`, `msgs_to`, `msgs_from`, `bytes_to`, `bytes_from`, `last`, `idle`, `uptime`, `rtt`), `offset`, `limit` (default 1024), `cid`, `acc`, `user`, `mqtt_client`, `auth` (`authorized_user`, `account`, `issuer_key`), `state=open` | Open connections only: closed ones are not kept, so `state=closed` and `state=any` are refused (400), as are `sort=stop` and `sort=reason`. With `auth`, the `jwt`, `name_tag` and `tags` fields are not given. Bad values get nats-server's 400 text. |
 | `/subsz`, `/subscriptionsz` | `subs` (boolean), `offset`, `limit`, `acc` (one account), `test` (a literal subject: only subscriptions that match it) | A `test` that is not a valid publish subject is a `400`. |
 | `/accountz` | `acc` | Without `acc`: the list of account names and the system account. With it: that account's detail. An unknown account is a `400`: `Account X does not exist`. |
 | `/jsz` | none | JetStream totals, `config`, `limits`, `api` counters, and the meta group in a cluster. |

@@ -14,8 +14,8 @@
 // - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
 //   system account's internal ones.
 // - **Times are all UTC** (…Z). nats-server writes /connz's start and last_activity in the server's local zone.
-// - **Query options:** /connz takes only subs=1 (or true); its sort, offset, limit, cid, state and auth options are
-//   not here.
+// - **/connz** lists open connections only: closed ones are not kept, so state=closed and state=any are refused.
+//   With auth it gives authorized_user, account and issuer_key, not the jwt, name_tag or tags.
 // - **HTTP:** one request per connection (Connection: close), GET only, 8 KiB of request at most.
 
 import json.JsonWriter;
@@ -289,35 +289,270 @@ public fn varzJson(
     return w.finish();
 }
 
-public fn connzJson(
-    info: borrow MonitorInfo,
-    s: borrow Snapshot,
-    nowNs: u64,
-    withSubjects: bool,
-) -> Result<Vector<u8>, JsonWriteError> {
+/// What /connz asks for (ConnzOptions), open connections only: closed ones are not kept.
+public struct ConnzQuery {
+    public sort: String;
+    public auth: bool;
+    public subs: bool;
+    public subsDetail: bool;
+    public offset: u64;
+    public limit: u64;
+    public cid: u64;
+    public user: String;
+    public account: String;
+    public mqttClient: String;
+}
+
+public fn defaultConnzQuery() -> ConnzQuery => ConnzQuery {
+    sort: String.create(),
+    auth: false,
+    subs: false,
+    subsDetail: false,
+    offset: 0,
+    limit: 1024,
+    cid: 0,
+    user: String.create(),
+    account: String.create(),
+    mqttClient: String.create(),
+};
+
+fn connzSortValid(s: StringView) -> bool {
+    let keys = [
+        "cid", "start", "subs", "pending", "msgs_to", "msgs_from", "bytes_to", "bytes_from", "last", "idle", "uptime",
+        "stop", "reason", "rtt",
+    ];
+    for (i in 0..keys.length) {
+        if (keys[i] == s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// formatMonDecodeErr: "Error decoding <kind> for '<param>': strconv.<function>: parsing ...".
+fn decodeError(kind: StringView, param: StringView, function: StringView, text: StringView) -> String {
+    var m = String.create();
+    let _ = m.append("Error decoding ");
+    let _ = m.append(kind);
+    let _ = m.append(" for '");
+    let _ = m.append(param);
+    let _ = m.append("': ");
+    let _ = m.append(goSyntaxError(function, text).view());
+    return m;
+}
+
+fn asciiLower(s: StringView) -> String {
+    var out = String.create();
+    let b = s.bytes();
+    for (i in 0..b.length) {
+        let c = if (b[i] >= 65u8 && b[i] <= 90u8) b[i] + 32u8 else b[i];
+        let one = [c];
+        let _ = out.append(StringView.fromUtf8(one[..]) ?? "?");
+    }
+    return out;
+}
+
+/// HandleConnz's parameters and Connz's checks, in their order; an error is the 400's text.
+public fn connzQuery(query: StringView) -> Result<ConnzQuery, String> {
+    var q = defaultConnzQuery();
+    q.sort = queryValue(query, "sort") ?? String.create();
+    let authText = queryValue(query, "auth") ?? String.create();
+    match (parseBool(authText.view())) {
+        Some(b) => { q.auth = b; }
+        null => { return Err(decodeError("boolean", "auth", "ParseBool", authText.view())); }
+    }
+    let subsText = queryValue(query, "subs") ?? String.create();
+    if (asciiLower(subsText.view()).view() == "detail") {
+        q.subsDetail = true;
+    } else {
+        match (parseBool(subsText.view())) {
+            Some(b) => { q.subs = b; }
+            null => { return Err(decodeError("boolean", "subs", "ParseBool", subsText.view())); }
+        }
+    }
+    let offsetText = queryValue(query, "offset") ?? String.create();
+    var offset: i64 = 0;
+    if (offsetText.view().length() > 0) {
+        match (offsetText.view().parseInt<i64>()) {
+            Some(n) => { offset = n; }
+            null => { return Err(decodeError("int", "offset", "Atoi", offsetText.view())); }
+        }
+    }
+    let limitText = queryValue(query, "limit") ?? String.create();
+    var limit: i64 = 0;
+    if (limitText.view().length() > 0) {
+        match (limitText.view().parseInt<i64>()) {
+            Some(n) => { limit = n; }
+            null => { return Err(decodeError("int", "limit", "Atoi", limitText.view())); }
+        }
+    }
+    let cidText = queryValue(query, "cid") ?? String.create();
+    if (cidText.view().length() > 0) {
+        let n: i64 = match (cidText.view().parseInt<i64>()) {
+            Some(v) => v,
+            null => -1,
+        };
+        if (n < 0 || cidText.view().startsWith("+")) {
+            return Err(decodeError("uint64", "cid", "ParseUint", cidText.view()));
+        }
+        q.cid = truncate<u64>(n);
+    }
+    let stateText = queryValue(query, "state") ?? String.create();
+    let state = asciiLower(stateText.view());
+    let closed = state.view() == "closed" || state.view() == "any" || state.view() == "all";
+    if (state.view().length() > 0 && !closed && state.view() != "open") {
+        var m = String.create();
+        let _ = m.append("Error decoding state for ");
+        let _ = m.append(stateText.view());
+        return Err(m);
+    }
+    q.user = queryValue(query, "user") ?? String.create();
+    q.account = queryValue(query, "acc") ?? String.create();
+    q.mqttClient = queryValue(query, "mqtt_client") ?? String.create();
+    // Connz's own checks.
+    if (q.sort.view().length() > 0 && !connzSortValid(q.sort.view())) {
+        var m = String.create();
+        let _ = m.append("invalid sorting option: ");
+        let _ = m.append(q.sort.view());
+        return Err(m);
+    }
+    if (closed) {
+        var m = String.create();
+        let _ = m.append("state ");
+        let _ = m.append(stateText.view());
+        let _ = m.append(" is not supported yet: closed connections are not kept");
+        return Err(m);
+    }
+    if (q.sort.view() == "stop" || q.sort.view() == "reason") {
+        var m = String.create();
+        let _ = m.append("sort by ");
+        let _ = m.append(q.sort.view());
+        let _ = m.append(" only valid on closed connections");
+        return Err(m);
+    }
+    q.offset = if (offset < 0) 0 else truncate<u64>(offset);
+    q.limit = if (limit <= 0) 1024 else truncate<u64>(limit);
+    if (q.cid > 0) {
+        q.limit = 1;
+    }
+    return Ok(q);
+}
+
+/// A connection's sort key, and whether larger keys come first (sort.Reverse, which reverses the cid tie-break
+/// too).
+fn connzKey(sort: StringView, c: borrow ConnInfo, nowNs: u64) -> (u64, bool) {
+    if (sort == "subs") {
+        return (c.subscriptions, true);
+    }
+    if (sort == "pending") {
+        return (c.pendingBytes, true);
+    }
+    if (sort == "msgs_to") {
+        return (c.outMsgs, true);
+    }
+    if (sort == "msgs_from") {
+        return (c.inMsgs, true);
+    }
+    if (sort == "bytes_to") {
+        return (c.outBytes, true);
+    }
+    if (sort == "bytes_from") {
+        return (c.inBytes, true);
+    }
+    if (sort == "last") {
+        return (c.lastNs, true);
+    }
+    if (sort == "idle") {
+        return (if (nowNs > c.lastNs) nowNs - c.lastNs else 0, true);
+    }
+    if (sort == "uptime") {
+        return (if (nowNs > c.startNs) nowNs - c.startNs else 0, false);
+    }
+    if (sort == "rtt") {
+        return (c.rttNs, true);
+    }
+    return (c.cid, false);
+}
+
+fn connzBefore(sort: StringView, a: borrow ConnInfo, b: borrow ConnInfo, nowNs: u64) -> bool {
+    let (ka, reverse) = connzKey(sort, a, nowNs);
+    let (kb, _) = connzKey(sort, b, nowNs);
+    if (ka != kb) {
+        return if (reverse) ka > kb else ka < kb;
+    }
+    return if (reverse) a.cid > b.cid else a.cid < b.cid;
+}
+
+/// An account that does not exist: Connz returns before it looks at the connections (connections: null).
+fn connzNoAccount(info: borrow MonitorInfo, nowNs: u64, q: borrow ConnzQuery) -> Result<Vector<u8>, JsonWriteError> {
     var w = JsonWriter.pretty();
     w.beginObject()?;
     textField(mut w, "server_id", info.serverId.view())?;
     textField(mut w, "now", formatTime(nowNs).view())?;
-    field(mut w, "num_connections", s.connections.length as u64)?;
-    field(mut w, "total", s.connections.length as u64)?;
-    field(mut w, "offset", 0)?;
-    field(mut w, "limit", 1024)?;
+    field(mut w, "num_connections", 0)?;
+    field(mut w, "total", 0)?;
+    field(mut w, "offset", q.offset)?;
+    field(mut w, "limit", q.limit)?;
     w.key("connections")?;
-    w.beginArray()?;
-    // nats-server sorts by connection ID by default.
+    w.nullValue()?;
+    w.endObject()?;
+    return w.finish();
+}
+
+public fn connzJson(
+    info: borrow MonitorInfo,
+    s: borrow Snapshot,
+    nowNs: u64,
+    q: borrow ConnzQuery,
+    detail: borrow SubsReport?,
+) -> Result<Vector<u8>, JsonWriteError> {
+    var accountFilter: u32? = null;
+    if (q.account.view().length() > 0) {
+        match (nameIndex(borrow info.accountNames, q.account.view())) {
+            Some(a) => { accountFilter = a; }
+            null => { return connzNoAccount(info, nowNs, q); }
+        }
+    }
     var order = Vector<usize>.create();
     for (i in 0..s.connections.length) {
+        let c = borrow s.connections[i];
+        let inAccount = match (accountFilter) {
+            Some(a) => c.account == a,
+            null => true,
+        };
+        if (!inAccount || (q.cid > 0 && c.cid != q.cid)) {
+            continue;
+        }
+        if (q.user.view().length() > 0 && c.user.view() != q.user.view()) {
+            continue;
+        }
+        if (q.mqttClient.view().length() > 0 && c.mqttClient.view() != q.mqttClient.view()) {
+            continue;
+        }
         let _ = order.push(i);
     }
+    let sort = q.sort.view();
     for (i in 1..order.length) {
         var j = i;
-        while (j > 0 && s.connections[order[j - 1]].cid > s.connections[order[j]].cid) {
+        while (j > 0 && connzBefore(sort, borrow s.connections[order[j]], borrow s.connections[order[j - 1]], nowNs)) {
             order.swap(j - 1, j);
             j -= 1;
         }
     }
-    for (k in 0..order.length) {
+    let total = order.length as u64;
+    let start = if (q.offset > total) total else q.offset;
+    let end = if (start + q.limit > total) total else start + q.limit;
+    var w = JsonWriter.pretty();
+    w.beginObject()?;
+    textField(mut w, "server_id", info.serverId.view())?;
+    textField(mut w, "now", formatTime(nowNs).view())?;
+    field(mut w, "num_connections", end - start)?;
+    field(mut w, "total", total)?;
+    field(mut w, "offset", q.offset)?;
+    field(mut w, "limit", q.limit)?;
+    w.key("connections")?;
+    w.beginArray()?;
+    for (k in truncate<usize>(start)..truncate<usize>(end)) {
         let c = borrow s.connections[order[k]];
         w.beginObject()?;
         field(mut w, "cid", c.cid)?;
@@ -347,13 +582,31 @@ public fn connzJson(
         if (c.version.view().length() > 0) {
             textField(mut w, "version", c.version.view())?;
         }
-        if (withSubjects && c.subjects.length > 0) {
+        let accountName =
+            if ((c.account as usize) < info.accountNames.length) info.accountNames[c.account as usize].view()
+                else "";
+        if (q.auth) {
+            if (c.user.view().length() > 0) {
+                textField(mut w, "authorized_user", c.user.view())?;
+            }
+            if (accountName.length() > 0 && accountName != "$G") {
+                textField(mut w, "account", accountName)?;
+            }
+        }
+        if (q.subs && c.subjects.length > 0) {
             w.key("subscriptions_list")?;
             w.beginArray()?;
             for (i in 0..c.subjects.length) {
                 w.string(c.subjects[i].view())?;
             }
             w.endArray()?;
+        }
+        match (detail) {
+            Some(r) => { connzDetail(mut w, r, c.cid)?; }
+            null => {}
+        }
+        if (q.auth && c.issuerKey.view().length() > 0) {
+            textField(mut w, "issuer_key", c.issuerKey.view())?;
         }
         if (c.mqttClient.view().length() > 0) {
             textField(mut w, "mqtt_client", c.mqttClient.view())?;
@@ -363,6 +616,38 @@ public fn connzJson(
     w.endArray()?;
     w.endObject()?;
     return w.finish();
+}
+
+/// subs=detail: the connection's subscriptions (newClientSubDetail: no account, unlike /subsz).
+fn connzDetail(w: borrow mut JsonWriter, r: borrow SubsReport, cid: u64) -> Result<void, JsonWriteError> {
+    var chosen = Vector<usize>.create();
+    for (i in 0..r.subs.length) {
+        if (r.subs[i].cid == cid) {
+            let _ = chosen.push(i);
+        }
+    }
+    if (chosen.length == 0) {
+        return Ok();
+    }
+    w.key("subscriptions_list_detail")?;
+    w.beginArray()?;
+    for (i in 0..chosen.length) {
+        let e = borrow r.subs[chosen[i]];
+        w.beginObject()?;
+        textField(mut w, "subject", e.subject.view())?;
+        if (e.queue.view().length() > 0) {
+            textField(mut w, "qgroup", e.queue.view())?;
+        }
+        textField(mut w, "sid", e.sid.view())?;
+        field(mut w, "msgs", e.msgs)?;
+        if (e.max > 0) {
+            field(mut w, "max", e.max)?;
+        }
+        field(mut w, "cid", e.cid)?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    return Ok();
 }
 
 /// SublistStats without a match cache: num_cache, cache_hit_rate and the fanouts are 0.
@@ -757,15 +1042,6 @@ fn requestTarget(line: StringView) -> StringView {
     };
 }
 
-fn wantsSubjects(query: StringView) -> bool {
-    for (part in query.split("&")) {
-        if (part == "subs=1" || part == "subs=true" || part == "subs=detail") {
-            return true;
-        }
-    }
-    return false;
-}
-
 async fn subsOf(commands: borrow Channel<Batch>, withSubs: bool) -> Result<SubsReport, ServeError> {
     let reply = match (Channel<SubsReport>.create(1)) {
         Ok(c) => c,
@@ -956,11 +1232,16 @@ async fn serveRequest(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
     } else if (path == "/connz") {
-        let subjects = wantsSubjects(query);
-        let s = await snapshotOf(borrow commands, subjects)?;
-        match (connzJson(info.get(), borrow s, now, subjects)) {
-            Ok(body) => response("200 OK", "application/json", body.view()),
-            Err(_) => { return Err(ServeError.NoMemory); }
+        match (connzQuery(query)) {
+            Ok(q) => {
+                let s = await snapshotOf(borrow commands, q.subs)?;
+                let detail: SubsReport? = if (q.subsDetail) await subsOf(borrow commands, true)? else null;
+                match (connzJson(info.get(), borrow s, now, borrow q, borrow detail)) {
+                    Ok(body) => response("200 OK", "application/json", body.view()),
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+            }
+            Err(m) => badRequest(borrow m),
         }
     } else if (path == "/subsz" || path == "/subscriptionsz") {
         await subsz(info.get(), borrow commands, query, now)?

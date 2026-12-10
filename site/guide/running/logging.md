@@ -64,7 +64,8 @@ logtime_utc: true
 pid_file: "/run/nats/nats.pid"
 ```
 
-Logging options are read once, at startup. A reload does not change them; restart the server to change them.
+Logging options are read once, at startup. A reload that changes them is refused (`config reload not supported yet
+for debug`); restart the server to change them.
 
 ## Debug and trace
 

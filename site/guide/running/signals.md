@@ -101,18 +101,25 @@ A change to any of these refuses the reload. The name in the message is nats-ser
 | `max_subscriptions` | `MaxSubs` |
 | `no_auth_user`, when added or changed | `NoAuthUser` |
 | anything in `websocket` but its TLS files | `Websocket` |
-| anything in `mqtt` but its TLS files and the six fields named below | `MQTT` |
+| anything in `mqtt` but its TLS files and the fields `ack_wait`, `max_ack_pending`, `stream_replicas`, `consumer_replicas`, `consumer_memory_storage`, `consumer_inactive_threshold` | `MQTT` |
 | accounts, their exports and imports | `config reload not supported yet for adding, removing or changing accounts, imports and exports` |
 
 `no_auth_user` may be removed, together with its user.
 
-### What a reload leaves alone
+### What a reload cannot apply yet
 
-Other settings are read on reload, and an error in them still refuses the reload, but changing them has no effect
-until the server is restarted. These include the logging options, `cluster`, `gateway`, `leafnodes`, `jetstream`,
-`server_tags`, `operator` and `resolver`. They also include the changes a reload allows in the `websocket` and
-`mqtt` blocks: their TLS files, and in `mqtt` the fields `ack_wait`, `max_ack_pending`, `stream_replicas`,
-`consumer_replicas`, `consumer_memory_storage` and `consumer_inactive_threshold`.
+nats-server applies changes to these settings on reload; this server cannot yet, so a change to any of them also
+refuses the reload, naming the key: `config reload not supported yet for cluster`. Setting, changing or removing
+one counts; the same block written again does not. Restart the server to change them.
+
+- the logging options: `debug`, `trace`, `trace_verbose`, `logtime`, `logtime_utc`, `log_file`, `log_size_limit`,
+  `log_max_num`, `pid_file`, `ports_file_dir`;
+- `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`;
+- `operator`, `resolver`, `resolver_preload`, `system_account`, `no_system_account`;
+- `websocket` and `mqtt`, including their TLS files and the `mqtt` fields above.
+
+Only the configuration file is compared. A file it names (a certificate, an operator JWT) that changes on disk
+under the same name is not noticed, except the client TLS files, which a reload reads again.
 
 In operator mode, account JWTs are updated through the system account rather than by reloading; see
 [Operator mode and JWTs](/guide/security/operator-mode).

@@ -4289,6 +4289,26 @@ fixed in order: the small ones, then configuration reload, then monitoring.
 - Checked: the unit tests (3 new, in `refusals_tests.cee`), one pass of every conformance suite, and the probe
   `release/gaps.sh` (11 checks).
 
+**Step 2: configuration reload.** A reload took settings it could not apply and carried on with the old ones.
+Now it refuses them, as it refuses what nats-server refuses: `config reload not supported yet for <key>`, the old
+configuration kept. The keys: logging (`debug`, `trace`, `log_file`, ...; the logger is fixed at start),
+`cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `resolver_preload`,
+`system_account`, `no_system_account`, `websocket`, `mqtt`. Each one's value as parsed (after includes and
+variables) is kept in `ServerOptions.pinned` when the file is read, and a reload compares the two reads; the same
+block written again is not a change. Files the config names (an operator JWT) are not compared. Applying the
+logging changes (a logger that can change while running) is the natural next piece, and the others after it.
+Checked: the unit tests (`reloadRefusesWhatItCannotApply`), `release/gaps.sh` (13 checks), one conformance pass.
+
+**Step 3a: /connz's query options.** `/connz` read only `subs`, and always listed every connection with
+`limit: 1024`. It now reads nats-server's options: `sort` (each of its keys; the reversed sorts reverse the cid
+tie-break too, as `sort.Reverse` does), `offset`, `limit`, `cid` (limit 1), `acc` (an unknown account: no
+connections, `connections: null`), `user`, `mqtt_client`, `auth` (`authorized_user`, `account` but `$G`,
+`issuer_key`) and `subs=detail` (`subscriptions_list_detail`, without the account, as newClientSubDetail).
+Bad values get nats-server's 400 texts. Closed connections are not kept, so `state=closed` and `state=any` are
+refused (400), and `sort=stop` and `sort=reason` get nats-server's "only valid on closed connections". Not given
+with `auth`: `jwt`, `name_tag`, `tags`. The snapshot's connections now carry their account, raw auth user and
+issuer. Checked: 2 unit tests, the probe `release/connz.sh` (15 queries, the same answers as nats-server's).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

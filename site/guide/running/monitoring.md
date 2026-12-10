@@ -77,8 +77,9 @@ $ curl -s 'http://127.0.0.1:8222/accountz?acc=NOPE'
 Account NOPE does not exist
 ```
 
-Not all of nats-server's query parameters are read. `/connz` reads `subs` only: it does not page, sort or filter,
-and always lists every connection. `/varz`, `/jsz` and `/healthz` read none. The
+`/connz` reads nats-server's query parameters (`sort`, `offset`, `limit`, `cid`, `acc`, `user`, `auth`, `subs`) for
+open connections; closed connections are not kept, so `state=closed` is refused. `/varz`, `/jsz` and `/healthz`
+read none. The
 [reference](/reference/monitoring#http-endpoints) lists exactly what each endpoint reads.
 
 ### What to watch
