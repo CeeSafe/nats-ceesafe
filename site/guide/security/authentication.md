@@ -1,0 +1,213 @@
+# Authentication
+
+Authentication decides whether a connection is let in, and as which user. This page covers the methods set in the
+configuration file and on the command line. Operator mode, where users are JWTs, has its own page:
+[Operator mode and JWTs](/guide/security/operator-mode).
+
+## How a client logs in
+
+1. The client opens a TCP connection. The server sends `INFO`. When authentication is required, `INFO` carries
+   `"auth_required":true`, and a `nonce` when nkey or JWT users are possible.
+2. The client sends `CONNECT` with its credentials: `user` and `pass`, `auth_token`, `nkey` and `sig`, or `jwt`
+   and `sig`.
+3. If the credentials match, the session goes on. If not, the server sends `-ERR 'Authorization Violation'` and
+   closes the connection.
+
+The server does not write an `[ERR]` log line for a failed login. With `debug` on (`-D`), the close is logged as
+`Client connection closed: Authentication Failure`; with `trace` on (`-V`), the `-ERR` line is traced as well.
+
+## Token
+
+A token is one shared secret. Any client that presents it is let in with no restrictions.
+
+```text
+authorization {
+  token: "s3cr3t-t0ken"
+}
+```
+
+The same from the command line:
+
+```sh
+nats-ceesafe --auth s3cr3t-t0ken
+```
+
+Most clients send a token given as the user part of the URL, for example `nats://s3cr3t-t0ken@127.0.0.1:4222`.
+
+The token can be stored as a bcrypt hash instead of plain text (see [bcrypt](#bcrypt-hashed-secrets) below).
+
+A token cannot be combined with a `users` list: the server refuses to start with
+`Can not have a token and a users array`.
+
+## A single user and password
+
+```text
+authorization {
+  user: app
+  password: "a-long-password"
+}
+```
+
+Or on the command line:
+
+```sh
+nats-ceesafe --user app --pass a-long-password
+```
+
+`username` is accepted for `user`, and `pass` for `password`. A single user cannot be combined with a `users` list
+(`Can not have a single user/pass and a users array`).
+
+Command-line flags are applied after the configuration file, so `--user`, `--pass` and `--auth` override the file.
+
+## A list of users
+
+A `users` list gives each application its own name, password and [permissions](/guide/security/authorization):
+
+```text
+authorization {
+  users: [
+    { user: orders,  password: "pw-orders",  permissions: { publish: "orders.>", subscribe: "_INBOX.>" } }
+    { user: billing, password: "pw-billing" }
+  ]
+}
+```
+
+Each entry takes `user` (or `username`), `password` (or `pass`), `permissions` (or `permission`) and `nkey`. Any
+other key is refused at startup. In particular `allowed_connection_types` (and its aliases `connection_types` and
+`clients`) and `proxy_required` are refused as not supported yet.
+
+User names must be unique across the whole configuration, including the users of every account
+(`Duplicate user "orders" detected`).
+
+Users listed under `authorization` belong to the global account `$G`. Users can also be listed inside an account;
+see [Accounts](/guide/security/accounts).
+
+## bcrypt-hashed secrets
+
+A password or a token may be written as a bcrypt hash. The server recognises a hash by its prefix: `$2a$`, `$2b$`,
+`$2x$` or `$2y$` followed by a two-digit cost and `$`. Anything else is compared as plain text, in constant time.
+
+You can make a hash with the `nats` CLI:
+
+```sh
+nats server passwd -p 'a-long-password'
+```
+
+```text
+authorization {
+  users: [
+    { user: billing, password: "$2a$11$tY5Ex0To/scfUfVLYrVmY.8j54E4sySBV7WL9dpm6SqoQSEQJ6w9i" }
+  ]
+}
+```
+
+Quote the hash: it contains `$` characters. Checking a bcrypt hash takes time by design (2<sup>cost</sup> rounds),
+and the server does it off the thread that serves connections.
+
+## NKeys
+
+An nkey user is identified by an Ed25519 public key instead of a name. The client proves it holds the private key
+(the seed) by signing the nonce from `INFO`. The seed never leaves the client, and the server stores only public
+keys.
+
+Make a key pair with `nsc`:
+
+```sh
+nsc generate nkey --user
+```
+
+The first line is the seed (starting `SU`), the second the public key (starting `U`). Put the public key in the
+configuration:
+
+```text
+authorization {
+  users: [
+    { nkey: UBE3MKEGLAXUVX56ZRX7EGT3NDX6JN4DHHHB3OIGSWDMH7ULXOXZVVGF }
+    { nkey: UDT7CYVBBPWFLGX6UGK6JXHIJNUVNDK5FSYJMPVUI3AGQXRLC7ZPBK2G, permissions: { publish: "x", subscribe: "x" } }
+    { user: plain, password: p }
+  ]
+}
+```
+
+And give the client the seed, for example `nats --nkey user.nk pub a hello`, where `user.nk` holds the seed.
+
+Rules for nkey entries:
+
+- The key must be a valid user public key (`Not a valid public nkey for a user`).
+- An nkey entry takes no `user` or `password` (`Nkey users do not take usernames or passwords`).
+- nkey users and password users can be mixed in one list. A client that sends an nkey must match one of the nkey
+  users and sign the nonce; a client that sends no nkey is checked against the password users.
+- The separate `authorization { nkeys: [...] }` form is refused as not supported yet. List nkey users in `users`.
+
+## The anonymous user: no_auth_user
+
+`no_auth_user` names a user that a client becomes when it sends no credentials at all. Clients that do send
+credentials are checked as usual.
+
+```text
+no_auth_user: guest
+authorization {
+  users: [
+    { user: guest, password: "unused", permissions: { publish: "public.>", subscribe: "public.>" } }
+    { user: admin, password: "pw-admin" }
+  ]
+}
+```
+
+- The named user must exist, as a user name or an nkey, in `authorization` or in an account. Otherwise the server
+  refuses to start: `no_auth_user: "guest" not present as user or nkey in authorization block or account configuration`.
+- With a `no_auth_user`, the first `INFO` leaves out `auth_required`, so that clients connect without asking for
+  credentials. `CONNECT` is still checked.
+- The `no_auth_user` may be an nkey user. The anonymous client then gets that user without signing anything.
+- As in nats-server, a `no_auth_user` whose password is a bcrypt hash does not work: the server compares the stored
+  hash with itself, which fails, and the client is refused. Give the anonymous user a plain password.
+
+The WebSocket and MQTT blocks take their own `no_auth_user`, checked the same way.
+
+## Authorization timeout
+
+A client must finish its `CONNECT` within the authorization timeout, or it gets `-ERR 'Authentication Timeout'` and
+is closed.
+
+```text
+authorization {
+  timeout: 1.5        # seconds; an integer or a decimal
+  users: [ ... ]
+}
+```
+
+The default is 2 seconds. When client TLS is on and `timeout` is not set, it is the TLS handshake timeout plus one
+second (3 seconds with the default TLS timeout). The timeout applies only when authentication is required.
+
+## Other listeners
+
+The client port is not the only way in. Each of the other listeners has its own credentials:
+
+| Listener | Block | What it takes |
+|---|---|---|
+| Routes | `cluster { authorization { ... } }` | one `user` and `password`; `timeout` is accepted. Tokens and user lists are refused. |
+| Gateways | `gateway { authorization { ... } }` | one `user` and `password`; `timeout` is accepted. Tokens and user lists are refused. |
+| Leaf nodes | `leafnodes { authorization { ... } }` | a `user`, `password` and `account`, or a `users` list with an `account` each. `nkey` is refused. |
+| WebSocket | `websocket { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` and the `jwt_cookie`, `user_cookie`, `pass_cookie` and `token_cookie` keys of the `websocket` block |
+| MQTT | `mqtt { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` |
+
+A WebSocket or MQTT block without its own `authorization` uses the server's users. When the server has a `users`
+list, an MQTT `user` or `token` of its own is refused at startup. See
+[Clusters](/guide/clustering/routes), [Gateways](/guide/clustering/gateways), [Leaf nodes](/guide/clustering/leaf-nodes),
+[WebSocket](/guide/websocket) and [MQTT](/guide/mqtt).
+
+## Not supported yet
+
+These are refused at startup, with an error that names them:
+
+| Option | Error |
+|---|---|
+| `authorization { auth_callout { ... } }` | `authorization auth_callout is not supported yet` |
+| `authorization { nkeys: [...] }` | `authorization nkeys is not supported yet` |
+| a user's `allowed_connection_types`, `connection_types`, `clients` | `user 'allowed_connection_types' is not supported yet` |
+| a user's `proxy_required` | `user 'proxy_required' is not supported yet` |
+| `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |
+| `trusted` and `trusted_keys` | `'trusted' is not supported yet` |
+| an account's `nkey` | `account 'nkey' is not supported yet` |
+
+For the complete list, see [Not supported yet](/reference/not-supported).

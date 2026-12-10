@@ -1,0 +1,188 @@
+# Logging
+
+The server writes its log to standard error, or to a file with `log_file`. The lines have nats-server's format, so
+tools that read nats-server's logs can read these.
+
+## The log line
+
+Each line has the process ID, the date and time, a level label and the text:
+
+```text
+[41250] 2026/12/10 09:10:19.562988 [INF] Starting nats-ceesafe
+[41250] 2026/12/10 09:10:19.564163 [INF]   Version:  1.0.0 (NATS server 2.16.0)
+[41250] 2026/12/10 09:10:19.564165 [INF]   Name:     nats-1
+[41250] 2026/12/10 09:10:19.564166 [INF]   ID:       NMWCCCRLKG65Y2LLWYZWHCDL5U34A6YA2WONX3RNL7Y7HBXQR6TQEWC4
+[41250] 2026/12/10 09:10:19.564167 [INF] Using configuration file: server.conf
+[41250] 2026/12/10 09:10:19.566244 [INF] Listening for client connections on 0.0.0.0:4222
+[41250] 2026/12/10 09:10:19.566627 [INF] Server is ready
+```
+
+- **Process ID.** Always present, in brackets.
+- **Date and time.** `YYYY/MM/DD hh:mm:ss.uuuuuu`, to the microsecond, in local time. `logtime_utc: true` writes
+  UTC instead. `logtime: false` (or `-T=false`) leaves the date and time out.
+- **Label.** One of `[INF]` (information), `[WRN]` (warning), `[ERR]` (error), `[FTL]` (fatal), `[DBG]` (debug) and
+  `[TRC]` (trace). When the log goes to a terminal, the labels are coloured. They are never coloured in a file or
+  when standard error is not a terminal.
+
+Without the time:
+
+```text
+[41250] [INF] Server is ready
+```
+
+Warnings about the configuration file come first, before the startup banner:
+
+```text
+[41250] 2026/12/10 09:10:01.817310 [WRN] server.conf: ping_interval should be converted to a duration
+```
+
+## Options
+
+| Config key | Flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `debug` | `-D`, `--debug` | `false` | Write `[DBG]` lines. |
+| `trace` | `-V`, `--trace` | `false` | Write `[TRC]` lines. |
+| `trace_verbose` | `-VV` | `false` | The same as `trace` here. |
+| | `-DV`, `-DVV` | | Debug and trace together. |
+| `logtime` | `-T`, `-T=false` | `true` | Put the date and time on each line. |
+| `logtime_utc` | | `false` | Write the time in UTC. |
+| `log_file` / `logfile` | `-l`, `--log` | none | Append the log to this file. |
+| `log_size_limit` | `--log_size_limit` | `0` | Rotate the file past this many bytes. `0` means never. |
+| `log_max_num` | | `0` | The most log files to keep after rotation. `0` keeps all. |
+| `pid_file` | `-P`, `--pid` | none | Write the process ID to this file. |
+| `ports_file_dir` | `--ports_file_dir` | none | Write the listeners' URLs to a file in this directory. |
+| `syslog` | `-s`, `--syslog` | `false` | **Refused** when on. |
+| `remote_syslog` | `-r`, `--remote_syslog` | none | **Refused** when set. |
+
+A configuration with logging set:
+
+```text
+log_file: "/var/log/nats/nats.log"
+log_size_limit: 100MB
+log_max_num: 10
+logtime_utc: true
+pid_file: "/run/nats/nats.pid"
+```
+
+Logging options are read once, at startup. A reload does not change them; restart the server to change them.
+
+## Debug and trace
+
+Debug lines record each client connection as it opens and closes, with the reason:
+
+```text
+[DBG] 127.0.0.1:54074 - cid:1 - Client connection created
+[DBG] 127.0.0.1:54074 - cid:1 - "demo" - Client connection closed: Server Shutdown
+```
+
+Trace lines record the protocol: `<<-` for what a client sent, `->>` for what it was sent, and `<->` when a
+subscription is removed. A payload follows its message as `MSG_PAYLOAD`, with the bytes quoted:
+
+```text
+[TRC] 127.0.0.1:54074 - cid:1 - <<- [CONNECT {"verbose":false,"name":"demo"}]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - <<- [SUB foo 1]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - <<- [PUB foo 5]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - <<- MSG_PAYLOAD: ["hello"]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - ->> [MSG foo 1 5]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - ->> MSG_PAYLOAD: ["hello"]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - ->> [PONG]
+[TRC] 127.0.0.1:54074 - cid:1 - "demo" - <-> [DELSUB 1]
+```
+
+Each line names the connection: its address and port, then its kind and number (`cid` for clients, `wid` for
+WebSocket clients, `mid` and `mid_ws` for MQTT clients). After the `CONNECT`, the client's name, and its account and
+user when it has them, are added in quotes.
+
+Parse errors are logged too, such as `maximum payload exceeded` or `Client parser ERROR`.
+
+What is not traced:
+
+- **MQTT packets.** The packets MQTT clients send and receive are not traced.
+- **Routes, gateways and leaf node connections.** These have no debug or trace lines yet.
+- **Internal traffic.** Messages the server sends and receives itself, such as system account and JetStream
+  internal messages, are not traced. `trace_verbose` and `-VV` add nothing over `trace`.
+
+Trace writes a line for every message in each direction, which slows the server and fills disks quickly. Use it to
+investigate a problem, not in normal running.
+
+## Log files
+
+With `log_file` (or `-l`) the log is appended to that file. The file is created if missing, with mode 0640. If it
+cannot be opened, the server does not start:
+
+```text
+error opening file: open /var/log/nats/nats.log: no such file or directory
+```
+
+The directory must exist; the server does not make it.
+
+### Rotation
+
+With `log_size_limit`, the server rotates the file itself. When a line takes the file past the limit, the file is
+renamed with the local time as a suffix, and a new file is started:
+
+```text
+nats.log.2026.12.10.09.10.21.673036000
+```
+
+The new file starts with a line naming the backup:
+
+```text
+[41250] 2026/12/10 09:10:21.673626 [INF] Rotated log, backup saved as "nats.log.2026.12.10.09.10.21.673036000"
+```
+
+With `log_max_num`, the oldest backups in the same directory are removed so that at most that many files remain,
+the current one included. Each removal is logged as `Purged log file "..."`. If the file is already past the limit
+when the server starts, the first line is `Rotating logfile...`.
+
+Rotation happens between lines, never in the middle of one.
+
+### Rotating with an external tool
+
+To rotate with a tool such as logrotate instead, leave `log_size_limit` unset. Have the tool move the file away,
+then send SIGUSR1. The server opens the file again at its configured path:
+
+```sh
+mv /var/log/nats/nats.log /var/log/nats/nats.log.1
+kill -USR1 $(cat /run/nats/nats.pid)
+```
+
+```text
+[INF] Trapped "user defined signal 1" signal      (in the old file)
+[INF] File log re-opened                          (in the new file)
+```
+
+Without a log file, SIGUSR1 logs `File log re-open ignored, not a file logger`. See
+[Signals, reload and lame duck mode](/guide/running/signals).
+
+## The pid file
+
+`pid_file` (or `-P`) writes the process ID, as decimal digits with no newline, once the client listener is open.
+The file is created with mode 0660 or overwritten. If it cannot be written, the server stops with:
+
+```text
+[FTL] Could not write pidfile: error opening file: open /run/nats/nats.pid: no such file or directory
+```
+
+The pid file is not removed at shutdown.
+
+## The ports file
+
+`ports_file_dir` (or `--ports_file_dir`) writes a JSON file named `<program>_<pid>.ports`, such as
+`nats-ceesafe_7104.ports`, with the URLs of the listeners:
+
+```text
+{"nats":["nats://0.0.0.0:4222"],"monitoring":["http://0.0.0.0:8222"]}
+```
+
+The keys are `nats`, `monitoring`, `cluster` and `websocket`; a listener that is not configured is left out. The
+schemes follow the configuration: `tls` for clients or routes with TLS, `ws` or `wss` for WebSocket. A listener on
+all interfaces is shown as `0.0.0.0`; the server does not list each interface's address as nats-server does.
+
+The file is written when the server is ready and removed at shutdown. If it cannot be written, the server logs an
+`[ERR]` line and carries on.
+
+## Syslog
+
+Syslog is not supported yet. `syslog: true`, a non-empty `remote_syslog`, `-s` and `-r` all stop the server at
+startup. To send the log to syslog or journald, let the service manager collect standard error.

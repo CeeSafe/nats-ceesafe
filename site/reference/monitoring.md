@@ -1,0 +1,114 @@
+# Monitoring endpoints
+
+The HTTP endpoints and system account requests nats-ceesafe 1.0.0 answers, and the parameters each one reads. For
+an introduction, see [Monitoring and the system account](/guide/running/monitoring). The implementation is
+[nats_core/src/monitor.cee](https://github.com/CeeSafe/nats-ceesafe/blob/main/nats_core/src/monitor.cee) (HTTP)
+and [nats_core/src/router.cee](https://github.com/CeeSafe/nats-ceesafe/blob/main/nats_core/src/router.cee)
+(system requests).
+
+## Enabling
+
+| Where | Setting |
+|---|---|
+| Command line | `-m <port>`, `--http_port <port>` |
+| Config file | `http_port: <port>`, `monitor_port: <port>`, `http: "<host>:<port>"` |
+| Refused at startup | `https`, `https_port`, `http_base_path` |
+
+Without a host, the monitor listens on all interfaces (`0.0.0.0`).
+
+## HTTP endpoints
+
+All endpoints answer `GET` only; any other method gets `405 Method Not Allowed`. An unknown path gets
+`404 page not found`. A parameter with a value that does not parse gets `400 Bad Request` with Go's error text (for
+example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are ignored.
+
+| Endpoint | Parameters read | Notes |
+|---|---|---|
+| `/healthz` | none | Always `{"status":"ok"}` while the server runs. nats-server's `js-enabled-only` and similar options are not read. |
+| `/varz` | none | Identity, settings and counters. `version` is the protocol version (`2.16.0`), not nats-ceesafe's own. |
+| `/connz` | `subs` (`1`, `true` or `detail`: include each connection's subscriptions) | Lists every client connection; `offset`, `limit`, `sort`, `state`, `cid` and the other filters are not read. |
+| `/subsz`, `/subscriptionsz` | `subs` (boolean), `offset`, `limit`, `acc` (one account), `test` (a literal subject: only subscriptions that match it) | A `test` that is not a valid publish subject is a `400`. |
+| `/accountz` | `acc` | Without `acc`: the list of account names and the system account. With it: that account's detail. An unknown account is a `400`: `Account X does not exist`. |
+| `/jsz` | none | JetStream totals, `config`, `limits`, `api` counters, and the meta group in a cluster. |
+| `/raftz` | `acc`, `group` | The Raft groups of the account (the system account by default), or one group. `404 No Raft nodes registered` when the server has no Raft group, as on a single server. |
+
+Not served: `/routez`, `/leafz`, `/gatewayz`, `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz`, `/profilez` and the
+index page at `/`.
+
+## System account requests
+
+Made by a user of the system account. Replies are `{"server":{…},"data":{…}}`, or `{"server":{…},"error":{…}}`.
+
+### Server requests
+
+Subscribed as `$SYS.REQ.SERVER.PING.<kind>` (every server answers) and `$SYS.REQ.SERVER.<server id>.<kind>` (one
+server answers). The body may carry the endpoint's options as JSON, and, for `PING`, the filters `server_name`,
+`host` and `tags`.
+
+| Kind | Answer |
+|---|---|
+| `STATSZ` | server statistics (also on `$SYS.REQ.SERVER.PING`) |
+| `VARZ` | as `/varz` |
+| `CONNZ` | as `/connz`; the option `acc` limits it to one account |
+| `SUBSZ` | as `/subsz`; options `subscriptions`, `offset`, `limit`, `account`, `test` |
+| `ACCOUNTZ` | as `/accountz`; the option `account` selects one account |
+| `JSZ` | as `/jsz` |
+| `RAFTZ` | as `/raftz`; options `account`, `group` |
+| `HEALTHZ` | health |
+| `IDZ` | name, host and id |
+| `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | answered with empty lists (`"routes":[]`, empty gateway maps, `"leafs":[]`) |
+
+### Account requests
+
+`$SYS.REQ.ACCOUNT.<account>.<kind>`:
+
+| Kind | Answer |
+|---|---|
+| `CONNZ` | the account's connections |
+| `SUBSZ` | the account's subscriptions |
+| `JSZ` | the account's JetStream usage |
+| `INFO` | the account's details |
+| `STATZ` | the account's statistics; nothing for an account without connections unless `"include_unused":true` (the `PING` form also reads `accounts`, a list of names) |
+| `LEAFZ` | an empty list of leaf nodes |
+| `CONNS` | subscribed for the servers' exchange of connection counts |
+
+### Requests any account may make
+
+Imported into every account automatically:
+
+| Subject | Answer |
+|---|---|
+| `$SYS.REQ.USER.INFO` | the caller's user, account and permissions |
+| `$SYS.REQ.ACCOUNT.PING.CONNZ` | the caller's account's connections |
+| `$SYS.REQ.SERVER.PING.CONNZ` | the same |
+| `$SYS.REQ.ACCOUNT.PING.STATZ` | the caller's account's statistics |
+
+### Claims requests
+
+Answered only with the full directory resolver in operator mode:
+
+| Subject | Purpose |
+|---|---|
+| `$SYS.REQ.ACCOUNT.<account>.CLAIMS.LOOKUP` | fetch an account JWT |
+| `$SYS.REQ.CLAIMS.LIST` | list the stored accounts |
+| `$SYS.REQ.CLAIMS.UPDATE`, `$SYS.REQ.ACCOUNT.<account>.CLAIMS.UPDATE` | store an account JWT (`nsc push`) |
+| `$SYS.REQ.CLAIMS.DELETE` | delete account JWTs |
+| `$SYS.REQ.CLAIMS.PACK` | send the stored JWTs (`nsc pull`) |
+
+### Not answered
+
+`PROFILEZ`, `EXPVARZ`, `IPQUEUESZ`, `KICK`, `LDM` and `RELOAD` have no responder: a request gets "no responders".
+
+## Events
+
+Published in the system account:
+
+| Subject | Event |
+|---|---|
+| `$SYS.ACCOUNT.<account>.CONNECT` | client connected |
+| `$SYS.ACCOUNT.<account>.DISCONNECT` | client disconnected |
+| `$SYS.SERVER.<server id>.CLIENT.AUTH.ERR` | authentication failed |
+| `$SYS.ACCOUNT.<account>.SERVER.CONNS`, `$SYS.SERVER.ACCOUNT.<account>.CONNS` | account connection counts |
+| `$SYS.SERVER.<server id>.STATSZ` | periodic server statistics |
+| `$SYS.SERVER.<server id>.SHUTDOWN` | server stopping |
+| `$SYS.SERVER.<server id>.LAMEDUCK` | server in lame duck mode |

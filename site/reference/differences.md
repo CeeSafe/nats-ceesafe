@@ -1,0 +1,126 @@
+# Differences from nats-server
+
+nats-ceesafe is checked against nats-server by running the same sessions against both and comparing every reply.
+Most replies are the same byte for byte once server ids, nonces and times are set aside. This page lists the places
+where both servers do the same thing but not in the same way, and where the difference has been kept on purpose.
+Features that nats-ceesafe does not have at all are listed separately, in [Not supported yet](/reference/not-supported).
+
+## Version numbers
+
+nats-ceesafe has its own version, 1.0.0, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
+off by the version the server reports, so the protocol version is what they see:
+
+| Where | What it shows |
+|---|---|
+| `INFO` sent to clients | `"version":"2.16.0"` |
+| `/varz` and the system account's `VARZ` and server objects | `"version": "2.16.0"` |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.0 (NATS server 2.16.0)` |
+| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.0 (NATS server 2.16.0)`, and no `Git` line |
+
+`INFO` also has no `go`, `api_lvl` or `xkey` field. The server id has nats-server's form, `N` and 55 base32
+characters, but it is random rather than an nkey.
+
+## Error wording
+
+- **JSON and JWT errors.** Where nats-server passes on an error from Go's JSON decoder or from the jwt library's
+  validation, nats-ceesafe writes its own text in the same place; the message around it is nats-server's. A few
+  JSON and JWT error messages therefore read differently.
+- **Certificate errors** give nats-server's message up to the colon. The reason after it comes from OpenSSL, not
+  from Go's TLS library.
+- **Configuration errors** carry the file name but no line and column numbers:
+  `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`.
+- **Unsupported options** are refused with `... is not supported yet`, where nats-server would accept them.
+
+## Configuration
+
+- **`tls { }` without a certificate** is refused at startup (`missing 'key_file' in TLS configuration`).
+  nats-server starts with it and then fails every TLS handshake.
+- **Integer arrays.** nats-server's configuration lexer rejects an integer straight after `[` (`a=[1, 2]`); this
+  server accepts it.
+- **A size suffix that overflows** 64 bits is an error here; Go wraps around.
+- **Imports are resolved when the configuration is read.** nats-server resolves an account's imports when the account
+  is first used. The result is the same, except for the time checks of a JWT account that only becomes valid later.
+- **`jetstream { strict: false }`** is accepted and ignored. Strict mode is always on.
+
+## Logging
+
+- **No log line for refused clients.** nats-server writes an `[ERR]` line for a failed login (`authentication error`)
+  and for a permissions violation (for example `Publish Violation - Subject "orders.secret"`). nats-ceesafe sends the client the
+  same `-ERR` but writes no `[ERR]` line. With `-D` a failed login shows as
+  `Client connection closed: Authentication Failure`, and with `-V` the `-ERR` sent is traced.
+- **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
+- **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
+- **"error opening file"** for a log file that cannot be opened has no date in front.
+- **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
+  lines, from where nats-server writes them.
+- **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
+- **Client ids start at 1.** In nats-server the internal clients take the first ids.
+- **Routes, gateways and leaf nodes** write fewer and different log lines, and no debug or trace lines.
+
+## Monitoring and system events
+
+- **statsz figures.** The memory and CPU figures differ: there are no `mem`, `cpu` or `gomaxprocs` values to report.
+- **Subscription totals** leave out nats-server's other internal `$SYS` subscriptions. For example, `nats server list`
+  shows 56 subscriptions for nats-ceesafe where nats-server shows 77 for the same setup. `/varz`'s `subscriptions`
+  counts clients' subscriptions.
+- **No match cache.** nats-server caches subject match results; nats-ceesafe does not. `/subsz` reports
+  `num_cache`, `cache_hit_rate`, `max_fanout` and `avg_fanout` as 0.
+- **Fewer fields** in `/varz` and in the server object of system messages, which has no `feature_flags`. Each
+  system message is therefore shorter.
+- **Times are UTC** (`...Z`). nats-server writes some times, such as `/connz`'s `start`, in the server's local zone.
+- **Order of lists.** `/accountz` lists accounts, exports and imports in configuration order; nats-server's order comes
+  from Go maps and varies.
+- **JWT exports in `/accountz`** are listed without their token settings.
+- **A cluster name adopted after start** (from peers) is not in the events' server object; the name configured, or
+  made up at start, is.
+- **HTTP.** The monitoring listener serves one request per connection (`Connection: close`) and answers `GET` only.
+
+## Timing
+
+- **A system answer comes before the PONG.** When a client sends a request to the system account (for example
+  `$SYS.REQ.USER.INFO`) and then `PING`, nats-ceesafe sends the answer before the `PONG`. nats-server answers from a
+  separate send loop, so its answer can come after the `PONG` of the same read. A client that waits for the answer
+  rather than for the `PONG` sees no difference.
+
+## Accounts and JWTs
+
+- **Deleted account tombstones** keep only the account's key and the time of the delete. nats-server keeps the
+  deleted JWT's other claims in the tombstone too.
+- **A JWT that does not decode**: the reason given, and the list of validation issues, are not worded as Go's jwt
+  library words them.
+
+## Clustering
+
+- **Duplicate system routes.** nats-server asks a peer without route pools for a dedicated `$SYS` route once and is
+  refused. nats-ceesafe closes that second connection as a duplicate.
+- **Advertised addresses.** A gateway listening on `0.0.0.0` advertises `0.0.0.0:<port>`, and a leaf node hub on
+  `0.0.0.0` advertises no `leafnode_urls`. nats-server lists the machine's addresses. A leaf reconnects only to its
+  configured URLs.
+- **Ports file.** A listener on `0.0.0.0` is written as `0.0.0.0` in the ports file; nats-server lists each
+  interface.
+- **A replicated stream with a failed expected-last-id check.** nats-server stops the stream when an applied message
+  fails its expected last message id on every member. nats-ceesafe counts it and goes on.
+
+## Performance and resources
+
+Two known limits matter for sizing. Both are planned to go after 1.0.
+
+- **File streams are held in memory as well as on disk.** The file store is built on the memory store's index, so
+  every message of a file stream is in memory too: about 360 bytes for a 128-byte message. 200,000 such messages take
+  79 MB resident, against 43 MB for nats-server. Size the machine's memory for your largest file streams.
+- **One router task.** All core message routing runs in one task. Where nats-server spreads fan-out across cores,
+  nats-ceesafe tops out at about 2.5 to 3 million deliveries a second. One publisher to one subscriber gets about
+  half of nats-server's rate; with many subscribers per process it can be faster.
+
+The 1.0 measurements are in the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.0) and on
+the [Performance](/guide/operations/performance) page.
+
+- **`max_memory_store` on macOS.** With no `max_memory_store`, JetStream's memory limit is three quarters of the
+  machine's memory on Linux, as in nats-server, but 256 MiB on macOS, where the server cannot read the memory size.
+
+## Where these come from
+
+The kept differences are recorded with each step of
+[PLAN.md](https://github.com/CeeSafe/nats-ceesafe/blob/main/PLAN.md) ("Differences kept") and summarised in
+[RELEASE.md](https://github.com/CeeSafe/nats-ceesafe/blob/main/RELEASE.md). How the comparison is run is described
+in [How it is checked](/reference/how-it-is-checked).

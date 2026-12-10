@@ -1,0 +1,237 @@
+# Streams and consumers
+
+This page lists the stream and consumer settings that nats-ceesafe accepts, what each does, and what is refused. The field names are those of the JSON API, which the client libraries and the `nats` CLI use. The examples were run with the `nats` CLI against nats-ceesafe 1.0.
+
+Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer pause_until is not supported yet` (10012). They are never silently dropped.
+
+## A first stream and consumer
+
+```sh
+# A file stream that stores every message published on orders.>
+nats stream add ORDERS --subjects 'orders.>' --storage file --defaults
+
+nats pub orders.new 'order 1'
+
+# A durable pull consumer with explicit acks
+nats consumer add ORDERS PROCESSOR --pull --ack explicit --defaults
+
+# Fetch two messages and acknowledge them
+nats consumer next ORDERS PROCESSOR --count 2
+```
+
+```text
+[09:09:36] subj: orders.new / tries: 1 / cons seq: 1 / str seq: 1 / pending: 2
+
+order 1
+
+Acknowledged message
+```
+
+`nats stream info ORDERS` and `nats consumer info ORDERS PROCESSOR` show the configuration and state. Add `-j` to see the JSON the server returns.
+
+## Stream configuration
+
+### Identity and subjects
+
+| Field | Notes |
+|---|---|
+| `name` | Required. Up to 255 characters, without `.`, `*`, `>`, `\` or `/`. |
+| `description` | Up to 4096 characters. |
+| `subjects` | The subjects stored. Wildcards are allowed. Subjects may not overlap each other or another stream's. When empty (and the stream is not a mirror or has no sources), the stream's name is used. Capturing `>` requires `no_ack`. Subjects that overlap `$JS.>`, `$JSC.>`, `$NRG.>` or `$SYS.>` require `no_ack`. |
+| `metadata` | Free key-value pairs, up to 128 KiB in total. The server adds its own `_nats.*` keys (version and API level). |
+| `no_ack` | Do not send a `PubAck` for published messages. |
+
+### Storage and retention
+
+| Field | Values and notes |
+|---|---|
+| `storage` | `file` (default) or `memory`. |
+| `retention` | `limits` (default), `interest` (kept while some consumer has not acknowledged it) or `workqueue` (removed once acknowledged; its consumers need explicit acks, must deliver all, and may not overlap in what they filter). |
+| `num_replicas` | 1 to 5. Above 1 needs a cluster: a single server answers `replicas > 1 not supported in non-clustered mode` (10074). |
+| `compression` | `none` (default) or `s2`. Compresses the file store's message blocks. |
+| `first_seq` | The sequence of the first message. Not allowed on mirrors. |
+| `persist_mode` | `default` or `async`. `async` is accepted for file streams with one replica, but in 1.0 it behaves the same as `default`. It cannot be changed by an update. |
+| `placement` | Refused on a single server (`stream placement is not supported yet`). In a cluster, it is used to place the stream. See [clustered JetStream](/guide/jetstream/clustered). |
+
+### Limits
+
+| Field | Notes |
+|---|---|
+| `max_msgs` | Most messages kept. `-1` or `0` for no limit. |
+| `max_bytes` | Most bytes kept. Some accounts require it; see [limits](/guide/jetstream/limits). |
+| `max_age` | Oldest message kept, in nanoseconds. At least 100 ms when set. |
+| `max_msgs_per_subject` | Most messages kept for each subject. |
+| `max_msg_size` | Largest message accepted. |
+| `max_consumers` | Most consumers on the stream. |
+| `discard` | `old` (default: drop the oldest message to make room) or `new` (refuse the new message). |
+| `discard_new_per_subject` | With `discard: new` and `max_msgs_per_subject` above 0, refuse a new message only for a subject that is full. |
+| `duplicate_window` | How long `Nats-Msg-Id` values are remembered to drop duplicates. Defaults to 2 minutes, or `max_age` if shorter. At least 100 ms, and not more than `max_age`. |
+| `consumer_limits` | Defaults for the stream's consumers: `inactive_threshold` and `max_ack_pending`. |
+
+### Behaviour flags
+
+| Field | Notes |
+|---|---|
+| `deny_delete` | Refuse message deletes. |
+| `deny_purge` | Refuse purges. Cannot be combined with `allow_rollup_hdrs`. |
+| `allow_rollup_hdrs` | Accept the `Nats-Rollup` header (`sub` or `all`), which replaces earlier messages. |
+| `allow_direct` | Answer direct gets (below). |
+| `mirror_direct` | On a mirror, answer direct gets for the origin stream. |
+| `sealed` | Set by an update. A sealed stream takes no more messages, deletes or purges, and cannot be unsealed. |
+| `allow_msg_ttl` | Accept the `Nats-TTL` header, a per-message time to live. Once on, it cannot be turned off. |
+| `subject_delete_marker_ttl` | When `max_age` removes the last message of a subject, store a delete marker for it that lives this long. At least 1 second. Turns on `allow_msg_ttl` and `allow_rollup_hdrs`. |
+
+### Transforms and republish
+
+`subject_transform` (`src`, `dest`) rewrites the subject of each message as it is stored. `republish` (`src`, `dest`, `headers_only`) publishes a copy of each stored message on another subject. The republish destination may not overlap the stream's own subjects.
+
+Transform destinations use the same mapping functions as nats-server: `$1`-style references, `{{wildcard(1)}}`, `{{partition(3,1)}}`, and the `split`, `splitFromLeft`, `splitFromRight`, `sliceFromLeft`, `sliceFromRight`, `left`, `right` and `random` functions.
+
+```sh
+nats stream add AUDIT --subjects 'in.>' \
+  --transform-source 'in.>' --transform-destination 'stored.>' \
+  --republish-source 'stored.>' --republish-destination 'copy.>' --defaults
+```
+
+### Mirrors and sources
+
+`mirror` makes the stream a read-only copy of another stream. `sources` merges messages from one or more streams into this one. Each source takes `name`, `opt_start_seq`, `filter_subject`, `subject_transforms` and `external` (`api`, `deliver`) for a stream in another account or domain.
+
+A mirror may not have subjects, sources, `first_seq`, message counters, schedules or atomic or batch publishing. `opt_start_time` and `consumer` on a mirror or source are refused as not supported yet.
+
+```sh
+nats stream add ORDERS_COPY --mirror ORDERS --defaults
+```
+
+### Accepted, but not fully implemented
+
+| Field | What happens |
+|---|---|
+| `allow_msg_counter` | Accepted. A message with a `Nats-Incr` header is refused with `message counters is disabled` (10168). |
+| `allow_msg_schedules` | Accepted. A message with a `Nats-Schedule` header is refused with `message schedules is disabled` (10188). |
+| `allow_atomic`, `allow_batched` | Accepted, but atomic and batch publishing are not implemented. |
+| `pedantic` (in the request) | `true` is refused: `stream pedantic is not supported yet`. |
+
+### Publishing headers
+
+A published message can carry these headers, checked in the same order as nats-server:
+
+| Header | Effect |
+|---|---|
+| `Nats-Msg-Id` | Duplicate detection within the duplicate window. A duplicate is acknowledged with `"duplicate": true` and not stored again. |
+| `Nats-Expected-Stream` | Refuse the message if it would go to another stream. |
+| `Nats-Expected-Last-Sequence` | Refuse it unless the stream's last sequence is this one. |
+| `Nats-Expected-Last-Subject-Sequence` | The same for the last message on the subject (or on `Nats-Expected-Last-Subject-Sequence-Subject`). |
+| `Nats-Expected-Last-Msg-Id` | Refuse it unless the last message's id is this one. |
+| `Nats-Rollup` | `sub` or `all`, with `allow_rollup_hdrs`. |
+| `Nats-TTL` | The message's time to live, with `allow_msg_ttl` (for example `30s`, or `never`). |
+
+## Consumer configuration
+
+### Identity and mode
+
+| Field | Notes |
+|---|---|
+| `durable_name`, `name` | A durable consumer has a name and stays until deleted. Without `durable_name`, the consumer is ephemeral. |
+| `description`, `metadata` | Free text, and key-value pairs. |
+| `deliver_subject` | Makes it a push consumer. Without it, the consumer is a pull consumer. |
+| `deliver_group` | For a push consumer, the queue group that shares the deliveries. |
+| `num_replicas`, `mem_storage` | The consumer's replicas (not more than the stream's) and whether its state is kept in memory. |
+| `inactive_threshold` | How long an unused consumer is kept. Ephemerals default to 5 seconds. |
+| `direct` | A push, ephemeral consumer without state, as used by mirrors and sources. |
+
+### Where to start
+
+`deliver_policy` is one of:
+
+| Policy | Starts at |
+|---|---|
+| `all` | The first message (default). |
+| `last` | The last message. |
+| `new` | The next message published. |
+| `by_start_sequence` | `opt_start_seq`. |
+| `last_per_subject` | The last message of each subject. Needs a filter. |
+| `by_start_time` | Not supported: `opt_start_time` is refused as not supported yet. |
+
+`filter_subject` or `filter_subjects` restrict the consumer to some of the stream's subjects. The filters may not overlap.
+
+### Acknowledgements
+
+| Field | Notes |
+|---|---|
+| `ack_policy` | `none`, `all` (acking a message acks every one before it) or `explicit` (each message). `flow_control` is refused as not supported yet. A pull consumer on a work-queue stream needs `explicit`. |
+| `ack_wait` | How long a delivered message waits for its ack before redelivery. |
+| `max_deliver` | Most deliveries of one message. `-1` for no limit. |
+| `backoff` | A list of redelivery delays, used in place of `ack_wait`. `max_deliver` must be larger than the list. |
+| `max_ack_pending` | Most messages delivered and not yet acknowledged. |
+| `sample_freq` | Percentage of acks for which an ack advisory is sent. |
+
+### Push consumers
+
+| Field | Notes |
+|---|---|
+| `idle_heartbeat` | Send a heartbeat status after this long without messages. At least 100 ms. |
+| `flow_control` | Send flow-control messages that the client must answer. |
+| `headers_only` | Deliver the headers and a `Nats-Msg-Size` header, without the payload. |
+| `rate_limit_bps` | Accepted and reported. In 1.0 it does not throttle deliveries. |
+| `replay_policy` | `instant` or `original`. `original` is accepted and reported, but in 1.0 messages are delivered as fast as for `instant`. |
+
+```sh
+nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
+  --ack none --heartbeat 5s --flow-control --defaults
+```
+
+### Pull consumers
+
+| Field | Notes |
+|---|---|
+| `max_waiting` | Most pull requests waiting at once. Default 512. |
+| `max_batch`, `max_expires`, `max_bytes` | Upper bounds on what one pull request may ask for. |
+
+A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, `expires`, `max_bytes`, `no_wait` and `idle_heartbeat`. A request that names a priority group (`group`, `min_pending`, `min_ack_pending`, `id`, `priority`) is answered with `400 Bad Request - Priority Group missing`.
+
+### Not supported
+
+- **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` requests get no answer (`nats consumer pause` times out).
+- **Priority groups.** `priority_groups`, `priority_policy` and `priority_timeout` are refused.
+- **Start by time.** `opt_start_time` is refused.
+
+```text
+$ nats consumer add ORDERS P1 --pull --prioritized-groups g1 --defaults
+nats: error: Consumer creation failed: consumer priority_policy is not supported yet (10012)
+```
+
+## Reading messages directly
+
+`nats stream get ORDERS 1` reads one message through `$JS.API.STREAM.MSG.GET.<stream>`. That request takes `seq`, `last_by_subj`, `next_by_subj`, `start_time` and `no_hdr`. A `batch` or `max_bytes` above 0 is answered with `bad request`.
+
+With `allow_direct: true`, the stream also answers **direct gets** on `$JS.API.DIRECT.GET.<stream>` and `$JS.API.DIRECT.GET.<stream>.<subject>`. The answer is the stored message itself, with `Nats-Stream`, `Nats-Subject`, `Nats-Sequence` and `Nats-Time-Stamp` headers added, or a status message. Direct gets accept batches (`batch`, `max_bytes`) and `multi_last`. The key-value store reads through direct gets.
+
+```sh
+nats req '$JS.API.DIRECT.GET.ORDERS' '{"seq":1}'
+```
+
+## Deleting and purging
+
+```sh
+# Delete one message
+nats stream rmm ORDERS 3 -f
+
+# Remove every message on one subject
+nats stream purge ORDERS --subject orders.new -f
+
+# Remove everything
+nats stream purge ORDERS -f
+```
+
+A purge request takes `filter`, `seq` (remove messages before it) and `keep` (keep the last n). A message delete takes `seq` and `no_erase`. `deny_delete` and `deny_purge` refuse them, and so does a sealed stream.
+
+## Updating
+
+`nats stream edit` and `nats consumer edit` send an update. The server refuses the changes nats-server refuses, among them: changing the storage type, changing the retention to or from `workqueue`, unsealing, cancelling `deny_delete` or `deny_purge`, changing a mirror's configuration, `allow_msg_counter` or `persist_mode`, and turning off `allow_msg_ttl` or `allow_msg_schedules`. Sealing a stream sets `discard: new`, `deny_delete` and `deny_purge`.
+
+## Related pages
+
+- [Key-value and object stores](/guide/jetstream/kv-and-object-store)
+- [Limits](/guide/jetstream/limits)
+- [Not supported](/reference/not-supported)

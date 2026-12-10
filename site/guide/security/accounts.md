@@ -1,0 +1,202 @@
+# Accounts
+
+An account is an isolated subject space. Clients in one account never see messages published in another, even on
+the same subject, unless the two accounts agree to share through an export and an import. Accounts let several
+teams, tenants or applications use one server, or one cluster, without stepping on each other.
+
+This page covers accounts defined in the configuration file. In operator mode, accounts come from JWTs instead; see
+[Operator mode and JWTs](/guide/security/operator-mode).
+
+## The accounts block
+
+```text
+accounts {
+  A: {
+    users: [
+      { user: a1, password: "pw-a1" }
+      { user: a2, password: "pw-a2" }
+    ]
+  }
+  B: {
+    users: [
+      { user: b1, password: "pw-b1", permissions: { publish: "x.>" } }
+    ]
+  }
+}
+
+authorization {
+  users: [ { user: g, password: "pw-g" } ]
+}
+```
+
+- Each key of `accounts` names an account. Its `users` list takes the same entries as the list under
+  `authorization`: names and passwords, nkeys and permissions. See [Authentication](/guide/security/authentication)
+  and [Authorization](/guide/security/authorization).
+- Users listed under `authorization` belong to the global account, `$G`. So do clients when no authentication is
+  configured.
+- User names (and nkeys) must be unique across all accounts.
+- `accounts` may also be a plain list of names, `accounts: [A, B]`, which creates accounts with no users. That is
+  useful for leaf node remotes and for the system account.
+
+An account entry accepts these keys:
+
+| Key | Meaning |
+|---|---|
+| `users` | the account's users |
+| `exports` | subjects this account shares; see [Exports](#exports) |
+| `imports` | subjects this account takes from others; see [Imports](#imports) |
+| `jetstream` | JetStream for the account: `enabled`, `disabled`, or a map of limits; see [Limits](/guide/jetstream/limits) |
+
+`mappings` (and `maps`), `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
+as not supported yet. Any other key is refused as unknown.
+
+## Exports
+
+An export makes subjects of one account available to others. There are two kinds:
+
+- A **stream** export shares messages: importers receive what is published on the subjects.
+- A **service** export shares a request and reply service: importers send requests, the exporting account's
+  subscribers handle them, and the replies find their way back.
+
+```text
+accounts {
+  A: {
+    users: [ { user: a, password: a } ]
+    exports: [
+      { stream: "public.>" }                     # any account may import it
+      { stream: "private.>", accounts: [B] }     # only account B may
+      { service: "req.*" }
+      { service: "report", response: stream }
+      { service: "secret", accounts: [C] }
+    ]
+  }
+}
+```
+
+| Key | Applies to | Meaning |
+|---|---|---|
+| `stream` | stream | the exported subject; wildcards allowed |
+| `service` | service | the exported subject; wildcards allowed |
+| `accounts` | both | the accounts allowed to import it. Without it, the export is public. |
+| `response` (or `response_type`) | service | how many replies a request gets: `single` (the default), `stream` or `chunked` |
+| `threshold` (or `response_threshold`) | service | how long a reply path stays open, as a duration; the default is 2 minutes |
+
+An entry may not mix `stream` and `service`, and a response setting on a stream export is refused. The `latency`,
+`account_token_position` and `allow_trace` keys are refused as not supported yet.
+
+A `single` service gets one reply per request. With `stream` or `chunked`, the replies keep flowing until the
+threshold passes. On the importing side the reply subject is rewritten to an internal `_R_.` subject and mapped back
+to the requester's own reply subject.
+
+## Imports
+
+An import brings an export into the importing account's subject space.
+
+```text
+accounts {
+  B: {
+    users: [ { user: b, password: b } ]
+    imports: [
+      { stream:  { account: A, subject: "public.>" }, prefix: "from_a" }   # appears as from_a.public.>
+      { stream:  { account: A, subject: "private.>" } }                    # appears as private.>
+      { service: { account: A, subject: "req.foo" }, to: "a.req" }         # B publishes to a.req
+      { service: { account: A, subject: "req.*" } }                        # B publishes to req.*
+    ]
+  }
+  C: {
+    users: [ { user: c, password: c } ]
+    imports: [
+      { stream:  { account: A, subject: "public.>" }, to: "pub_a.>" }
+      { service: { account: A, subject: "secret" } }
+    ]
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `stream: { account, subject }` | the exporting account and the subject to import from it |
+| `service: { account, subject }` | the exporting account and the service subject to call |
+| `prefix` | stream imports: a token put in front of the subject. No wildcards. |
+| `to` | the subject in the importing account. For a stream, where messages arrive; for a service, the subject this account's clients send requests to. |
+
+The server checks every import against the exports when it reads the configuration. It refuses to start when:
+
+- the exporting account does not exist (`"A" account not defined for stream import`);
+- no export covers the subject, or the export names other accounts
+  (`Error adding stream import "x": stream import not authorized`);
+- a stream import has both `prefix` and `to`;
+- the wildcards of `to` do not line up with those of the subject;
+- a literal subject is imported onto a wildcard subject (`a wildcard import onto a literal subject is not supported yet`);
+- a subject or `to` uses `$1` style references or `{{...}}` mapping functions
+  (`subject mapping functions are not supported yet`);
+- `share: true` or `allow_trace` is set (`share: false` is accepted).
+
+An import is satisfied by an export of the same subject, or else by the first export whose subject contains it. An
+export of `req.*` therefore satisfies an import of `req.foo`.
+
+## How shared messages behave
+
+- A stream import delivers a copy of each message published on the exported subjects to the importing account's
+  subscribers on the imported subject.
+- A service import forwards a request to the exporting account. If nothing there subscribes to the subject, the
+  requester gets a no-responders reply, as for any request.
+- As in nats-server, a message that arrives through a service import does not go on through stream imports, and an
+  `UNSUB` with a maximum does not limit messages delivered through a stream import.
+- Imports are followed for **one hop only**. If account C imports a service from B, and B's handler for it is itself
+  a service import from A, the request does not travel on from B to A. Build such chains as direct imports from the
+  account that serves them.
+
+## The system account
+
+The server keeps a system account for its own traffic: events such as connects and disconnects, and the requests
+the `nats` CLI and `nsc` send, such as `$SYS.REQ.SERVER.PING`. Users in the system account can send those requests;
+see [Monitoring and the system account](/guide/running/monitoring).
+
+Which account is the system account:
+
+1. the account named by `system_account` (or `system`), which must exist
+   (`error resolving system account: account missing`);
+2. else an account called `$SYS`, if the configuration defines one;
+3. else a `$SYS` account the server creates, with no users.
+
+To use the system account, give it users:
+
+```text
+accounts {
+  SYS: { users: [ { user: admin, password: "pw-admin" } ] }
+  APP: { users: [ { user: app,   password: "pw-app" } ] }
+}
+system_account: SYS
+```
+
+Every other account imports four services from the system account, so that its own users can ask about themselves:
+
+| Subject in each account | Answers |
+|---|---|
+| `$SYS.REQ.USER.INFO` | the calling user's name, account and permissions |
+| `$SYS.REQ.ACCOUNT.PING.CONNZ` | the account's connections |
+| `$SYS.REQ.SERVER.PING.CONNZ` | the account's connections |
+| `$SYS.REQ.ACCOUNT.PING.STATZ` | the account's statistics |
+
+`no_system_account: true` (or `no_system`, `no_sys_acc`) turns the system account off.
+
+## Changing accounts at runtime
+
+A configuration reload cannot add, remove or change accounts, their exports or their imports. It is refused with
+`config reload not supported yet for adding, removing or changing accounts, imports and exports`, and the server
+keeps running with the old configuration. Restart the server to change accounts. Users and permissions inside an
+account can be changed by a reload. In operator mode, accounts change at runtime through claims updates; see
+[Operator mode and JWTs](/guide/security/operator-mode).
+
+## Not supported yet
+
+Refused at startup, with an error naming the option:
+
+- account `mappings` and top-level `mappings` (subject mapping);
+- account `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
+- export `latency`, `account_token_position` and `allow_trace`;
+- import `share: true` and `allow_trace`;
+- `$n` references and `{{...}}` functions in import subjects.
+
+Not followed: chained imports beyond one hop. See [Not supported yet](/reference/not-supported) for the whole list.

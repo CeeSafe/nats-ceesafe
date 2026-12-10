@@ -1,0 +1,317 @@
+# Operator mode and JWTs
+
+In operator mode the server's configuration holds no users and no accounts. It holds the public identity of an
+**operator**, and it trusts any account the operator has signed and any user such an account has signed. Accounts
+and users are JSON Web Tokens (JWTs) signed with Ed25519 nkeys. You create and sign them with `nsc`, and you can
+add, change and remove accounts on a running server without editing its configuration.
+
+nats-ceesafe reads the same JWTs as nats-server and answers the same requests from `nsc`, so an existing `nsc`
+setup can point at it unchanged, within the limits listed at the end of this page.
+
+## The chain of trust
+
+| Entity | Signed by | Holds |
+|---|---|---|
+| Operator | itself | its signing keys, the system account, an optional server version requirement |
+| Account | the operator or one of its signing keys | limits, exports, imports, signing keys, revocations, default permissions |
+| User | the account or one of its signing keys | permissions and limits, or nothing when a scoped signing key supplies them |
+
+A user connects with its JWT and signs the nonce from the server's `INFO` with its private key. A `.creds` file,
+as `nsc` writes it, holds both. The server checks, in order:
+
+1. the user JWT decodes, is a user JWT, and is within its `nbf` and `exp` times;
+2. its account is known, and the account JWT is valid, is not before its start time and has not expired;
+3. the user was signed by the account's key, by one of its signing keys (the user JWT then names the account as
+   `issuer_account`), or by a scoped signing key;
+4. the user is not revoked by the account;
+5. the user is not restricted to source networks or times of day, does not require a proxy, and its allowed
+   connection types (if any) include `STANDARD`;
+6. the signature of the nonce is right, unless the user is a bearer token and the account allows bearer tokens.
+
+Any failure is an `Authorization Violation`.
+
+## A worked example with nsc
+
+This sets up an operator, an account and a user with `nsc`, starts the server with a directory resolver, and pushes
+the account to it.
+
+### 1. Create the operator, an account and a user
+
+```sh
+nsc add operator --generate-signing-key --sys --name demo
+nsc edit operator --account-jwt-server-url nats://127.0.0.1:4222
+nsc add account app
+nsc edit account app --js-enable 1      # optional: JetStream for the account
+nsc add user --account app alice
+```
+
+`--sys` creates the system account `SYS` with a user `sys`. The account server URL is where `nsc push` and
+`nsc pull` will connect.
+
+### 2. Generate the server configuration
+
+```sh
+nsc generate config --nats-resolver --sys-account SYS > server.conf
+```
+
+The file holds the operator JWT, the system account's public key, a directory resolver and the system account's JWT
+as a preload. Without the comments `nsc` adds, it looks like this (JWTs shortened):
+
+```text
+operator: eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOi...
+system_account: AB6RES7YGXMQW2RIM5TMGE4ZG3IOSKOGBFS3NK62AELNPTTKIWSTFAVP
+
+resolver {
+    type: full
+    dir: './jwt'
+    allow_delete: false
+    interval: "2m"
+    timeout: "1.9s"
+}
+
+resolver_preload: {
+    AB6RES7YGXMQW2RIM5TMGE4ZG3IOSKOGBFS3NK62AELNPTTKIWSTFAVP: eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ...
+}
+```
+
+### 3. Start the server
+
+```sh
+nats-ceesafe -c server.conf -js
+```
+
+The resolver's directory, `./jwt` here, is created if it does not exist. The preloaded system account JWT is
+written into it.
+
+### 4. Push the accounts
+
+```sh
+nsc push --all
+```
+
+```text
+[ OK ] push app to nats-server with nats account resolver:
+       [ OK ] pushed "app" to nats-server NEWXOW36...: jwt updated
+       [ OK ] pushed to a total of 1 nats-server
+```
+
+Each account JWT is now a file `<account public key>.jwt` in the directory, and the account is live.
+
+### 5. Connect as the user
+
+`nsc add user` printed the path of alice's `.creds` file. Use it:
+
+```sh
+nats --creds /path/to/creds/demo/app/alice.creds pub hello world
+```
+
+### 6. Change things while the server runs
+
+```sh
+nsc edit account app --conns 2 && nsc push -a app          # a new connection limit, in force at once
+nsc revocations add-user --account app --name alice
+nsc push -a app                                            # alice is now refused
+nsc pull --all                                             # copy the server's JWTs back into nsc
+```
+
+To delete accounts from the server with `nsc push --prune`, set `allow_delete: true` in the resolver block first.
+
+## Configuration
+
+### operator
+
+```text
+operator: "/etc/nats/operator.jwt"      # a file holding the operator JWT
+operator: eyJ0eXAiOiJKV1Qi...           # or the JWT itself
+```
+
+`operators` is accepted as the key's name too, and the value may be a list, but it must hold exactly one operator
+(`only one operator is supported yet`). The JWT must be a self-signed operator JWT.
+
+With an operator, the configuration may not define users (`operators do not allow users to be configured
+directly`), tokens, or accounts (`operators do not allow Accounts to be configured directly`). `trusted` and
+`trusted_keys` are refused as not supported yet.
+
+The operator JWT's settings that the server honours:
+
+- **Signing keys.** Accounts signed by any of them are trusted.
+- **`strict_signing_key_usage`.** Accounts must be signed by a signing key, not by the operator's own key.
+- **`system_account`.** Used when the configuration does not name one. If both name one, they must be the same
+  (`system_account in config and operator JWT must be identical`).
+- **`assert_server_version`.** The server refuses to start if it requires a later version than `2.16.0`, the
+  NATS server version this server reports.
+
+### system_account
+
+The public key of the system account. A directory resolver requires one, from the configuration or the operator
+JWT: its claims requests are answered in the system account. See
+[Monitoring and the system account](/guide/running/monitoring).
+
+### The MEMORY resolver
+
+```text
+operator: "/etc/nats/operator.jwt"
+system_account: AAFZUHBYJG2AE6QBWDTRCU6FI2IOYPWFA6UOKRR3YTCTUQJOE5Z4ZQ3F
+resolver: MEMORY
+resolver_preload: {
+  AAFZUHBYJG2AE6QBWDTRCU6FI2IOYPWFA6UOKRR3YTCTUQJOE5Z4ZQ3F: eyJ0eXAiOiJKV1Qi...
+  ADF3P53UTJLRNWISRYZ733UKNTTX2HQGQCOG6PQTTZCT2JG3NDJEFDIU: eyJ0eXAiOiJKV1Qi...
+}
+```
+
+The accounts are the ones in `resolver_preload`, each keyed by its public key. They are fixed for the life of the
+server: claims requests are not answered with a MEMORY resolver. An account JWT that does not decode, is not signed
+by the operator, or uses a feature this server does not have stops the server at startup.
+
+`resolver: MEM` works too; any value containing `mem`, in any case, selects this resolver.
+
+### The directory resolver
+
+```text
+resolver {
+  type: full
+  dir: "/data/jwt"
+  allow_delete: true
+  hard_delete: false
+  limit: 10000
+  timeout: "1.9s"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `type` | `full`. (`mem` or `memory` here selects the MEMORY resolver; `cache` is refused.) |
+| `dir` | where account JWTs are kept, one `<key>.jwt` file each. Required; created with its parents if missing. |
+| `allow_delete` | lets the operator delete accounts with a claims delete request (`nsc push --prune`). Default `false`. |
+| `hard_delete` | with `allow_delete`, removes deleted JWTs outright. Without it, a deleted account leaves a `<key>.jwt.deleted` tombstone, which stops the same JWT being pushed again. Setting it without `allow_delete` is refused. |
+| `limit` | the most JWT files the directory may hold; an update that would add one more is refused with `jwt store is full` |
+| `timeout` | how long a login for an unknown account waits before it is refused; default `1.9s` |
+| `interval` | accepted, but there is no periodic exchange of JWTs between servers |
+
+`ttl` is refused (`FULL does not accept ttl`). The keys are read in lower case only.
+
+At startup, each `resolver_preload` JWT is written into the directory unless the file there is newer, then every
+`.jwt` file in the directory is loaded. A file that does not decode, is not trusted, or uses a feature this server
+does not have, gives an account that no one can log in to; the server still starts.
+
+An account the directory does not hold is not fetched from other servers. A user of such an account is refused
+after the resolver's `timeout`.
+
+## Claims requests at runtime
+
+With a directory resolver, the server answers these requests in the system account:
+
+| Subject | What it does |
+|---|---|
+| `$SYS.REQ.CLAIMS.UPDATE` | stores an account JWT, for any account (`nsc push`) |
+| `$SYS.REQ.ACCOUNT.<key>.CLAIMS.UPDATE` | stores the JWT of account `<key>` |
+| `$SYS.ACCOUNT.<key>.CLAIMS.UPDATE` | the same, as a plain publish |
+| `$SYS.REQ.ACCOUNT.<key>.CLAIMS.LOOKUP` | returns the stored JWT of account `<key>` |
+| `$SYS.REQ.CLAIMS.LIST` | lists the stored account keys |
+| `$SYS.REQ.CLAIMS.PACK` | returns every stored JWT (`nsc pull`) |
+| `$SYS.REQ.CLAIMS.DELETE` | deletes accounts; needs `allow_delete` and a request signed by the operator (`nsc push --prune`) |
+
+An update is checked the way nats-server checks it. It must be a valid account JWT, signed by the operator or one of
+its signing keys (only a signing key under `strict_signing_key_usage`), for the account named in the subject. An
+older JWT does not replace a newer one, and a tombstone blocks a JWT issued before the delete. The answer says
+`jwt updated`, or why not. The system account itself cannot be deleted.
+
+### What an update does to connected clients
+
+When an account's JWT changes, its connected clients are checked again:
+
+- a user that is now revoked gets `-ERR 'User Authentication Revoked'` and is closed;
+- a bearer-token user, when the account now disallows bearer tokens, gets `-ERR 'Authorization Violation'` and is
+  closed;
+- a user whose signing key was removed from the account, or whose scoped signing key's template changed, is closed;
+- clients over a lowered connection limit get `-ERR 'maximum account active connections exceeded'` and are closed;
+- the account's imports and exports, and the JetStream limits from the JWT, take effect at once.
+
+A connected client's payload and subscription limits, and a changed account expiry, stay as they were when the
+client connected. They apply to the client's next connection.
+
+## Account JWTs
+
+What the server reads from an account JWT:
+
+- **Signing keys**, plain or scoped (see [below](#scoped-signing-keys)).
+- **Revocations**: a user key, or `*` for every user, revoked for JWTs issued at or before a time.
+- **Limits**: `conn` (connections), `subs` (subscriptions per connection), `payload` (largest message),
+  `disallow_bearer`, the counts of `imports` and `exports` and whether exports may use `wildcards`, and the JetStream
+  limits (`mem_storage`, `disk_storage`, `streams`, `consumer`, `max_ack_pending`, and per-replica tiers). A missing
+  `conn` is read as zero connections, as nats-server reads it.
+- **Default permissions**, for users that have none of their own.
+- **Exports and imports**, public or private. A private export is imported with an activation token, which must be
+  signed by the exporting account (or one of its signing keys), be within its times and not be revoked by the export.
+  `account_token_position` is honoured in JWT exports. An import that is not authorized, or whose subjects do not
+  fit, is left out, and the rest of the account works.
+- **Tags** and the account's name, for scoped signing key templates.
+
+An account JWT with subject mappings, external authorization (auth callout), message tracing, latency tracking on an
+export, or `$n` or `{{...}}` mapping functions in an import, is not supported. With a MEMORY resolver the server
+refuses to start (`account JWT <key>: subject mappings are not supported yet`); with a directory resolver the account
+cannot be used, and a claims update is answered with `jwt validation failed`.
+
+## User JWTs
+
+What the server reads from a user JWT:
+
+- **Permissions**: `pub` and `sub` allow and deny lists, and `resp` (allow responses, with a maximum and a time to
+  live). Without them, the account's default permissions apply. See [Authorization](/guide/security/authorization).
+- **Limits**: `subs` and `payload`. The lower of the user's and the account's limit applies.
+- **`bearer_token`**: no nonce signature needed, unless the account disallows bearer tokens.
+- **`exp`**: the connection is closed at the user's or the account's expiry, with `-ERR 'User Authentication
+  Expired'` or `-ERR 'Account Authentication Expired'`.
+- **`allowed_connection_types`**: every client of this server counts as `STANDARD`. A user whose list is not empty
+  and leaves out `STANDARD` is refused.
+
+Users with `src` (source networks) or `times` (time-of-day windows) restrictions are refused, since the server does
+not check those restrictions yet. Users with `proxy_required` are refused too. The user `data` limit and the
+account `leaf` limit are not read.
+
+## Scoped signing keys
+
+A scoped signing key carries a template, and every user it signs gets the template's permissions and limits instead
+of its own. The user JWT must set no permissions or limits of its own, or it is refused.
+
+The template's subjects may contain functions, filled in from the user and its account:
+
+| Function | Value |
+|---|---|
+| `{{name()}}` | the user's name |
+| `{{subject()}}` | the user's public key |
+| `{{account-name()}}` | the account's name |
+| `{{account-subject()}}` | the account's public key |
+| `{{tag(x)}}` | the value of the user's tag `x:value`; one subject per matching tag |
+| `{{account-tag(x)}}` | the same, from the account's tags |
+
+An unknown function refuses the user. In a deny list, a subject that cannot be filled in (for example, a tag the user
+does not have) refuses the user. In an allow list, it is left out, and an allow list left empty allows nothing.
+
+With `nsc`, continuing the example above:
+
+```sh
+nsc edit account app --sk generate                  # prints the new signing key, A...
+nsc edit signing-key --account app --sk <signing key> --role team \
+    --allow-pub "team.{{tag(team)}}.>" --allow-sub "team.{{tag(team)}}.>"
+nsc add user --account app --name bob --private-key <signing key> --tag team:blue
+nsc push -a app
+```
+
+Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a permissions violation.
+
+## Not supported yet
+
+| Item | What happens |
+|---|---|
+| `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
+| `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
+| more than one operator | refused at startup: `only one operator is supported yet` |
+| `trusted`, `trusted_keys` | refused at startup |
+| account JWTs with mappings, auth callout, tracing, export latency, import mapping functions | refused at startup (MEMORY), or the account is unusable (directory) |
+| users with `src` or `times` | refused at login |
+| fetching unknown accounts from other servers, periodic resolver sync | not done |
+| a connected client's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |
+| imports chained beyond one hop | not followed |
+
+See [Not supported yet](/reference/not-supported) for the whole list.

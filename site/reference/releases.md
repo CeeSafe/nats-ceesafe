@@ -1,0 +1,61 @@
+# Releases
+
+nats-ceesafe's version numbers are its own. Whatever the release, the server advertises protocol version `2.16.0`
+to clients, the version of the nats-server it follows. Each release is a boundary between phases of the port
+described in [PLAN.md](https://github.com/CeeSafe/nats-ceesafe/blob/main/PLAN.md), so what it holds was checked by
+that phase's completion criteria.
+
+## All releases
+
+| Release | Date | What it held | Docker image |
+|---|---|---|---|
+| [1.0.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.0) | 2026-12-10 | No new protocol features. Performance work, and the every-release gates run in full on macOS and Linux, with the faults they found fixed. | `vkuttyp/nats-ceesafe:1.0.0` |
+| [0.4.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.4.0) | 2026-12-09 | Operations: logging options, signals and lame duck mode, the real JetStream memory limit on Linux; and the fixes from fuzzing, crash recovery and the 24-hour soak. | `vkuttyp/nats-ceesafe:0.4.0` |
+| [0.3.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.3.0) | 2026-12-07 | Clustered JetStream completed (the remaining meta group work, META.RESCUE, snapshots and restore, JetStream in operator mode, domains over leaf nodes), MQTT 3.1.1 and WebSocket. | `vkuttyp/nats-ceesafe:0.3.0` |
+| [0.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.1.0) | 2026-12-05 | Preview. Core NATS, security, operations, routes, leaf nodes, gateways, and JetStream on one server (memory and file stores, compression, encryption, streams, consumers, direct get, transforms, TTLs, mirrors and sources, KV and object store). Clustered JetStream shipped as experimental. | `vkuttyp/nats-ceesafe:0.1.0` |
+
+There is no 0.2.0. Its planned contents, the rest of clustered JetStream, were finished in the same days as MQTT and
+WebSocket, and were checked and released together in 0.3.0.
+
+Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
+it was built with, and how it was checked.
+
+## 1.0.0 highlights
+
+### Faster
+
+- **JetStream publishes.** On Linux (8 cores, 128-byte messages, 256 in flight), a single server with a file stream
+  went from 21.8k to 149k messages a second (nats-server: 159k). An R3 cluster went from 4.2k to 49–66k (nats-server:
+  95–104k). The JetStream task now handles all waiting messages in one turn, consecutive appends to a block are one
+  write, and a stream leader sends a turn's messages to its followers together.
+- **Core messaging.** Less work per message in hashing, file paths, connection lookups and internal maps. Server
+  CPU time for the core benchmark fell from 9 s to 6 s (nats-server: 14 s).
+
+[Performance](/guide/operations/performance) has the full tables.
+
+### Fixed
+
+- The `nats` CLI's consumers and object stores were refused, because of how it encodes an unset pause time and an
+  empty placement. Both are now read as nats-server reads them.
+- After a claims update (`nsc push`), every account lost its system imports and JWT imports until a restart.
+- An account JWT with a connection limit of zero let clients in.
+- `nsc pull` timed out; `$SYS.REQ.CLAIMS.PACK` is now answered.
+- A `max_payload` above `max_pending` was accepted; it is now refused, and a `max_payload` above 64 MiB is refused
+  as not supported.
+- `-t` printed the usage; it is now refused with a clear error.
+- On Linux, a client refused at `max_connections` could miss the error. The server now drains for up to 250 ms
+  before closing, so the client reads `maximum connections exceeded`.
+- `$SYS.REQ.USER.INFO` now gives a JWT user's `user_name`.
+
+### Known limits
+
+- File streams are held in memory as well as on disk: about 360 bytes per 128-byte message.
+- All core routing runs in one task, which tops out at about 2.5 to 3 million deliveries a second.
+
+Both are explained in [Production checklist](/guide/operations/production). A disk-backed file store and a sharded
+router are planned after 1.0.
+
+### Built with
+
+ceesafec v0.95.66, CeeSafeLibs at commit `02964bcd891cc9314694df24bcb07eb40f5fb599`, and OpenSSL 3. It follows
+nats-server at commit `4d45963`.
