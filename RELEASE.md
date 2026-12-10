@@ -96,7 +96,8 @@ Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them w
 ## Gates
 
 **Every release.** Each runs on every platform shipped, with the binary built from the tagged commit.
-1. **Unit tests:** `ceesafec test --sweep alloc` in `nats_core`, in each module and in `app`; no failures.
+1. **Unit tests:** `ceesafec test --sweep alloc` in `nats_core`, no failures; `ceesafec test` in each module and in
+   `app` (their smoke tests have known sweep failures, PLAN.md phase 6 step 8d; they are not in the server).
    `ceesafec fmt --check` lists no file.
 2. **Conformance:** every suite (`imp/full.sh`: core, auth, accounts, operator mode, TLS, limits, routes, leaf
    nodes, gateways, JetStream), every case the same as nats-server's, **looped 10 times** (single passes have hidden

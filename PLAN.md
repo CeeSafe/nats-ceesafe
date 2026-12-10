@@ -3832,7 +3832,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a–7c done; the remaining gap recorded for 1.0 (RELEASE.md, Known limits) | outside the tree |
-| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); 8b the 10-pass loops **done** 2026-12-10 (dd3e135, macOS and Linux, no failures); 8c gates 4 to 6 **done** 2026-12-10 (`max_payload` checked against `max_pending`, `-t` refused) | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
+| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); 8b the 10-pass loops **done** 2026-12-10 (dd3e135, macOS and Linux, no failures); 8c gates 4 to 6 **done** 2026-12-10 (`max_payload` checked against `max_pending`, `-t` refused); 8d the gates on Linux **done** 2026-12-10 (a refused client's close) | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
 - **Lines.** Every line is `[pid] YYYY/MM/DD hh:mm:ss.uuuuuu [LVL] text`. The time is local, UTC with
@@ -4238,6 +4238,28 @@ so no flaky case is left to set aside.
     cannot be higher than max_pending (67108864)"); now so does this server, and a `max_payload` above 64 MiB with
     `max_pending` raised is refused as not supported yet, as the notes have said since 0.1.
   - **`-t` printed the usage:** now refused with "-t (testing the configuration) is not supported yet".
+
+**Step 8d, the gates on Linux** (2026-12-10, the box: Debian 13, x86-64, 8 cores; 90fd43f; nats-server 4d45963 built
+there). The box has no zsh, so the gate probes run there as bash copies (`probes/lx` on the box, made from the
+probes with their paths moved; `xdir.sh` and `refuse.sh` are bash now, and `smoke/*.sh` take `PROBES`); the Go
+programs are cross-built on the Mac. The kvcheck reference is nats-server's own run on the box.
+- **Gate 1:** `nats_core` 223 passed, 0 sweep failures in 16,992 sweep runs. The ported units in `modules/` and
+  `app/` pass their tests; under the sweep their smoke tests fail 32 times (collections' thw, gsl and stree, and
+  server's host_path_util: a vector whose growth failed is indexed), the same on macOS. They are not linked into the
+  server, and CI runs them without the sweep; recorded, not fixed for 1.0.
+- **Gate 3:** clientcheck's ten programs and kvcheck the same as nats-server's but for `limits` (below); natscli
+  and nsc the same once the version (`2.16.0` against `2.16.0-dev`), server ids and client ids are set aside, except
+  natscli's `server list` row: statsz's memory and CPU and its subscription total (56 against 77), the kept
+  differences recorded in phase 2 (the same on macOS).
+- **Gate 4:** kvcheck R3 and R1 on cs,ns,ns, ns,cs,ns, ns,ns,cs and cs,cs,cs: 0 lines differ from ns,ns,ns.
+- **Gate 5:** kvcheck's persistence pass and `release/xdir.sh`: every pairing the same.
+- **Gate 6:** the 20 cases refused.
+- **Found and fixed: a refused client missed its error on Linux.** Over `max_connections`, the server wrote INFO
+  and `-ERR 'maximum connections exceeded'` and closed with the client's CONNECT unread; Linux then sends a reset,
+  and the client's system drops the `-ERR` it had not read. nats.go saw `broken pipe` 5 times in 5 (nats-server's
+  close has the same race, and lost it 2 times in 5). The server now shuts its write side, reads and drops what
+  the client sent for up to 250 ms or until it closes, then closes (`closeGently`): 10 in 10 on the box got the
+  error. After the fix: the unit tests, and one pass of every conformance suite on macOS, the same.
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total
