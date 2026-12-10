@@ -4446,6 +4446,15 @@ Checked: a unit test against Go's text for ten addresses (`ipv6Text`), a client 
 Found, not changed here: the listeners' start lines come in another order than nats-server's (monitor, gateway,
 websocket, leaf, MQTT, client, route).
 
+**Step 16: start lines in nats-server's order.** The listeners' lines come in Start's order: monitor, gateway,
+websocket (and its TLS warning), leafnode, MQTT, client, route (StartRouting waits for the client port). Before:
+websocket, MQTT, monitor, route, leafnode, gateway, client. The ports are bound where they were; only their lines
+moved. And the banner has checkAuthforWarnings' `[WRN] Plaintext passwords detected, use nkeys or bcrypt` after the
+`ID:` line, when the single user's or a listed user's password is not a bcrypt hash (nkey users have none).
+Checked: every listener on `::`, with and without clustered JetStream (the lines the same, in order); the warning
+against nats-server for a plaintext user, a bcrypt one, an nkey user, an account's user, no users, and `--pass`.
+Left: clustered JetStream's `Waiting for routing to be established...`.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
