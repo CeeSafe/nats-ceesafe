@@ -4413,6 +4413,18 @@ one; and with ignore_discovered_servers), five runs the same; by hand, both spok
 advertised bare address to a hub with leaf credentials. Left: a hub of ours on 0.0.0.0 still advertises no
 `leafnode_urls` (no way to list the machine's addresses yet), and leafnodes `advertise` is not used.
 
+**Step 13: host names.** A listener's `host` may be a name, as in nats-server: the client, route, gateway, leaf,
+monitoring, websocket and MQTT listeners resolve it (`bindHost`, net.Listen's choice: the first IPv4 address, else
+the first), the client port's before the workers start (`Async.run`). Before, `host: localhost` stopped the server.
+Route and gateway URLs with names are dialed too (`dialHost`, as leafs did): before, only leafs resolved names, so
+`routes: ["nats://peer:6222"]` never connected. A gateway resolves first and dials one address at random
+(getRandomIP), naming it in its "Connecting to" line; a name with no address gives nats-server's errors ("Error
+getting IP for explicit gateway", `lookup for host "x": lookup x: no such host`). Checked: each listener on
+`localhost` against nats-server (the same address bound, the same start lines), a route and a gateway dialed through
+`localhost` URLs (4 routes and 1 gateway, as nats-server; the previous build made none), the errors for an unknown
+name (the same three lines), a unit test (`bindHostResolvesNames`). Left: the client port's start error is a plain
+message, not nats-server's `[FTL]` line.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

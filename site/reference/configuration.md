@@ -39,7 +39,7 @@ This page lists every key the server reads from a configuration file, block by b
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `port` | integer | `4222` | The port clients connect to. Must be in the range 0 to 65535; `-1` (a random port) is refused as out of range. |
-| `host` / `net` | string | `0.0.0.0` | The address the client listener binds to. |
+| `host` / `net` | string | `0.0.0.0` | The address or host name the client listener binds to. A name is resolved at start, and its first IPv4 address (else its first) is used, as nats-server does. |
 | `listen` | string or integer | | `host:port` (IPv6 in brackets, such as `[::1]:4222`) or just a port. Sets `host` and `port` together. |
 | `server_name` | string | the server ID | The server's name, shown in monitoring and used by clustering. It may not contain spaces. Clustered JetStream and MQTT with a cluster or gateway need it. |
 | `server_tags` | string or list | none | Tags for JetStream placement. Each tag is trimmed and lower-cased, and repeats are dropped. |
@@ -323,7 +323,7 @@ cluster {
 | `name` | string | made up | The cluster's name. It may not contain spaces or new lines. Clustered JetStream requires it. If a gateway is configured, it must match the gateway's `name`. |
 | `listen` | string or integer | | `host:port` or a port for the route listener. |
 | `port` | integer | none | The route port. Without a port the server accepts no routes. |
-| `host` / `net` | string | `0.0.0.0` | The route listener's address. |
+| `host` / `net` | string | `0.0.0.0` | The route listener's address or host name. |
 | `routes` | list | none | URLs of servers to connect to, such as `nats-route://user:pass@host:6222`. |
 | `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `nkeys` and `token` are errors, and any other key is **refused**. |
 | `tls` | map | none | TLS for routes. See [`tls`](#tls); `insecure` is allowed here. |
@@ -377,7 +377,7 @@ gateway {
 | `name` | string | | This cluster's gateway name. Required when there is a port. It may not contain spaces, and must match `cluster.name` if that is set. |
 | `listen` | string or integer | | `host:port` or a port. |
 | `port` | integer | none | The gateway port. |
-| `host` / `net` | string | `0.0.0.0` | The gateway listener's address. |
+| `host` / `net` | string | `0.0.0.0` | The gateway listener's address or host name. |
 | `tls` | map | none | TLS for gateway connections. See [`tls`](#tls). |
 | `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `nkeys` and `token` are errors; any other key is **refused**. |
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
@@ -404,7 +404,7 @@ leafnodes {
 | --- | --- | --- | --- |
 | `listen` | string or integer | | `host:port` or a port. |
 | `port` | integer | none | The port leaf nodes connect to. |
-| `host` / `net` | string | `0.0.0.0` | The leaf node listener's address. |
+| `host` / `net` | string | `0.0.0.0` | The leaf node listener's address or host name. |
 | `authorization` | map | none | Who may connect as a leaf node. See below. |
 | `tls` | map | none | TLS for accepted leaf node connections. See [`tls`](#tls). |
 | `compression` | string, boolean or map | `s2_auto` | See [compression](#compression). |
@@ -500,7 +500,7 @@ websocket {
 | --- | --- | --- | --- |
 | `listen` | string or integer | | `host:port` or a port. |
 | `port` | integer | none | The WebSocket port. `-1` picks a free port. |
-| `host` / `net` | string | `0.0.0.0` | The listener's address. |
+| `host` / `net` | string | `0.0.0.0` | The listener's address or host name. |
 | `advertise` | string | none | The `host:port` advertised to clients. |
 | `tls` | map | none | TLS for WebSocket connections. See [`tls`](#tls). |
 | `no_tls` | boolean | `false` | Run without TLS. Either `tls` or `no_tls: true` is required. Without TLS the server logs a warning. |
@@ -532,7 +532,7 @@ mqtt {
 | --- | --- | --- | --- |
 | `listen` | string or integer | | `host:port` or a port. |
 | `port` | integer | none | The MQTT port. `-1` picks a free port. |
-| `host` / `net` | string | `0.0.0.0` | The listener's address. |
+| `host` / `net` | string | `0.0.0.0` | The listener's address or host name. |
 | `tls` | map | none | TLS for MQTT connections. See [`tls`](#tls). |
 | `authorization` / `authentication` | map | none | Credentials for MQTT clients in place of the server's: `user` / `username`, `pass` / `password`, `token`, `timeout` (seconds). A user or token here cannot be combined with configured `users`. |
 | `no_auth_user` | string | none | The user for MQTT clients that send no credentials. It must be a configured user. |
