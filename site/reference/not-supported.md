@@ -187,7 +187,8 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `$SYS.REQ.SERVER.PING.ROUTEZ`, `.GATEWAYZ`, `.LEAFZ` (and the per-server and account forms) | Answered with empty lists, also in a cluster |
 | `/connz` `state=closed` or `state=any` (closed connections), `sort=stop`, `sort=reason` | Refused (400): closed connections are not kept |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
-| `/jsz`'s query parameters (`acc`, `streams`, `consumers` and the rest) | Not read |
+| `/jsz`'s `direct-consumers` | Not read: direct consumers are not listed |
+| the system `JSZ` request's options (`accounts`, `streams`, ...) | Not read: the totals only, as `/jsz` without options |
 
 ## Logging
 

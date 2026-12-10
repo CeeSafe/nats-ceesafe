@@ -1141,6 +1141,90 @@ async fn accountz(
 
 /// /jsz and /raftz, rendered by the router (it has JetStream's report and the servers' names); /raftz without a
 /// Raft group is HandleRaftz's 404.
+/// What /jsz asks for (JSzOptions), after Jsz's defaults: consumers implies streams, and streams without acc
+/// implies accounts.
+public struct JszQuery {
+    public account: String;
+    public accounts: bool;
+    public streams: bool;
+    public consumers: bool;
+    public config: bool;
+    public leaderOnly: bool;
+    public offset: u64;
+    public limit: u64;
+    public raft: bool;
+    public streamLeaderOnly: bool;
+}
+
+/// /jsz's answer: 200 with the report, or 400 with Jsz's error ("filtered response: not leader").
+public struct JszReply {
+    public ok: bool;
+    public body: Vector<u8>;
+}
+
+/// HandleJsz's parameters, in its order; an error is the 400's text.
+public fn jszQuery(query: StringView) -> Result<JszQuery, String> {
+    var q = JszQuery {
+        account: String.create(),
+        accounts: false,
+        streams: false,
+        consumers: false,
+        config: false,
+        leaderOnly: false,
+        offset: 0,
+        limit: 1024,
+        raft: false,
+        streamLeaderOnly: false,
+    };
+    var flags = [false, false, false, false, false];
+    let names = ["accounts", "streams", "consumers", "direct-consumers", "config"];
+    for (i in 0..names.length) {
+        let text = queryValue(query, names[i]) ?? String.create();
+        match (parseBool(text.view())) {
+            Some(b) => { flags[i] = b; }
+            null => { return Err(decodeError("boolean", names[i], "ParseBool", text.view())); }
+        }
+    }
+    var numbers = [0i64, 0i64];
+    let numberNames = ["offset", "limit"];
+    for (i in 0..2) {
+        let text = queryValue(query, numberNames[i]) ?? String.create();
+        if (text.view().length() > 0) {
+            match (text.view().parseInt<i64>()) {
+                Some(n) => { numbers[i] = n; }
+                null => { return Err(decodeError("int", numberNames[i], "Atoi", text.view())); }
+            }
+        }
+    }
+    var more = [false, false, false];
+    let moreNames = ["leader-only", "raft", "stream-leader-only"];
+    for (i in 0..moreNames.length) {
+        let text = queryValue(query, moreNames[i]) ?? String.create();
+        match (parseBool(text.view())) {
+            Some(b) => { more[i] = b; }
+            null => { return Err(decodeError("boolean", moreNames[i], "ParseBool", text.view())); }
+        }
+    }
+    q.account = queryValue(query, "acc") ?? String.create();
+    q.accounts = flags[0];
+    q.streams = flags[1];
+    q.consumers = flags[2];
+    q.config = flags[4];
+    q.leaderOnly = more[0];
+    q.raft = more[1];
+    q.streamLeaderOnly = more[2];
+    q.offset = if (numbers[0] < 0) 0 else truncate<u64>(numbers[0]);
+    // Only 0 means the default; a negative limit turns the paging off (Jsz pages only when the limit is positive).
+    q.limit = if (numbers[1] == 0) 1024 else if (numbers[1] < 0) 18446744073709551615 else truncate<u64>(numbers[1]);
+    if (q.consumers) {
+        q.streams = true;
+    }
+    if (q.streams && q.account.view().length() == 0) {
+        q.accounts = true;
+    }
+    return Ok(q);
+}
+
 async fn jszOf(
     commands: borrow Channel<Batch>,
     raft: bool,
@@ -1152,6 +1236,13 @@ async fn jszOf(
     };
     let account = queryValue(query, "acc") ?? String.create();
     let group = queryValue(query, "group") ?? String.create();
+    if (!raft) {
+        let q = match (jszQuery(query)) {
+            Ok(q) => q,
+            Err(m) => { return Ok(badRequest(borrow m)); }
+        };
+        return await jszWith(commands, q);
+    }
     var cmds = Vector<Cmd>.create();
     match (cmds.push(Cmd.Jsz(raft, account, group, reply.clone()))) {
         Ok() => {}
@@ -1164,6 +1255,28 @@ async fn jszOf(
     return match (await reply.recvAsync()?) {
         Some(Some(body)) => Ok(response("200 OK", "application/json", body.view())),
         Some(null) => Ok(response("404 Not Found", "text/plain; charset=utf-8", "No Raft nodes registered".bytes())),
+        null => Err(ServeError.Closed),
+    };
+}
+
+/// /jsz with its options: the router answers, with what JetStream's task adds for the details.
+async fn jszWith(commands: borrow Channel<Batch>, q: JszQuery) -> Result<Result<Vector<u8>, AllocError>, ServeError> {
+    let reply = match (Channel<JszReply>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    var cmds = Vector<Cmd>.create();
+    match (cmds.push(Cmd.JszWith(q, reply.clone()))) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.NoMemory); }
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return Err(ServeError.Closed); }
+    }
+    return match (await reply.recvAsync()?) {
+        Some(r) => if (r.ok) Ok(response("200 OK", "application/json", r.body.view()))
+            else Ok(response("400 Bad Request", "text/plain; charset=utf-8", r.body.view())),
         null => Err(ServeError.Closed),
     };
 }

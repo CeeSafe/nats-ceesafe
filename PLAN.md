@@ -4309,6 +4309,19 @@ refused (400), and `sort=stop` and `sort=reason` get nats-server's "only valid o
 with `auth`: `jwt`, `name_tag`, `tags`. The snapshot's connections now carry their account, raw auth user and
 issuer. Checked: 2 unit tests, the probe `release/connz.sh` (15 queries, the same answers as nats-server's).
 
+**Step 3b: /jsz's options.** `/jsz` read none of its options. It now reads HandleJsz's: `accounts`, `streams`,
+`consumers`, `config`, `offset`, `limit`, `leader-only` (400 "filtered response: not leader" off the meta
+leader), `raft` (`streams_leader`, `consumers_leader`), `stream-leader-only` and `acc`, with Jsz's defaults
+(consumers implies streams, streams without acc implies accounts; a negative limit turns paging off). The
+account details come from JetStream's task: the router forwards the options as work (JS_JSZ) with a token, the
+task answers with the account_details JSON and the leader counts (Cmd.JszDetail), and the router renders the
+report with them. Accounts are listed in name order (nats-server's are only sorted when paged). Not done:
+`direct-consumers`, and the options on the system JSZ request. In a cluster, `raft` gives `stream_raft_group` and
+`consumer_raft_groups` from the meta assignments, R1 streams and consumers included (nats-server gives every
+clustered asset a group). Checked: a unit test, the probe `release/jsz.sh` (17 queries, the same answers as
+nats-server's, the stream and consumer configs included), and a 3-node cluster of each server (the same keys,
+consumer groups and leader counts).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -78,8 +78,8 @@ Account NOPE does not exist
 ```
 
 `/connz` reads nats-server's query parameters (`sort`, `offset`, `limit`, `cid`, `acc`, `user`, `auth`, `subs`) for
-open connections; closed connections are not kept, so `state=closed` is refused. `/varz`, `/jsz` and `/healthz`
-read none. The
+open connections; closed connections are not kept, so `state=closed` is refused. `/jsz` reads its options too
+(`accounts`, `streams`, `consumers`, `config`, `acc` and the rest). `/varz` and `/healthz` read none. The
 [reference](/reference/monitoring#http-endpoints) lists exactly what each endpoint reads.
 
 ### What to watch

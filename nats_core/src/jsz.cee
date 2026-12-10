@@ -5,6 +5,7 @@
 
 import json.JsonWriter;
 import json.JsonWriteError;
+import json.Json;
 
 /// JetStreamMaxMemDefault (the memory limit when the system's memory is not known, which this server never knows)
 /// and JetStreamMaxStoreDefault (the store limit when the volume's space is not known).
@@ -487,7 +488,15 @@ public fn writeJetStreamVarz(
     return w.endObject();
 }
 
-/// Jsz with no options: disabled without JetStream, else the totals and the meta group.
+/// What /jsz's options add from JetStream's task (JSzOptions): raft's leader counts, and the account details.
+public struct JszExtra {
+    public streamsLeader: u64;
+    public consumersLeader: u64;
+    /// The account_details array as JSON, empty for none.
+    public details: Vector<u8>;
+}
+
+/// Jsz: disabled without JetStream, else the totals, the meta group, and what the options added (`extra`).
 public fn jszJson(
     serverId: StringView,
     report: (borrow JsReport)?,
@@ -495,6 +504,7 @@ public fn jszJson(
     clusterName: StringView,
     now: i64,
     pretty: bool,
+    extra: (borrow JszExtra)?,
 ) -> Result<Vector<u8>, JsonWriteError> {
     var w = if (pretty) JsonWriter.pretty() else JsonWriter.compact();
     w.beginObject()?;
@@ -535,7 +545,15 @@ public fn jszJson(
             w.key("limits")?;
             writeJsLimits(mut w)?;
             jzField(mut w, "streams", r.streams)?;
+            match (extra) {
+                Some(x) if (x.streamsLeader > 0) => { jzField(mut w, "streams_leader", x.streamsLeader)?; }
+                _ => {}
+            }
             jzField(mut w, "consumers", r.consumers)?;
+            match (extra) {
+                Some(x) if (x.consumersLeader > 0) => { jzField(mut w, "consumers_leader", x.consumersLeader)?; }
+                _ => {}
+            }
             jzField(mut w, "messages", r.messages)?;
             jzField(mut w, "bytes", r.bytes)?;
             match (borrow r.meta) {
@@ -544,6 +562,18 @@ public fn jszJson(
                     writeMeta(mut w, g, nodes, clusterName, true, now)?;
                 }
                 null => {}
+            }
+            match (extra) {
+                Some(x) if (x.details.length > 0) => {
+                    match (Json.parse(x.details.view())) {
+                        Ok(v) => {
+                            w.key("account_details")?;
+                            w.json(borrow v)?;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                _ => {}
             }
             jzField(mut w, "total", r.accounts)?;
         }
@@ -804,7 +834,7 @@ impl Router {
             Some(r) => Some(r),
             null => null,
         };
-        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, true)) {
+        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, true, null)) {
             Ok(b) => Some(b),
             Err(_) => null,
         };
@@ -934,4 +964,462 @@ public fn memTotal(text: Slice<u8>) -> i64 {
         i += 1;
     }
     return 0;
+}
+
+/// A /jsz request waiting for JetStream's task (Router.jszWaiting).
+struct JszWait {
+    token: u64;
+    query: JszQuery;
+    answer: Channel<JszReply>;
+}
+
+/// JsWork.interest for /jsz's details: the account filter in `subject`, the token in `reply`, the options in
+/// `body` ("<accounts><streams><consumers><config><raft><stream-leader-only> <offset> <limit>", flags as 0 or 1).
+const JS_JSZ: i8 = -4;
+
+fn jzFlag(b: bool) -> u8 => if (b) 49u8 else 48u8;
+
+impl Router {
+    /// /jsz with its options: Jsz's leader-only check, then the report, with JetStream's task asked first when the
+    /// options want what only it knows (the accounts' details, raft's leader counts).
+    fn jszRequest(borrow mut this, q: JszQuery, answer: Channel<JszReply>) -> Result<void, RouterError> {
+        var enabled = false;
+        var leader = false;
+        match (borrow this.jsReport) {
+            Some(r) => {
+                enabled = true;
+                leader = match (borrow r.meta) {
+                    Some(g) => g.leader.length > 0 && g.leader.view() == g.id.view(),
+                    null => true,
+                };
+            }
+            null => {}
+        }
+        if (q.leaderOnly && !leader) {
+            var body = Vector<u8>.create();
+            let _ = body.extend("filtered response: not leader".bytes());
+            let _ = answer.trySend(JszReply { ok: false, body: body });
+            return Ok();
+        }
+        let wantsTask = enabled && (q.raft || q.accounts || q.account.view().length() > 0);
+        if (wantsTask) {
+            let token = this.jszNext;
+            this.jszNext += 1;
+            var reply = String.create();
+            let _ = reply.appendNumber(token);
+            var body = Vector<u8>.create();
+            for (f in [q.accounts, q.streams, q.consumers, q.config, q.raft, q.streamLeaderOnly]) {
+                let _ = body.push(jzFlag(f));
+            }
+            var numbers = String.create();
+            let _ = numbers.append(" ");
+            let _ = numbers.appendNumber(q.offset);
+            let _ = numbers.append(" ");
+            let _ = numbers.appendNumber(q.limit);
+            let _ = body.extend(numbers.view().bytes());
+            let work = JsWork {
+                api: false,
+                interest: JS_JSZ,
+                account: 0,
+                subject: copyBytesOf(q.account.view().bytes()),
+                reply: copyBytesOf(reply.view().bytes()),
+                hdr: Vector<u8>.create(),
+                body: body,
+                via: Vector<u8>.create(),
+                info: Vector<u8>.create(),
+                path: 0,
+                tiers: Vector<JsTier>.create(),
+            };
+            let sent = match (borrow this.jsWork) {
+                Some(w) => w.trySend(work).isOk(),
+                null => false,
+            };
+            if (sent) {
+                if (!this.jszWaiting.push(JszWait { token: token, query: q, answer: answer }).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                return Ok();
+            }
+        }
+        let body = this.jszRender(null);
+        let _ = answer.trySend(JszReply { ok: true, body: body });
+        return Ok();
+    }
+
+    /// JetStream's task's details for a waiting /jsz request: the report with them.
+    fn jszAnswer(borrow mut this, token: u64, extra: borrow JszExtra) {
+        for (i in 0..this.jszWaiting.length) {
+            if (this.jszWaiting[i].token == token) {
+                let wait = this.jszWaiting.remove(i);
+                let body = this.jszRender(Some(extra));
+                let _ = wait.answer.trySend(JszReply { ok: true, body: body });
+                return;
+            }
+        }
+    }
+
+    fn jszRender(borrow mut this, extra: (borrow JszExtra)?) -> Vector<u8> {
+        let _ = this.noteSelf();
+        let now = truncate<i64>(nowNs());
+        var id = String.create();
+        var cluster = String.create();
+        match (borrow this.sysInfo) {
+            Some(info) => {
+                id = copyText(info.id.view());
+                cluster = copyText(info.cluster.view());
+            }
+            null => {}
+        }
+        let report: (borrow JsReport)? = match (borrow this.jsReport) {
+            Some(r) => Some(r),
+            null => null,
+        };
+        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, true, extra)) {
+            Ok(b) => b,
+            Err(_) => Vector<u8>.create(),
+        };
+    }
+}
+
+/// The options a JS_JSZ work carries.
+struct JszAsk {
+    accounts: bool;
+    streams: bool;
+    consumers: bool;
+    config: bool;
+    raft: bool;
+    streamLeaderOnly: bool;
+    offset: u64;
+    limit: u64;
+}
+
+fn jszAsk(body: Slice<u8>) -> JszAsk {
+    var a = JszAsk {
+        accounts: false,
+        streams: false,
+        consumers: false,
+        config: false,
+        raft: false,
+        streamLeaderOnly: false,
+        offset: 0,
+        limit: 1024,
+    };
+    if (body.length < 6) {
+        return a;
+    }
+    a.accounts = body[0] == 49u8;
+    a.streams = body[1] == 49u8;
+    a.consumers = body[2] == 49u8;
+    a.config = body[3] == 49u8;
+    a.raft = body[4] == 49u8;
+    a.streamLeaderOnly = body[5] == 49u8;
+    let rest = StringView.fromUtf8(body[6..body.length]) ?? "";
+    var k = 0;
+    for (part in rest.split(" ")) {
+        if (part.length() == 0) {
+            continue;
+        }
+        let n: u64 = match (part.parseInt<u64>()) {
+            Some(v) => v,
+            null => 0,
+        };
+        if (k == 0) {
+            a.offset = n;
+        } else {
+            a.limit = n;
+        }
+        k += 1;
+    }
+    return a;
+}
+
+impl JetStream {
+    /// /jsz's details (Jsz, accountDetail): raft's counts of the streams and consumers this server leads, and the
+    /// details of the account asked for, or of the accounts in name order, paged, when `accounts`; sent to the
+    /// router with the request's token.
+    fn jsJszDetail(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let token: u64 = match ((StringView.fromUtf8(w.reply.view()) ?? "").parseInt<u64>()) {
+            Some(t) => t,
+            null => 0,
+        };
+        let ask = jszAsk(w.body.view());
+        var extra = JszExtra { streamsLeader: 0, consumersLeader: 0, details: Vector<u8>.create() };
+        if (ask.raft) {
+            for (s in 0..this.streams.length) {
+                let leads = match (this.jsReplicated(s)) {
+                    Some(g) => this.jsGroups[g].leader,
+                    null => true,
+                };
+                if (leads) {
+                    extra.streamsLeader += 1;
+                }
+                for (c in 0..this.streams[s].consumers.length) {
+                    if (this.streams[s].consumers[c].cfg.direct) {
+                        continue;
+                    }
+                    let cleads = match (this.jcGroupFor(s, c)) {
+                        Some(g) => this.jsGroups[g].leader,
+                        null => true,
+                    };
+                    if (cleads) {
+                        extra.consumersLeader += 1;
+                    }
+                }
+            }
+        }
+        // The accounts: the one asked for (when it has JetStream), else all of them by name, paged.
+        var chosen = Vector<u32>.create();
+        let wanted = w.subject.view();
+        for (a in 0..this.jsAccounts.length) {
+            if (this.jsAccounts[a] && wanted.length > 0 && this.jsNames[a].view().bytes() == wanted) {
+                if (!chosen.push(truncate<u32>(a)).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        if (chosen.length == 0 && ask.accounts) {
+            for (a in 0..this.jsAccounts.length) {
+                if (this.jsAccounts[a]) {
+                    if (!chosen.push(truncate<u32>(a)).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
+            for (i in 1..chosen.length) {
+                var j = i;
+                while (j > 0 &&
+                    this.jsNames[chosen[j] as usize].view().compare(this.jsNames[chosen[j - 1] as usize].view()) < 0) {
+                    chosen.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+            let total = chosen.length as u64;
+            let start = if (ask.offset > total) total else ask.offset;
+            let end = if (ask.limit > total - start) total else start + ask.limit;
+            var paged = Vector<u32>.create();
+            for (k in truncate<usize>(start)..truncate<usize>(end)) {
+                if (!paged.push(chosen[k]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            chosen = paged;
+        }
+        if (chosen.length > 0) {
+            var out = Vector<u8>.create();
+            if (!out.push(91u8).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            for (i in 0..chosen.length) {
+                if (i > 0) {
+                    if (!out.push(44u8).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                this.jsAccountDetail(mut out, chosen[i], borrow ask)?;
+            }
+            if (!out.push(93u8).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            extra.details = out;
+        }
+        if (!this.out.push(Cmd.JszDetail(token, extra)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// accountDetail: the account's usage, reservation and API counts, and with `streams` its streams' details.
+    fn jsAccountDetail(
+        borrow mut this,
+        out: borrow mut Vector<u8>,
+        account: u32,
+        ask: borrow JszAsk,
+    ) -> Result<void, RouterError> {
+        var memory: u64 = 0;
+        var storage: u64 = 0;
+        for (i in 0..this.streams.length) {
+            if (this.streams[i].account == account) {
+                if (jsMemoryStorage(borrow this.streams[i].cfg)) {
+                    memory += this.streams[i].store.bytesNow();
+                } else {
+                    storage += this.streams[i].store.bytesNow();
+                }
+            }
+        }
+        // jsa.limits[""]: the flat limits' memory and store, as uint64 (-1 wraps).
+        var reservedMemory: u64 = 0;
+        var reservedStore: u64 = 0;
+        match (this.jsSelectLimits(account, 1)) {
+            Some(s) if (s.flat) => {
+                reservedMemory = truncate<u64>(s.limits.maxMemory);
+                reservedStore = truncate<u64>(s.limits.maxStore);
+            }
+            _ => {}
+        }
+        let name = copyText(this.jsNames[account as usize].view());
+        let ok = out.extend("{\"name\":".bytes()).isOk() && jsonText(mut out, name.view().bytes()).isOk() &&
+            out.extend(",\"id\":".bytes()).isOk() && jsonText(mut out, name.view().bytes()).isOk() &&
+            out.extend(",\"memory\":".bytes()).isOk() && jsonNumber(mut out, memory).isOk() &&
+            out.extend(",\"storage\":".bytes()).isOk() && jsonNumber(mut out, storage).isOk() &&
+            out.extend(",\"reserved_memory\":".bytes()).isOk() && jsonNumber(mut out, reservedMemory).isOk() &&
+            out.extend(",\"reserved_storage\":".bytes()).isOk() && jsonNumber(mut out, reservedStore).isOk() &&
+            out.extend(",\"accounts\":0,\"ha_assets\":0,\"api\":{\"level\":0,\"total\":".bytes()).isOk() &&
+            jsonNumber(mut out, this.jsApiTotal[account as usize]).isOk() &&
+            out.extend(",\"errors\":".bytes()).isOk() && jsonNumber(
+            mut out,
+            this.jsApiErrors[account as usize],
+        ).isOk() &&
+            out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (ask.streams) {
+            var first = true;
+            for (s in 0..this.streams.length) {
+                if (this.streams[s].account != account) {
+                    continue;
+                }
+                if (ask.streamLeaderOnly) {
+                    let leads = match (this.jsReplicated(s)) {
+                        Some(g) => this.jsGroups[g].leader,
+                        null => true,
+                    };
+                    if (!leads) {
+                        continue;
+                    }
+                }
+                if (!out.extend(if (first) ",\"stream_detail\":[".bytes() else ",".bytes()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                first = false;
+                this.jsStreamDetail(mut out, s, ask)?;
+            }
+            if (!first && !out.push(93u8).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// StreamDetail: name, created, cluster, config (with `config`), state, consumer_detail (with `consumers`),
+    /// mirror and sources, and with `raft` the stream's group.
+    fn jsStreamDetail(
+        borrow mut this,
+        out: borrow mut Vector<u8>,
+        index: usize,
+        ask: borrow JszAsk,
+    ) -> Result<void, RouterError> {
+        let st = match (this.streams[index].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var stored: u64 = 0;
+        for (i in 0..this.streams[index].consumers.length) {
+            if (!this.streams[index].consumers[i].cfg.direct) {
+                stored += 1;
+            }
+        }
+        let none = Vector<SubjectState>.create();
+        let ok = out.extend("{\"name\":".bytes()).isOk() &&
+            jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
+            out.extend(",\"created\":".bytes()).isOk() && jsonTime(mut out, this.streams[index].created).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsStreamCluster(mut out, index, true)?;
+        if (ask.config) {
+            let ok2 = out.extend(",\"config\":".bytes()).isOk() &&
+                writeStreamCfg(mut out, borrow this.streams[index].cfg, PROTOCOL_VERSION, JS_API_LEVEL).isOk();
+            if (!ok2) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let ok3 = out.extend(",\"state\":".bytes()).isOk() &&
+            writeStreamState(mut out, borrow st, stored, borrow none, true).isOk();
+        if (!ok3) {
+            return Err(RouterError.NoMemory);
+        }
+        if (ask.consumers) {
+            var first = true;
+            for (c in 0..this.streams[index].consumers.length) {
+                if (this.streams[index].consumers[c].cfg.direct) {
+                    continue;
+                }
+                if (!out.extend(if (first) ",\"consumer_detail\":[".bytes() else ",".bytes()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                first = false;
+                // The info's fields follow a comma: the object starts with its first one.
+                var entry = Vector<u8>.create();
+                this.jsConsumerInfoWith(mut entry, index, c, false, ask.config)?;
+                let ok4 = out.push(123u8).isOk() &&
+                    out.extend(entry.view()[(if (entry.length > 0) 1 else 0)..entry.length]).isOk() &&
+                    out.push(125u8).isOk();
+                if (!ok4) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            if (!first && !out.push(93u8).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!this.jsSyncInfo(mut out, index).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (ask.raft && this.jsClustered) {
+            // In a cluster every stream and consumer has a group assignment (R1 ones too): the meta's names.
+            let account = copyText(this.jsNames[this.streams[index].account as usize].view());
+            let name = copyText(this.streams[index].cfg.name.view());
+            match (metaStreamAt(borrow this.metaStreams, account.view().bytes(), name.view().bytes())) {
+                Some(at) => {
+                    var text = Vector<u8>.create();
+                    let ok5 = text.extend(",\"stream_raft_group\":".bytes()).isOk() &&
+                        jsonText(mut text, this.metaStreams[at].groupName.view()).isOk();
+                    if (!ok5) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    if (ask.consumers) {
+                        var listed = false;
+                        for (c in 0..this.streams[index].consumers.length) {
+                            if (this.streams[index].consumers[c].cfg.direct) {
+                                continue;
+                            }
+                            let cname = this.streams[index].consumers[c].name.view().bytes();
+                            for (k in 0..this.metaStreams[at].consumers.length) {
+                                let mc = borrow this.metaStreams[at].consumers[k];
+                                if (mc.name.view() != cname || mc.groupName.length == 0) {
+                                    continue;
+                                }
+                                let ok6 = text.extend(
+                                    if (listed) ",{\"name\":".bytes()
+                                        else ",\"consumer_raft_groups\":[{\"name\":".bytes(),
+                                ).isOk() && jsonText(mut text, cname).isOk() &&
+                                    text.extend(",\"raft_group\":".bytes()).isOk() &&
+                                    jsonText(mut text, mc.groupName.view()).isOk() && text.push(125u8).isOk();
+                                if (!ok6) {
+                                    return Err(RouterError.NoMemory);
+                                }
+                                listed = true;
+                                break;
+                            }
+                        }
+                        if (listed && !text.push(93u8).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    if (!out.extend(text.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        }
+        if (!out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
 }

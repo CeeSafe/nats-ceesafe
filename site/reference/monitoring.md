@@ -29,7 +29,7 @@ example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are 
 | `/connz` | `subs` (`1`/`true`: subjects; `detail`: sid, queue, messages), `sort` (`cid`, `start`, `subs`, `pending`, `msgs_to`, `msgs_from`, `bytes_to`, `bytes_from`, `last`, `idle`, `uptime`, `rtt`), `offset`, `limit` (default 1024), `cid`, `acc`, `user`, `mqtt_client`, `auth` (`authorized_user`, `account`, `issuer_key`), `state=open` | Open connections only: closed ones are not kept, so `state=closed` and `state=any` are refused (400), as are `sort=stop` and `sort=reason`. With `auth`, the `jwt`, `name_tag` and `tags` fields are not given. Bad values get nats-server's 400 text. |
 | `/subsz`, `/subscriptionsz` | `subs` (boolean), `offset`, `limit`, `acc` (one account), `test` (a literal subject: only subscriptions that match it) | A `test` that is not a valid publish subject is a `400`. |
 | `/accountz` | `acc` | Without `acc`: the list of account names and the system account. With it: that account's detail. An unknown account is a `400`: `Account X does not exist`. |
-| `/jsz` | none | JetStream totals, `config`, `limits`, `api` counters, and the meta group in a cluster. |
+| `/jsz` | `acc`, `accounts`, `streams`, `consumers`, `config`, `offset`, `limit`, `leader-only`, `raft`, `stream-leader-only` | JetStream totals, `config`, `limits`, `api` counters, the meta group in a cluster, and with the options `account_details`: each account's usage and API counts, its streams (`stream_detail`: cluster, config, state, mirror and sources) and their consumers (`consumer_detail`). Accounts are listed in name order. Not read: `direct-consumers` (direct consumers are not listed). |
 | `/raftz` | `acc`, `group` | The Raft groups of the account (the system account by default), or one group. `404 No Raft nodes registered` when the server has no Raft group, as on a single server. |
 
 Not served: `/routez`, `/leafz`, `/gatewayz`, `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz`, `/profilez` and the
@@ -52,7 +52,7 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 | `CONNZ` | as `/connz`; the option `acc` limits it to one account |
 | `SUBSZ` | as `/subsz`; options `subscriptions`, `offset`, `limit`, `account`, `test` |
 | `ACCOUNTZ` | as `/accountz`; the option `account` selects one account |
-| `JSZ` | as `/jsz` |
+| `JSZ` | as `/jsz` without its options |
 | `RAFTZ` | as `/raftz`; options `account`, `group` |
 | `HEALTHZ` | health |
 | `IDZ` | name, host and id |
