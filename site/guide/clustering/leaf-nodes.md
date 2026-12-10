@@ -156,9 +156,11 @@ A server becomes a leaf by listing remotes. It does not need a leafnode port of 
 | `ws_no_masking` | For WebSocket URLs: ask the hub not to require masked frames. Also `websocket_no_masking`. |
 | `disabled` | `true` leaves the remote out. |
 
-The URLs are tried in order, and the remote is dialled again after a connection ends, after the `reconnect` delay.
-`no_randomize`, `dont_randomize`, `first_info_timeout`, `dial_timeout` and `ignore_discovered_servers` are accepted and
-do not change this.
+The URLs are tried in a random order, or in the order given with `no_randomize` (`dont_randomize`). The remote is
+dialled again after a connection ends, after the `reconnect` delay, and after a failed dial, after that delay and up
+to as long again. The URLs a hub lists in its INFO (`leafnode_urls`, or its WebSocket URLs for a `ws://` remote) are
+dialled first, with the configured URL's user and password, unless `ignore_discovered_servers` is `true`.
+`first_info_timeout` and `dial_timeout` are accepted and have no effect.
 
 `proxy` and `jetstream_cluster_migrate` (also `js_cluster_migrate`) are refused as not supported yet.
 

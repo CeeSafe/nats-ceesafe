@@ -448,7 +448,9 @@ Each entry in `remotes` is a map.
 | `ws_compression` / `ws_compress` / `websocket_compression` / `websocket_compress` | boolean | `false` | Ask for WebSocket compression on `ws://` and `wss://` URLs. |
 | `ws_no_masking` / `websocket_no_masking` | boolean | `false` | Ask for unmasked WebSocket frames. |
 | `disabled` | boolean | `false` | Leave this remote out. |
-| `no_randomize` / `dont_randomize`, `first_info_timeout`, `dial_timeout`, `ignore_discovered_servers` | | | **Ignored.** URLs are tried in order. |
+| `no_randomize` / `dont_randomize` | boolean | `false` | Dial the URLs in the order given instead of a random order. |
+| `ignore_discovered_servers` | boolean | `false` | Do not dial the URLs the hub lists in its INFO. |
+| `first_info_timeout`, `dial_timeout` | | | **Ignored.** |
 | `jetstream_cluster_migrate` / `js_cluster_migrate` | | | **Refused.** |
 | `proxy` | | | **Refused.** |
 

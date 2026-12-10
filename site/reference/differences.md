@@ -57,8 +57,6 @@ characters, but it is random rather than an nkey.
 - **Routes, gateways and leaf nodes** write nats-server's lines as each link opens, registers and closes, and when a
   dial fails. Their other lines differ, and there are no debug or trace lines for them. Their ids (`rid`, `gid`,
   `lid`) are large numbers, not nats-server's small ones.
-- **A leaf node's redial.** After losing its hub, a leaf node dials its configured URLs again, where nats-server also
-  tries the URLs the hub advertised.
 
 ## Monitoring and system events
 
@@ -97,8 +95,7 @@ characters, but it is random rather than an nkey.
 - **Duplicate system routes.** nats-server asks a peer without route pools for a dedicated `$SYS` route once and is
   refused. nats-ceesafe closes that second connection as a duplicate.
 - **Advertised addresses.** A gateway listening on `0.0.0.0` advertises `0.0.0.0:<port>`, and a leaf node hub on
-  `0.0.0.0` advertises no `leafnode_urls`. nats-server lists the machine's addresses. A leaf reconnects only to its
-  configured URLs.
+  `0.0.0.0` advertises no `leafnode_urls`. nats-server lists the machine's addresses.
 - **Ports file.** A listener on `0.0.0.0` is written as `0.0.0.0` in the ports file; nats-server lists each
   interface.
 - **A replicated stream with a failed expected-last-id check.** nats-server stops the stream when an applied message

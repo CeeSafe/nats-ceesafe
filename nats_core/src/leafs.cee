@@ -43,6 +43,10 @@ public struct LeafRemote {
     /// ws_compression and ws_no_masking, for ws:// and wss:// URLs.
     public wsCompression: bool;
     public wsNoMasking: bool;
+    /// no_randomize (dont_randomize): the URLs are dialed in the order given; ignore_discovered_servers: the hub's
+    /// leafnode_urls are not dialed.
+    public noRandomize: bool;
+    public ignoreDiscovered: bool;
 }
 
 /// A leaf connection's permissions: publish, what may be sent over it; subscribe, what may be taken from it and what
@@ -91,6 +95,204 @@ public struct LeafOptions {
     public reconnectMs: u64;
 }
 
+/// A remote's URLs to dial (leafNodeCfg's urls and curURL): the configured ones, shuffled unless no_randomize, with
+/// the URLs its hub's INFO lists in front of them (updateLeafNodeURLs). A configured URL's user and password, and its
+/// first host name, are kept for the bare URLs a hub lists (saveUserPassword, saveTLSHostname).
+struct LeafDial {
+    urls: Vector<String>;
+    current: String;
+    user: String;
+    pass: String;
+    tlsName: String;
+}
+
+/// Whether a URL's host is an address rather than a name.
+fn hostIsIp(host: StringView) -> bool {
+    if (host.indexOf(":") != null) {
+        return true;
+    }
+    let b = host.bytes();
+    for (i in 0..b.length) {
+        if (b[i] != 46u8 && (b[i] < 48u8 || b[i] > 57u8)) {
+            return false;
+        }
+    }
+    return b.length > 0;
+}
+
+fn noteDialUrl(dial: borrow mut LeafDial, text: StringView) {
+    match (parseRouteUrl(text)) {
+        Some(u) => {
+            if (dial.user.view().length() == 0 && u.user.view().length() > 0) {
+                dial.user = copyText(u.user.view());
+                dial.pass = copyText(u.pass.view());
+            }
+            if (dial.tlsName.view().length() == 0 && !hostIsIp(u.host.view())) {
+                dial.tlsName = copyText(u.host.view());
+            }
+        }
+        null => {}
+    }
+}
+
+/// The dial lists at start (newLeafNodeCfg).
+fn leafDialsOf(remotes: borrow Vector<LeafRemote>) -> Vector<LeafDial> {
+    var dials = Vector<LeafDial>.create();
+    for (r in 0..remotes.length) {
+        var dial = LeafDial {
+            urls: Vector<String>.create(),
+            current: String.create(),
+            user: String.create(),
+            pass: String.create(),
+            tlsName: String.create(),
+        };
+        for (i in 0..remotes[r].urls.length) {
+            let _ = dial.urls.push(copyText(remotes[r].urls[i].view()));
+        }
+        if (!remotes[r].noRandomize) {
+            var i = dial.urls.length;
+            while (i > 1) {
+                let j = match (Random.below(i as u64)) {
+                    Ok(n) => n as usize,
+                    Err(_) => i - 1,
+                };
+                i -= 1;
+                dial.urls.swap(i, j);
+            }
+        }
+        for (i in 0..dial.urls.length) {
+            let text = copyText(dial.urls[i].view());
+            noteDialUrl(mut dial, text.view());
+        }
+        let _ = dials.push(dial);
+    }
+    return dials;
+}
+
+/// pickNextURL: the first URL, once the one just dialed has gone to the end of the list.
+fn pickLeafUrl(shared: borrow Shared, index: usize) -> String? {
+    loop {
+        match (shared.leafDials.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let dials = guard.data();
+                if (index >= dials.length || dials[index].urls.length == 0) {
+                    return null;
+                }
+                let dial = borrow mut dials[index];
+                if (dial.current.view().length() > 0 && dial.urls.length > 1 &&
+                    sameHostPort(dial.current.view(), dial.urls[0].view())) {
+                    let first = dial.urls.remove(0);
+                    let _ = dial.urls.push(first);
+                }
+                dial.current = copyText(dial.urls[0].view());
+                return copyText(dial.current.view());
+            }
+            null => {}
+        }
+    }
+}
+
+fn sameHostPort(a: StringView, b: StringView) -> bool {
+    let x = match (parseRouteUrl(a)) {
+        Some(u) => u,
+        null => { return false; }
+    };
+    let y = match (parseRouteUrl(b)) {
+        Some(u) => u,
+        null => { return false; }
+    };
+    return x.host.view() == y.host.view() && x.port == y.port;
+}
+
+/// A bare URL from a hub takes the configured user and password; the host name TLS checks the hub's certificate
+/// against (a URL with an address checks the configured name).
+fn leafDialAuth(shared: borrow Shared, index: usize, url: borrow mut RouteUrl) -> String {
+    loop {
+        match (shared.leafDials.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let dials = guard.data();
+                if (index >= dials.length) {
+                    return copyText(url.host.view());
+                }
+                if (url.user.view().length() == 0) {
+                    url.user = copyText(dials[index].user.view());
+                    url.pass = copyText(dials[index].pass.view());
+                }
+                if (hostIsIp(url.host.view()) && dials[index].tlsName.view().length() > 0) {
+                    return copyText(dials[index].tlsName.view());
+                }
+                return copyText(url.host.view());
+            }
+            null => {}
+        }
+    }
+}
+
+/// updateLeafNodeURLs: a hub's INFO with leafnode_urls (ws_connect_urls for a websocket remote) makes them the
+/// first to dial, those not configured already, then the configured ones; unless ignore_discovered_servers.
+fn learnLeafUrls(shared: borrow Shared, index: usize, doc: borrow JsonValue) {
+    if (index >= shared.leafnodes.remotes.length) {
+        return;
+    }
+    let remote = borrow shared.leafnodes.remotes[index];
+    if (remote.ignoreDiscovered || remote.urls.length == 0) {
+        return;
+    }
+    let first = remote.urls[0].view();
+    let ws = first.startsWith("ws://") || first.startsWith("wss://");
+    let listed = match (doc.get(if (ws) "ws_connect_urls" else "leafnode_urls")) {
+        Some(l) => l,
+        null => { return; }
+    };
+    if (listed.length() == 0) {
+        return;
+    }
+    let scheme = if (!ws) "nats-leaf://" else if (remote.tls.enabled || first.startsWith(
+        "wss://",
+    )) "wss://" else "ws://";
+    var urls = Vector<String>.create();
+    for (i in 0..listed.length()) {
+        let hostPort = match (listed.at(i)) {
+            Some(item) => copyText(item.asStr() ?? ""),
+            null => String.create(),
+        };
+        if (hostPort.view().length() == 0) {
+            continue;
+        }
+        var text = copyText(scheme);
+        let _ = text.append(hostPort.view());
+        var configured = false;
+        for (c in 0..remote.urls.length) {
+            configured = configured || sameHostPort(text.view(), remote.urls[c].view());
+        }
+        if (!configured && parseRouteUrl(text.view()) != null) {
+            let _ = urls.push(text);
+        }
+    }
+    for (c in 0..remote.urls.length) {
+        let _ = urls.push(copyText(remote.urls[c].view()));
+    }
+    loop {
+        match (shared.leafDials.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let dials = guard.data();
+                if (index < dials.length) {
+                    for (i in 0..urls.length) {
+                        let text = copyText(urls[i].view());
+                        noteDialUrl(mut dials[index], text.view());
+                    }
+                    dials[index].urls = urls;
+                }
+                return;
+            }
+            null => {}
+        }
+    }
+}
+
 public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
     var urls = Vector<String>.create();
     for (i in 0..r.urls.length) {
@@ -120,6 +322,8 @@ public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
         localIsolation: r.localIsolation,
         requestIsolation: r.requestIsolation,
         wsCompression: r.wsCompression,
+        noRandomize: r.noRandomize,
+        ignoreDiscovered: r.ignoreDiscovered,
         wsNoMasking: r.wsNoMasking,
     };
 }
@@ -1320,31 +1524,37 @@ async fn dialHost(host: StringView, port: u16) -> Result<AsyncTcpStream, AsyncEr
 /// connectToRemoteLeafNode: the remote's URLs in turn, again after each connection ends (the reconnect delay, or 30 s
 /// after a loop was detected).
 async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
-    var next: usize = 0;
     // connectToRemoteLeafNode's attempts since the last connection, and whether there was one
     // (shouldReportConnectErr).
     var attempts: u64 = 0;
     var connected = false;
     loop {
-        let count = shared.get().leafnodes.remotes[index].urls.length;
-        if (count == 0) {
-            return Ok();
-        }
-        let here = shared.get();
-        let text = copyText(here.leafnodes.remotes[index].urls[next % count].view());
-        next += 1;
+        // pickNextURL: the configured URLs, and those the hub listed.
+        let text = match (pickLeafUrl(shared.get(), index)) {
+            Some(t) => t,
+            null => { return Ok(); }
+        };
         var delay = shared.get().leafnodes.reconnectMs;
         match (parseRouteUrl(text.view())) {
-            Some(url) => {
+            Some(parsed) => {
+                var url = parsed;
+                let tlsName = leafDialAuth(shared.get(), index, mut url);
                 match (await dialHost(url.host.view(), url.port)) {
                     Ok(stream) => {
                         attempts = 0;
                         connected = true;
                         let id = shared.get().nextRoute.fetchAdd(1);
-                        delay = await leafSolicited(stream, id, index, url, shared.clone(), commands.clone())?;
+                        delay = await leafSolicited(
+                            stream, id, index, url, text, tlsName, shared.clone(), commands.clone(),
+                        )?;
                     }
                     Err(e) => {
                         attempts += 1;
+                        // connectToRemoteLeafNode: the delay, and up to as long again.
+                        delay += match (Random.below(delay)) {
+                            Ok(n) => n,
+                            Err(_) => 0,
+                        };
                         if (attempts == 1 || connected || attempts % 3600 == 0) {
                             var line = copyText("[ERR] Error trying to connect as leafnode to remote server \"");
                             let _ = line.append(url.host.view());
@@ -1374,6 +1584,8 @@ async fn leafSolicited(
     id: u64,
     index: usize,
     url: RouteUrl,
+    urlText: String,
+    tlsName: String,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
 ) -> Result<u64, ServeError> {
@@ -1385,7 +1597,7 @@ async fn leafSolicited(
     let _ = dialed.append(":");
     let _ = dialed.appendNumber(url.port as u64);
     var end = linkEnd(dialed.view());
-    let ended = await leafSolicitedBody(stream, id, index, url, shared, commands, mut end);
+    let ended = await leafSolicitedBody(stream, id, index, url, urlText, tlsName, shared, commands, mut end);
     if (end.reason.view().length() > 0) {
         await linkClosed(borrow here.get().logger, borrow address, "lid", id, "Leafnode", borrow end);
     }
@@ -1397,6 +1609,8 @@ async fn leafSolicitedBody(
     id: u64,
     index: usize,
     url: RouteUrl,
+    urlText: String,
+    tlsName: String,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     end: borrow mut LinkEnd,
@@ -1427,7 +1641,6 @@ async fn leafSolicitedBody(
     var wire = RouteWire.Tcp(stream);
     // ws:// and wss:// (leafNodeSolicitWSConnection): TLS first when the remote has it, then the upgrade; the hub's
     // INFO comes framed.
-    let urlText = remoteUrlText(shared.get(), index, url);
     let isWs = urlText.view().startsWith("ws://") || urlText.view().startsWith("wss://");
     var wsCompressed = false;
     if (isWs) {
@@ -1443,7 +1656,7 @@ async fn leafSolicitedBody(
                 Ok(c) => c,
                 Err(_) => { return Ok(reconnect); }
             };
-            secure = match (await TlsStream.connectWithin(tcp, borrow config, url.host.view(), remote.tls.timeoutMs)) {
+            secure = match (await TlsStream.connectWithin(tcp, borrow config, tlsName.view(), remote.tls.timeoutMs)) {
                 Ok(s) => s,
                 Err(e) => {
                     await leafTlsFailed(borrow shared.get().logger, e);
@@ -1478,6 +1691,8 @@ async fn leafSolicitedBody(
     }
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
+    // The hub's later INFOs update this remote's URLs.
+    input.leafRemote = truncate<i64>(index);
     var ops = Vector<RouteOp>.create();
     var level: u64 = 0;
     var info = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
@@ -1505,7 +1720,7 @@ async fn leafSolicitedBody(
             Ok(c) => c,
             Err(_) => { return Ok(reconnect); }
         };
-        let session = match (await TlsStream.connectWithin(tcp, borrow config, url.host.view(), remote.tls.timeoutMs)) {
+        let session = match (await TlsStream.connectWithin(tcp, borrow config, tlsName.view(), remote.tls.timeoutMs)) {
             Ok(s) => s,
             Err(e) => {
                 await leafTlsFailed(borrow shared.get().logger, e);
@@ -1549,6 +1764,7 @@ async fn leafSolicitedBody(
         Ok(doc) => doc,
         Err(_) => { return Ok(reconnect); }
     };
+    learnLeafUrls(shared.get(), index, borrow hubInfo);
     let peerName = match (hubInfo.get("server_id")) {
         Some(v) => copyText(v.asStr() ?? ""),
         null => String.create(),
@@ -1682,22 +1898,6 @@ fn urlPathOf(text: StringView) -> StringView {
         Some(slash) => rest.sliceFrom(slash),
         null => "",
     };
-}
-
-/// The URL this connection was made to, as configured (to see its scheme).
-fn remoteUrlText(shared: borrow Shared, index: usize, url: borrow RouteUrl) -> String {
-    let r = borrow shared.leafnodes.remotes[index];
-    for (i in 0..r.urls.length) {
-        match (parseRouteUrl(r.urls[i].view())) {
-            Some(u) => {
-                if (u.host.view() == url.host.view() && u.port == url.port) {
-                    return copyText(r.urls[i].view());
-                }
-            }
-            null => {}
-        }
-    }
-    return String.create();
 }
 
 /// A leaf's TLS handshake failed: nats-server's error line, and the connection ends.

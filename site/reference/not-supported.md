@@ -124,9 +124,9 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | gateway URLs advertised from a `0.0.0.0` listener | Advertised as `0.0.0.0:<port>` (nats-server picks the machine's address) |
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
 | `leafnodes { dial_timeout, advertise, leafnode_advertise, write_deadline, write_timeout, ping_interval, ping_max }` | Accepted, no effect |
-| a leaf remote's `no_randomize`, `dont_randomize`, `first_info_timeout`, `dial_timeout`, `ignore_discovered_servers` | Accepted, no effect: the URLs are tried in order |
+| a leaf remote's `first_info_timeout`, `dial_timeout` | Accepted, no effect |
 | `leafnodes { authorization { timeout, proxy_required } }` | Accepted; a leaf node's login has the client authorization timeout |
-| a hub's `leafnode_urls` | Not followed: a leaf reconnects only to its configured URLs. A hub on `0.0.0.0` advertises none. |
+| a hub's `leafnode_urls` | A hub on `0.0.0.0` advertises none, where nats-server lists the machine's addresses |
 
 ## JetStream
 

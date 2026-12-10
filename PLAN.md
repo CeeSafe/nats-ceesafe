@@ -4401,6 +4401,18 @@ probe `release/linklog.sh` (a hub with a route, a gateway and a leaf, the others
 compared as a set) and the soliciting leaf's lines by hand. Left: after losing its hub, a leaf dials its configured
 URLs, not those the hub advertised.
 
+**Step 12: a leaf's redial follows its hub.** Each leaf remote keeps a dial list (leafNodeCfg's urls and curURL):
+its configured URLs, shuffled unless `no_randomize` (`dont_randomize`); a hub's INFO, the first and later ones, puts
+its `leafnode_urls` (`ws_connect_urls` for a websocket remote) in front of them, leaving out those configured
+already, unless `ignore_discovered_servers` (updateLeafNodeURLs). pickNextURL takes the first, once the one just
+dialed has gone to the end. A bare URL from a hub takes the configured user and password, and TLS checks it against
+the configured host name (saveUserPassword, saveTLSHostname). A failed dial waits the reconnect delay and up to as
+long again, as connectToRemoteLeafNode does. The two options were accepted and ignored before. Checked: the probe
+`release/leafredial.sh` (a nats-server hub on 0.0.0.0, the spoke dialing its advertised address, then the configured
+one; and with ignore_discovered_servers), five runs the same; by hand, both spokes reconnecting through the
+advertised bare address to a hub with leaf credentials. Left: a hub of ours on 0.0.0.0 still advertises no
+`leafnode_urls` (no way to list the machine's addresses yet), and leafnodes `advertise` is not used.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
