@@ -45,8 +45,15 @@ without a restart. Flags still override the file, as at startup.
 
 ```text
 [INF] Trapped "hangup" signal
+[INF] Reloaded: debug = true
+[INF] Reloaded: authorization users
+[INF] Reloaded: accounts
 [INF] Reloaded server configuration
 ```
+
+As on nats-server, a changed `trace`, `debug`, `trace_verbose`, `logtime` or `logtime_utc` gets its own
+`Reloaded:` line, and `authorization users` and `accounts` are noted on every reload. nats-server's last line
+also carries a digest of the configuration (`(sha256:...)`); this server's does not.
 
 A reload needs a configuration file. A server started without `-c` logs:
 
@@ -112,8 +119,8 @@ nats-server applies changes to these settings on reload; this server cannot yet,
 refuses the reload, naming the key: `config reload not supported yet for cluster`. Setting, changing or removing
 one counts; the same block written again does not. Restart the server to change them.
 
-- the logging options: `debug`, `trace`, `trace_verbose`, `logtime`, `logtime_utc`, `log_file`, `log_size_limit`,
-  `log_max_num`, `pid_file`, `ports_file_dir`;
+- the log file and the files the server writes: `log_file`, `log_size_limit`, `log_max_num`, `pid_file`,
+  `ports_file_dir`;
 - `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`;
 - `operator`, `resolver`, `resolver_preload`, `system_account`, `no_system_account`;
 - `websocket` and `mqtt`, including their TLS files and the `mqtt` fields above.

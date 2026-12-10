@@ -46,12 +46,57 @@ public struct PermitSlot {
     public permissions: Mutex<Permissions?>;
     /// Set by the router when it refuses the connection's CONNECT (its account's connection limit).
     public refused: AtomicU64;
+    /// Publishes the router refused under allow_responses (not a reply the connection was given): their subjects,
+    /// for the reader's "Publish Violation" lines, and how many wait.
+    denied: Mutex<Vector<Vector<u8>>>;
+    deniedCount: AtomicU64;
 
     public fn create() -> Result<PermitSlot, AllocError> => Ok(PermitSlot {
         version: AtomicU64.create(0),
         permissions: Mutex<Permissions?>.create(null)?,
         refused: AtomicU64.create(0),
+        denied: Mutex<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create())?,
+        deniedCount: AtomicU64.create(0),
     });
+
+    fn deny(borrow this, subject: Vector<u8>) {
+        var held: Vector<u8>? = subject;
+        loop {
+            match (this.denied.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    match (replace(mut held, null)) {
+                        Some(s) => {
+                            if (guard.data().push(s).isOk()) {
+                                let _ = this.deniedCount.fetchAdd(1);
+                            }
+                        }
+                        null => {}
+                    }
+                    return;
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// The refused subjects waiting, taken.
+    public fn takeDenied(borrow this) -> Vector<Vector<u8>> {
+        if (this.deniedCount.load() == 0) {
+            return Vector<Vector<u8>>.create();
+        }
+        loop {
+            match (this.denied.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    this.deniedCount.store(0);
+                    let held = guard.data();
+                    return replace(mut held, Vector<Vector<u8>>.create());
+                }
+                null => {}
+            }
+        }
+    }
 
     /// The permissions now in the slot.
     public fn current(borrow this) -> Permissions? {
@@ -4413,27 +4458,28 @@ public struct Router {
             };
             return Ok(this.wrapped("data", body.view())?);
         }
-        if (kind == SERVER_JSZ) {
-            let cluster = match (borrow this.sysInfo) {
-                Some(info) => copyText(info.cluster.view()),
-                null => String.create(),
+        if (kind == SERVER_JSZ || kind == ACCOUNT_JSZ) {
+            // Answered when the report is ready (JetStream's task may be asked first): a server's request with
+            // Jsz's options, an account's with JszAccount's for the subject's account.
+            let direct = !(req.reply.length > 4 && req.reply.view()[0..4] == "_R_.".bytes());
+            var reply = Vector<u8>.create();
+            reply.extend(req.reply.view())?;
+            let given: (borrow JsonValue)? = match (borrow options) {
+                Some(o) => Some(o),
+                null => null,
             };
-            let body = match (jszJson(
-                id.view(),
-                match (borrow this.jsReport) {
-                    Some(r) => Some(r),
-                    null => null,
-                },
-                borrow this.nodes,
-                cluster.view(),
-                truncate<i64>(now),
-                false,
-                null,
-            )) {
-                Ok(b) => b,
-                Err(_) => { return Err(AllocError.OutOfMemory); }
+            let failed = if (kind == SERVER_JSZ) !this.jszRequest(
+                jszOptionsOf(given, true),
+                JszTo.Server(reply, direct),
+            ).isOk() else {
+                var q = jszOptionsOf(given, false);
+                q.account = copyText(StringView.fromUtf8(Router.fourthToken(req.subject.view())) ?? "");
+                !this.jszAccountRequest(q, reply, direct).isOk()
             };
-            return Ok(this.wrapped("data", body.view())?);
+            if (failed) {
+                return Err(AllocError.OutOfMemory);
+            }
+            return Ok(null);
         }
         if (kind == SERVER_ROUTEZ) {
             // RoutezEventOptions: subscriptions, subscriptions_detail.
@@ -4533,9 +4579,6 @@ public struct Router {
             var data = Vector<u8>.create();
             this.gatewayzJson(mut data, borrow ask)?;
             return Ok(this.wrapped("data", data.view())?);
-        }
-        if (kind == ACCOUNT_JSZ) {
-            return Ok(this.failure(500, "jetstream not enabled".bytes(), true)?);
         }
         let account = this.accountOf(req.subject.view());
         if (kind == INTERNAL_CONNZ || kind == SERVER_CONNZ) {
@@ -5188,6 +5231,11 @@ public struct Router {
                             fedSomeone = true;
                         } else {
                             this.sendLine(conn, refusal.view())?;
+                            // pubPermissionViolation's [ERR] line, which the connection's reader writes.
+                            match (this.conns.get(borrow conn)) {
+                                Some(c) => { c.permits.get().deny(subject); }
+                                null => {}
+                            }
                         }
                     }
                     other => { this.apply(other)?; }
@@ -5461,7 +5509,7 @@ public struct Router {
                 let _ = answer.trySend(n);
             }
             Cmd.JsReport(r) => { this.jsReport = Some(r); }
-            Cmd.JszWith(q, answer) => { this.jszRequest(q, answer)?; }
+            Cmd.JszWith(q, answer) => { this.jszRequest(q, JszTo.Http(answer))?; }
             Cmd.Linkz(ask, answer) => {
                 var body = Vector<u8>.create();
                 if (ask.kind == LINKZ_ROUTEZ) {
@@ -5473,7 +5521,7 @@ public struct Router {
                 }
                 let _ = answer.trySend(body);
             }
-            Cmd.JszDetail(token, extra) => { this.jszAnswer(token, borrow extra); }
+            Cmd.JszDetail(token, extra) => { this.jszAnswer(token, borrow extra)?; }
             Cmd.Jsz(raft, account, group, answer) => {
                 let body = this.jszBody(raft, account.view(), group.view());
                 let _ = answer.trySend(body);

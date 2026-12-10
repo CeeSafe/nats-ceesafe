@@ -64,8 +64,11 @@ logtime_utc: true
 pid_file: "/run/nats/nats.pid"
 ```
 
-Logging options are read once, at startup. A reload that changes them is refused (`config reload not supported yet
-for debug`); restart the server to change them.
+A reload applies `debug`, `trace`, `trace_verbose`, `logtime` and `logtime_utc`: the server's own lines follow
+the new settings at once, and so do connections that open after the reload. A
+connection that was already open keeps the debug and trace setting it started with; nats-server switches those too.
+A reload that changes `log_file`, `log_size_limit` or `log_max_num` is refused (`config reload not supported yet for
+log_file`); restart the server to change them.
 
 ## Debug and trace
 

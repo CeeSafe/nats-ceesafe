@@ -6,6 +6,7 @@
 import json.JsonWriter;
 import json.JsonWriteError;
 import json.Json;
+import json.JsonValue;
 
 /// JetStreamMaxMemDefault (the memory limit when the system's memory is not known, which this server never knows)
 /// and JetStreamMaxStoreDefault (the store limit when the volume's space is not known).
@@ -966,11 +967,19 @@ public fn memTotal(text: Slice<u8>) -> i64 {
     return 0;
 }
 
-/// A /jsz request waiting for JetStream's task (Router.jszWaiting).
+/// Where a JSZ report goes: /jsz's answer (indented), a server's JSZ request (Jsz, compact, as the system's
+/// response), or an account's (JszAccount: that account's detail alone). A request's reply, and whether it goes
+/// straight to the asker (not through an import).
+enum JszTo {
+    Http(Channel<JszReply>),
+    Server(Vector<u8>, bool),
+    Account(Vector<u8>, bool, String),
+}
+
+/// A JSZ request waiting for JetStream's task (Router.jszWaiting).
 struct JszWait {
     token: u64;
-    query: JszQuery;
-    answer: Channel<JszReply>;
+    to: JszTo;
 }
 
 /// JsWork.interest for /jsz's details: the account filter in `subject`, the token in `reply`, the options in
@@ -979,10 +988,66 @@ const JS_JSZ: i8 = -4;
 
 fn jzFlag(b: bool) -> u8 => if (b) 49u8 else 48u8;
 
+/// JSzOptions from a system request's JSON (account, accounts, streams, consumer, config, leader_only, offset, limit,
+/// raft, stream_leader_only); with Jsz's defaults when `defaults` (a server's request; an account's takes them as
+/// they are).
+fn jszOptionsOf(options: (borrow JsonValue)?, defaults: bool) -> JszQuery {
+    var q = JszQuery {
+        account: String.create(),
+        accounts: false,
+        streams: false,
+        consumers: false,
+        config: false,
+        leaderOnly: false,
+        offset: 0,
+        limit: 0,
+        raft: false,
+        streamLeaderOnly: false,
+    };
+    var offset: i64 = 0;
+    var limit: i64 = 0;
+    match (options) {
+        Some(o) => {
+            match (o.get("account")) {
+                Some(v) => { q.account = copyText(v.asStr() ?? ""); }
+                null => {}
+            }
+            q.accounts = jsonFlag(o, "accounts");
+            q.streams = jsonFlag(o, "streams");
+            q.consumers = jsonFlag(o, "consumer");
+            q.config = jsonFlag(o, "config");
+            q.leaderOnly = jsonFlag(o, "leader_only");
+            q.raft = jsonFlag(o, "raft");
+            q.streamLeaderOnly = jsonFlag(o, "stream_leader_only");
+            match (o.get("offset")) {
+                Some(v) => { offset = v.asI64() ?? 0; }
+                null => {}
+            }
+            match (o.get("limit")) {
+                Some(v) => { limit = v.asI64() ?? 0; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    q.offset = if (offset < 0) 0 else truncate<u64>(offset);
+    q.limit = if (limit == 0) 1024 else if (limit < 0) 18446744073709551615 else truncate<u64>(limit);
+    if (defaults) {
+        if (q.consumers) {
+            q.streams = true;
+        }
+        if (q.streams && q.account.view().length() == 0) {
+            q.accounts = true;
+        }
+    }
+    return q;
+}
+
 impl Router {
-    /// /jsz with its options: Jsz's leader-only check, then the report, with JetStream's task asked first when the
-    /// options want what only it knows (the accounts' details, raft's leader counts).
-    fn jszRequest(borrow mut this, q: JszQuery, answer: Channel<JszReply>) -> Result<void, RouterError> {
+    /// JSZ with its options: Jsz's leader-only check, then the report, with JetStream's task asked first when the
+    /// options want what only it knows (the accounts' details, raft's leader counts). Off the leader, /jsz gets
+    /// nats-server's 400 and a system request no answer (errSkipZreq).
+    fn jszRequest(borrow mut this, q: JszQuery, to: JszTo) -> Result<void, RouterError> {
         var enabled = false;
         var leader = false;
         match (borrow this.jsReport) {
@@ -996,69 +1061,153 @@ impl Router {
             null => {}
         }
         if (q.leaderOnly && !leader) {
-            var body = Vector<u8>.create();
-            let _ = body.extend("filtered response: not leader".bytes());
-            let _ = answer.trySend(JszReply { ok: false, body: body });
+            match (to) {
+                JszTo.Http(answer) => {
+                    var body = Vector<u8>.create();
+                    let _ = body.extend("filtered response: not leader".bytes());
+                    let _ = answer.trySend(JszReply { ok: false, body: body });
+                }
+                _ => {}
+            }
             return Ok();
         }
         let wantsTask = enabled && (q.raft || q.accounts || q.account.view().length() > 0);
         if (wantsTask) {
-            let token = this.jszNext;
-            this.jszNext += 1;
-            var reply = String.create();
-            let _ = reply.appendNumber(token);
-            var body = Vector<u8>.create();
-            for (f in [q.accounts, q.streams, q.consumers, q.config, q.raft, q.streamLeaderOnly]) {
-                let _ = body.push(jzFlag(f));
-            }
-            var numbers = String.create();
-            let _ = numbers.append(" ");
-            let _ = numbers.appendNumber(q.offset);
-            let _ = numbers.append(" ");
-            let _ = numbers.appendNumber(q.limit);
-            let _ = body.extend(numbers.view().bytes());
-            let work = JsWork {
-                api: false,
-                interest: JS_JSZ,
-                account: 0,
-                subject: copyBytesOf(q.account.view().bytes()),
-                reply: copyBytesOf(reply.view().bytes()),
-                hdr: Vector<u8>.create(),
-                body: body,
-                via: Vector<u8>.create(),
-                info: Vector<u8>.create(),
-                path: 0,
-                tiers: Vector<JsTier>.create(),
-            };
-            let sent = match (borrow this.jsWork) {
-                Some(w) => w.trySend(work).isOk(),
-                null => false,
-            };
-            if (sent) {
-                if (!this.jszWaiting.push(JszWait { token: token, query: q, answer: answer }).isOk()) {
-                    return Err(RouterError.NoMemory);
-                }
-                return Ok();
-            }
+            let _ = this.jszAsk(borrow q, to)?;
+            return Ok();
         }
-        let body = this.jszRender(null);
-        let _ = answer.trySend(JszReply { ok: true, body: body });
+        return this.jszDeliver(to, null);
+    }
+
+    /// JetStream's task asked for the details the options want; true when it was (the request waits), else the
+    /// report goes now without them.
+    fn jszAsk(borrow mut this, q: borrow JszQuery, to: JszTo) -> Result<bool, RouterError> {
+        let token = this.jszNext;
+        this.jszNext += 1;
+        var reply = String.create();
+        let _ = reply.appendNumber(token);
+        var body = Vector<u8>.create();
+        for (f in [q.accounts, q.streams, q.consumers, q.config, q.raft, q.streamLeaderOnly]) {
+            let _ = body.push(jzFlag(f));
+        }
+        var numbers = String.create();
+        let _ = numbers.append(" ");
+        let _ = numbers.appendNumber(q.offset);
+        let _ = numbers.append(" ");
+        let _ = numbers.appendNumber(q.limit);
+        let _ = body.extend(numbers.view().bytes());
+        let work = JsWork {
+            api: false,
+            interest: JS_JSZ,
+            account: 0,
+            subject: copyBytesOf(q.account.view().bytes()),
+            reply: copyBytesOf(reply.view().bytes()),
+            hdr: Vector<u8>.create(),
+            body: body,
+            via: Vector<u8>.create(),
+            info: Vector<u8>.create(),
+            path: 0,
+            tiers: Vector<JsTier>.create(),
+        };
+        let sent = match (borrow this.jsWork) {
+            Some(w) => w.trySend(work).isOk(),
+            null => false,
+        };
+        if (sent) {
+            if (!this.jszWaiting.push(JszWait { token: token, to: to }).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok(true);
+        }
+        this.jszDeliver(to, null)?;
+        return Ok(false);
+    }
+
+    /// An account's JSZ request (JszAccount): its detail, from JetStream's task; nats-server's errors for an account
+    /// not known here or without JetStream.
+    fn jszAccountRequest(borrow mut this, q: JszQuery, reply: Vector<u8>, direct: bool) -> Result<void, RouterError> {
+        if (this.jsReport.isNull()) {
+            let body = match (this.failure(500, "jetstream not enabled".bytes(), true)) {
+                Ok(b) => b,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            return this.jszPublish(reply.view(), direct, body);
+        }
+        let name = copyText(q.account.view());
+        if (this.accountNamed(name.view().bytes()).isNull()) {
+            var text = String.create();
+            let _ = text.append("account \"");
+            let _ = text.append(name.view());
+            let _ = text.append("\" not found");
+            let body = match (this.failure(500, text.view().bytes(), true)) {
+                Ok(b) => b,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            return this.jszPublish(reply.view(), direct, body);
+        }
+        let _ = this.jszAsk(borrow q, JszTo.Account(reply, direct, name))?;
         return Ok();
     }
 
-    /// JetStream's task's details for a waiting /jsz request: the report with them.
-    fn jszAnswer(borrow mut this, token: u64, extra: borrow JszExtra) {
+    fn jszPublish(borrow mut this, reply: Slice<u8>, direct: bool, body: Vector<u8>) -> Result<void, RouterError> {
+        if (direct) {
+            return this.systemPublish(reply, body);
+        }
+        return this.systemAnswer(reply, body);
+    }
+
+    /// The report (or an account's detail) to where it goes.
+    fn jszDeliver(borrow mut this, to: JszTo, extra: (borrow JszExtra)?) -> Result<void, RouterError> {
+        match (to) {
+            JszTo.Http(answer) => {
+                let body = this.jszRender(extra, true);
+                let _ = answer.trySend(JszReply { ok: true, body: body });
+            }
+            JszTo.Server(reply, direct) => {
+                let data = this.jszRender(extra, false);
+                let body = match (this.wrapped("data", data.view())) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                this.jszPublish(reply.view(), direct, body)?;
+            }
+            JszTo.Account(reply, direct, name) => {
+                // The details hold the account's alone: `[{...}]`, or nothing when it has no JetStream.
+                let details = match (extra) {
+                    Some(x) => copyBytesOf(x.details.view()),
+                    null => Vector<u8>.create(),
+                };
+                let body = if (details.length > 2) match (this.wrapped("data", details.view()[1..details.length - 1])) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                } else {
+                    var text = String.create();
+                    let _ = text.append("account \"");
+                    let _ = text.append(name.view());
+                    let _ = text.append("\" not jetstream enabled");
+                    match (this.failure(500, text.view().bytes(), true)) {
+                        Ok(b) => b,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                };
+                this.jszPublish(reply.view(), direct, body)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// JetStream's task's details for a waiting JSZ request: the report with them.
+    fn jszAnswer(borrow mut this, token: u64, extra: borrow JszExtra) -> Result<void, RouterError> {
         for (i in 0..this.jszWaiting.length) {
             if (this.jszWaiting[i].token == token) {
                 let wait = this.jszWaiting.remove(i);
-                let body = this.jszRender(Some(extra));
-                let _ = wait.answer.trySend(JszReply { ok: true, body: body });
-                return;
+                return this.jszDeliver(wait.to, Some(extra));
             }
         }
+        return Ok();
     }
 
-    fn jszRender(borrow mut this, extra: (borrow JszExtra)?) -> Vector<u8> {
+    fn jszRender(borrow mut this, extra: (borrow JszExtra)?, pretty: bool) -> Vector<u8> {
         let _ = this.noteSelf();
         let now = truncate<i64>(nowNs());
         var id = String.create();
@@ -1074,7 +1223,7 @@ impl Router {
             Some(r) => Some(r),
             null => null,
         };
-        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, true, extra)) {
+        return match (jszJson(id.view(), report, borrow this.nodes, cluster.view(), now, pretty, extra)) {
             Ok(b) => b,
             Err(_) => Vector<u8>.create(),
         };

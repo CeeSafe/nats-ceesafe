@@ -58,7 +58,6 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `leafnodes { authorization { nkey } }` | Refused |
 | `cluster { authorization { ... } }` keys other than `user`, `password` and `timeout` | Refused |
 | `gateway { authorization { ... } }` keys other than `user`, `password` and `timeout` | Refused |
-| a log line for a permissions violation on a reply under `allow_responses` | Not done; see [Differences](/reference/differences#logging) |
 
 ### Accounts
 
@@ -77,7 +76,8 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | a literal subject imported onto a wildcard subject | Refused |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
 | adding, removing or changing accounts, exports or imports by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
-| a reload that changes logging, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
+| a reload that changes `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
+| a reload that changes `debug` or `trace` | Applied to the server's own lines and to connections opened after it; connections already open keep their setting |
 
 ### Operator mode and JWTs
 
@@ -186,7 +186,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `/connz` `state=closed` or `state=any` (closed connections), `sort=stop`, `sort=reason` | Refused (400): closed connections are not kept |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 | `/jsz`'s `direct-consumers` | Not read: direct consumers are not listed |
-| the system `JSZ` request's options (`accounts`, `streams`, ...) | Not read: the totals only, as `/jsz` without options |
+| the system `JSZ` request's `direct_consumer` | Not read: direct consumers are not listed |
 
 ## Logging
 

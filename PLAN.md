@@ -4340,6 +4340,31 @@ nats-server (`release/routez.sh`, a 3-node cluster, 14 queries with the dialed a
 do not hang on gossip timing; `release/leafz.sh`, as hub and as leaf, 17; `release/gatewayz.sh`, two clusters, 19),
 the same answers apart from per-run values and the system account's own subscriptions.
 
+**Step 5: the system JSZ requests.** `$SYS.REQ.SERVER.PING.JSZ` read none of its options, and
+`$SYS.REQ.ACCOUNT.<acc>.JSZ` always answered "jetstream not enabled". The server's request now reads JSzOptions as
+Jsz does (`account`, `accounts`, `streams`, `consumer`, `config`, `leader_only`, `offset`, `limit`, `raft`,
+`stream_leader_only`, with its defaults); off the meta leader, `leader_only` gets no answer (errSkipZreq). The
+account's is JszAccount: that account's detail, or nats-server's errors (`account "X" not found`, `account "X" not
+jetstream enabled`). Both wait for JetStream's task as /jsz does: a waiting report goes to /jsz's channel or to the
+request's reply (JszTo). Checked: the probe `release/sysjsz.sh` (13 requests, the same answers as nats-server's), and
+a 3-node cluster of each server (one answer to a `leader_only` PING, three without).
+
+**Step 6: logging levels on reload.** A reload refused any change to the logging options. Now `debug`, `trace`,
+`trace_verbose`, `logtime` and `logtime_utc` are applied: the logger keeps them in an atomic (setLevels), and the
+reload notes each change as nats-server's options do (`Reloaded: debug = true`, in diffOptions' order), with the
+`authorization users` and `accounts` notices nats-server gives on every reload. A connection takes its debug and
+trace setting when it opens (a traced one has a relay for what it is sent), so connections already open keep
+theirs; nats-server's reloadClientTraceLevel switches them. Still refused: `log_file`, `log_size_limit`,
+`log_max_num` (the sink is made once). Not given: the configuration digest on `Reloaded server configuration`.
+Also checked here: `/raftz` without JetStream answers as nats-server does (404 `No Raft nodes registered`), so it
+was not a gap. Checked: the probe `release/reloadlog.sh` (the notices, and the time and levels of the lines after the
+reload, the same as nats-server's), and the reload unit test.
+
+**Step 7: the allow_responses violation line.** A publish a user with `allow_responses` may not send got its
+`-ERR` from the router, which alone knows the replies the connection was given, but no `[ERR] Publish Violation`
+line. The router now leaves the refused subject in the connection's PermitSlot, and the reader writes
+pubPermissionViolation's line after its batch is answered. Checked: the probe `release/respviolation.sh`.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

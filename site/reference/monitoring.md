@@ -55,7 +55,7 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 | `CONNZ` | as `/connz`; the option `acc` limits it to one account |
 | `SUBSZ` | as `/subsz`; options `subscriptions`, `offset`, `limit`, `account`, `test` |
 | `ACCOUNTZ` | as `/accountz`; the option `account` selects one account |
-| `JSZ` | as `/jsz` without its options |
+| `JSZ` | as `/jsz`, with nats-server's JSON options: `account`, `accounts`, `streams`, `consumer`, `config`, `leader_only`, `offset`, `limit`, `raft`, `stream_leader_only`. With `leader_only`, only the meta leader answers. |
 | `RAFTZ` | as `/raftz`; options `account`, `group` |
 | `HEALTHZ` | health |
 | `IDZ` | name, host and id |
@@ -69,7 +69,7 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 |---|---|
 | `CONNZ` | the account's connections |
 | `SUBSZ` | the account's subscriptions |
-| `JSZ` | the account's JetStream usage |
+| `JSZ` | the account's JetStream detail (usage, API counts, and with `streams`, `consumer`, `config` its streams and consumers); a 500 error for an account not known or without JetStream |
 | `INFO` | the account's details |
 | `STATZ` | the account's statistics; nothing for an account without connections unless `"include_unused":true` (the `PING` form also reads `accounts`, a list of names) |
 | `LEAFZ` | the account's leaf node connections |

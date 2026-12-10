@@ -46,8 +46,7 @@ characters, but it is random rather than an nkey.
 
 - **Refused clients are logged as nats-server logs them**: `authentication error - User "bob"` for a failed login,
   `Publish Violation - Subject "orders.secret"` and `Subscription Violation - Subject "...", SID 1` for a permissions
-  violation. One exception: a publish refused by `allow_responses` (a reply the client was not given) gets its `-ERR`
-  but no `[ERR]` line.
+  violation, including a publish refused under `allow_responses` (a reply the client was not given).
 - **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
 - **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
 - **"error opening file"** for a log file that cannot be opened has no date in front.
