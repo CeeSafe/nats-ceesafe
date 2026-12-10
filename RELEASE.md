@@ -3,7 +3,8 @@
 Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7q). 0.1.0 was released on
 2026-12-05 (tag `v0.1.0`, image `vkuttyp/nats-ceesafe:0.1.0`), 0.3.0, holding phases 4 and 5, on 2026-12-07 (tag
 `v0.3.0`, image `vkuttyp/nats-ceesafe:0.3.0`; there is no 0.2.0), and 0.4.0, holding phase 6's steps 1 to 6, on
-2026-12-09 (tag `v0.4.0`, image `vkuttyp/nats-ceesafe:0.4.0`). This plan says what each release holds, what has to change in the
+2026-12-09 (tag `v0.4.0`, image `vkuttyp/nats-ceesafe:0.4.0`), and 1.0.0, holding phase 6's steps 7 and 8, on
+2026-12-10 (tag `v1.0.0`, image `vkuttyp/nats-ceesafe:1.0.0`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
