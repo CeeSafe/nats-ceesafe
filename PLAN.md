@@ -3832,7 +3832,7 @@ needs, and proof that it holds up. The production items come first, then the gat
 | 5. Crash recovery: the file store killed mid-write many times over; every restart recovers what was acknowledged | Done | `filestore.cee`, `tests/crash_tests.cee`; a kill loop outside the tree |
 | 6. Soak: a mixed three-server cluster under steady JetStream load for 24 hours, servers killed and restarted on a schedule, every stream checked at the end | Done | `stream_catchup.cee`, `stream_groups.cee`, `jetstream_cluster.cee`; a soak probe outside the tree |
 | 7. Performance: phase 0's throughput comparison on the release build, one core and several, load from another machine | 7a–7c done; the remaining gap recorded for 1.0 (RELEASE.md, Known limits) | outside the tree |
-| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); 8b the 10-pass loops **done** 2026-12-10 (dd3e135, macOS and Linux, no failures) | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
+| 8. The every-release gates in full: each conformance suite looped 10 times, the `nats` CLI and `nsc` smoke runs | 8a smoke runs **done** 2026-12-10 (five faults fixed); 8b the 10-pass loops **done** 2026-12-10 (dd3e135, macOS and Linux, no failures); 8c gates 4 to 6 **done** 2026-12-10 (`max_payload` checked against `max_pending`, `-t` refused) | 8a: `consumer.cee` (`pauseZero`), `jetstream.cee` (`decodePlacement`), `server.cee` (`copyAuth`'s imports), `operator.cee` (`conn`'s default), `router.cee` (`claimsPack`, `user_name`), `auth.cee`; conformance cases in `js` and `updates` |
 
 **Step 1a (the logger).** `logging.cee` follows nats-server's logger package and ConfigureLogger.
 - **Lines.** Every line is `[pid] YYYY/MM/DD hh:mm:ss.uuuuuu [LVL] text`. The time is local, UTC with
@@ -4223,6 +4223,21 @@ JetStream limits from the JWT, an account's limits changed and pushed while it r
 conformance run against nats-server, each case's lines compared) looped 10 times in a row on macOS arm64 and on the
 Linux x86-64 box: `loop: 10 passes, 0 failed` on both, about 1,130 s a pass on each. No case differed in any pass,
 so no flaky case is left to set aside.
+
+**Step 8c, the other every-release gates** (2026-12-10, macOS). RELEASE.md's gates 4 to 6 on the release candidate:
+- **Gate 4, the probe regression** (`f11/regmq.sh`, `release/mqtt040.sh`): the same as 0.4.0's run, and the WebSocket
+  compression probe (`comp`), which differed then, is now the same. The Raft `lead` scenario's first create once had
+  no answer within the probe's 6 s (it creates before a meta leader is sure: `snapshot` and `oursnap` wait for one);
+  the result was the same, and three runs of it alone answered every create.
+- **Gate 5, directories across servers** (`release/xdir.sh`, new): fsprobe's `rw.py` streams (a per-subject limit,
+  headers, deletes erased and not, interest retention, max_bytes and max_msgs, an S2 compressed stream) and `rwc.py`'s
+  four consumers, written by one server and read after a restart by the other, plain, ChaCha20 and AES: all 9
+  pairings give nats-server's own reading, once a MSG line's size is set aside (Go trims a time's trailing zeros).
+- **Gate 6, refused options** (`release/refuse.sh`, new): 20 cases, from 0.4.0's "does not do" list. Found and fixed:
+  - **`max_payload` above `max_pending` ran:** nats-server's validateOptions refuses it ("max_payload (104857600)
+    cannot be higher than max_pending (67108864)"); now so does this server, and a `max_payload` above 64 MiB with
+    `max_pending` raised is refused as not supported yet, as the notes have said since 0.1.
+  - **`-t` printed the usage:** now refused with "-t (testing the configuration) is not supported yet".
 
 **Limits of the CeeSafe runtime (2026-12-07).**
 - **System memory.** There is no call for the machine's memory size. On Linux, nats-server's figure (sysinfo's total

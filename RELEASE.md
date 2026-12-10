@@ -104,11 +104,13 @@ Decided 2026-12-09 (PLAN.md, phase 6 step 7); the 1.0 release notes carry them w
 3. **Clients:** the nats.go programs from each phase's done-when (core, the 10 security scenarios, the 15
    topologies, the JetStream and KV and object store programs) give the same lines against both servers; so do the
    `nats` CLI and `nsc` smoke runs (`smoke/natscli.sh`, `smoke/nsc.sh`, from phase 6 step 8a).
-4. **Clustered JetStream:** the step 7 regression (`f10/reg7q.sh`, or its successor), with no difference beyond
-   those recorded in PLAN.md.
+4. **Clustered JetStream:** the probe regression (`f11/regmq.sh` with `release/mqtt040.sh`: the Raft scenarios
+   in mixed clusters, kvcheck R3 and R1 on every mix, WebSocket and MQTT), with no difference beyond those recorded
+   in PLAN.md.
 5. **Data across servers:** a file store directory (plain, compressed, encrypted) written by each server is read
-   by the other.
-6. **Refused, not ignored:** each unsupported option in the list above is refused at startup with a clear error.
+   by the other (`release/xdir.sh`: plain, ChaCha20 and AES, every writer and reader).
+6. **Refused, not ignored:** each unsupported option in the release notes' "does not do" list is refused at
+   startup with a clear error (`release/refuse.sh`, one config or flag a case).
 
 **Added for 1.0.**
 - **Performance:** phase 0's throughput comparison repeated on the release build, one core and several, with load
