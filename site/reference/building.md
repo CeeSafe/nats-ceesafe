@@ -6,12 +6,15 @@ a short version, see [Installation](/guide/installation#building-from-source).
 
 ## Toolchain and dependencies
 
-| What | Version for 1.0.0 | Where it is pinned |
+| What | Version on main | Where it is pinned |
 |---|---|---|
-| ceesafec | v0.95.66 | `CEESAFE_VERSION` in [ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml), [docker.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/docker.yml) and the [Dockerfile](https://github.com/CeeSafe/nats-ceesafe/blob/main/Dockerfile) |
+| ceesafec | v0.95.77 | `CEESAFE_VERSION` in [ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml), [docker.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/docker.yml) and the [Dockerfile](https://github.com/CeeSafe/nats-ceesafe/blob/main/Dockerfile) |
 | CeeSafeLibs | commit `02964bcd891cc9314694df24bcb07eb40f5fb599` | `CEESAFELIBS_COMMIT` in ci.yml and docker.yml |
-| OpenSSL | 3 | the system's |
+| ceetls (`ceetls_tls`, `ceetls_pkey`) | commit `f57159ebc9455c6987b282c85ad783fcd837d2ff` | `rev` in nats_core's and conformance's `ceesafe.toml` (and their `ceesafe.lock`) |
 | A C compiler | the system's | `build-essential` on Debian |
+
+1.0.0 itself was built with ceesafec v0.95.66, and with CeeSafeLibs' `tls` and `pkey` over OpenSSL 3 (see
+[Releases](/reference/releases)).
 
 The README asks for ceesafec 0.95.64 or later; the CI pin is the version the current tree was last built, tested
 and formatted with, so use that one.
@@ -24,20 +27,16 @@ Download it from the [CeeSafe releases](https://github.com/CeeSafe/CeeSafe/relea
 
 ```sh
 mkdir -p "$HOME/.ceesafe/bin"
-curl -fsSL https://github.com/CeeSafe/CeeSafe/releases/download/v0.95.66/ceesafec-linux-x64.tar.gz \
+curl -fsSL https://github.com/CeeSafe/CeeSafe/releases/download/v0.95.77/ceesafec-linux-x64.tar.gz \
   | tar xz -C "$HOME/.ceesafe/bin"
 export PATH="$HOME/.ceesafe/bin:$PATH"
 ceesafec --version
 ```
 
-### OpenSSL 3
+### ceetls
 
-The `tls` and `pkey` libraries in CeeSafeLibs link OpenSSL 3's `libssl` and `libcrypto`.
-
-```sh
-sudo apt-get install -y libssl-dev     # Debian, Ubuntu
-brew install openssl@3                 # macOS
-```
+TLS and the Ed25519 signatures of nkeys and JWTs come from [ceetls](https://github.com/CeeSafe/ceetls), written in
+CeeSafe; nothing links OpenSSL. `ceesafec fetch` (or the first build) clones it at the pinned commit with git.
 
 ### CeeSafeLibs
 
@@ -132,7 +131,7 @@ docker buildx build \
   -t nats-ceesafe .
 ```
 
-The compiler version is the build argument `CEESAFE_VERSION` (default `v0.95.66`). The build stage runs
+The compiler version is the build argument `CEESAFE_VERSION` (default `v0.95.77`). The build stage runs
 `out/nats-ceesafe --version`, so a binary that does not start fails the build.
 
 ## Repository layout

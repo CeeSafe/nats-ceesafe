@@ -25,7 +25,7 @@ characters, but it is random rather than an nkey.
 - **JSON and JWT errors.** Where nats-server passes on an error from Go's JSON decoder or from the jwt library's
   validation, nats-ceesafe writes its own text in the same place; the message around it is nats-server's. A few
   JSON and JWT error messages therefore read differently.
-- **Certificate errors** give nats-server's message up to the colon. The reason after it comes from OpenSSL, not
+- **Certificate errors** give nats-server's message up to the colon. The reason after it comes from ceetls, not
   from Go's TLS library.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
   `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`. Errors in a

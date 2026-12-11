@@ -8,13 +8,13 @@
 #
 # .github/workflows/docker.yml builds it for linux/amd64 and linux/arm64 on a v* tag.
 
-ARG CEESAFE_VERSION=v0.95.66
+ARG CEESAFE_VERSION=v0.95.77
 
 FROM debian:bookworm-slim AS build
 ARG CEESAFE_VERSION
 ARG TARGETARCH
 RUN apt-get -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential libssl-dev ca-certificates curl \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 # The compiler, from its GitHub release, checked against the release's SHA256SUMS.
 RUN set -eu; \

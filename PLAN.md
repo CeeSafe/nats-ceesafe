@@ -4619,8 +4619,17 @@ client's certificate against the system's roots. Ours trusted no roots there, so
 authority was refused (and with ceetls, which refuses every client when no root is trusted, all would be). The client,
 websocket, MQTT and leaf listeners now trust the system's roots in that case, as the route and gateway ones already
 did. Checked against nats-server: a client with no certificate and one from a private authority are refused by both.
-Found, for step 27: a client's failed TLS handshake is not logged (nats-server: `[ERR] <addr> - cid:N - TLS handshake
+Found, for step 28: a client's failed TLS handshake is not logged (nats-server: `[ERR] <addr> - cid:N - TLS handshake
 error: <reason>`, `[DBG]` for a probe that hung up, with the subjects of certificates that failed verification).
+
+**Step 27: TLS from ceetls.** `tls` and `pkey` (CeeSafeLibs, over OpenSSL 3) give way to ceetls's `ceetls_tls` and
+`ceetls_pkey` (ADR 0007 there), which keep their APIs: the manifests name ceetls by git at one revision (f57159e),
+and the imports change; nothing else in the code does. Nothing links OpenSSL now, so CI and the Docker build stage no
+longer install it; the Docker build stage installs git, for ceesafec fetch. ceetls asks for ceesafec v0.95.77, so the
+pin moves from v0.95.66. Checked before the switch, on ceetls's branches and then its main: the unit tests under
+the alloc sweep, the 16 suites and the 20 release probes, all as before. One difference turned up and was fixed in
+ceetls: a plaintext first record (`CONNECT {}` on a TLS port) got a TLS alert where nats-server writes nothing.
+TLS error reasons (after nats-server's message and colon) are ceetls's words now.
 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.

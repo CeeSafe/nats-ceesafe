@@ -1,6 +1,6 @@
 # TLS
 
-TLS encrypts connections and lets each side check the other's certificate. nats-ceesafe uses OpenSSL 3 for TLS. It
+TLS encrypts connections and lets each side check the other's certificate. nats-ceesafe uses [ceetls](https://github.com/CeeSafe/ceetls), TLS written in CeeSafe. It
 accepts nats-server's `tls` blocks, with the options listed below; options it does not support yet stop the server
 at startup with an error that names them.
 
@@ -33,7 +33,7 @@ within the timeout is closed.
 The files are read when the configuration is read, so a missing or bad file stops the server at startup rather
 than failing each handshake. A `tls { }` block without a certificate is refused (`missing 'key_file' in TLS
 configuration`), where nats-server starts and then fails every handshake. Certificate errors give nats-server's
-message up to the colon; the reason after it is OpenSSL's.
+message up to the colon; the reason after it is ceetls's.
 
 With TLS on and no `authorization { timeout }`, the authorization timeout is the TLS timeout plus one second; see
 [Authentication](/guide/security/authentication#authorization-timeout).
