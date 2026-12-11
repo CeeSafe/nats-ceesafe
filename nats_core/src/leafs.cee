@@ -867,17 +867,81 @@ async fn leafConnection(
     if (!(await stream.write(info.view())).isOk()) {
         return Ok();
     }
+    let tls = match (borrow shared.get().leafTls) {
+        Some(_) => true,
+        null => false,
+    };
+    if (tls) {
+        // createLeafNode's line comes before the handshake, then doTLSHandshake's; a failure closes it
+        // (TLSHandshakeError), which /connz keeps as closed.
+        if (shared.get().stopping.load() != 0) {
+            return Ok();
+        }
+        let logger = borrow shared.get().logger;
+        await linkLine(logger, "[INF] ", borrow address, "lid", id, "Leafnode connection created ");
+        await linkLine(logger, "[DBG] ", borrow address, "lid", id, "Starting TLS leafnode server handshake");
+    }
     let wire = match (borrow shared.get().leafTls) {
-        Some(config) => match (await TlsStream.acceptWithin(stream, config, shared.get().leafnodes.tls.timeoutMs)) {
-            Ok(session) => RouteWire.Tls(session),
-            Err(e) => {
-                await leafTlsFailed(borrow shared.get().logger, e);
-                return Ok();
+        Some(config) => {
+            let ends = socketEnds(borrow stream);
+            var presented = Vector<Vector<u8>>.create();
+            let timeout = shared.get().leafnodes.tls.timeoutMs;
+            match (await TlsStream.acceptWithinReporting(stream, config, timeout, mut presented)) {
+                Ok(session) => RouteWire.Tls(session),
+                Err(e) => {
+                    await leafHandshakeFailed(
+                        shared.get(),
+                        commands,
+                        borrow address,
+                        id,
+                        startNs,
+                        e,
+                        borrow presented,
+                        borrow ends,
+                    );
+                    return Ok();
+                }
             }
-        },
+        }
         null => RouteWire.Tcp(stream),
     };
-    return await leafAccepted(wire, address, id, nonce, configured, thresholds, startNs, shared, commands, "lid");
+    return await leafAccepted(wire, address, id, nonce, configured, thresholds, startNs, shared, commands, "lid", tls);
+}
+
+/// An accepted leaf whose TLS handshake failed: doTLSHandshake's lines, closeConnection's, and its record in /connz's
+/// closed ring.
+async fn leafHandshakeFailed(
+    s: borrow Shared,
+    commands: Channel<Batch>,
+    address: borrow Result<SocketAddress, IoError>,
+    id: u64,
+    startNs: u64,
+    e: TlsError,
+    presented: borrow Vector<Vector<u8>>,
+    ends: borrow SocketEnds,
+) {
+    var ip = Vector<u8>.create();
+    var port: u16 = 0;
+    match (address) {
+        Ok(a) => {
+            let _ = appendIp(mut ip, *a);
+            port = a.port();
+        }
+        Err(_) => {}
+    }
+    let ipText = StringView.fromUtf8(ip.view()) ?? "";
+    match (connLog(borrow s.logger, ipText, port, "lid", id, false)) {
+        Ok(clog) => { await tlsFailedLines(borrow s.logger, clog.get(), "TLS leafnode", e, presented, ends); }
+        Err(_) => {}
+    }
+    var end = linkEnd("");
+    end.reason = copyText("TLS Handshake Failure");
+    await linkClosed(borrow s.logger, address, "lid", id, "Leafnode", borrow end);
+    var cmds = Vector<Cmd>.create();
+    let info = unregisteredInfo(id, ipText, port, startNs, false, true, CLOSED_TLS_HANDSHAKE);
+    if (cmds.push(Cmd.Unregistered(info)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
+    }
 }
 
 /// A leaf on the websocket port (/leafnode): its TLS was the port's, so the INFO goes framed and the handshake goes
@@ -906,7 +970,19 @@ async fn leafWsConnection(
     if (!await wire.write(info.view())) {
         return Ok();
     }
-    return await leafAccepted(wire, address, id, nonce, configured, thresholds, startNs, shared, commands, "lid_ws");
+    return await leafAccepted(
+        wire,
+        address,
+        id,
+        nonce,
+        configured,
+        thresholds,
+        startNs,
+        shared,
+        commands,
+        "lid_ws",
+        false,
+    );
 }
 
 /// An accepted leaf once its INFO is sent: its INFO when it compresses, its CONNECT, then leafRun.
@@ -921,6 +997,7 @@ async fn leafAccepted(
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     tag: StringView,
+    announced: bool,
 ) -> Result<void, ServeError> {
     // createLeafNode's line (the client's name not known yet: empty, after a space), and closeConnection's; a leaf
     // over websocket is lid_ws (formatClientID's 7).
@@ -933,7 +1010,9 @@ async fn leafAccepted(
         Ok(a) => Ok(*a),
         Err(e) => Err(*e),
     };
-    await linkLine(borrow here.get().logger, "[INF] ", borrow kept, tag, id, "Leafnode connection created ");
+    if (!announced) {
+        await linkLine(borrow here.get().logger, "[INF] ", borrow kept, tag, id, "Leafnode connection created ");
+    }
     var end = linkEnd("");
     let ended = await leafAcceptedBody(
         handshakeWire, address, id, nonce, configured, thresholds, startNs, shared, commands, mut end, tag,

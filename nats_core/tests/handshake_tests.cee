@@ -1,0 +1,126 @@
+// A failed server-side TLS handshake's log lines and closed record (src/secure.cee, src/router.cee): nats-server's
+// doTLSHandshake and createClient (server/client.go, server/server.go, upstream 4d4596372). PLAN.md, step 28.
+
+import ceetls_tls.TlsCertificates;
+import ceetls_tls.TlsError;
+import json.Json;
+import json.JsonValue;
+
+/// A timeout and a first record that is not TLS are probes (debug); the rest are errors.
+@test
+fn probesAreTimeoutsAndPlaintext() -> Result<void, TestFailure> {
+    Check.isTrue(tlsProbe(TlsError.Io(AsyncError.TimedOut)), "a timeout")?;
+    Check.isTrue(tlsProbe(TlsError.Handshake(0)), "plaintext")?;
+    Check.isTrue(!tlsProbe(TlsError.Truncated), "a peer gone")?;
+    Check.isTrue(!tlsProbe(TlsError.Handshake(256 + 48)), "the peer's alert")?;
+    return Check.isTrue(!tlsProbe(TlsError.Verify(20)), "verification");
+}
+
+fn reason(e: TlsError, presented: borrow Vector<Vector<u8>>) -> String =>
+    tlsHandshakeReason(e, presented, "127.0.0.1:4222", "127.0.0.1:51000");
+
+/// Go's words where nats-server's are Go's, ceetls's for the rest, and a refused client's certificates after them.
+@test
+fn reasonsAreGosWhereGoSpeaks() -> Result<void, TestFailure> {
+    let none = Vector<Vector<u8>>.create();
+    Check.equalText("EOF", reason(TlsError.Truncated, borrow none).view())?;
+    Check.equalText(
+        "read tcp 127.0.0.1:4222->127.0.0.1:51000: i/o timeout",
+        reason(TlsError.Io(AsyncError.TimedOut), borrow none).view(),
+    )?;
+    Check.equalText(
+        "tls: first record does not look like a TLS handshake",
+        reason(TlsError.Handshake(0), borrow none).view(),
+    )?;
+    Check.equalText(
+        "TLS handshake failed: alert from the peer: unknown_ca",
+        reason(TlsError.Handshake(256 + 48), borrow none).view(),
+    )?;
+    // The certificate's subject and SHA-256 (of its DER), as nats-server names UnverifiedCertificates; twice, joined.
+    var file = File.open("tests/fixtures/otherroute.pem")!;
+    var pem = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        pem.extend(buffer[0..n])!;
+    }
+    var der = Vector<u8>.create();
+    TlsCertificates.der(pem.view(), mut der)!;
+    var presented = Vector<Vector<u8>>.create();
+    var copy = Vector<u8>.create();
+    copy.extend(der.view())!;
+    presented.push(der)!;
+    let fp = "00a00c038281ac1f7b00988cc99b16ad105ad05deeb522713e1ed81f2e740dbd";
+    var one = String.create();
+    one.append("certificate verify failed: unable to get local issuer certificate (CN=other route SHA-256: ")!;
+    one.append(fp)!;
+    one.append(")")!;
+    Check.equalText(one.view(), reason(TlsError.Verify(20), borrow presented).view())?;
+    presented.push(copy)!;
+    var two = String.create();
+    two.append("certificate verify failed: unable to get local issuer certificate (CN=other route SHA-256: ")!;
+    two.append(fp)!;
+    two.append("; CN=other route SHA-256: ")!;
+    two.append(fp)!;
+    two.append(")")!;
+    Check.equalText(two.view(), reason(TlsError.Verify(20), borrow presented).view())?;
+    // Only verification names them.
+    return Check.equalText("EOF", reason(TlsError.Truncated, borrow presented).view());
+}
+
+/// A string field's text, "-" when it is absent.
+fn fieldText(c: borrow JsonValue, key: StringView) -> String {
+    var s = String.create();
+    match (c.get(key)) {
+        Some(v) => { s.append(v.asStr() ?? "?")!; }
+        null => { s.append("-")!; }
+    }
+    return s;
+}
+
+/// A connection whose handshake failed is listed as closed: its kind, TLS Handshake Failure, nothing sent, no
+/// account (saveClosedClient's record of a client, MQTT client or leaf).
+@test
+fn failedHandshakesAreClosedConnections() -> Result<void, TestFailure> {
+    var closed = Vector<ConnInfo>.create();
+    closed.push(unregisteredInfo(3, "127.0.0.1", 51000, 1000, false, false, CLOSED_TLS_HANDSHAKE))!;
+    closed.push(unregisteredInfo(4, "127.0.0.1", 51001, 2000, true, false, CLOSED_TLS_HANDSHAKE))!;
+    closed.push(unregisteredInfo(5, "::1", 51002, 3000, false, true, CLOSED_TLS_HANDSHAKE))!;
+    let snap = Snapshot {
+        connections: Vector<ConnInfo>.create(),
+        totalConnections: 0,
+        inMsgs: 0,
+        inBytes: 0,
+        outMsgs: 0,
+        outBytes: 0,
+        slowConsumers: 0,
+        subscriptions: 0,
+        closed: closed,
+    };
+    let q = connzQuery("state=closed&auth=1")!;
+    let none: SubsReport? = null;
+    let body = connzJson(borrow info(), borrow snap, 10000, borrow q, borrow none)!;
+    let doc = Json.parse(body.view())!;
+    let list = doc.get("connections") ?? { return Check.fail("no connections"); };
+    Check.equalU64(list.length() as u64, 3)?;
+    var kinds = String.create();
+    for (i in 0..list.length()) {
+        let c = list.at(i) ?? { return Check.fail("an entry"); };
+        kinds.append(fieldText(c, "kind").view())!;
+        kinds.append("/")!;
+        kinds.append(fieldText(c, "type").view())!;
+        kinds.append("/")!;
+        kinds.append(fieldText(c, "reason").view())!;
+        kinds.append("/")!;
+        kinds.append(fieldText(c, "account").view())!;
+        kinds.append(" ")!;
+        Check.equalU64(num(c, "in_msgs") + num(c, "out_msgs") + num(c, "subscriptions"), 0)?;
+    }
+    return Check.equalText(
+        "Client/nats/TLS Handshake Failure/- Client/mqtt/TLS Handshake Failure/- Leafnode/-/TLS Handshake Failure/- ",
+        kinds.view(),
+    );
+}

@@ -5,7 +5,12 @@
 // for the client's handshake. With verify, the client must present a certificate signed by the ca_file's roots.
 // TLS 1.2 is the minimum, as nats-server sets it.
 
+import ceetls_tls.TlsCertificates;
+import ceetls_tls.TlsCipherSuites;
 import ceetls_tls.TlsConfig;
+import ceetls_tls.TlsError;
+import ceetls_tls.TlsErrors;
+import ceetls_tls.TlsStream;
 
 public struct TlsOptions {
     public enabled: bool;
@@ -192,4 +197,153 @@ public fn leafClientTlsConfig(o: borrow TlsOptions) -> Result<TlsConfig, ConfErr
     }
     client.verifyPeer(!o.insecure);
     return Ok(client);
+}
+
+// ---- A server-side handshake's log lines (client.go's doTLSHandshake and createClient) ----
+
+/// isClientProbeTLSHandshakeError: a timeout, or a first record no TLS client sends (a plaintext probe, or a load
+/// balancer's check). nats-server logs these at debug for clients and leafs, the others as errors.
+public fn tlsProbe(e: TlsError) -> bool => match (e) {
+    TlsError.Io(AsyncError.TimedOut) => true,
+    TlsError.Handshake(0) => true,
+    _ => false,
+};
+
+/// Whether the handshake ran out of time (tlsTimeout's "TLS handshake timeout" follows the error).
+public fn tlsTimedOut(e: TlsError) -> bool => match (e) {
+    TlsError.Io(AsyncError.TimedOut) => true,
+    _ => false,
+};
+
+/// The words after "handshake error: " (doTLSHandshake's err, then its detail):
+/// - Go's own where nats-server's are Go's: `EOF` for a peer gone, `read tcp <local>-><remote>: i/o timeout`, and
+///   `tls: first record does not look like a TLS handshake`;
+/// - ceetls's words for the rest (`TlsErrors.describe`);
+/// - after a verification failure, the certificates the client presented, as nats-server names the error's
+///   UnverifiedCertificates: ` (<subject> SHA-256: <hex>; ...)`.
+public fn tlsHandshakeReason(
+    e: TlsError,
+    presented: borrow Vector<Vector<u8>>,
+    local: StringView,
+    remote: StringView,
+) -> String {
+    var s = String.create();
+    match (e) {
+        TlsError.Truncated => { let _ = s.append("EOF"); }
+        TlsError.Io(AsyncError.TimedOut) => {
+            let _ = s.append("read tcp ");
+            let _ = s.append(local);
+            let _ = s.append("->");
+            let _ = s.append(remote);
+            let _ = s.append(": i/o timeout");
+        }
+        TlsError.Handshake(0) => { let _ = s.append("tls: first record does not look like a TLS handshake"); }
+        _ => {
+            var words = [0u8; 256];
+            let n = TlsErrors.describe(e, mut words[..]);
+            let _ = s.append(StringView.fromUtf8(words[0..n]) ?? "failed");
+        }
+    }
+    let refused = match (e) {
+        TlsError.Verify(_) => true,
+        _ => false,
+    };
+    if (refused && presented.length > 0) {
+        let _ = s.append(" (");
+        let digits = "0123456789abcdef".bytes();
+        for (i in 0..presented.length) {
+            if (i > 0) {
+                let _ = s.append("; ");
+            }
+            var subject = Vector<u8>.create();
+            let _ = TlsCertificates.subject(presented[i].view(), mut subject);
+            let _ = s.append(StringView.fromUtf8(subject.view()) ?? "");
+            let _ = s.append(" SHA-256: ");
+            let sum = Sha256.of(presented[i].view());
+            var hex = Vector<u8>.create();
+            for (b in sum[..]) {
+                let _ = hex.push(digits[(b >> 4) as usize]);
+                let _ = hex.push(digits[(b & 15) as usize]);
+            }
+            let _ = s.append(StringView.fromUtf8(hex.view()) ?? "");
+        }
+        let _ = s.append(")");
+    }
+    return s;
+}
+
+/// createClient's debug line after a handshake: "TLS version 1.3, cipher suite TLS_AES_128_GCM_SHA256" (tlsVersion,
+/// tls.CipherSuiteName).
+public fn tlsVersionLine(session: borrow TlsStream) -> String {
+    var s = String.create();
+    let _ = s.append("TLS version ");
+    let v = session.version();
+    if (v == 0x0303) {
+        let _ = s.append("1.2");
+    } else if (v == 0x0304) {
+        let _ = s.append("1.3");
+    } else {
+        let _ = s.append("Unknown [0x");
+        let digits = "0123456789abcdef".bytes();
+        var hex = Vector<u8>.create();
+        var started = false;
+        var shift: u32 = 12;
+        while (true) {
+            let d = (v >> shift) & 15;
+            if (d != 0 || started || shift == 0) {
+                started = true;
+                let _ = hex.push(digits[d as usize]);
+            }
+            if (shift == 0) {
+                break;
+            }
+            shift -= 4;
+        }
+        let _ = s.append(StringView.fromUtf8(hex.view()) ?? "");
+        let _ = s.append("]");
+    }
+    let _ = s.append(", cipher suite ");
+    let _ = s.append(TlsCipherSuites.name(session.cipherSuite()));
+    return s;
+}
+
+/// A socket's two ends as host:port text, for the timeout's words: this server's, then the peer's.
+public struct SocketEnds {
+    public local: String;
+    public remote: String;
+}
+
+public fn socketEnds(tcp: borrow AsyncTcpStream) -> SocketEnds {
+    var ends = SocketEnds { local: String.create(), remote: String.create() };
+    match (tcp.localAddress()) {
+        Ok(a) => { ends.local = addressText(a); }
+        Err(_) => {}
+    }
+    match (tcp.peerAddress()) {
+        Ok(a) => { ends.remote = addressText(a); }
+        Err(_) => {}
+    }
+    return ends;
+}
+
+/// doTLSHandshake's lines when a server-side handshake fails: `<what> handshake error: <reason>` (`what` is "TLS" for
+/// a client's, "TLS leafnode" for a leaf's), at debug for a probe and as an error otherwise; then, for a timeout,
+/// tlsTimeout's "TLS handshake timeout" at debug.
+public async fn tlsFailedLines(
+    logger: borrow Logger,
+    clog: borrow ConnLog,
+    what: StringView,
+    e: TlsError,
+    presented: borrow Vector<Vector<u8>>,
+    ends: borrow SocketEnds,
+) {
+    var text = String.create();
+    let _ = text.append(what);
+    let _ = text.append(" handshake error: ");
+    let reason = tlsHandshakeReason(e, presented, ends.local.view(), ends.remote.view());
+    let _ = text.append(reason.view());
+    await connLine(logger, clog, if (tlsProbe(e)) "[DBG] " else "[ERR] ", text.view().bytes());
+    if (tlsTimedOut(e)) {
+        await connLine(logger, clog, "[DBG] ", "TLS handshake timeout".bytes());
+    }
 }

@@ -4186,6 +4186,9 @@ async fn mqttConnection(
     var plain: AsyncTcpStream? = stream;
     var secure: TlsStream? = null;
     let s = shared.get();
+    // createMQTTClient: when it began and its first line, before any TLS handshake.
+    let startNs = nowNs();
+    let clog = await mqttConnLog(s, borrow peer, id, false)?;
     match (borrow s.mqttTls) {
         Some(config) => {
             let tcp = match (replace(mut plain, null)) {
@@ -4196,17 +4199,27 @@ async fn mqttConnection(
                 }
             };
             let timeout = if (s.mqtt.tls.timeoutMs > 0) s.mqtt.tls.timeoutMs else 2000;
-            secure = match (await TlsStream.acceptWithin(tcp, config, timeout)) {
+            // doTLSHandshake's lines; a failure closes it (TLSHandshakeError), which /connz keeps as closed.
+            await connLine(borrow s.logger, clog.get(), "[DBG] ", "Starting TLS client connection handshake".bytes());
+            let ends = socketEnds(borrow tcp);
+            var presented = Vector<Vector<u8>>.create();
+            let session = match (await TlsStream.acceptWithinReporting(tcp, config, timeout, mut presented)) {
                 Ok(session) => session,
-                Err(_) => {
+                Err(e) => {
+                    await tlsFailedLines(borrow s.logger, clog.get(), "TLS", e, borrow presented, borrow ends);
+                    await handshakeClosed(s, clog.get(), commands, id, borrow peer.ip, peer.port, startNs, true);
                     let _ = counter.get().fetchSub(1);
                     return Ok();
                 }
             };
+            await connLine(borrow s.logger, clog.get(), "[DBG] ", "TLS handshake complete".bytes());
+            let version = tlsVersionLine(borrow session);
+            await connLine(borrow s.logger, clog.get(), "[DBG] ", version.view().bytes());
+            secure = session;
         }
         null => {}
     }
-    let result = await mqttBody(plain, secure, null, peer, id, shared, commands);
+    let result = await mqttBody(plain, secure, null, peer, id, shared, commands, clog, startNs);
     let _ = counter.get().fetchSub(1);
     return result;
 }
@@ -4238,9 +4251,25 @@ async fn mqttWsConnection(
         let _ = counter.get().fetchSub(1);
         return Ok();
     }
-    let result = await mqttBody(plain, secure, conn, peer, id, shared, commands);
+    let startNs = nowNs();
+    let clog = await mqttConnLog(shared.get(), borrow peer, id, true)?;
+    let result = await mqttBody(plain, secure, conn, peer, id, shared, commands, clog, startNs);
     let _ = counter.get().fetchSub(1);
     return result;
+}
+
+/// An MQTT client's label in log lines ("mid", "mid_ws" over websocket), and its first line.
+async fn mqttConnLog(s: borrow Shared, peer: borrow Peer, id: u64, ws: bool) -> Result<Arc<ConnLog>, ServeError> {
+    let clog = connLog(
+        borrow s.logger,
+        StringView.fromUtf8(peer.ip.view()) ?? "",
+        peer.port,
+        if (ws) "mid_ws" else "mid",
+        id,
+        false,
+    )?;
+    await connLine(borrow s.logger, clog.get(), "[DBG] ", "Client connection created".bytes());
+    return Ok(clog);
 }
 
 async fn mqttBody(
@@ -4251,6 +4280,8 @@ async fn mqttBody(
     id: u64,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
+    clog: Arc<ConnLog>,
+    startNs: u64,
 ) -> Result<void, ServeError> {
     var secure = secureIn;
     let s = shared.get();
@@ -4320,7 +4351,7 @@ async fn mqttBody(
         answer: answer.clone(),
         ip: copyText(StringView.fromUtf8(peer.ip.view()) ?? ""),
         port: peer.port,
-        startNs: nowNs(),
+        startNs: startNs,
         ws: ws.isSome(),
         mqtt: true,
         endReason: endReason.clone(),
@@ -4370,15 +4401,6 @@ async fn mqttBody(
         qos2Released: Vector<u16>.create(),
         user: Vector<u8>.create(),
     };
-    let clog = connLog(
-        borrow s.logger,
-        StringView.fromUtf8(peer.ip.view()) ?? "",
-        peer.port,
-        if (ws.isSome()) "mid_ws" else "mid",
-        id,
-        false,
-    )?;
-    await connLine(borrow s.logger, clog.get(), "[DBG] ", "Client connection created".bytes());
     let _ = await Async.race(
         async () => await mqttTasks(
             borrow plain, mut secure, s, id, peer.ip.view(), borrow commands, borrow answer,

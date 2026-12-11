@@ -2602,9 +2602,23 @@ async fn wsConnection(
                 null => { return Ok(); }
             };
             let within = if (s.websocket.handshakeTimeoutMs > 0) s.websocket.handshakeTimeoutMs else 86400000;
+            let ends = socketEnds(borrow tcp);
             secure = match (await TlsStream.acceptWithin(tcp, config, within)) {
                 Ok(session) => session,
-                Err(_) => { return Ok(); }
+                Err(e) => {
+                    // Go's http.Server logs the failure, through nats-server's captureHTTPServerLog: an error,
+                    // "websocket: " for its "http: ", the peer's address, and the TLS error alone.
+                    var line = String.create();
+                    let _ = line.append("[ERR] websocket: TLS handshake error from ");
+                    let _ = line.append(ends.remote.view());
+                    let _ = line.append(": ");
+                    let none = Vector<Vector<u8>>.create();
+                    let reason = tlsHandshakeReason(e, borrow none, ends.local.view(), ends.remote.view());
+                    let _ = line.append(reason.view());
+                    let _ = line.append("\n");
+                    await log(borrow s.logger, line.view());
+                    return Ok();
+                }
             };
         }
         null => {}
@@ -2655,6 +2669,34 @@ async fn closeGently(plain: borrow (AsyncTcpStream?)) {
     }
 }
 
+/// A client or MQTT client whose TLS handshake failed (closeConnection(TLSHandshakeError)): its closing line, and its
+/// record in /connz's closed ring.
+async fn handshakeClosed(
+    s: borrow Shared,
+    clog: borrow ConnLog,
+    commands: Channel<Batch>,
+    id: u64,
+    ip: borrow Vector<u8>,
+    port: u16,
+    startNs: u64,
+    mqtt: bool,
+) {
+    await connClosed(borrow s.logger, clog, CLOSED_TLS_HANDSHAKE, s.maxPending);
+    var cmds = Vector<Cmd>.create();
+    let info = unregisteredInfo(
+        id,
+        StringView.fromUtf8(ip.view()) ?? "",
+        port,
+        startNs,
+        mqtt,
+        false,
+        CLOSED_TLS_HANDSHAKE,
+    );
+    if (cmds.push(Cmd.Unregistered(info)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
+    }
+}
+
 /// A client counted while it is open, unless max_connections is reached.
 async fn admitted(
     plain: AsyncTcpStream?,
@@ -2694,7 +2736,8 @@ async fn connectionBody(
     let isWs = ws.isSome();
     let clientIp = peer.ip;
     let clientPort = peer.port;
-    // createClient: the connection's label in log lines, and its first.
+    // createClient: when it began (before any TLS handshake), the connection's label in log lines, and its first.
+    let startNs = nowNs();
     let clog = connLog(
         borrow shared.get().logger,
         StringView.fromUtf8(clientIp.view()) ?? "",
@@ -2747,10 +2790,38 @@ async fn connectionBody(
                 Some(t) => t,
                 null => { return Ok(); }
             };
-            secure = match (await TlsStream.acceptWithin(tcp, config, settings.get().tlsTimeoutMs)) {
-                Ok(session) => session,
-                Err(_) => { return Ok(); }
+            // doTLSHandshake's lines; a failure closes it (TLSHandshakeError), which /connz keeps as closed.
+            let logger = borrow shared.get().logger;
+            await connLine(logger, clog.get(), "[DBG] ", "Starting TLS client connection handshake".bytes());
+            let ends = socketEnds(borrow tcp);
+            var presented = Vector<Vector<u8>>.create();
+            let accepted = await TlsStream.acceptWithinReporting(
+                tcp,
+                config,
+                settings.get().tlsTimeoutMs,
+                mut presented,
+            );
+            let session = match (accepted) {
+                Ok(s) => s,
+                Err(e) => {
+                    await tlsFailedLines(logger, clog.get(), "TLS", e, borrow presented, borrow ends);
+                    await handshakeClosed(
+                        shared.get(),
+                        clog.get(),
+                        commands,
+                        id,
+                        borrow clientIp,
+                        clientPort,
+                        startNs,
+                        false,
+                    );
+                    return Ok();
+                }
             };
+            await connLine(logger, clog.get(), "[DBG] ", "TLS handshake complete".bytes());
+            let version = tlsVersionLine(borrow session);
+            await connLine(logger, clog.get(), "[DBG] ", version.view().bytes());
+            secure = session;
         }
         null => {}
     }
@@ -2803,7 +2874,7 @@ async fn connectionBody(
         answer: answer.clone(),
         ip: copyText(StringView.fromUtf8(clientIp.view()) ?? ""),
         port: clientPort,
-        startNs: nowNs(),
+        startNs: startNs,
         ws: isWs,
         mqtt: false,
         endReason: endReason.clone(),

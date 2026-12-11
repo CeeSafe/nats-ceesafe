@@ -4631,6 +4631,47 @@ the alloc sweep, the 16 suites and the 20 release probes, all as before. One dif
 ceetls: a plaintext first record (`CONNECT {}` on a TLS port) got a TLS alert where nats-server writes nothing.
 TLS error reasons (after nats-server's message and colon) are ceetls's words now.
 
+**Step 28: a failed TLS handshake's lines.** Step 26 found that a client's failed handshake was not logged. Checking
+every TLS listener against nats-server found more:
+- **The lines were missing on every listener**, and a leaf's lacked its prefix and were always errors.
+- **They are now doTLSHandshake's:** `Starting TLS client connection handshake` (`... leafnode server handshake`),
+  then on failure `<addr> - cid:N - TLS handshake error: <reason>` (`TLS leafnode handshake error` for a leaf, with
+  its `lid`). A timeout or a plaintext first record (isClientProbeTLSHandshakeError) is logged at debug, and anything
+  else as an error. A timeout adds tlsTimeout's `TLS handshake timeout`. Then come closeConnection's
+  `Client connection closed: TLS Handshake Failure` (debug) or `Leafnode connection closed: TLS Handshake Failure`
+  (info). On success, `TLS handshake complete` and `TLS version 1.3, cipher suite TLS_AES_128_GCM_SHA256`.
+- **The reason** is Go's words where nats-server's are Go's: `EOF`, `read tcp <local>-><remote>: i/o timeout`, and
+  `tls: first record does not look like a TLS handshake`. Otherwise it is ceetls's words. A client certificate that
+  failed verification is named after it (` (CN=... SHA-256: <hex>)`).
+- **MQTT and leafs:** an MQTT client's `Client connection created`, and an accepted leaf's
+  `Leafnode connection created`, now come before the handshake, as in nats-server.
+- **Websocket:** the websocket port logs Go's http.Server line, `[ERR] websocket: TLS handshake error from <addr>:
+  <reason>`.
+- **/connz:** a client, MQTT client or leaf whose handshake failed is in the closed ring as `TLS Handshake
+  Failure`, as saveClosedClient keeps it (`Cmd.Unregistered`).
+
+**The ceetls change behind it** (ceetls PR #38, ADR 0007's amendment of 2026-12-11):
+- **The extended master secret.** ceetls's TLS 1.2 server required it, so step 27 had refused every client that
+  cannot send it. That includes LibreSSL before 3.6 (macOS's own Python and curl), which nats-server and 1.0.0 take.
+  `ceetls_tls` servers no longer require it, as OpenSSL and Go do not.
+- **What a server can report:** it gives the cipher suite (`TlsStream.cipherSuite`, `TlsCipherSuites.name`) and a
+  refused client's certificates (`acceptWithinReporting`, `TlsCertificates.subject`).
+
+**Checked:**
+- The probe `release/tlshs.py` (BIN, OUT; run with an OpenSSL Python) sends seven handshakes to the client port
+  with `verify` (hang up, plaintext, silent, a client refusing the server, no certificate, a certificate from
+  another CA, a good client), and the first four to the MQTT, websocket and leafnode ports. It then lists
+  `/connz?state=closed`.
+- Against nats-server, every line and record is the same, apart from three expected differences:
+  - nats-server's own order of the close and timeout lines varies;
+  - reasons are ceetls's words where they are not Go's;
+  - leafs' cids come from the route id range (known).
+- macOS's LibreSSL 2.8.3 Python connects over TLS 1.2 again. Unit tests: `handshake_tests.cee`.
+
+**Not done:**
+- Solicited leafs', routes' and gateways' handshake error lines still have no `<addr> - lid:N` prefix.
+- A plain HTTP request on the websocket TLS port does not get Go's `400 Bad Request` answer.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

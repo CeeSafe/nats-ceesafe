@@ -26,7 +26,12 @@ characters, but it is random rather than an nkey.
   validation, nats-ceesafe writes its own text in the same place; the message around it is nats-server's. A few
   JSON and JWT error messages therefore read differently.
 - **Certificate errors** give nats-server's message up to the colon. The reason after it comes from ceetls, not
-  from Go's TLS library.
+  from Go's TLS library. The same goes for a failed TLS handshake's log line (`TLS handshake error: ...`), with
+  three exceptions that use Go's words: a peer that hung up (`EOF`), a timeout, and a plaintext first record. A
+  client certificate that failed verification is named after the reason, by its subject and SHA-256, as nats-server
+  names it.
+- **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
+  Go picks ChaCha20-Poly1305 for some clients. The `TLS version ..., cipher suite ...` debug line shows the suite.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
   `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`. Errors in a
   file's syntax, its variables and its reading are nats-server's, with the same line numbers.
