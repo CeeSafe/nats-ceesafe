@@ -230,6 +230,11 @@ struct ClusterState {
     /// gave it.
     leafUrls: Vector<String>;
     leafCounts: Vector<u64>;
+    /// The websocket URLs, as `urls` the client ones: this server's first (`wsOwnUrls` of them), then the routes'; and
+    /// whether a route has added to them.
+    wsUrls: Vector<String>;
+    wsOwnUrls: usize;
+    wsAdvertised: bool;
 }
 
 fn clusterName(shared: borrow Shared) -> String {
@@ -336,34 +341,98 @@ fn learnUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) -> b
             Some(g) => {
                 var guard = g;
                 let held = guard.data();
-                var changed = false;
-                if (add && urls.length > 0 && !held.advertised) {
+                let first = add && urls.length > 0 && !held.advertised;
+                if (first) {
                     held.advertised = true;
+                }
+                return mergeUrls(mut held.urls, held.ownUrls, urls, add) || first;
+            }
+            null => {}
+        }
+    }
+}
+
+/// The same for the websocket URLs (updateServerINFOAndSendINFOToClients' wsurls, s.websocket.connectURLsMap).
+fn learnWsUrls(shared: borrow Shared, urls: borrow Vector<String>, add: bool) -> bool {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let held = guard.data();
+                let first = add && urls.length > 0 && !held.wsAdvertised;
+                if (first) {
+                    held.wsAdvertised = true;
+                }
+                return mergeUrls(mut held.wsUrls, held.wsOwnUrls, urls, add) || first;
+            }
+            null => {}
+        }
+    }
+}
+
+/// `urls` added to `list`, or taken from it (but for its first `kept`); whether it changed.
+fn mergeUrls(list: borrow mut Vector<String>, kept: usize, urls: borrow Vector<String>, add: bool) -> bool {
+    var changed = false;
+    for (u in 0..urls.length) {
+        var at: usize? = null;
+        for (i in 0..list.length) {
+            if (list[i].view() == urls[u].view()) {
+                at = i;
+            }
+        }
+        match (at) {
+            Some(i) => {
+                if (!add && i >= kept) {
+                    let _ = list.remove(i);
                     changed = true;
                 }
-                for (u in 0..urls.length) {
-                    var at: usize? = null;
-                    for (i in 0..held.urls.length) {
-                        if (held.urls[i].view() == urls[u].view()) {
-                            at = i;
-                        }
-                    }
-                    match (at) {
-                        Some(i) => {
-                            if (!add && i >= held.ownUrls) {
-                                let _ = held.urls.remove(i);
-                                changed = true;
-                            }
-                        }
-                        null => {
-                            if (add) {
-                                let _ = held.urls.push(copyText(urls[u].view()));
-                                changed = true;
-                            }
-                        }
-                    }
+            }
+            null => {
+                if (add) {
+                    let _ = list.push(copyText(urls[u].view()));
+                    changed = true;
                 }
-                return changed;
+            }
+        }
+    }
+    return changed;
+}
+
+/// The websocket URLs a websocket client's INFO lists (s.info.WSConnectURLs): none until a route gave some; with
+/// `others`, lame duck mode's, only the other servers' (none: null).
+fn wsInfoUrls(shared: borrow Shared, others: bool) -> Vector<String>? {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                let from = if (others) state.wsOwnUrls else 0;
+                if (if (others) state.wsUrls.length <= from else !state.wsAdvertised) {
+                    return null;
+                }
+                var out = Vector<String>.create();
+                for (i in from..state.wsUrls.length) {
+                    let _ = out.push(copyText(state.wsUrls[i].view()));
+                }
+                return out;
+            }
+            null => {}
+        }
+    }
+}
+
+/// This server's own websocket URLs (s.websocket.connectURLs), for a route's INFO.
+fn ownWsUrls(shared: borrow Shared) -> Vector<String> {
+    loop {
+        match (shared.clusterState.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let state = guard.data();
+                var out = Vector<String>.create();
+                for (i in 0..state.wsOwnUrls) {
+                    let _ = out.push(copyText(state.wsUrls[i].view()));
+                }
+                return out;
             }
             null => {}
         }
@@ -1064,8 +1133,9 @@ fn infoLineWith(
         w.extend(",\"cluster\":".bytes())?;
         jsonString(mut w, clusterName(shared).view().bytes())?;
         infoDomain(mut w, shared)?;
-        // A websocket client's connect_urls are the cluster's websocket URLs (not gossiped yet: none).
-        let listed = if (shared.cluster.noAdvertise || cfg.isWs) null else if (ldm) otherUrls(shared)
+        // A websocket client's connect_urls are the cluster's websocket URLs (generateClientInfoJSON).
+        let listed = if (shared.cluster.noAdvertise) null else if (cfg.isWs) wsInfoUrls(shared, ldm)
+            else if (ldm) otherUrls(shared)
             else knownUrls(shared);
         match (listed) {
             Some(urls) => {
@@ -3151,6 +3221,8 @@ public struct Server {
         var wsPort: u16 = 0;
         // Its lines are logged later, where nats-server's Start logs them (after the gateway port).
         var wsLines = String.create();
+        var wsOwnUrls = Vector<String>.create();
+        var wsFatal = false;
         if (options.websocket.port != 0) {
             let wanted: u16 = if (options.websocket.port < 0) 0 else checkedTruncate<u16>(options.websocket.port) ?? 0;
             let l = match (await bindHost(wsHost.view(), wanted)) {
@@ -3173,7 +3245,34 @@ public struct Server {
             if (wsTls.isNull()) {
                 let _ = wsLines.append("[WRN] Websocket not configured with TLS. DO NOT USE IN PRODUCTION!\n");
             }
+            // getConnectURLs: the URLs websocket clients are told (advertise's, else the port's addresses).
+            if (options.websocket.advertise.view().length() > 0) {
+                match (parseHostPort(options.websocket.advertise.view(), wsPort)) {
+                    Ok(hp) => { let _ = wsOwnUrls.push(joinHostPortAny(hp.host.view(), hp.port)); }
+                    Err(e) => {
+                        let _ = wsLines.append("[FTL] Unable to get websocket connect URLs: ");
+                        let _ = wsLines.append(e.view());
+                        let _ = wsLines.append("\n");
+                        wsFatal = true;
+                    }
+                }
+            } else {
+                match (nonLocalAddresses(wsHost.view(), true, debugOn, mut wsLines)) {
+                    Some(ips) => {
+                        for (i in 0..ips.length) {
+                            let _ = wsOwnUrls.push(joinHostPort(ips[i].view(), wsPort));
+                        }
+                        if (ips.length == 0) {
+                            let _ = wsLines.append("[ERR] Address \"");
+                            let _ = wsLines.append(wsHost.view());
+                            let _ = wsLines.append("\" can not be resolved properly\n");
+                        }
+                    }
+                    null => { let _ = wsOwnUrls.push(joinHostPort(wsHost.view(), wsPort)); }
+                }
+            }
         }
+        let wsOwnCount = wsOwnUrls.length;
         // The MQTT port (startMQTT).
         var mqttTls: TlsConfig? = null;
         if (options.mqtt.port != 0 && options.mqtt.tls.enabled) {
@@ -3246,6 +3345,9 @@ public struct Server {
                 routeHosts: Vector<String>.create(),
                 leafUrls: Vector<String>.create(),
                 leafCounts: Vector<u64>.create(),
+                wsUrls: wsOwnUrls,
+                wsOwnUrls: wsOwnCount,
+                wsAdvertised: false,
             })) {
                 Ok(m) => m,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -3571,6 +3673,9 @@ public struct Server {
         }
         if (wsLines.view().length() > 0) {
             await log(borrow shared.get().logger, wsLines.view());
+            if (wsFatal) {
+                Process.exit(1);
+            }
         }
         // The leafnode port (startLeafNodeAcceptLoop).
         var leafListener: AsyncTcpListener? = null;
@@ -4256,11 +4361,16 @@ async fn lameDuck(
         Ok(p) => p,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    let wsSettings = clientSettings(shared.get(), true);
+    let wsParts: InfoParts? = if (shared.get().wsPort != 0) match (infoParts(shared.get(), wsSettings.get(), true)) {
+        Ok(p) => Some(p),
+        Err(_) => { return Err(ServeError.NoMemory); }
+    } else null;
     let found = match (Channel<Vector<u64>>.create(1)) {
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    if (!await tell(commands, Cmd.LameDuck(parts, found.clone()))) {
+    if (!await tell(commands, Cmd.LameDuck(parts, wsParts, found.clone()))) {
         return Ok(Stop.Exit);
     }
     var ids = match (await found.recvAsync()) {

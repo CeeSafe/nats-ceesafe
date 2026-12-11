@@ -4555,6 +4555,23 @@ routes yet); the URLs' order (own first, then in the order routes came; nats-ser
 **Step 22: `TLS required for client connections`.** With client TLS, the line nats-server logs after `Listening for
 client connections on ...`, before the address lines. `allow_non_tls` (its `TLS available` case) is still refused.
 
+**Step 23: websocket URLs over routes.** A websocket client was never told the cluster's other servers, and when the
+cluster's client URLs changed it got the TCP clients' INFO (the client port, the TCP URLs), which it cannot use:
+- The route INFO has `ws_connect_urls`: this server's websocket URLs (getConnectURLs: `advertise`'s, else the
+  port's addresses; their debug lines and `Unable to get websocket connect URLs` where nats-server logs them).
+- A route's websocket URLs are added (and taken away when it goes, or goes into lame duck mode) as its client URLs
+  are, and the clients told by kind (sendAsyncInfoToClients): TCP clients the client INFO when the client URLs
+  change, websocket clients theirs (the websocket port, `connect_urls` the websocket URLs) when those change. Lame
+  duck mode's INFO is a websocket client's own too.
+- The leafnode INFO has `ws_connect_urls` (the other servers', s.websocket.connectURLsMap), so a leaf on a `ws://`
+  remote can move to another hub server; its lines end `} \r\n` as nats-server's.
+- A leaf connection over websocket is `lid_ws` in the log lines (formatClientID), on both sides.
+Checked against nats-server: a raw websocket client and a raw leaf watching their INFOs as a second server joins and
+leaves (the same, mixed both ways); TCP and websocket leafs of either server failing over between two hub servers of
+either (all eight the same); the leaf log lines over websocket. Unit test: in `clusterPermissionsAreImportAndExport`.
+Found, not done: on shutdown nats-server logs each route's and leaf's `... connection closed: Server Shutdown`, ours
+none of them.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

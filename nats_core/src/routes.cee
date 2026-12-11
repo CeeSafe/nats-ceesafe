@@ -48,6 +48,7 @@ fn routeSelf(shared: borrow Shared) -> RouteSelf {
         authRequired: c.user.view().length() > 0,
         maxPayload: shared.maxPayload,
         connectUrls: if (c.noAdvertise) Vector<String>.create() else allUrls(shared),
+        wsUrls: if (c.noAdvertise) Vector<String>.create() else ownWsUrls(shared),
         poolSize: c.poolSize,
         poolIdx: 0,
         account: String.create(),
@@ -216,8 +217,9 @@ struct RouteIn {
     /// A gateway's: its INFOs (interest mode commands, gossip) are not routes' gossip.
     gateway: bool;
     /// The route's server's client URLs (c.route.connectURLs), on its first route: taken away from INFO when that
-    /// server goes into lame duck mode.
+    /// server goes into lame duck mode; and its websocket URLs.
     urls: Vector<String>;
+    wsUrls: Vector<String>;
     /// A solicited leaf's remote (its index), whose dial list the hub's INFOs update; ACCEPTED_LEAF for an accepted
     /// leaf, whose INFOs are not acted on; -1 for others.
     leafRemote: i64;
@@ -233,6 +235,7 @@ impl RouteIn {
             refused: Vector<u8>.create(),
             gateway: false,
             urls: Vector<String>.create(),
+            wsUrls: Vector<String>.create(),
             leafRemote: -1,
         };
 
@@ -1331,6 +1334,7 @@ async fn routeConnectionBody(
         Err(_) => {}
     }
     let urls = copyTexts(borrow peer.connectUrls)?;
+    let wsUrls = copyTexts(borrow peer.wsUrls)?;
     // forwardNewRouteInfoToKnownServers: the other routes hear of it, with where to reach it.
     let forwarded = forwardedInfo(peerInfo.view(), borrow peer, ip.view());
     var register = Vector<Cmd>.create();
@@ -1400,8 +1404,11 @@ async fn routeConnectionBody(
             let _ = sendText(out, pending, StringView.fromUtf8(configs.view()) ?? "");
         }
     }
-    if (main && learnUrls(shared.get(), borrow urls, true)) {
-        await announceUrls(shared.get(), borrow commands);
+    // addConnectURLsAndSendINFOToClients: its client and websocket URLs, and the clients of each kind told.
+    if (main && !shared.get().cluster.noAdvertise) {
+        let clientsChanged = learnUrls(shared.get(), borrow urls, true);
+        let wsChanged = learnWsUrls(shared.get(), borrow wsUrls, true);
+        await announceUrls(shared.get(), borrow commands, clientsChanged, wsChanged);
     }
     // addLeafNodeURL: the route's leafnode URL is one more place for leafs to reconnect to.
     if (main && learnLeafUrl(shared.get(), peerLeaf.view(), true)) {
@@ -1409,6 +1416,7 @@ async fn routeConnectionBody(
     }
     if (main) {
         input.urls = copyTexts(borrow urls)?;
+        input.wsUrls = copyTexts(borrow wsUrls)?;
     }
     // A pool this server dialed: its other connections and the accounts' own routes (startNewRoute,
     // solicitRoutes' pinned accounts).
@@ -1478,8 +1486,10 @@ async fn routeConnectionBody(
     // The URL it was dialed at, or took on from a solicited duplicate, for its closing line.
     end.host = routeHostOf(shared.get(), key.view());
     releaseRoute(shared.get(), key.view());
-    if (main && learnUrls(shared.get(), borrow urls, false)) {
-        await announceUrls(shared.get(), borrow commands);
+    if (main && !shared.get().cluster.noAdvertise) {
+        let clientsChanged = learnUrls(shared.get(), borrow urls, false);
+        let wsChanged = learnWsUrls(shared.get(), borrow wsUrls, false);
+        await announceUrls(shared.get(), borrow commands, clientsChanged, wsChanged);
     }
     if (main && learnLeafUrl(shared.get(), peerLeaf.view(), false)) {
         await announceLeafUrls(shared.get(), borrow commands);
@@ -1661,12 +1671,17 @@ async fn routeReader(
                     }
                     match (routePeerFrom(json.view())) {
                         Some(p) => {
-                            if (p.id.view() == peerId && input.urls.length > 0 && infoLdm(json.view())) {
+                            if (p.id.view() == peerId && (input.urls.length > 0 || input.wsUrls.length > 0) &&
+                                infoLdm(json.view())) {
                                 // processRouteInfo: the route's server is going into lame duck mode, so its client
-                                // URLs are taken away and the clients told (removeConnectURLsAndSendINFOToClients).
+                                // and websocket URLs are taken away and the clients told
+                                // (removeConnectURLsAndSendINFOToClients).
                                 let gone = replace(mut input.urls, Vector<String>.create());
-                                if (!shared.cluster.noAdvertise && learnUrls(shared, borrow gone, false)) {
-                                    await announceUrls(shared, commands);
+                                let wsGone = replace(mut input.wsUrls, Vector<String>.create());
+                                if (!shared.cluster.noAdvertise) {
+                                    let clientsChanged = learnUrls(shared, borrow gone, false);
+                                    let wsChanged = learnWsUrls(shared, borrow wsGone, false);
+                                    await announceUrls(shared, commands, clientsChanged, wsChanged);
                                 }
                             }
                             if (p.id.view() != peerId) {
@@ -1753,19 +1768,23 @@ fn infoLdm(json: Slice<u8>) -> bool => match (Json.parse(json)) {
 };
 
 /// The cluster's client URLs changed: the connected clients get the async INFO.
-async fn announceUrls(shared: borrow Shared, commands: borrow Channel<Batch>) {
-    if (shared.cluster.noAdvertise) {
+async fn announceUrls(shared: borrow Shared, commands: borrow Channel<Batch>, clients: bool, ws: bool) {
+    if (shared.cluster.noAdvertise || (!clients && !ws)) {
         return;
     }
+    // sendAsyncInfoToClients: the clients of the kind whose URLs changed, each kind with its own INFO.
     let settings = settingsOf(shared);
-    match (asyncInfoParts(shared, settings.get())) {
-        Ok(parts) => {
-            var cmds = Vector<Cmd>.create();
-            if (cmds.push(Cmd.AsyncInfo(parts)).isOk()) {
-                let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
-            }
-        }
-        Err(_) => {}
+    let forClients: InfoParts? = if (clients) match (asyncInfoParts(shared, settings.get())) {
+        Ok(p) => Some(p),
+        Err(_) => null,
+    } else null;
+    let forWs: InfoParts? = if (ws) match (asyncInfoParts(shared, clientSettings(shared, true).get())) {
+        Ok(p) => Some(p),
+        Err(_) => null,
+    } else null;
+    var cmds = Vector<Cmd>.create();
+    if (cmds.push(Cmd.AsyncInfo(forClients, forWs)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
     }
 }
 

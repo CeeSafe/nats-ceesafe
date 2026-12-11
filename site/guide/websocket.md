@@ -60,7 +60,7 @@ nats -s nats://localhost:4222 pub greet.joe hello
 | `user_cookie`, `pass_cookie`, `token_cookie` | Names of cookies that carry a user name, password or token. |
 | `headers` | Extra headers to send in the upgrade reply. |
 | `ping_interval` | The ping interval for WebSocket clients, if it should differ from the server's. |
-| `advertise` | The WebSocket address to report in `/varz`. It is not shared with other servers; see [What is not done yet](#what-is-not-done-yet). |
+| `advertise` | The `host:port` WebSocket clients are told to reconnect at, here and by the other servers of the cluster (and shown in `/varz`). A value Go cannot parse stops the server (`Unable to get websocket connect URLs: ...`). |
 
 Any other key is refused with `unknown field`.
 
@@ -177,10 +177,12 @@ must be configured. See [MQTT](/guide/mqtt#mqtt-over-websocket).
 WebSocket clients may connect to any server of a cluster, and see the same subjects as TCP clients. Mixed clusters
 with nats-server work the same over WebSocket as over TCP.
 
+The servers tell each other their WebSocket URLs, so a WebSocket client's INFO lists the cluster's WebSocket URLs
+in `connect_urls` (updated as servers join and leave), and a leaf on a `ws://` or `wss://` remote learns the other
+servers' (`ws_connect_urls`) to reconnect to. `cluster { no_advertise: true }` turns this off.
+
 ## What is not done yet
 
-- **`ws_connect_urls`:** the servers of a cluster do not share their WebSocket URLs with each other, so WebSocket
-  clients are not told of the other members' WebSocket ports. Give clients the full list of URLs yourself.
 - **`X-Forwarded-For`:** a client's address is the one the connection came from, even behind a proxy that sets this
   header.
 - **Slow consumers:** the close status sent to a WebSocket client closed as a slow consumer differs from

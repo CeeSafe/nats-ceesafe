@@ -194,7 +194,6 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 
 | Item | Status |
 |---|---|
-| sharing `ws_connect_urls` across the cluster | Not done |
 | `X-Forwarded-For` | Not done |
 
 ## MQTT
