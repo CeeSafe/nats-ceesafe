@@ -5,7 +5,146 @@
 /// defaultMetaGroupName
 public const META_GROUP: StringView = "_meta_";
 
+/// raft run's look for routing, while it waits (100 ms), and the rate limit of the line it logs
+/// (RateLimitWarnf: a statement is logged again once the expiry ticker, every second, found it a second old).
+const ROUTING_WAIT_STEP: i64 = 100000000;
+const RATE_LIMIT_TICK: i64 = 1000000000;
+
+/// When a line RateLimitWarnf logged at `said` may be logged again: at the first tick of the expiry ticker
+/// (every second from `base`) that finds it a second old.
+public fn rateLimitAgain(base: i64, said: i64) -> i64 {
+    let ticks = (said + RATE_LIMIT_TICK - base + RATE_LIMIT_TICK - 1) / RATE_LIMIT_TICK;
+    return base + ticks * RATE_LIMIT_TICK;
+}
+
+/// processLeaderChange's line for a new meta leader: none (an empty id), this server, or another one by its name
+/// and cluster (empty when the server is not known).
+public fn metaLeaderLine(
+    id: Slice<u8>,
+    me: Slice<u8>,
+    name: StringView,
+    cluster: StringView,
+) -> Result<String, AllocError> {
+    var line = String.create();
+    if (id.length == 0) {
+        line.append("[INF] JetStream cluster no metadata leader\n")?;
+    } else if (id == me) {
+        line.append("[INF] Self is new JetStream cluster metadata leader\n")?;
+    } else if (name.length() == 0) {
+        line.append("[INF] JetStream cluster new remote metadata leader\n")?;
+    } else {
+        line.append("[INF] JetStream cluster new metadata leader: ")?;
+        line.append(name)?;
+        if (cluster.length() > 0) {
+            line.append("/")?;
+            line.append(cluster)?;
+        }
+        line.append("\n")?;
+    }
+    return Ok(line);
+}
+
 impl JetStream {
+    /// processLeaderChange: a change of the meta leader to be logged. Raft signals one when this server becomes
+    /// leader, when it stops being leader (whoever it then knows as leader, often none), and when a follower or
+    /// candidate hears from a new leader; a leader lost by a follower is not one.
+    fn metaNoteLeader(borrow mut this) -> Result<void, RaftError> {
+        var isLeader = false;
+        var now = Vector<u8>.create();
+        match (borrow this.meta) {
+            Some(node) => {
+                isLeader = node.isLeader();
+                now = rnDup(node.leader.view())?;
+            }
+            null => { return Ok(); }
+        }
+        var note = false;
+        if (isLeader) {
+            note = !this.metaLogSelf;
+        } else if (this.metaLogSelf) {
+            note = true;
+        } else {
+            note = now.length > 0 && now.view() != this.metaLogLeader.view();
+        }
+        if (note) {
+            let id = if (isLeader) this.jsPeerId() else rnDup(now.view())?;
+            if (!this.metaLeaderNotes.push(id).isOk()) {
+                return Err(RaftError.NoMemory);
+            }
+        }
+        this.metaLogSelf = isLeader;
+        this.metaLogLeader = now;
+        return Ok();
+    }
+
+    /// The leader changes noted, as processLeaderChange logs them, with the names known (a statsz's, or a route's,
+    /// whose cluster is this one). False when a leader's name is not known: the routes' names are to be asked first.
+    public fn metaLeaderLines(borrow mut this, asked: bool) -> Result<bool, AllocError> {
+        let me = this.jsPeerId();
+        while (this.metaLeaderNotes.length > 0) {
+            let id = copyBytesOf(this.metaLeaderNotes[0].view());
+            var name = String.create();
+            var cluster = String.create();
+            if (id.length > 0 && id.view() != me.view()) {
+                match (this.jsNodeAt(id.view())) {
+                    Some(i) => {
+                        name = copyText(this.jsNodes[i].name.view());
+                        cluster = copyText(this.jsNodes[i].cluster.view());
+                    }
+                    null => {
+                        for (n in this.metaRouteNames.iter()) {
+                            if (hashSize(n.view().bytes(), 8).view() == id.view()) {
+                                name = copyText(n.view());
+                                cluster = copyText(this.jsClusterName.view());
+                            }
+                        }
+                    }
+                }
+                if (name.view().length() == 0 && !asked) {
+                    return Ok(false);
+                }
+            }
+            let line = metaLeaderLine(id.view(), me.view(), name.view(), cluster.view())?;
+            this.jsLogs.append(line.view())?;
+            let _ = this.metaLeaderNotes.remove(0);
+        }
+        return Ok(true);
+    }
+
+    /// Whether the routing wait looks now.
+    public fn metaRoutingDue(borrow this, now: i64) -> bool => this.metaRoutingWait && now >= this.metaRoutingAt;
+
+    /// raft run's look: the line first (RateLimitWarnf, the look being 100 ms after the last), then the answer.
+    /// Once routing is there, the meta group's replay is done (the nil entry), and monitorCluster's checkHealth
+    /// says when no leader is known.
+    public fn metaRouting(borrow mut this, answer: JsRouting, now: i64) -> Result<void, AllocError> {
+        this.metaRouteNames = answer.names;
+        let said = this.metaRoutingSaid;
+        var allowed = said == 0;
+        if (!allowed) {
+            allowed = now >= rateLimitAgain(this.metaRateBase, said);
+        }
+        if (allowed) {
+            this.jsLogs.append("[WRN] Waiting for routing to be established...\n")?;
+            this.metaRoutingSaid = now;
+        }
+        if (!answer.ready) {
+            this.metaRoutingAt = now + ROUTING_WAIT_STEP;
+            return Ok();
+        }
+        this.metaRoutingWait = false;
+        let leaderless = match (borrow this.meta) {
+            Some(node) => node.leader.length == 0,
+            null => true,
+        };
+        if (leaderless) {
+            this.jsLogs.append("[WRN] JetStream has not established contact with a meta leader\n")?;
+        }
+        return Ok();
+    }
+
+    /// The lines to log, taken.
+    public fn takeLogs(borrow mut this) -> String => replace(mut this.jsLogs, String.create());
     /// Clustered JetStream: the server's name and the routes configured.
     public fn setCluster(
         borrow mut this,
@@ -67,6 +206,11 @@ impl JetStream {
             node.campaign(now);
         }
         this.meta = Some(node);
+        // raft run's wait for a route, leaf or gateway connection, looked at every 100 ms. nats-server starts
+        // JetStream before its routes, so the first look never finds one.
+        this.metaRoutingWait = true;
+        this.metaRoutingAt = now + ROUTING_WAIT_STEP;
+        this.metaRoutingSaid = 0;
         // processConsumerAssignmentDelete's subject (startUpdatesSub; every server listens, the leader acts).
         var del = Vector<u8>.create();
         if (!del.extend(JSC_CONSUMER_DELETE.bytes()).isOk() || !this.out.push(Cmd.JsSub(this.jsSystem, del)).isOk()) {
@@ -211,6 +355,7 @@ impl JetStream {
             this.metaSnapshot(false)?;
         }
         this.metaWasLeader = leader;
+        this.metaNoteLeader()?;
         var ops = Vector<DiskOp>.create();
         var cmds = Vector<Cmd>.create();
         match (borrow mut this.meta) {
@@ -256,6 +401,7 @@ impl JetStream {
             }
         }
         this.metaWasLeader = false;
+        this.metaRoutingWait = false;
         return Ok();
     }
 
@@ -289,13 +435,14 @@ impl JetStream {
         let lists0 = if (listsOnly == 0 || (groups != 0 && groups < listsOnly)) groups else listsOnly;
         // Groups waiting to start: at once.
         let lists = if (this.jsGroupOpens.length > 0) 1 else lists0;
-        let d = match (borrow this.meta) {
+        let d0 = match (borrow this.meta) {
             Some(node) => {
                 let d = node.nextDeadline();
                 if (d == 0 || this.metaSnapAt < d) this.metaSnapAt else d
             }
             null => 0,
         };
+        let d = if (this.metaRoutingWait && (d0 == 0 || this.metaRoutingAt < d0)) this.metaRoutingAt else d0;
         return if (d == 0 || (lists != 0 && lists < d)) lists else d;
     }
 

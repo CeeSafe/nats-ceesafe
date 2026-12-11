@@ -4468,6 +4468,30 @@ gateway ports on 0.0.0.0 and debug on (31 lines: INFO hosts and URLs, /gatewayz,
 two-server cluster's connect_urls (22, the same; the previous build gave 0.0.0.0 twice); the ports file with
 listeners on 0.0.0.0 and [::] (27 URLs each, the same); a unit test (`nonLocalAddressesForIpAny`).
 
+**Step 18: clustered JetStream's start and meta leader lines.** Step 16 left `Waiting for routing to be
+established...`; a closer look found the rest of clustered JetStream's lines missing too. Now written as
+nats-server writes them:
+- After JetStream's banner and before `Took ...`: `Starting JetStream cluster`, `Creating JetStream metadata
+  controller`, then `JetStream cluster bootstrapping` (no peer state on disk) or `JetStream cluster recovering
+  state`. The meta group now starts there, before the clients are let in, as setupMetaGroup does.
+- raft run's wait for routing: the meta group looks every 100 ms for a route, leaf or gateway connection, asked of
+  the router (`Cmd.JsRouting`). Each look logs `[WRN] Waiting for routing to be established...` under
+  RateLimitWarnf's limit (again once the one-second expiry ticker found the line a second old), the first 100 ms
+  after the start. When routing is there, monitorCluster's health check: `[WRN] JetStream has not established
+  contact with a meta leader` when no leader is known.
+- processLeaderChange: `Self is new JetStream cluster metadata leader`; `JetStream cluster new metadata leader:
+  n2/c` when a follower or candidate hears from a new leader, named from statsz or, as route registration fills
+  nodeToInfo, from the routes' servers (`new remote metadata leader` when unknown); `JetStream cluster no metadata
+  leader` when this server stops leading with no leader known (its shutdown, for one).
+- StartRouting's `Cluster name is c`, with `[WRN] Cluster name was dynamically generated, consider setting one`;
+  and the banner's `Cluster:` line has a made-up name too, as nats-server's (it did not).
+Checked against nats-server: three servers started 3 s apart (each server's lines the same, the timing aside, and
+the second wait line 1.9 s after the first on both); the same three restarted together (`recovering state`, the
+same lines); a cluster with no name and a server with no cluster; unit tests (`routingWaitRateLimit`,
+`metaLeaderLines`). Not done: the rest of the health check (a restarted server that already knows its leader gets
+nats-server's stream and consumer checks there, which can log `JetStream stream ... is not current`), and the
+lost-quorum signal a candidate repeats every 20 s.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

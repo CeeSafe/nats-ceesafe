@@ -28,6 +28,12 @@ public struct JsWork {
     public tiers: Vector<JsTier>;
 }
 
+/// The router's answer to Cmd.JsRouting.
+public struct JsRouting {
+    public ready: bool;
+    public names: Vector<String>;
+}
+
 /// Whether two JWTs give an account the same JetStream.
 fn sameJsSettings(a: borrow AccountJwt?, b: borrow AccountJwt?) -> bool {
     let empty = Vector<JsTier>.create();
@@ -91,8 +97,33 @@ const VIA_ACCOUNT: u8 = 0;
 const VIA_SYSTEM: u8 = 1;
 const VIA_SYSTEM_DENIED: u8 = 2;
 
+/// Cmd.JsRouting: whether routing is up, and the routes' servers' names, with the commands and disk work pending
+/// sent first. Null when the router is gone.
+async fn jsAskRouting(state: borrow mut JetStream, commands: borrow Channel<Batch>) -> JsRouting? {
+    let answer = match (Channel<JsRouting>.create(1)) {
+        Ok(ch) => ch,
+        Err(_) => { return null; }
+    };
+    var cmds = replace(mut state.out, Vector<Cmd>.create());
+    if (!cmds.push(Cmd.JsRouting(answer.clone())).isOk()) {
+        return null;
+    }
+    let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+    if (ops.length > 0) {
+        let _ = await Async.blocking(() => runDiskOps(borrow ops));
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return null; }
+    }
+    return match (await answer.recvAsync()) {
+        Ok(Some(r)) => Some(r),
+        _ => null,
+    };
+}
+
 /// The work channel closed (the server shutting down): the meta group's last snapshot, written before the task ends.
-async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>) {
+async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>, shared: borrow Arc<Shared>) {
     // signalPullConsumers: the requests waiting on this server's consumers hear that it stops, and the groups it
     // leads hand over (stepdownRaftNodes), while the router still runs.
     if (state.jsSignalPullConsumers().isOk()) {
@@ -104,6 +135,13 @@ async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>)
     }
     state.jsGroupsStop();
     state.metaStop();
+    // The leader that stepped down: processLeaderChange's line (no leader known by then).
+    if (state.metaLeaderLines(true).isOk()) {
+        let lines = state.takeLogs();
+        if (lines.view().length() > 0) {
+            await log(borrow shared.get().logger, lines.view());
+        }
+    }
     let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
     if (ops.length > 0) {
         let _ = await Async.blocking(() => runDiskOps(borrow ops));
@@ -343,6 +381,22 @@ public struct JetStream {
     metaRecovering: bool;
     metaSnapAt: i64;
     metaWasLeader: bool;
+    /// Lines for the task to log at its next turn.
+    jsLogs: String;
+    /// The meta group's wait for routing (raft run, before its run loop): whether it still waits, its next look,
+    /// when it last said so (0: not yet), and when the rate limit's expiry ticker started
+    /// (startRateLimitLogExpiration).
+    metaRoutingWait: bool;
+    metaRoutingAt: i64;
+    metaRoutingSaid: i64;
+    metaRateBase: i64;
+    /// processLeaderChange's lines: the meta leader at the last look (empty for none) and whether it was this
+    /// server; the changes still to be logged (the new leader's node id, empty for none); and the routes' servers'
+    /// names (nodeToInfo as route registration fills it).
+    metaLogLeader: Vector<u8>;
+    metaLogSelf: bool;
+    metaLeaderNotes: Vector<Vector<u8>>;
+    metaRouteNames: Vector<String>;
     /// The meta peers the leader waits to hear a statsz from (prNewPeers): added to the group, or not yet
     /// selectable when it became leader; each reconciled once it is.
     metaNewPeers: Vector<Vector<u8>>;
@@ -408,6 +462,7 @@ async fn jetStreamTask(
     var state = js;
     // enableJetStream's banner: the start now, the limits once they are known, then how long it took.
     let started = Clock.monotonicNanos();
+    state.metaRateBase = truncate<i64>(nowNs());
     await log(borrow shared.get().logger, "[INF] Starting JetStream\n");
     // The file streams written before: read back (on a worker thread), and their subjects subscribed before any
     // work is taken.
@@ -502,17 +557,13 @@ async fn jetStreamTask(
         Ok(b) => { await log(borrow shared.get().logger, b.view()); }
         Err(_) => { return Err(ServeError.NoMemory); }
     }
-    {
-        var took = String.create();
-        let _ = took.append("[INF] Took ");
-        let _ = took.append(goDuration(Clock.monotonicNanos() - started).view());
-        let _ = took.append(" to start JetStream\n");
-        await log(borrow shared.get().logger, took.view());
-    }
-    // The streams are back: the clients may come.
-    ready.close();
-    // Clustered: the meta group's directory read (on a worker thread), then its node started (setupMetaGroup).
+    // Clustered (enableJetStreamClustering, after the banner): the meta group's directory read (on a worker
+    // thread), then its node started (setupMetaGroup), before "Took" and the clients.
     if (state.clustered()) {
+        await log(
+            borrow shared.get().logger,
+            "[INF] Starting JetStream cluster\n[INF] Creating JetStream metadata controller\n",
+        );
         let metaDir = match (state.metaDir()) {
             Ok(d) => d,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -520,6 +571,11 @@ async fn jetStreamTask(
         let read = await Async.blocking(() => readRaftDir(metaDir.view(), META_GROUP, ""));
         match (read) {
             Ok(st) => {
+                await log(
+                    borrow shared.get().logger,
+                    if (st.peers.isNull()) "[INF] JetStream cluster bootstrapping\n"
+                        else "[INF] JetStream cluster recovering state\n",
+                );
                 match (state.metaStart(st)) {
                     Ok() => {}
                     Err(RaftError.NoMemory) => { return Err(ServeError.NoMemory); }
@@ -533,6 +589,15 @@ async fn jetStreamTask(
             let _ = await Async.blocking(() => runDiskOps(borrow ops));
         }
     }
+    {
+        var took = String.create();
+        let _ = took.append("[INF] Took ");
+        let _ = took.append(goDuration(Clock.monotonicNanos() - started).view());
+        let _ = took.append(" to start JetStream\n");
+        await log(borrow shared.get().logger, took.view());
+    }
+    // The streams are back: the clients may come.
+    ready.close();
     let first = replace(mut state.out, Vector<Cmd>.create());
     if (first.length > 0) {
         match (await commands.sendAsync(Batch { from: 0, cmds: first })) {
@@ -561,7 +626,7 @@ async fn jetStreamTask(
             got = match (await work.recvAsync()) {
                 Ok(Some(w)) => w,
                 Ok(null) => {
-                    await jsStopped(mut state, borrow commands);
+                    await jsStopped(mut state, borrow commands, borrow shared);
                     return Ok();
                 }
                 Err(_) => { return Ok(); }
@@ -581,7 +646,7 @@ async fn jetStreamTask(
             match (heard) {
                 Ok(Some(w)) => { got = w; }
                 Ok(null) => {
-                    await jsStopped(mut state, borrow commands);
+                    await jsStopped(mut state, borrow commands, borrow shared);
                     return Ok();
                 }
                 Err(_) => {}
@@ -687,6 +752,39 @@ async fn jetStreamTask(
             match (state.metaInterest(count)) {
                 Ok() => {}
                 Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
+        // The meta group's wait for routing (raft run): a look every 100 ms, asked of the router.
+        if (state.metaRoutingDue(truncate<i64>(nowNs()))) {
+            let routing = match (await jsAskRouting(mut state, borrow commands)) {
+                Some(r) => r,
+                null => { return Ok(); }
+            };
+            match (state.metaRouting(routing, truncate<i64>(nowNs()))) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
+        // processLeaderChange's lines; a leader whose name is not known yet: the routes' names asked first.
+        match (state.metaLeaderLines(false)) {
+            Ok(true) => {}
+            Ok(false) => {
+                let routing = match (await jsAskRouting(mut state, borrow commands)) {
+                    Some(r) => r,
+                    null => { return Ok(); }
+                };
+                state.metaRouteNames = routing.names;
+                match (state.metaLeaderLines(true)) {
+                    Ok(_) => {}
+                    Err(_) => { return Err(ServeError.NoMemory); }
+                }
+            }
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        {
+            let lines = state.takeLogs();
+            if (lines.view().length() > 0) {
+                await log(borrow shared.get().logger, lines.view());
             }
         }
         // The replicated streams' groups: their campaigns' interest asked as the meta group's is, one at a time.
@@ -1048,6 +1146,15 @@ impl JetStream {
             metaRecovering: true,
             metaSnapAt: 0,
             metaWasLeader: false,
+            jsLogs: String.create(),
+            metaRoutingWait: false,
+            metaRoutingAt: 0,
+            metaRoutingSaid: 0,
+            metaRateBase: 0,
+            metaLogLeader: Vector<u8>.create(),
+            metaLogSelf: false,
+            metaLeaderNotes: Vector<Vector<u8>>.create(),
+            metaRouteNames: Vector<String>.create(),
             metaNewPeers: Vector<Vector<u8>>.create(),
             jsMaxMemory: JS_MAX_MEM_DEFAULT,
             jsMaxStore: 0,

@@ -49,6 +49,10 @@ characters, but it is random rather than an nkey.
   violation, including a publish refused under `allow_responses` (a reply the client was not given).
 - **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
 - **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
+  In a cluster, its `Starting JetStream cluster` lines therefore come after `Cluster name is ...`.
+- **The JetStream cluster's health check** at start says only `JetStream has not established contact with a meta
+  leader`. A restarted server that already knows its leader by then writes nothing there, where nats-server goes on
+  to check its streams and consumers (`JetStream stream '...' is not current`).
 - **"error opening file"** for a log file that cannot be opened has no date in front.
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
   lines, from where nats-server writes them.
