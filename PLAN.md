@@ -4650,7 +4650,7 @@ every TLS listener against nats-server found more:
 - **/connz:** a client, MQTT client or leaf whose handshake failed is in the closed ring as `TLS Handshake
   Failure`, as saveClosedClient keeps it (`Cmd.Unregistered`).
 
-**The ceetls change behind it** (ceetls PR #38, ADR 0007's amendment of 2026-12-11):
+**The ceetls change behind it** (ceetls PR #38, merged as 1a3a3fc, which the manifests now name; ADR 0007's amendment of 2026-12-11):
 - **The extended master secret.** ceetls's TLS 1.2 server required it, so step 27 had refused every client that
   cannot send it. That includes LibreSSL before 3.6 (macOS's own Python and curl), which nats-server and 1.0.0 take.
   `ceetls_tls` servers no longer require it, as OpenSSL and Go do not.

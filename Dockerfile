@@ -8,7 +8,7 @@
 #
 # .github/workflows/docker.yml builds it for linux/amd64 and linux/arm64 on a v* tag.
 
-ARG CEESAFE_VERSION=v0.95.79
+ARG CEESAFE_VERSION=v0.95.80
 
 FROM debian:bookworm-slim AS build
 ARG CEESAFE_VERSION
