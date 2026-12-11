@@ -57,6 +57,20 @@ fn textValue(v: borrow ConfValue, key: StringView) -> Result<String, ConfError> 
     }
 }
 
+/// An authorization block's timeout (parseAuthorization, parseLeafAuthorization), in milliseconds: seconds as an
+/// integer or a float, or a duration as text. `what` is "leafnode " for the leafnode block's error.
+fn authTimeoutMsOf(v: borrow ConfValue, what: StringView) -> Result<u64, ConfError> {
+    return match (v) {
+        ConfValue.Int(n) => Ok((checkedTruncate<u64>(n) ?? 0) * 1000),
+        ConfValue.Float(f) => Ok(saturatingTruncate<u64>(f * 1000.0)),
+        ConfValue.Str(s) => match (parseDurationMs(s.view())) {
+            Some(ms) => Ok(ms),
+            null => Err(configError("error parsing ", what, "authorization config, 'timeout' invalid duration")),
+        },
+        _ => Err(configError("error parsing ", what, "authorization config, 'timeout' wrong type")),
+    };
+}
+
 /// time.ParseDuration, in milliseconds (rounded down): numbers with an optional fraction, each with a unit, ns, us
 /// (or µs), ms, s, m or h; "0" alone is zero.
 public fn parseDurationMs(text: StringView) -> u64? {
@@ -471,16 +485,14 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
                 match (value) {
                     ConfValue.Array(us) => {
                         for (u in 0..us.length) {
-                            let url = textValue(borrow us[u], name)?;
-                            leafUrl(url.view())?;
+                            let url = leafUrl(textValue(borrow us[u], name)?.view())?;
                             if (!r.urls.push(url).isOk()) {
                                 return Err(configError("out of memory", "", ""));
                             }
                         }
                     }
                     _ => {
-                        let url = textValue(value, name)?;
-                        leafUrl(url.view())?;
+                        let url = leafUrl(textValue(value, name)?.view())?;
                         if (!r.urls.push(url).isOk()) {
                             return Err(configError("out of memory", "", ""));
                         }
@@ -558,12 +570,45 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
     return Ok();
 }
 
-/// A remote's URL: nats-leaf, nats, tls, ws or wss with a host and port.
-fn leafUrl(text: StringView) -> Result<void, ConfError> {
-    if (parseRouteUrl(text).isNull()) {
+/// A remote's URL: nats-leaf, nats, tls, ws or wss with a host, and a port: setBaselineOptions gives one without a
+/// port DEFAULT_LEAFNODE_PORT (formatHostPort, so a bracketed IPv6 host gets a second pair of brackets).
+fn leafUrl(text: StringView) -> Result<String, ConfError> {
+    let full = match (text.indexOf("://")) {
+        Some(s) => {
+            let rest = text.sliceFrom(s + 3);
+            let end = match (rest.indexOf("/")) {
+                Some(slash) => slash,
+                null => rest.length(),
+            };
+            let authority = rest.sliceTo(end);
+            let hostAt = match (authority.lastIndexOf("@")) {
+                Some(at) => at + 1,
+                null => 0,
+            };
+            let host = authority.sliceFrom(hostAt);
+            let hasPort = match (host.lastIndexOf(":")) {
+                Some(c) => match (host.lastIndexOf("]")) {
+                    Some(b) => c > b,
+                    null => true,
+                },
+                null => false,
+            };
+            if (hasPort || host.length() == 0) {
+                ownText(text)
+            } else {
+                var out = String.create();
+                let _ = out.append(text.sliceTo(s + 3 + hostAt));
+                let _ = out.append(joinHostPort(host, 7422).view());
+                let _ = out.append(rest.sliceFrom(end));
+                out
+            }
+        }
+        null => ownText(text),
+    };
+    if (parseRouteUrl(full.view()).isNull()) {
         return Err(configError("error parsing leafnode url [", q(text).view(), "]"));
     }
-    return Ok();
+    return Ok(full);
 }
 
 /// parseLeafAuthorization: one user and password (with an account), or users, each with its account.
@@ -615,8 +660,11 @@ fn leafAuthorization(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Resul
                 }
                 _ => { return Err(configError("Expected users field to be an array", "", "")); }
             }
-        } else if (k == "timeout" || k == "proxy_required") {
-            // accepted; the leaf's auth timeout here is the client one
+        } else if (k == "timeout") {
+            // the leaf's auth timeout here is the client one, but /varz reports this
+            leaf.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "leafnode ")?;
+        } else if (k == "proxy_required") {
+            // accepted
         } else if (k == "nkey") {
             return Err(configError("leafnode authorization's \"nkey\" is not supported yet", "", ""));
         } else {
@@ -668,7 +716,8 @@ fn clusterBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resul
                 } else if (ak.view() == "token") {
                     return Err(configError("Cluster authorization does not support tokens", "", ""));
                 } else if (ak.view() == "timeout") {
-                    // the route's auth timeout: routes here are not timed yet
+                    // the route's auth timeout: routes here are not timed yet, but /varz reports it
+                    options.cluster.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "")?;
                 } else {
                     return Err(
                         configError("cluster authorization's ", q(block.keyAt(a)).view(), " is not supported yet"),
@@ -1677,7 +1726,9 @@ fn gatewayBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resul
                     return Err(configError("Gateway authorization does not allow multiple users", "", ""));
                 } else if (ak.view() == "token") {
                     return Err(configError("Gateway authorization does not support tokens", "", ""));
-                } else if (ak.view() != "timeout") {
+                } else if (ak.view() == "timeout") {
+                    options.gateway.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "")?;
+                } else {
                     return Err(
                         configError("gateway authorization's ", q(block.keyAt(a)).view(), " is not supported yet"),
                     );
@@ -1739,7 +1790,10 @@ fn gatewayBlock(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resul
             };
         } else if (k == "advertise" || k == "gateway_advertise") {
             options.gateway.advertise = textValue(value, k)?;
-        } else if (k == "connect_retries" || k == "connect_backoff" || k == "write_deadline" || k == "write_timeout") {
+        } else if (k == "connect_retries") {
+            // reported by /varz; gateways here keep nats-server's retry behaviour otherwise
+            options.gateway.connectRetries = intOf(value, k)?;
+        } else if (k == "connect_backoff" || k == "write_deadline" || k == "write_timeout") {
             // accepted; gateways here keep nats-server's defaults for now
         } else if (!m.usedAt(i)) {
             return Err(configError("unknown field ", q(m.keyAt(i)).view(), ""));

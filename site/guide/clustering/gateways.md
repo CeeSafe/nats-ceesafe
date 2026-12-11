@@ -96,7 +96,7 @@ gateway {
 }
 ```
 
-A gateway accepts a single `user` (or `username`) and `password` (or `pass`). `timeout` is accepted. A list of
+A gateway accepts a single `user` (or `username`) and `password` (or `pass`). `timeout` is accepted and shown in `/varz`. A list of
 `users`, `nkeys` or a `token` is refused, as in nats-server: `Gateway authorization does not allow multiple users`
 and `Gateway authorization does not support tokens`. Other keys are refused as not supported yet.
 
@@ -125,7 +125,7 @@ keys.
 
 These keys are accepted, and nats-server's defaults kept:
 
-- `connect_retries`, `connect_backoff`
+- `connect_retries` (shown in `/varz`), `connect_backoff`
 - `write_deadline`, `write_timeout`
 
 ## How messages cross

@@ -78,7 +78,7 @@ cluster {
 
 Routes accept a single user and password (`user` or `username`, `password` or `pass`). A list of `users`, `nkeys` or
 a `token` is refused, as nats-server refuses them: `Cluster authorization does not allow multiple users` and
-`Cluster authorization does not support tokens`. `timeout` is accepted but routes are not timed by it. Any other key
+`Cluster authorization does not support tokens`. `timeout` is accepted and shown in `/varz`, but routes are not timed by it. Any other key
 in this block is refused as not supported yet.
 
 ### Route pooling

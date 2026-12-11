@@ -142,7 +142,7 @@ A server becomes a leaf by listing remotes. It does not need a leafnode port of 
 
 | Key | Meaning |
 |---|---|
-| `url`, `urls` | One URL or a list. The scheme may be `nats-leaf://`, `nats://`, `tls://`, `ws://` or `wss://`. A port is required. A user and password may be given in the URL. |
+| `url`, `urls` | One URL or a list. The scheme may be `nats-leaf://`, `nats://`, `tls://`, `ws://` or `wss://`. Without a port, 7422 is used, whatever the scheme. A user and password may be given in the URL. |
 | `account` | The local account the connection carries. `local` is the same key. The default is `$G`. The account must exist: otherwise `cannot find local account "X" specified in leafnode remote`. |
 | `credentials` | A credentials file (user JWT and nkey seed), for a hub in operator mode. `creds` is the same key. |
 | `nkey` | An nkey user seed. `seed` is the same key. A remote may not have both `credentials` and `nkey`. |

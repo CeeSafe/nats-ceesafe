@@ -8,9 +8,9 @@
 //   are the clients' only.
 // - **No match cache:** /subsz's num_cache, cache_hit_rate, max_fanout and avg_fanout are 0.
 // - **Order of /accountz lists:** accounts, exports and imports in config order; nats-server's come from maps.
-// - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, cluster, gateway,
-//   leaf, jetstream, tls_timeout, write_deadline, http_req_stats, config_digest, feature_flags,
-//   system_account and the per-kind stats.
+// - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, jetstream,
+//   tls_timeout, write_deadline, http_req_stats, config_digest, feature_flags, system_account, tls_cert_not_after
+//   and the per-kind stats. A remote gateway's URLs are the configured ones only.
 // - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
 //   system account's internal ones.
 // - **Times are all UTC** (…Z). nats-server writes /connz's start and last_activity in the server's local zone.
@@ -148,6 +148,12 @@ public struct MonitorInfo {
     /// The mqtt block, and the port it listens on (none: 0).
     public mqtt: MqttOptions;
     public mqttPort: u16;
+    /// The cluster, gateway and leafnodes blocks, for /varz's cluster, gateway and leaf; and the cluster's name at
+    /// start (s.info.Cluster: empty without a cluster port, a cluster name or a gateway name).
+    public cluster: ClusterOptions;
+    public clusterName: String;
+    public gateway: GatewayOptions;
+    public leafnodes: LeafOptions;
 }
 
 fn writeSeconds(w: borrow mut JsonWriter, ms: u64) -> Result<void, JsonWriteError> {
@@ -170,6 +176,196 @@ fn textField(w: borrow mut JsonWriter, key: StringView, text: StringView) -> Res
 
 /// A writer as the HTTP endpoints write (indented) or as a system message carries it (compact).
 fn writerFor(pretty: bool) -> JsonWriter => if (pretty) JsonWriter.pretty() else JsonWriter.compact();
+
+/// A listener's auth timeout as setBaselineOptions leaves it: the configured one, else with a port
+/// getDefaultAuthTimeout's (the TLS timeout and a second with TLS, else 2 s); 0 (omitted) without either.
+fn listenAuthTimeoutMs(configured: u64, port: u16, tls: borrow TlsOptions) -> u64 {
+    if (configured > 0) {
+        return configured;
+    }
+    if (port == 0) {
+        return 0;
+    }
+    return if (tls.enabled) tls.timeoutMs + 1000 else 2000;
+}
+
+/// A listener's TLS timeout: its tls block's, else with a port TLS_TIMEOUT (2 s); 0 (omitted) without either.
+fn listenTlsTimeoutMs(port: u16, tls: borrow TlsOptions) -> u64 => if (tls.enabled) tls.timeoutMs
+    else if (port != 0) 2000
+    else 0;
+
+/// A float64 field in seconds, omitted when 0.
+fn secondsIfSet(w: borrow mut JsonWriter, key: StringView, ms: u64) -> Result<void, JsonWriteError> {
+    if (ms > 0) {
+        w.key(key)?;
+        writeSeconds(mut w, ms)?;
+    }
+    return Ok();
+}
+
+/// A bool field, omitted when false.
+fn trueIfSet(w: borrow mut JsonWriter, key: StringView, b: bool) -> Result<void, JsonWriteError> {
+    if (b) {
+        w.key(key)?;
+        w.bool(true)?;
+    }
+    return Ok();
+}
+
+/// A text field, omitted when empty.
+fn textIfSet(w: borrow mut JsonWriter, key: StringView, text: StringView) -> Result<void, JsonWriteError> {
+    if (text.length() > 0) {
+        textField(mut w, key, text)?;
+    }
+    return Ok();
+}
+
+/// A list of texts, omitted when empty.
+fn textsIfSet(w: borrow mut JsonWriter, key: StringView, list: borrow Vector<String>) -> Result<void, JsonWriteError> {
+    if (list.length > 0) {
+        w.key(key)?;
+        w.beginArray()?;
+        for (i in 0..list.length) {
+            w.string(list[i].view())?;
+        }
+        w.endArray()?;
+    }
+    return Ok();
+}
+
+/// urlsToStrings: each URL's host:port (u.Host, without its user), once each when `once` (a gateway's URLs are a
+/// map's keys); with `defaultPort` one without a port gets it, as setBaselineOptions gives a leaf remote's.
+fn urlHosts(urls: borrow Vector<String>, defaultPort: u16, once: bool) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (i in 0..urls.length) {
+        var host = urlHost(urls[i].view());
+        if (defaultPort != 0) {
+            let v = host.view();
+            let hasPort = match (v.lastIndexOf(":")) {
+                Some(c) => match (v.lastIndexOf("]")) {
+                    Some(b) => c > b,
+                    null => true,
+                },
+                null => false,
+            };
+            if (!hasPort) {
+                host = joinHostPort(v, defaultPort);
+            }
+        }
+        var seen = false;
+        if (once) {
+            for (j in 0..out.length) {
+                if (out[j].view() == host.view()) {
+                    seen = true;
+                }
+            }
+        }
+        if (!seen) {
+            let _ = out.push(host);
+        }
+    }
+    return out;
+}
+
+/// ClusterOptsVarz: every field omitted when empty, so {} without a cluster.
+fn varzCluster(w: borrow mut JsonWriter, info: borrow MonitorInfo) -> Result<void, JsonWriteError> {
+    let c = borrow info.cluster;
+    w.key("cluster")?;
+    w.beginObject()?;
+    textIfSet(mut w, "name", info.clusterName.view())?;
+    if (c.port != 0) {
+        textField(mut w, "addr", if (c.host.view().length() > 0) c.host.view() else "0.0.0.0")?;
+        field(mut w, "cluster_port", c.port as u64)?;
+    }
+    secondsIfSet(mut w, "auth_timeout", listenAuthTimeoutMs(c.authTimeoutMs, c.port, borrow c.tls))?;
+    let urls = urlHosts(borrow c.routes, 0, false);
+    textsIfSet(mut w, "urls", borrow urls)?;
+    secondsIfSet(mut w, "tls_timeout", listenTlsTimeoutMs(c.port, borrow c.tls))?;
+    trueIfSet(mut w, "tls_required", c.tls.enabled)?;
+    trueIfSet(mut w, "tls_verify", c.tls.enabled)?;
+    // The pool size is only set (to 3 unless configured) with a cluster port.
+    if (c.port != 0 && c.poolSize != 0) {
+        w.key("pool_size")?;
+        w.i64(c.poolSize)?;
+    }
+    return w.endObject();
+}
+
+/// GatewayOptsVarz: every field omitted when empty, so {} without a gateway. A remote's URLs are the configured
+/// ones (nats-server adds those the remote's INFO gives, in a map's order); this cluster's own entry lists its
+/// configured URLs as they are (ownCfgURLs).
+fn varzGateway(w: borrow mut JsonWriter, info: borrow MonitorInfo) -> Result<void, JsonWriteError> {
+    let g = borrow info.gateway;
+    w.key("gateway")?;
+    w.beginObject()?;
+    textIfSet(mut w, "name", g.name.view())?;
+    if (g.port != 0) {
+        textField(mut w, "host", if (g.host.view().length() > 0) g.host.view() else "0.0.0.0")?;
+        field(mut w, "port", g.port as u64)?;
+    }
+    secondsIfSet(mut w, "auth_timeout", listenAuthTimeoutMs(g.authTimeoutMs, g.port, borrow g.tls))?;
+    secondsIfSet(mut w, "tls_timeout", listenTlsTimeoutMs(g.port, borrow g.tls))?;
+    trueIfSet(mut w, "tls_required", g.tls.enabled)?;
+    trueIfSet(mut w, "tls_verify", g.tls.enabled)?;
+    textIfSet(mut w, "advertise", g.advertise.view())?;
+    if (g.connectRetries != 0) {
+        w.key("connect_retries")?;
+        w.i64(g.connectRetries)?;
+    }
+    if (g.remotes.length > 0) {
+        w.key("gateways")?;
+        w.beginArray()?;
+        for (i in 0..g.remotes.length) {
+            w.beginObject()?;
+            textField(mut w, "name", g.remotes[i].name.view())?;
+            // A remote's URLs are a map's keys, once each; this cluster's own are the configured list as it is.
+            let urls = urlHosts(borrow g.remotes[i].urls, 0, g.remotes[i].name.view() != g.name.view());
+            textsIfSet(mut w, "urls", borrow urls)?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    trueIfSet(mut w, "reject_unknown", g.rejectUnknown)?;
+    return w.endObject();
+}
+
+/// LeafNodeOptsVarz: every field omitted when empty, so {} without a leafnode port or remotes.
+fn varzLeaf(w: borrow mut JsonWriter, info: borrow MonitorInfo) -> Result<void, JsonWriteError> {
+    let l = borrow info.leafnodes;
+    w.key("leaf")?;
+    w.beginObject()?;
+    if (l.port != 0) {
+        textField(mut w, "host", if (l.host.view().length() > 0) l.host.view() else "0.0.0.0")?;
+        field(mut w, "port", l.port as u64)?;
+    }
+    secondsIfSet(mut w, "auth_timeout", listenAuthTimeoutMs(l.authTimeoutMs, l.port, borrow l.tls))?;
+    secondsIfSet(mut w, "tls_timeout", listenTlsTimeoutMs(l.port, borrow l.tls))?;
+    trueIfSet(mut w, "tls_required", l.tls.enabled)?;
+    // Verified only when client certificates are required (verify: true).
+    trueIfSet(mut w, "tls_verify", l.tls.enabled && l.tls.verify)?;
+    if (l.remotes.length > 0) {
+        w.key("remotes")?;
+        w.beginArray()?;
+        for (i in 0..l.remotes.length) {
+            let r = borrow l.remotes[i];
+            w.beginObject()?;
+            textField(mut w, "local_account", if (r.account.view().length() > 0) r.account.view() else "$G")?;
+            secondsIfSet(mut w, "tls_timeout", if (r.tls.enabled) r.tls.timeoutMs else 0)?;
+            let urls = urlHosts(borrow r.urls, 7422, false);
+            textsIfSet(mut w, "urls", borrow urls)?;
+            if (r.denyImports.length > 0 || r.denyExports.length > 0) {
+                w.key("deny")?;
+                w.beginObject()?;
+                textsIfSet(mut w, "exports", borrow r.denyExports)?;
+                textsIfSet(mut w, "imports", borrow r.denyImports)?;
+                w.endObject()?;
+            }
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    return w.endObject();
+}
 
 public fn varzJson(
     info: borrow MonitorInfo,
@@ -195,6 +391,9 @@ public fn varzJson(
     field(mut w, "max_control_line", info.maxControlLine as u64)?;
     field(mut w, "max_payload", checkedTruncate<u64>(info.maxPayload) ?? 0)?;
     field(mut w, "max_pending", info.maxPending)?;
+    varzCluster(mut w, info)?;
+    varzGateway(mut w, info)?;
+    varzLeaf(mut w, info)?;
     // MQTTOptsVarz: every field omitted when empty, so {} without an MQTT port.
     w.key("mqtt")?;
     w.beginObject()?;

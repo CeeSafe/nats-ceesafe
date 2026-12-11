@@ -4514,6 +4514,28 @@ test (`advertiseHostPort`). Found, not changed here: the route INFO has no `leaf
 server's leafnode URL through its routes), the leafnode INFO has no `cluster` or `ip`, and `/varz` has no `cluster`,
 `gateway` or `leaf` objects.
 
+**Step 20: `/varz`'s `cluster`, `gateway` and `leaf`.** The three objects nats-server's createVarz writes after
+`max_pending`, each field omitted when empty (so `{}` without the block):
+- `cluster`: `name` (s.info.Cluster: the configured name, the gateway's, or the one made up for a cluster port),
+  `addr`, `cluster_port`, `auth_timeout`, `urls` (each route's host:port, without its user), `tls_timeout`,
+  `tls_required`, `tls_verify`, `pool_size`.
+- `gateway`: `name`, `host`, `port`, `auth_timeout`, `tls_timeout`, `tls_required`, `tls_verify`, `advertise`,
+  `connect_retries`, `gateways` (each configured remote's name and URLs; this cluster's own entry as configured,
+  duplicates and all), `reject_unknown`.
+- `leaf`: `host`, `port`, `auth_timeout`, `tls_timeout`, `tls_required`, `tls_verify` (with `verify` only),
+  `remotes` (`local_account`, `$G` when not set; `tls_timeout` with a tls block; `urls`; `deny`).
+The defaults are setBaselineOptions': with a port, host `0.0.0.0`, TLS timeout 2 s, auth timeout 2 s (the TLS
+timeout and a second with TLS), pool size 3. The cluster, gateway and leafnode `authorization { timeout }` and the
+gateway's `connect_retries` are now kept (seconds, a float or a duration), for this only. A leafnode remote's URL
+without a port gets 7422, as setBaselineOptions gives it (`tls://h` was refused as a bad URL).
+Checked against nats-server: ten configs (none of the blocks; a cluster port only; all three with remotes, deny
+lists and advertise; auth timeouts; TLS on all three; a gateway whose own entry repeats a URL; leaf remotes without
+ports, with a user, an IPv6 host and a path; a named cluster with no port): the three objects and their place the
+same, but for the made-up name. Not done: `tls_cert_not_after` (not in `/varz` anywhere here yet), a remote
+gateway's URLs learned from its INFO (nats-server adds them, in a Go map's order), and a made-up cluster name
+adopted from a peer (`/varz` keeps the one made at start; nats-server's shows the name at its first `/varz`). Unit
+test: `varzClusterGatewayLeaf`.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

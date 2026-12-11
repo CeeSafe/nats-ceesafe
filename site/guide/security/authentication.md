@@ -186,8 +186,8 @@ The client port is not the only way in. Each of the other listeners has its own 
 
 | Listener | Block | What it takes |
 |---|---|---|
-| Routes | `cluster { authorization { ... } }` | one `user` and `password`; `timeout` is accepted. Tokens and user lists are refused. |
-| Gateways | `gateway { authorization { ... } }` | one `user` and `password`; `timeout` is accepted. Tokens and user lists are refused. |
+| Routes | `cluster { authorization { ... } }` | one `user` and `password`; `timeout` is accepted and shown in `/varz`. Tokens and user lists are refused. |
+| Gateways | `gateway { authorization { ... } }` | one `user` and `password`; `timeout` is accepted and shown in `/varz`. Tokens and user lists are refused. |
 | Leaf nodes | `leafnodes { authorization { ... } }` | a `user`, `password` and `account`, or a `users` list with an `account` each. `nkey` is refused. |
 | WebSocket | `websocket { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` and the `jwt_cookie`, `user_cookie`, `pass_cookie` and `token_cookie` keys of the `websocket` block |
 | MQTT | `mqtt { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` |
