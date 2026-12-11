@@ -4536,6 +4536,25 @@ gateway's URLs learned from its INFO (nats-server adds them, in a Go map's order
 adopted from a peer (`/varz` keeps the one made at start; nats-server's shows the name at its first `/varz`). Unit
 test: `varzClusterGatewayLeaf`.
 
+**Step 21: leafnode URLs over routes, and the leafnode INFO's `ip` and `cluster`.** Before, a hub told its leafs only
+its own leafnode URL, so a leaf that dialed one server of a hub cluster could not move to another when it went:
+- The route INFO has `leafnode_urls`: this server's leafnode URL (with a leafnode port and not `no_advertise`).
+- A route's URL (its INFO's `leafnode_urls` when that has one) is added to the ones this server tells its leafs
+  (addLeafNodeURL), counted per route; when its route goes the count drops, and at 0 the URL goes
+  (removeLeafNodeURL). Each change sends every leaf connection the leafnode INFO again (sendAsyncLeafNodeInfo: no
+  `client_id`, `nonce` or `compression`).
+- The leafnode INFO has `ip` (host:port) and `cluster` (cachedClusterName: the configured name or the gateway's;
+  none for a made-up one), and the one sent after CONNECT (`connect_info`) has no `compression`, as nats-server's.
+- An accepted leaf's INFO is not taken as a route's gossip (it was: an implicit route to the leaf's leafnode port).
+Checked against nats-server: a two-server hub cluster with a raw leaf connection watching the INFOs as the second
+server joins and leaves (the INFOs the same, mixed both ways too); a leaf (nats-server's and ours) on a hub cluster
+(nats-server's, ours) reconnecting to the second hub server when its first stops; a unit test (in
+`clusterPermissionsAreImportAndExport`). Not done: a leaf's `ws_connect_urls` (websocket URLs are not gossiped over
+routes yet); the URLs' order (own first, then in the order routes came; nats-server's is a Go map's).
+
+**Step 22: `TLS required for client connections`.** With client TLS, the line nats-server logs after `Listening for
+client connections on ...`, before the address lines. `allow_non_tls` (its `TLS available` case) is still refused.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

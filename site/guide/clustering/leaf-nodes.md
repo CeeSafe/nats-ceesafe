@@ -258,8 +258,9 @@ kind on either side.
 
 ## Things to know
 
-- A leaf does not use the hub cluster's advertised leafnode URLs to find other hub servers. List every hub URL you
-  want it to use in `urls`.
+- A hub cluster's servers pass each other's leafnode URLs along their routes, so a leaf that reaches one hub
+  server learns the others' (`leafnode_urls`, in each INFO the hub sends as servers join and leave) and moves to
+  one of them when its server goes. `no_advertise` keeps a server's URL out of this.
 - Queue groups: a queue group with members on both sides is served on the publisher's side. Members across the link
   are used only when there is none locally.
 - `/leafz` shows the leaf connections, on the hub and on the leaf.
