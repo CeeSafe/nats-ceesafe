@@ -170,6 +170,11 @@ accounts {
 system_account: SYS
 ```
 
+When `system_account` names the only account the configuration defines, and there is no `authorization` block and
+no `no_auth_user`, the accounts block is taken to be there only to give the system account users. Clients that
+connect without credentials still get in, to the global account `$G`, as a user the server makes up (`nats-`
+and eight random characters, the same across reloads). nats-server does the same.
+
 Every other account imports four services from the system account, so that its own users can ask about themselves:
 
 | Subject in each account | Answers |

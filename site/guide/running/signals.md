@@ -26,17 +26,24 @@ The names are `interrupt` (SIGINT), `terminated` (SIGTERM), `hangup` (SIGHUP), `
 
 ## Shutting down
 
-On SIGINT, or SIGTERM outside lame duck mode, the server tells the other servers in its cluster that it is going,
-gives the routes a moment to pass that on, removes the ports file if it wrote one, and exits with status 0:
+On SIGINT, or SIGTERM outside lame duck mode, the server closes its clients, tells the other servers in its cluster
+that it is going and gives the routes a moment to pass that on, closes its routes, gateways and leaf node
+connections, removes the ports file if it wrote one, and exits with status 0:
 
 ```text
 [INF] Trapped "interrupt" signal
+[DBG] 127.0.0.1:54074 - cid:1 - Client connection closed: Server Shutdown
 [INF] Initiating Shutdown...
+[DBG] Client accept loop exiting..
+[DBG] Route accept loop exiting..
+[INF] 127.0.0.1:6222 - rid:281474976710660 - Router connection closed: Server Shutdown - Remote: b, Host: 127.0.0.1:6222
+[DBG] SYSTEM - System connection closed: Client Closed
 [INF] Server Exiting..
 ```
 
-With JetStream on, `Initiating JetStream Shutdown...` and `JetStream Shutdown` lines come between these. Clients are
-disconnected without warning; to let them move to other servers first, use lame duck mode.
+Each connection's closing line says `Server Shutdown`; the `[DBG]` lines show with `debug` on. With JetStream on,
+`Initiating JetStream Shutdown...` and `JetStream Shutdown` follow `Initiating Shutdown...`. Clients are disconnected
+without warning; to let them move to other servers first, use lame duck mode.
 
 ## Reloading the configuration
 

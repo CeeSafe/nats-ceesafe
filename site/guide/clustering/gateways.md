@@ -149,6 +149,11 @@ super-clusters.
 
 ## Things to know
 
+- A server with a gateway and a leafnode port must name its system account (`system_account`).
+- A server without a `gateway` block that hears of another cluster's gateway over a route logs `Received
+  information about gateway "<name>" from <server id>, but gateway is not configured` and ignores it. Give every
+  server of a cluster the same `gateway` block.
+
 - When the gateway listens on `0.0.0.0`, the URL it gives other clusters is `0.0.0.0:port`. nats-server picks one of
   the machine's addresses instead. Set `host` (or `listen` with a real address), or list every cluster in every
   server's `gateways`, so that gossip does not hand out an address nobody can reach.

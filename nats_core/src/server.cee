@@ -162,6 +162,10 @@ struct Shared {
     routeAdvertise: HostPort?;
     /// The client connections now open (s.clients).
     connections: Arc<AtomicU64>;
+    /// Shutdown has begun (s.shutdown): a link closed now says Server Shutdown, and no new one is made.
+    stopping: AtomicU64;
+    /// The routes, gateways and leaf connections now open, whose closing lines shutdown waits for.
+    links: AtomicU64;
     /// The settings a reload may change (PLAN.md, phase 2 step 7b), and how many reloads there have been.
     live: Mutex<Arc<Settings>>;
     generation: AtomicU64;
@@ -677,7 +681,8 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         tls: tlsConfig,
         tlsVerify: options.tls.verify,
         tlsTimeoutMs: options.tls.timeoutMs,
-        infoAuthRequired: options.auth.required() && options.auth.noAuthUser.view().length() == 0,
+        infoAuthRequired: options.auth.required() &&
+            (options.auth.noAuthUser.view().length() == 0 || options.auth.sysOnlyUser.view().length() > 0),
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         ws: if (options.websocket.port != 0) match (Arc<Settings>.create(wsSettingsFrom(options, authTimeoutMs)?)) {
             Ok(a) => a,
@@ -859,6 +864,8 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     c.accountTags = copyTexts(borrow a.accountTags)?;
     c.storedKeys = copyTexts(borrow a.storedKeys)?;
     c.fetchTimeoutMs = a.fetchTimeoutMs;
+    c.authBlock = a.authBlock;
+    c.sysOnlyUser = copyText(a.sysOnlyUser.view());
     if (!c.noAuthUser.append(a.noAuthUser.view()).isOk()) {
         return Err(ServeError.NoMemory);
     }
@@ -1550,7 +1557,10 @@ async fn handle(
                         cfg.auth.accounts.length) cfg.auth.accounts[session.account as usize].view()
                         else "";
                 let jwtKey = if (session.nameIsNkey) StringView.fromUtf8(session.name.view()) ?? "" else "";
-                clog.connected(borrow o, account, jwtKey);
+                // c.opts' user when the CONNECT gave none: a no_auth_user's (or a certificate's) name.
+                let bare = o.user.view().length() == 0 && o.nkey.view().length() == 0 && o.jwt.view().length() == 0;
+                let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
+                clog.connected(borrow o, account, jwtKey, authName, session.nameIsNkey);
             }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
@@ -3328,6 +3338,8 @@ public struct Server {
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
             generation: AtomicU64.create(0),
+            stopping: AtomicU64.create(0),
+            links: AtomicU64.create(0),
             clusterDynamic: clusterDynamic,
             cluster: clusterCopy,
             routeTls: routeTls,
@@ -3984,7 +3996,9 @@ fn plaintextPasswords(a: borrow AuthConfig) -> bool {
         return true;
     }
     for (i in 0..a.users.length) {
-        if (a.users[i].nkey.view().length() == 0 && !isBcrypt(a.users[i].pass.bytes())) {
+        // Not the user made up for the global account (sysAccOnlyNoAuthUser).
+        let madeUp = a.sysOnlyUser.view().length() > 0 && a.users[i].user.view() == a.sysOnlyUser.view();
+        if (!madeUp && a.users[i].nkey.view().length() == 0 && !isBcrypt(a.users[i].pass.bytes())) {
             return true;
         }
     }
@@ -4271,10 +4285,15 @@ async fn reopenLogFile(logger: borrow Logger) {
     }
 }
 
-/// Shutdown, then the process ends: the other servers hear of it (sendShutdownEvent), and the routes get a moment to
-/// send it; the ports file is removed (deletePortsFile).
+/// Shutdown, then the process ends: the clients closed (each with its closing line); the other servers hear of it
+/// (sendShutdownEvent), and the routes get a moment to send it; the listeners' accept loops end; the routes,
+/// gateways and leaf connections closed, each with its line; the ports file is removed (deletePortsFile).
 async fn shutdown(shared: borrow Shared, commands: borrow Channel<Batch>, first: borrow ServerOptions) {
     let logger = borrow shared.logger;
+    shared.stopping.store(1);
+    if (await tell(commands, Cmd.CloseAll(false))) {
+        await drained(shared.connections.get());
+    }
     await log(logger, "[INF] Initiating Shutdown...\n");
     if (first.jetstream.enabled) {
         await log(logger, "[INF] Initiating JetStream Shutdown...\n");
@@ -4282,6 +4301,28 @@ async fn shutdown(shared: borrow Shared, commands: borrow Channel<Batch>, first:
     await announceShutdown(commands);
     if (first.jetstream.enabled) {
         await log(logger, "[INF] JetStream Shutdown\n");
+    }
+    // acceptConnections' last line, for each listener closed (in the order Shutdown closes them).
+    await log(logger, "[DBG] Client accept loop exiting..\n");
+    if (first.mqtt.port != 0) {
+        await log(logger, "[DBG] MQTT accept loop exiting..\n");
+    }
+    if (first.leafnodes.port != 0) {
+        await log(logger, "[DBG] Leafnode accept loop exiting..\n");
+    }
+    if (first.cluster.port != 0) {
+        await log(logger, "[DBG] Route accept loop exiting..\n");
+    }
+    if (first.gateway.port != 0) {
+        await log(logger, "[DBG] Gateway accept loop exiting..\n");
+    }
+    if (await tell(commands, Cmd.CloseAll(true))) {
+        await drained(borrow shared.links);
+    }
+    // The system account's send queue (sendq's internalLoop) ends with its internal client.
+    let system = settingsOf(shared).get().auth.system != NO_SYSTEM;
+    if (system) {
+        await log(logger, "[DBG] SYSTEM - System connection closed: Client Closed\n");
     }
     if (first.logging.portsFileDir.view().length() > 0) {
         let path = portsFilePath(first.logging.portsFileDir.view());
@@ -4296,6 +4337,16 @@ async fn shutdown(shared: borrow Shared, commands: borrow Channel<Batch>, first:
     }
     await log(logger, "[INF] Server Exiting..\n");
     Process.exit(0);
+}
+
+/// Waits, a second at most, for the connections `count` counts to have closed.
+async fn drained(count: borrow AtomicU64) {
+    for (tick in 0..100) {
+        if (count.load() == 0) {
+            return;
+        }
+        let _ = await Timer.sleep(10);
+    }
 }
 
 /// One batch of commands for the router.
@@ -4696,6 +4747,24 @@ fn storeSettings(shared: borrow Shared, settings: Arc<Settings>) {
 /// Server.Reload: the arguments and config file read again (the flags still override the file), the changes checked,
 /// then the new settings in force for new connections and given to the router for the connected ones. The options
 /// now in force, or null when the reload failed (the old ones stay).
+/// configureAccounts on a reload: the user made up for the global account keeps its name (sysAccOnlyNoAuthUser), so
+/// the clients that became it stay.
+fn keepSysOnlyUser(current: borrow ServerOptions, next: borrow mut ServerOptions) {
+    let old = current.auth.sysOnlyUser.view();
+    let fresh = copyText(next.auth.sysOnlyUser.view());
+    if (old.length() == 0 || fresh.view().length() == 0) {
+        return;
+    }
+    for (i in 0..next.auth.users.length) {
+        if (next.auth.users[i].user.view() == fresh.view()) {
+            next.auth.users[i].user = copyText(old);
+            next.auth.users[i].pass = madeUpPass(old);
+        }
+    }
+    next.auth.noAuthUser = copyText(old);
+    next.auth.sysOnlyUser = copyText(old);
+}
+
 async fn reload(
     shared: borrow Shared,
     commands: borrow Channel<Batch>,
@@ -4713,7 +4782,7 @@ async fn reload(
         var warnings = Vector<String>.create();
         return optionsFromArguments(args, mut warnings);
     });
-    let next = match (parsed) {
+    var next = match (parsed) {
         Ok(o) => o,
         Err(e) => {
             var line = String.create();
@@ -4727,6 +4796,7 @@ async fn reload(
             return null;
         }
     };
+    keepSysOnlyUser(current, mut next);
     match (reloadRefusal(current, borrow next)) {
         Some(reason) => {
             var line = String.create();

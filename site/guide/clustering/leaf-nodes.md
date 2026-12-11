@@ -136,6 +136,9 @@ nats-server's defaults.
 
 `min_version` (and `minimum_version`) is refused: `leafnodes "min_version" is not supported yet`.
 
+A server with a leafnode port and a gateway must name its system account (`system_account`), as nats-server
+requires: `leaf nodes and gateways (both being defined) require a system account to also be configured`.
+
 ## The leaf: dialling a hub
 
 A server becomes a leaf by listing remotes. It does not need a leafnode port of its own.

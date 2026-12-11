@@ -4569,8 +4569,32 @@ cluster's client URLs changed it got the TCP clients' INFO (the client port, the
 Checked against nats-server: a raw websocket client and a raw leaf watching their INFOs as a second server joins and
 leaves (the same, mixed both ways); TCP and websocket leafs of either server failing over between two hub servers of
 either (all eight the same); the leaf log lines over websocket. Unit test: in `clusterPermissionsAreImportAndExport`.
-Found, not done: on shutdown nats-server logs each route's and leaf's `... connection closed: Server Shutdown`, ours
-none of them.
+Found: on shutdown nats-server logs each route's and leaf's `... connection closed: Server Shutdown`, ours none of
+them (done in step 24).
+
+**Step 24: shutdown's closing lines, and what checking them turned up.**
+- Shutdown (Server.Shutdown) now closes the clients first, each logging `Client connection closed: Server Shutdown`
+  at debug level, before `Initiating Shutdown...`; then, after the shutdown event, the accept loops' `[DBG] <kind>
+  accept loop exiting..` lines and the routes', gateways' and leaf connections' closing lines (`Server Shutdown`),
+  waited for (a second at most), and the system account's `[DBG] SYSTEM - System connection closed: Client Closed`
+  (sendq's internalLoop). No link is made while the server stops.
+- An accepted route's closing line names the INFO's host and port (processRouteInfo's made-up URL) when no solicited
+  duplicate gave it one.
+- A leafnode port and a gateway with no `system_account` named are refused (validateLeafNode's last check).
+- configureAccounts' made-up user: with `system_account` the only account defined, no `authorization` block and no
+  `no_auth_user`, clients without credentials become `nats-<8 base62>` in `$G` (sysAccOnlyNoAuthUser), kept across
+  reloads; the first INFO still says `auth_required`, the plaintext warning leaves it out.
+- A no_auth_user client's log label names it (`"A/user:a"`), as c.opts.Username does in nats-server.
+- A route INFO about a gateway, on a server without gateways, is an error line and nothing more; it used to dial the
+  gateway again and again. Gateway gossip and the lame duck INFO go once to each other server (forEachRemote), not
+  on every pool connection.
+Checked against nats-server: probes/release/shutdownlog.sh (a client, routes, a leaf, a gateway, and the other
+servers' lines); the gateway gossip error in all four mixes; the made-up user's INFOs, label, /connz and a reload;
+the validation errors. Unit tests: `systemAccountOnlyMakesAGlobalUser`, `leafPortAndGatewayNeedTheSystemAccount`.
+Found, not done: `system_account: "$SYS"` with no `$SYS` account is accepted (nats-server: `error resolving system
+account: account missing`), kept for configs that run today; a config variable that cannot be found is reported as
+`<file>: variable reference can not be found: 'X'` where nats-server says `variable reference for 'X' on line N can
+not be found`; system events sent over routes (STATSZ, SHUTDOWN) are not traced.
 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
