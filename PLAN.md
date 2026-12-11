@@ -4669,8 +4669,33 @@ every TLS listener against nats-server found more:
 - macOS's LibreSSL 2.8.3 Python connects over TLS 1.2 again. Unit tests: `handshake_tests.cee`.
 
 **Not done:**
-- Solicited leafs', routes' and gateways' handshake error lines still have no `<addr> - lid:N` prefix.
+- Solicited leafs', routes' and gateways' handshake error lines had no `<addr> - lid:N` prefix: done in step 29.
 - A plain HTTP request on the websocket TLS port does not get Go's `400 Bad Request` answer.
+
+**Step 29: routes', gateways' and dialing leafs' TLS handshakes.** They still wrote an unprefixed
+`[ERR] TLS route handshake error: ...` (with a made-up ` (dialing)` for a dialed route), closed as `Client Closed`,
+and a route's `Route connection created` came before its handshake. They now write doTLSHandshake's lines:
+- **Before:** `Starting TLS route client handshake` when this server dialed, `... server handshake` when it accepted
+  (`gateway`, and `leafnode` for a dialing leaf), at debug, with the link's `<addr> - rid:N` prefix.
+- **On failure:** `TLS route handshake error: <reason>`, as an error for routes and gateways whatever the reason; a
+  leaf's timeout is at debug. A timeout adds `TLS handshake timeout` (an error for routes and gateways). The reason
+  names the certificates verification refused, now on the dialing side too. The close line says
+  `TLS Handshake Failure`.
+- **On success:** `TLS handshake complete` and `TLS version ..., cipher suite ...` for routes and gateways (nats-server
+  writes neither for a leaf). `Route connection created` now comes after them, as createRoute writes it.
+
+**The ceetls change behind it:** ceetls PR #40 adds `TlsStream.connectWithinReporting`, the dialing side of
+`acceptWithinReporting`: the certificates a refused server presented.
+
+**Checked:**
+- The probe `release/tlslinks.sh` (a hub with TLS on its cluster, gateway and a leaf remote; nats-server peers with a
+  certificate from another CA, one good route peer; then a hang-up, plaintext and silent connection on the route
+  and gateway ports) gives nats-server's lines, apart from two expected differences:
+  - reasons are ceetls's words where they are not Go's;
+  - a Go peer that dials with a certificate from another CA sends it here and is refused by verification. Against
+    nats-server it sends none (`tls: client didn't provide a certificate`), because Go's server lists the CAs it
+    trusts in its certificate request, and ceetls's lists none.
+- `linklog.sh` and `tlshs.py` as before; unit tests plain and under the alloc sweep.
 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.

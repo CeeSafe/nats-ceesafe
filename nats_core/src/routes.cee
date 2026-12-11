@@ -514,6 +514,61 @@ async fn linkClosed(
     await linkLine(logger, "[INF] ", address, tag, id, text.view());
 }
 
+/// doTLSHandshake's first line on a link: "Starting TLS <typ> client handshake" when this server dialed, "... server
+/// handshake" when it accepted.
+async fn linkTlsStarting(
+    logger: borrow Logger,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    typ: StringView,
+    solicited: bool,
+) {
+    var text = copyText("Starting TLS ");
+    let _ = text.append(typ);
+    let _ = text.append(if (solicited) " client handshake" else " server handshake");
+    await linkLine(logger, "[DBG] ", address, tag, id, text.view());
+}
+
+/// createRoute's and createGateway's lines once the handshake is done (a leaf node has none).
+async fn linkTlsDone(
+    logger: borrow Logger,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    session: borrow TlsStream,
+) {
+    await linkLine(logger, "[DBG] ", address, tag, id, "TLS handshake complete");
+    let version = tlsVersionLine(session);
+    await linkLine(logger, "[DBG] ", address, tag, id, version.view());
+}
+
+/// doTLSHandshake's error line on a link, "TLS <typ> handshake error: <reason>", and for a timeout tlsTimeout's
+/// "TLS handshake timeout". Routes and gateways write both as errors (their ports are not probed); a leaf node writes
+/// a probe's (a timeout, a plaintext first record) at debug, as a client does.
+async fn linkTlsFailed(
+    logger: borrow Logger,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    typ: StringView,
+    e: TlsError,
+    presented: borrow Vector<Vector<u8>>,
+    ends: borrow SocketEnds,
+    leaf: bool,
+) {
+    var text = copyText("TLS ");
+    let _ = text.append(typ);
+    let _ = text.append(" handshake error: ");
+    let reason = tlsHandshakeReason(e, presented, ends.local.view(), ends.remote.view());
+    let _ = text.append(reason.view());
+    let quiet = leaf && tlsProbe(e);
+    await linkLine(logger, if (quiet) "[DBG] " else "[ERR] ", address, tag, id, text.view());
+    if (tlsTimedOut(e)) {
+        await linkLine(logger, if (leaf) "[DBG] " else "[ERR] ", address, tag, id, "TLS handshake timeout");
+    }
+}
+
 /// A URL's host as the resolver takes it: an IPv6 address without its brackets (url.Hostname).
 fn bareHost(host: StringView) -> StringView {
     let b = host.bytes();
@@ -1011,9 +1066,19 @@ async fn routeConnection(
         let _ = created.append(dialed.view());
         let _ = created.append(")");
     }
-    await linkLine(borrow here.get().logger, "[INF] ", borrow address, "rid", id, created.view());
     var end = linkEnd(dialed.view());
-    let ended = await routeConnectionBody(stream, id, shared, commands, url, poolIdx, account, mut reserved, mut end);
+    let ended = await routeConnectionBody(
+        stream,
+        id,
+        shared,
+        commands,
+        url,
+        poolIdx,
+        account,
+        created.view(),
+        mut reserved,
+        mut end,
+    );
     match (reserved) {
         Some(key) => { releaseRoute(here.get(), key.view()); }
         null => {}
@@ -1032,6 +1097,7 @@ async fn routeConnectionBody(
     url: RouteUrl?,
     poolIdx: u32,
     account: String,
+    created: StringView,
     reserved: borrow mut (String?),
     end: borrow mut LinkEnd,
 ) -> Result<RouteEnd, ServeError> {
@@ -1039,24 +1105,50 @@ async fn routeConnectionBody(
     let address = stream.peerAddress();
     var me = routeSelf(shared.get());
     let solicited = url.isSome();
+    let logger = borrow shared.get().logger;
     // TLS first, both ways, when the cluster has it: the soliciting server as the client, checking the server's
-    // certificate for the route's host (unless insecure), the accepting server requiring the client's.
+    // certificate for the route's host (unless insecure), the accepting server requiring the client's. createRoute's
+    // line comes once it is done.
     var wire = match (borrow shared.get().routeTls) {
         Some(rt) => {
+            await linkTlsStarting(logger, borrow address, "rid", id, "route", solicited);
+            let ends = socketEnds(borrow stream);
+            var presented = Vector<Vector<u8>>.create();
             let opened = match (borrow url) {
-                Some(u) => await TlsStream.connectWithin(stream, borrow rt.client, u.host.view(), rt.timeoutMs),
-                null => await TlsStream.acceptWithin(stream, borrow rt.server, rt.timeoutMs),
+                Some(u) => await TlsStream.connectWithinReporting(
+                    stream,
+                    borrow rt.client,
+                    u.host.view(),
+                    rt.timeoutMs,
+                    mut presented,
+                ),
+                null => await TlsStream.acceptWithinReporting(stream, borrow rt.server, rt.timeoutMs, mut presented),
             };
             match (opened) {
-                Ok(session) => RouteWire.Tls(session),
+                Ok(session) => {
+                    await linkTlsDone(logger, borrow address, "rid", id, borrow session);
+                    RouteWire.Tls(session)
+                }
                 Err(e) => {
-                    await routeTlsFailed(borrow shared.get().logger, e, solicited);
+                    await linkTlsFailed(
+                        logger,
+                        borrow address,
+                        "rid",
+                        id,
+                        "route",
+                        e,
+                        borrow presented,
+                        borrow ends,
+                        false,
+                    );
+                    end.reason = copyText("TLS Handshake Failure");
                     return Ok(RouteEnd.Closed(String.create()));
                 }
             }
         }
         null => RouteWire.Tcp(stream),
     };
+    await linkLine(logger, "[INF] ", borrow address, "rid", id, created);
     if (solicited) {
         me.poolIdx = poolIdx;
         me.account = copyText(account.view());
@@ -2196,15 +2288,4 @@ async fn routeTasks(
         }
     }
     return Ok();
-}
-
-/// A route's TLS handshake failed (doTLSHandshake): nats-server's error line, and the connection closes.
-async fn routeTlsFailed(logger: borrow Logger, e: TlsError, solicited: bool) {
-    var line = String.create();
-    let _ = line.append("[ERR] TLS route handshake error: ");
-    var reason = [0u8; 256];
-    let n = TlsErrors.describe(e, mut reason[..]);
-    let _ = line.append(StringView.fromUtf8(reason[0..n]) ?? "failed");
-    let _ = line.append(if (solicited) " (dialing)\n" else "\n");
-    await log(logger, line.view());
 }

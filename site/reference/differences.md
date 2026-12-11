@@ -30,6 +30,9 @@ characters, but it is random rather than an nkey.
   three exceptions that use Go's words: a peer that hung up (`EOF`), a timeout, and a plaintext first record. A
   client certificate that failed verification is named after the reason, by its subject and SHA-256, as nats-server
   names it.
+- **A server's certificate request lists no CAs.** nats-server's lists the CAs it trusts, so a Go client (or a
+  route, gateway or leaf node from nats-server) holding a certificate from another CA sends none, and the error is
+  `tls: client didn't provide a certificate`. Here it sends that certificate, and verification refuses it.
 - **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
   Go picks ChaCha20-Poly1305 for some clients. The `TLS version ..., cipher suite ...` debug line shows the suite.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
@@ -64,8 +67,9 @@ characters, but it is random rather than an nkey.
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
-- **Routes, gateways and leaf nodes** write nats-server's lines as each link opens, registers and closes, and when a
-  dial fails. Their other lines differ, and there are no debug or trace lines for them. Their ids (`rid`, `gid`,
+- **Routes, gateways and leaf nodes** write nats-server's lines as each link opens, registers and closes, when a
+  dial fails, and around each TLS handshake. Their other lines differ, and there are no other debug or trace lines
+  for them. Their ids (`rid`, `gid`,
   `lid`) are large numbers, not nats-server's small ones.
 
 ## Monitoring and system events
