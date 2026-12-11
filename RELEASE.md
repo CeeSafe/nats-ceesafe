@@ -57,8 +57,9 @@ These are the things that stand between this tree and something another person c
 1. **License and notices.** Decided 2026-12-04: the Apache License 2.0, as nats-server. `LICENSE` and `NOTICE`
    (crediting nats-server and The NATS Authors, naming the commit ported from) are in the root. Still to do:
    Apache-2.0 section 4 asks that modified files carry a notice of the change; a header line in each `.cee` file
-   that names its Go source is the simplest way (`history/modules.json` already maps every unit to its Go file). Check how
-   CeeSafeLibs' `tls` and `pkey`, which link OpenSSL 3 (Apache-2.0), are licensed, and carry their notices too.
+   that names its Go source is the simplest way (`history/modules.json` already maps every unit to its Go file). TLS came from
+   CeeSafeLibs' `tls` and `pkey` over OpenSSL 3 (Apache-2.0) up to 1.0.0; since then it comes from ceetls, licensed
+   Apache-2.0 or MIT, with no NOTICE file to carry.
 2. **The name.** NATS is a CNCF project and its name is a trademark. Check the CNCF and NATS trademark guidance
    before publishing "nats-ceesafe"; a name like "ceesafe-msg, compatible with NATS" may be needed. Asked
    2026-12-05: Veeran Puthumkara (Murshisoft LLP) wrote to trademarks@linuxfoundation.org asking whether
@@ -66,11 +67,11 @@ These are the things that stand between this tree and something another person c
    our own described as "compatible with NATS" is. Decided 2026-12-07: the Linux Foundation has not replied, and
    the trademark registration has not completed, so the name stays nats-ceesafe without waiting for an answer.
    The README and release notes keep saying it is not affiliated with or endorsed by the NATS project.
-3. **Dependencies that build anywhere.** Every manifest points at `../../../CeeSafeLibs` by path, and `tls`'s
-   manifest at Homebrew's OpenSSL (`/opt/homebrew/opt/openssl@3/lib`). A release needs them pinned: git
-   dependencies on tagged CeeSafeLibs commits (or a vendored copy) recorded in `ceesafe.lock`, and OpenSSL found
-   per platform (pkg-config or a documented path).
-4. **The toolchain.** Pin the `ceesafec` version a release is built with (0.95.64 now, pinned in CI and the Dockerfile)
+3. **Dependencies that build anywhere.** Every manifest points at `../../../CeeSafeLibs` by path, pinned only by
+   `CEESAFELIBS_COMMIT` in CI; a release would rather have git dependencies on tagged CeeSafeLibs commits (or a
+   vendored copy) recorded in `ceesafe.lock`. ceetls is already named by git at one commit and locked. Nothing links
+   OpenSSL any more, so there is no system library to find per platform.
+4. **The toolchain.** Pin the `ceesafec` version a release is built with (v0.95.79 now, pinned in CI, docker.yml and the Dockerfile)
    in the README and the release notes.
 5. **The executable.** The package is named `nats_ceesafe`, so a plain `ceesafec build` writes `out/nats_ceesafe`;
    CI and the README build with `-o out/nats-ceesafe`, the released name. `-v` and `--version` print

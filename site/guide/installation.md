@@ -35,7 +35,8 @@ Pin `X.Y.Z` in production so that a restart never changes the version under you.
 | User | `nonroot` (uid 65532), on a distroless base image |
 | Licence files | `/usr/share/doc/nats-ceesafe/LICENSE` and `NOTICE` |
 
-The base image is `gcr.io/distroless/base-debian12:nonroot`: it holds glibc and OpenSSL 3, and no shell. Any
+The base image is `gcr.io/distroless/base-debian12:nonroot`: it holds glibc and no shell. (The 1.0.0 image links
+the OpenSSL 3 the base image holds; builds since use ceetls and link no OpenSSL.) Any
 arguments you put after the image name replace the default arguments entirely. To run with a configuration file,
 mount it and pass `-c`:
 
@@ -53,8 +54,8 @@ When you replace the arguments, JetStream and monitoring are only on if your fla
 You need:
 
 - **ceesafec**, the CeeSafe compiler. CI pins the version it builds with in
-  [.github/workflows/ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml); 1.0.0 was
-  built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
+  [.github/workflows/ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml); main builds
+  with v0.95.79, and 1.0.0 was built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
 - **git**: `ceesafec fetch` takes the TLS library, [ceetls](https://github.com/CeeSafe/ceetls), from GitHub at the
   commit the manifests name.
 - **[CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs)**, checked out beside the directory that holds this

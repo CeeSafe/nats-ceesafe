@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 #
-# nats-ceesafe, built with ceesafec (CeeSafe to C, then cc) and run on distroless (glibc, OpenSSL 3), as a non-root
-# user. CeeSafeLibs comes in as the named build context `ceesafelibs`, placed where the manifests look for it
+# nats-ceesafe, built with ceesafec (CeeSafe to C, then cc) and run on distroless as a non-root user. The binary
+# needs only glibc: TLS comes from ceetls, fetched with git at build time, and nothing links OpenSSL. CeeSafeLibs comes in as the named build context `ceesafelibs`, placed where the manifests look for it
 # (../../../CeeSafeLibs from each package):
 #
 #   docker buildx build --build-context ceesafelibs=https://github.com/CeeSafe/CeeSafeLibs.git#<commit> -t nats-ceesafe .

@@ -37,9 +37,10 @@ store that keeps messages on disk is planned after 1.0.
 
 ## Building
 
-You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.66 (the version CI and the Docker image pin), OpenSSL 3 (`libssl-dev` on Debian and
-Ubuntu, `openssl@3` from Homebrew on macOS), and [CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs) checked out
-next to the directory that holds this repository:
+You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.79 (the version CI and the Docker image pin), a C
+compiler, git, and [CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs) checked out next to the directory that holds
+this repository. TLS comes from [ceetls](https://github.com/CeeSafe/ceetls), written in CeeSafe, which the first build
+fetches with git at the commit the manifests name; nothing links OpenSSL.
 
 ```sh
 mkdir nats && cd nats
@@ -49,8 +50,8 @@ git clone https://github.com/CeeSafe/nats-ceesafe.git
 cd nats-ceesafe/server && ceesafec build -o out/nats-ceesafe
 ```
 
-The packages name their dependencies by path (`../../../CeeSafeLibs` from each package); CI pins the CeeSafeLibs
-commit it builds with in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+The packages name CeeSafeLibs by path (`../../../CeeSafeLibs` from each package); CI pins the CeeSafeLibs commit it
+builds with in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ## Running
 

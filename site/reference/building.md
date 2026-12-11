@@ -16,8 +16,8 @@ a short version, see [Installation](/guide/installation#building-from-source).
 1.0.0 itself was built with ceesafec v0.95.66, and with CeeSafeLibs' `tls` and `pkey` over OpenSSL 3 (see
 [Releases](/reference/releases)).
 
-The README asks for ceesafec 0.95.64 or later; the CI pin is the version the current tree was last built, tested
-and formatted with, so use that one.
+The README names the same ceesafec version as the CI pin: the version the current tree was last built, tested and
+formatted with. Use that one.
 
 ### ceesafec
 
