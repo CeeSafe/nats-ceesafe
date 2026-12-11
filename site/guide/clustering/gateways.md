@@ -49,6 +49,7 @@ finds its way back without further configuration.
 | `authorization` | The user and password other clusters' servers must present (see below). |
 | `gateways` | The remote gateways to dial: a list of `{ name, url }` or `{ name, urls }` entries. |
 | `tls` | TLS for all gateway connections of this server (see below). |
+| `advertise` / `gateway_advertise` | The `host:port` other clusters are told to reach this gateway at, instead of the listener's address. The start line then says `Advertise address for gateway "<name>" is set to <host:port>`. |
 | `reject_unknown_cluster` | `true` refuses an inbound gateway from a cluster not known here, and ignores other clusters' gossip about unknown ones. `reject_unknown` is the same key. |
 
 Any key not listed on this page is refused with `unknown field`.
@@ -125,7 +126,6 @@ keys.
 These keys are accepted, and nats-server's defaults kept:
 
 - `connect_retries`, `connect_backoff`
-- `advertise`, `gateway_advertise`
 - `write_deadline`, `write_timeout`
 
 ## How messages cross

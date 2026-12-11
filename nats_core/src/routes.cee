@@ -31,8 +31,18 @@ fn routeSelf(shared: borrow Shared) -> RouteSelf {
     return RouteSelf {
         id: copyText(StringView.fromUtf8(shared.serverId.view()) ?? ""),
         name: copyText(StringView.fromUtf8(shared.serverName.view()) ?? ""),
-        host: copyText(if (c.host.view().length() == 0) "0.0.0.0" else c.host.view()),
-        port: c.port,
+        host: match (borrow shared.routeAdvertise) {
+            Some(a) => copyText(a.host.view()),
+            null => copyText(if (c.host.view().length() == 0) "0.0.0.0" else c.host.view()),
+        },
+        port: match (borrow shared.routeAdvertise) {
+            Some(a) => a.port,
+            null => c.port as i64,
+        },
+        ip: match (borrow shared.routeAdvertise) {
+            Some(a) => routeIp(a.host.view(), a.port),
+            null => String.create(),
+        },
         cluster: clusterName(shared),
         dynamic: shared.clusterDynamic,
         authRequired: c.user.view().length() > 0,
@@ -553,6 +563,198 @@ fn joinHostPort(host: StringView, port: u16) -> String {
     let _ = s.append(":");
     let _ = s.appendNumber(port as u64);
     return s;
+}
+
+/// An advertised address (the advertise options): its host, and its port as Go's int holds it.
+public struct HostPort {
+    public host: String;
+    public port: i64;
+}
+
+/// net.JoinHostPort with a port as an advertise option gives it (which may be past 65535, or negative).
+public fn joinHostPortAny(host: StringView, port: i64) -> String {
+    var s = String.create();
+    let v6 = host.indexOf(":") != null;
+    if (v6) {
+        let _ = s.append("[");
+    }
+    let _ = s.append(host);
+    if (v6) {
+        let _ = s.append("]");
+    }
+    let _ = s.append(":");
+    if (port < 0) {
+        let _ = s.append("-");
+        let _ = s.appendNumber(truncate<u64>(0 - port));
+    } else {
+        let _ = s.appendNumber(truncate<u64>(port));
+    }
+    return s;
+}
+
+/// net.AddrError's text.
+fn addrError(addr: StringView, why: StringView) -> String {
+    var s = String.create();
+    let _ = s.append("address ");
+    let _ = s.append(addr);
+    let _ = s.append(": ");
+    let _ = s.append(why);
+    return s;
+}
+
+/// net.SplitHostPort: host and port, or the AddrError's reason (`missing` when the port is missing).
+fn splitHostPort(hp: StringView) -> Result<HostPortText, String> {
+    let b = hp.bytes();
+    var last: usize? = null;
+    for (i in 0..b.length) {
+        if (b[i] == 58u8) {
+            last = Some(i);
+        }
+    }
+    let i = last ?? { return Err(copyText("missing port in address")); };
+    var j: usize = 0;
+    var k: usize = 0;
+    var host = String.create();
+    if (b[0] == 91u8) {
+        var end: usize? = null;
+        for (x in 0..b.length) {
+            if (b[x] == 93u8 && end.isNull()) {
+                end = Some(x);
+            }
+        }
+        let e = end ?? { return Err(copyText("missing ']' in address")); };
+        if (e + 1 == b.length) {
+            return Err(copyText("missing port in address"));
+        }
+        if (e + 1 != i) {
+            return Err(copyText(if (b[e + 1] == 58u8) "too many colons in address" else "missing port in address"));
+        }
+        let _ = host.append(StringView.fromUtf8(b[1..e]) ?? "");
+        j = 1;
+        k = e + 1;
+    } else {
+        for (x in 0..i) {
+            if (b[x] == 58u8) {
+                return Err(copyText("too many colons in address"));
+            }
+        }
+        let _ = host.append(StringView.fromUtf8(b[0..i]) ?? "");
+    }
+    for (x in j..b.length) {
+        if (b[x] == 91u8) {
+            return Err(copyText("unexpected '[' in address"));
+        }
+    }
+    for (x in k..b.length) {
+        if (b[x] == 93u8) {
+            return Err(copyText("unexpected ']' in address"));
+        }
+    }
+    var port = String.create();
+    let _ = port.append(StringView.fromUtf8(b[i + 1..b.length]) ?? "");
+    return Ok(HostPortText { host: host, port: port });
+}
+
+struct HostPortText {
+    host: String;
+    port: String;
+}
+
+/// strings.TrimSpace for ASCII space.
+fn trimAscii(s: StringView) -> StringView {
+    let b = s.bytes();
+    var a: usize = 0;
+    var z = b.length;
+    while (a < z && (b[a] == 32u8 || (b[a] >= 9u8 && b[a] <= 13u8))) {
+        a += 1;
+    }
+    while (z > a && (b[z - 1] == 32u8 || (b[z - 1] >= 9u8 && b[z - 1] <= 13u8))) {
+        z -= 1;
+    }
+    return StringView.fromUtf8(b[a..z]) ?? "";
+}
+
+/// strconv.Atoi, with its error's text: a sign, then digits; past int64 is out of range (said at the first digit
+/// past it, as ParseUint does).
+fn atoiGo(s: StringView) -> Result<i64, String> {
+    let b = s.bytes();
+    var at: usize = 0;
+    var negative = false;
+    if (b.length > 0 && (b[0] == 43u8 || b[0] == 45u8)) {
+        negative = b[0] == 45u8;
+        at = 1;
+    }
+    var why: StringView? = if (at == b.length) Some("invalid syntax") else null;
+    var n: u64 = 0;
+    while (why.isNull() && at < b.length) {
+        let c = b[at];
+        if (c < 48u8 || c > 57u8) {
+            why = Some("invalid syntax");
+        } else {
+            let d = (c - 48u8) as u64;
+            if (n > (18446744073709551615u64 - d) / 10) {
+                why = Some("value out of range");
+            } else {
+                n = n * 10 + d;
+            }
+        }
+        at += 1;
+    }
+    if (why.isNull() && ((!negative && n > 9223372036854775807u64) || (negative && n > 9223372036854775808u64))) {
+        why = Some("value out of range");
+    }
+    match (why) {
+        Some(w) => {
+            var e = String.create();
+            let _ = e.append("strconv.Atoi: parsing \"");
+            for (x in 0..b.length) {
+                if (b[x] == 34u8 || b[x] == 92u8) {
+                    let _ = e.append("\\");
+                }
+                let _ = e.append(StringView.fromUtf8(b[x..x + 1]) ?? "?");
+            }
+            let _ = e.append("\": ");
+            let _ = e.append(w);
+            return Err(e);
+        }
+        null => {}
+    }
+    if (!negative) {
+        return Ok(truncate<i64>(n));
+    }
+    if (n == 9223372036854775808u64) {
+        return Ok(-9223372036854775807 - 1);
+    }
+    return Ok(0 - truncate<i64>(n));
+}
+
+/// parseHostPort: an advertise option's host and port, its port the default when it has none (or 0 or -1); or
+/// Go's error text (net.SplitHostPort's, with the value it was given; strconv.Atoi's).
+public fn parseHostPort(text: StringView, defaultPort: u16) -> Result<HostPort, String> {
+    if (text.length() == 0) {
+        return Err(copyText("no hostport specified"));
+    }
+    var given = copyText(text);
+    var split = splitHostPort(given.view());
+    match (borrow split) {
+        Err(why) => {
+            if (why.view() == "missing port in address") {
+                let _ = given.append(":");
+                let _ = given.appendNumber(defaultPort as u64);
+                split = splitHostPort(given.view());
+            }
+        }
+        Ok(_) => {}
+    }
+    let parts = match (split) {
+        Ok(p) => p,
+        Err(why) => { return Err(addrError(given.view(), why.view())); }
+    };
+    var port = atoiGo(trimAscii(parts.port.view()))?;
+    if (port == 0 || port == -1) {
+        port = defaultPort as i64;
+    }
+    return Ok(HostPort { host: copyText(trimAscii(parts.host.view())), port: port });
 }
 
 /// getNonLocalIPsIfHostIsIPAny: for a listener on 0.0.0.0 or ::, the machine's global unicast addresses, by
@@ -1497,10 +1699,20 @@ async fn routeReader(
     return Ok();
 }
 
-/// The INFO of a route's server as the other routes get it: with "ip", where to reach it.
+/// formatSrvURL("nats-route", host, port, true): where a route advertises it is reached.
+fn routeIp(host: StringView, port: i64) -> String {
+    var s = String.create();
+    let _ = s.append("nats-route://");
+    let _ = s.append(joinHostPortAny(host, port).view());
+    let _ = s.append("/");
+    return s;
+}
+
+/// The INFO of a route's server as the other routes get it: with "ip", where to reach it (its own when it
+/// advertises one, else the address it was seen at).
 fn forwardedInfo(json: Slice<u8>, peer: borrow RoutePeer, ip: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    if (json.length < 2 || json[0] != 123u8) {
+    if (json.length < 2 || json[0] != 123u8 || peer.ip.view().length() > 0) {
         let _ = out.extend(json);
         return out;
     }

@@ -33,7 +33,7 @@ closely:
 - MQTT 3.1.1 and WebSocket, as nats-server serves them.
 
 Where a feature is not implemented yet, the server refuses to start with an error naming the option. A few
-tuning keys (retry counts, advertised addresses, some timeouts) are accepted without effect, and some JetStream
+tuning keys (retry counts, some timeouts) are accepted without effect, and some JetStream
 settings are accepted but not applied; [Not supported yet](/reference/not-supported) lists every one.
 
 ## Why

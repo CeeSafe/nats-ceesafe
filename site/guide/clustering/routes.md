@@ -49,6 +49,7 @@ and complete the mesh between themselves.
 | `routes` | A list of seed route URLs to dial, such as `nats://host:6222`. A port is required. A URL may carry credentials: `nats://user:password@host:6222`. |
 | `authorization` | The user and password other servers must present on their routes (see below). |
 | `no_advertise` | `true` stops the cluster's client URLs from being sent to clients. |
+| `advertise` / `cluster_advertise` | The `host:port` the other servers are told to reach this one at, when it is not the address they see (NAT, containers). |
 | `pool_size` | How many route connections to keep to each other server. See [Route pooling](#route-pooling). |
 | `accounts` | Accounts that each get a route of their own to every server. Duplicates are refused. |
 | `compression` | S2 compression of route traffic. See [Compression](#compression). |
@@ -177,7 +178,6 @@ for them:
 
 - `connect_retries`, `connect_backoff`
 - `ping_interval`, `ping_max`
-- `advertise`, `cluster_advertise`
 
 A route that ends is dialled again about a second later, with a small random delay so that two servers dialling
 each other do not keep colliding.

@@ -4492,6 +4492,28 @@ same lines); a cluster with no name and a server with no cluster; unit tests (`r
 nats-server's stream and consumer checks there, which can log `JetStream stream ... is not current`), and the
 lost-quorum signal a candidate repeats every 20 s.
 
+**Step 19: the advertise options.** For servers behind NAT or a container's port mapping:
+- `client_advertise` (and `--client_advertise`): clients are told it (setInfoHostPort: their INFO's `host` and
+  `port`, `/varz`'s, statsz's `host`), and it is this server's only URL in `connect_urls`, here and on the other
+  servers (getConnectURLs; no address lines then). Was refused.
+- `cluster { advertise }` (`cluster_advertise`, `--cluster_advertise`): the route INFO's `host`, `port` and `ip`
+  (`nats-route://host:port/`, setRouteInfoHostPortAndIP); a route forwarding another's INFO keeps that `ip` rather
+  than the address it saw. Was accepted with no effect.
+- `gateway { advertise }` (`gateway_advertise`): the gateway INFO's `host`, `port` and `gateway_url`, `/gatewayz`'s,
+  with `Advertise address for gateway "g" is set to ...` in place of the `Address for gateway` line.
+- `leafnodes { advertise }` (`leafnode_advertise`): the leafnode INFO's `host`, `port` and `leafnode_urls`, with
+  `Advertise address for leafnode is set to ...`.
+A value is read as parseHostPort does (net.SplitHostPort, the listener's port when it has none or has 0 or -1;
+`parseHostPort`), and one Go cannot parse is fatal where nats-server's is, with its text (`[FTL] Error setting
+route INFO with Cluster.Advertise value of a:b:c, err=address a:b:c: too many colons in address`), after the port's
+own line. A reload refuses to change `client_advertise` (nats-server applies it).
+Checked against nats-server: one server with all four (each port's INFO, `/varz`'s host and port, `/gatewayz`,
+the log lines: the same); nine bad values for `client_advertise` and one for each block (the fatal lines the same);
+a mixed cluster (nats-server n1 and n3 record our n2 at its advertised address, as they do a nats-server's); a unit
+test (`advertiseHostPort`). Found, not changed here: the route INFO has no `leafnode_urls` (nats-server gossips each
+server's leafnode URL through its routes), the leafnode INFO has no `cluster` or `ip`, and `/varz` has no `cluster`,
+`gateway` or `leaf` objects.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

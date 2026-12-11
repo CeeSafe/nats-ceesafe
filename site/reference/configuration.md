@@ -39,6 +39,7 @@ This page lists every key the server reads from a configuration file, block by b
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `port` | integer | `4222` | The port clients connect to. Must be in the range 0 to 65535; `-1` (a random port) is refused as out of range. |
+| `client_advertise` | string | none | The `host:port` (or host, with the client port) clients are told: the `host` and `port` of their `INFO`, `/varz`'s, and the only URL of this server in `connect_urls`. Use it when clients reach the server at another address, behind NAT or a container's port mapping. A value Go cannot parse stops the server (`Error setting server INFO with ClientAdvertise value of ...`). A reload cannot change it yet. |
 | `host` / `net` | string | `0.0.0.0` | The address or host name the client listener binds to. A name is resolved at start, and its first IPv4 address (else its first) is used, as nats-server does. |
 | `listen` | string or integer | | `host:port` (IPv6 in brackets, such as `[::1]:4222`) or just a port. Sets `host` and `port` together. |
 | `server_name` | string | the server ID | The server's name, shown in monitoring and used by clustering. It may not contain spaces. Clustered JetStream and MQTT with a cluster or gateway need it. |
@@ -127,7 +128,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | --- | --- |
 | `write_deadline` | |
 | `proxy_protocol` | |
-| `client_advertise` | |
 | `connect_error_reports` | |
 | `reconnect_error_reports` | |
 | `no_header_support` | Headers are always supported. |
@@ -332,7 +332,8 @@ cluster {
 | `pool_size` | integer | `3` | Routes per remote server. `0` means the default; a negative value means one route per server (as servers before 2.10 do). |
 | `accounts` | list | none | Accounts that get a route of their own. A name may appear once. |
 | `compression` | string, boolean or map | `accept` | Route compression. See [compression](#compression). |
-| `connect_retries`, `connect_backoff`, `ping_interval`, `ping_max`, `cluster_advertise` / `advertise` | | | **Ignored.** Routes keep nats-server's defaults. |
+| `advertise` / `cluster_advertise` | string | none | The `host:port` (or host, with the route port) the other servers are told to reach this one at, instead of the address they see. |
+| `connect_retries`, `connect_backoff`, `ping_interval`, `ping_max` | | | **Ignored.** Routes keep nats-server's defaults. |
 | `write_deadline` / `write_timeout` | | | **Refused.** |
 
 Any other key is an error. See [Clusters (routes)](/guide/clustering/routes).
@@ -382,7 +383,8 @@ gateway {
 | `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `nkeys` and `token` are errors; any other key is **refused**. |
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
 | `reject_unknown` / `reject_unknown_cluster` | boolean | `false` | Refuse gateway connections from clusters not listed in `gateways`. |
-| `connect_retries`, `connect_backoff`, `advertise` / `gateway_advertise`, `write_deadline` / `write_timeout` | | | **Ignored.** |
+| `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
+| `connect_retries`, `connect_backoff`, `write_deadline` / `write_timeout` | | | **Ignored.** |
 
 Any other key is an error. See [Gateways](/guide/clustering/gateways).
 
@@ -413,7 +415,8 @@ leafnodes {
 | `reconnect` / `reconnect_delay` / `reconnect_interval` | duration | `"1s"` | How long to wait before a remote is tried again. |
 | `remotes` | list | none | The leaf node connections this server makes. See [remotes](#remotes). |
 | `min_version` / `minimum_version` | | | **Refused.** |
-| `dial_timeout`, `leafnode_advertise` / `advertise`, `write_deadline`, `write_timeout`, `ping_interval`, `ping_max` | | | **Ignored.** |
+| `advertise` / `leafnode_advertise` | string | none | The `host:port` (or host, with the leafnode port) leaf nodes are told to reconnect to. |
+| `dial_timeout`, `write_deadline`, `write_timeout`, `ping_interval`, `ping_max` | | | **Ignored.** |
 
 Any other key is an error.
 

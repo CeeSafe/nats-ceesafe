@@ -61,6 +61,7 @@ not linked.
 | `tls` | TLS on the leafnode port (see below). |
 | `compression` | S2 compression of leaf traffic. The default is `s2_auto`. The modes are those of [route compression](/guide/clustering/routes#compression), except that `on` (or `true`, `enabled`) means `s2_auto`. |
 | `no_advertise` | `true` keeps this server's leafnode URLs out of what it tells leaf nodes. |
+| `advertise` / `leafnode_advertise` | The `host:port` leaf nodes are told to reconnect to, instead of the listener's address. |
 | `isolate_leafnode_interest` | `true`: no leaf connection hears of another leaf's interest. `isolate` is the same key. |
 | `remotes` | Hubs this server dials as a leaf (see [The leaf](#the-leaf-dialling-a-hub)). |
 | `reconnect` | How long to wait before dialling a remote again. Also `reconnect_delay` or `reconnect_interval`. The default is one second. |
@@ -128,8 +129,8 @@ checked only with `verify`. See [TLS](/guide/security/tls).
 
 ### Accepted but not acted on
 
-`dial_timeout`, `advertise`, `leafnode_advertise`, `write_deadline`, `write_timeout`, `ping_interval` and `ping_max`
-are accepted; leaf connections keep nats-server's defaults.
+`dial_timeout`, `write_deadline`, `write_timeout`, `ping_interval` and `ping_max` are accepted; leaf connections keep
+nats-server's defaults.
 
 ### Refused
 

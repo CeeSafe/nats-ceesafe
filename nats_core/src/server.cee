@@ -17,6 +17,8 @@ public const PROTOCOL_VERSION: StringView = "2.16.0";
 public struct ServerOptions {
     public host: String;
     public port: u16;
+    /// client_advertise: the host and port clients are told (INFO, connect_urls), when not the listener's.
+    public clientAdvertise: String;
     public serverName: String;
     /// server_tags: trimmed, lowercased and without repeats (jwt.TagList.Add).
     public serverTags: Vector<String>;
@@ -91,6 +93,7 @@ public struct ServerOptions {
     public fn defaults() -> ServerOptions => ServerOptions {
         host: String.create(),
         port: 4222,
+        clientAdvertise: String.create(),
         serverName: String.create(),
         serverTags: Vector<String>.create(),
         maxPayload: MAX_PAYLOAD,
@@ -152,6 +155,11 @@ struct Shared {
     serverName: Vector<u8>;
     host: Vector<u8>;
     port: u16;
+    /// The host and port clients are told (setInfoHostPort: client_advertise's, else the listener's).
+    infoHost: Vector<u8>;
+    infoPort: i64;
+    /// cluster { advertise }: where the other servers are told to reach this one (setRouteInfoHostPortAndIP).
+    routeAdvertise: HostPort?;
     /// The client connections now open (s.clients).
     connections: Arc<AtomicU64>;
     /// The settings a reload may change (PLAN.md, phase 2 step 7b), and how many reloads there have been.
@@ -756,6 +764,7 @@ fn copyCluster(c: borrow ClusterOptions) -> ClusterOptions {
         user: copyText(c.user.view()),
         pass: copyText(c.pass.view()),
         noAdvertise: c.noAdvertise,
+        advertise: copyText(c.advertise.view()),
         poolSize: c.poolSize,
         tls: c.tls.copy(),
         permissions: match (borrow c.permissions) {
@@ -951,9 +960,19 @@ fn infoLineWith(
     w.extend(",\"version\":\"".bytes())?;
     w.extend(PROTOCOL_VERSION.bytes())?;
     w.extend("\",\"proto\":1,\"host\":".bytes())?;
-    jsonString(mut w, if (cfg.isWs) shared.wsHost.view() else shared.host.view())?;
+    jsonString(mut w, if (cfg.isWs) shared.wsHost.view() else shared.infoHost.view())?;
     w.extend(",\"port\":".bytes())?;
-    appendDecimal(mut w, if (cfg.isWs) shared.wsPort as u64 else shared.port as u64)?;
+    if (cfg.isWs) {
+        appendDecimal(mut w, shared.wsPort as u64)?;
+    } else {
+        if (shared.infoPort < 0) {
+            w.push(45u8)?;
+        }
+        appendDecimal(
+            mut w,
+            if (shared.infoPort < 0) truncate<u64>(0 - shared.infoPort) else truncate<u64>(shared.infoPort),
+        )?;
+    }
     w.extend(",\"headers\":true".bytes())?;
     // With a no_auth_user, nats-server leaves auth_required out of the first INFO only (createClientEx clears it
     // in that INFO's copy); the one after the first PING has it.
@@ -2883,7 +2902,37 @@ public struct Server {
         var leafAddressLines = String.create();
         let clientListenHost = if (options.host.view().length() == 0) "0.0.0.0" else options.host.view();
         var ownUrls = Vector<String>.create();
-        match (nonLocalAddresses(clientListenHost, true, debugOn, mut clientAddressLines)) {
+        // client_advertise (setInfoHostPort, getConnectURLs): clients are told it alone; a value Go cannot parse is
+        // fatal once the client port's lines are out.
+        var infoHost = copyBytesOf(host.view());
+        var infoPort = port as i64;
+        var clientAdvertiseError: String? = null;
+        if (options.clientAdvertise.view().length() > 0) {
+            match (parseHostPort(options.clientAdvertise.view(), port)) {
+                Ok(hp) => {
+                    infoHost = copyBytesOf(hp.host.view().bytes());
+                    infoPort = hp.port;
+                    let _ = ownUrls.push(joinHostPortAny(hp.host.view(), hp.port));
+                }
+                Err(e) => { clientAdvertiseError = Some(e); }
+            }
+        }
+        // cluster { advertise } (setRouteInfoHostPortAndIP), fatal after the route port's line when Go cannot parse it.
+        var routeAdvertise: HostPort? = null;
+        var routeAdvertiseError: String? = null;
+        if (options.cluster.port != 0 && options.cluster.advertise.view().length() > 0) {
+            match (parseHostPort(options.cluster.advertise.view(), options.cluster.port)) {
+                Ok(hp) => { routeAdvertise = Some(hp); }
+                Err(e) => { routeAdvertiseError = Some(e); }
+            }
+        }
+        let advertised = if (ownUrls.length > 0) null else nonLocalAddresses(
+            clientListenHost,
+            true,
+            debugOn,
+            mut clientAddressLines,
+        );
+        match (advertised) {
             Some(ips) => {
                 for (i in 0..ips.length) {
                     let _ = ownUrls.push(joinHostPort(ips[i].view(), port));
@@ -2901,7 +2950,33 @@ public struct Server {
         }
         let ownCount = ownUrls.length;
         var gatewayCopy = copyGateway(borrow options.gateway);
-        if (options.gateway.port != 0) {
+        // An advertise option Go cannot parse: its fatal line after the port's own (exit then).
+        var gatewayFatal = false;
+        var leafFatal = false;
+        if (options.gateway.port != 0 && options.gateway.advertise.view().length() > 0) {
+            // setGatewayInfoHostPort with Gateway.Advertise.
+            match (parseHostPort(options.gateway.advertise.view(), options.gateway.port)) {
+                Ok(hp) => {
+                    gatewayCopy.host = copyText(hp.host.view());
+                    gatewayCopy.port = checkedTruncate<u16>(hp.port) ?? options.gateway.port;
+                    let _ = gatewayAddressLines.append("[INF] Advertise address for gateway \"");
+                    let _ = gatewayAddressLines.append(options.gateway.name.view());
+                    let _ = gatewayAddressLines.append("\" is set to ");
+                    let _ = gatewayAddressLines.append(joinHostPortAny(hp.host.view(), hp.port).view());
+                    let _ = gatewayAddressLines.append("\n");
+                }
+                Err(e) => {
+                    gatewayFatal = true;
+                    let _ = gatewayAddressLines.append(
+                        "[FTL] Error setting gateway INFO with Gateway.Advertise value of ",
+                    );
+                    let _ = gatewayAddressLines.append(options.gateway.advertise.view());
+                    let _ = gatewayAddressLines.append(", err=");
+                    let _ = gatewayAddressLines.append(e.view());
+                    let _ = gatewayAddressLines.append("\n");
+                }
+            }
+        } else if (options.gateway.port != 0) {
             let listenHost = if (options.gateway.host.view().length() == 0) "0.0.0.0" else options.gateway.host.view();
             match (nonLocalAddresses(listenHost, false, debugOn, mut gatewayAddressLines)) {
                 Some(ips) => {
@@ -2924,7 +2999,28 @@ public struct Server {
             let _ = gatewayAddressLines.append("\n");
         }
         var leafCopy = copyLeafnodes(borrow options.leafnodes);
-        if (options.leafnodes.port != 0) {
+        if (options.leafnodes.port != 0 && options.leafnodes.advertise.view().length() > 0) {
+            // setLeafNodeInfoHostPortAndIP with LeafNode.Advertise.
+            match (parseHostPort(options.leafnodes.advertise.view(), options.leafnodes.port)) {
+                Ok(hp) => {
+                    leafCopy.host = copyText(hp.host.view());
+                    leafCopy.port = checkedTruncate<u16>(hp.port) ?? options.leafnodes.port;
+                    let _ = leafAddressLines.append("[INF] Advertise address for leafnode is set to ");
+                    let _ = leafAddressLines.append(joinHostPortAny(hp.host.view(), hp.port).view());
+                    let _ = leafAddressLines.append("\n");
+                }
+                Err(e) => {
+                    leafFatal = true;
+                    let _ = leafAddressLines.append(
+                        "[FTL] Error setting leafnode INFO with LeafNode.Advertise value of ",
+                    );
+                    let _ = leafAddressLines.append(options.leafnodes.advertise.view());
+                    let _ = leafAddressLines.append(", err=");
+                    let _ = leafAddressLines.append(e.view());
+                    let _ = leafAddressLines.append("\n");
+                }
+            }
+        } else if (options.leafnodes.port != 0) {
             let listenHost =
                 if (options.leafnodes.host.view().length() == 0) "0.0.0.0" else options.leafnodes.host.view();
             match (nonLocalAddresses(listenHost, false, debugOn, mut leafAddressLines)) {
@@ -3062,6 +3158,9 @@ public struct Server {
             serverName: name,
             host: host,
             port: port,
+            infoHost: infoHost,
+            infoPort: infoPort,
+            routeAdvertise: routeAdvertise,
             connections: match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
                 Ok(a) => a,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -3150,10 +3249,10 @@ public struct Server {
         router.setGateway(
             options.gateway.name.view().bytes(),
             shared.get().serverId.view(),
-            // gw.info.Host: the address it is advertised at.
+            // gw.info.Host and Port: the address it is advertised at.
             (if (shared.get().gateway.host.view().length() == 0) "0.0.0.0"
                 else shared.get().gateway.host.view()).bytes(),
-            options.gateway.port,
+            shared.get().gateway.port,
         );
         // JetStream: its own task, fed by the router's subscriptions (jetstream_api.cee).
         let jsWork = match (Channel<JsWork>.create(4096)) {
@@ -3335,8 +3434,8 @@ public struct Server {
             serverId: copyText(StringView.fromUtf8(shared.get().serverId.view()) ?? ""),
             serverName: copyText(StringView.fromUtf8(shared.get().serverName.view()) ?? ""),
             tags: copyTags(borrow options.serverTags),
-            host: copyText(StringView.fromUtf8(shared.get().host.view()) ?? ""),
-            port: port,
+            host: copyText(StringView.fromUtf8(shared.get().infoHost.view()) ?? ""),
+            port: shared.get().infoPort,
             httpHost: copyText(httpHost.view()),
             httpPort: options.httpPort,
             maxPayload: options.maxPayload,
@@ -3367,7 +3466,7 @@ public struct Server {
         if (options.auth.system != NO_SYSTEM) {
             let sysInfo = SystemInfo {
                 name: copyText(StringView.fromUtf8(shared.get().serverName.view()) ?? ""),
-                host: copyText(StringView.fromUtf8(shared.get().host.view()) ?? ""),
+                host: copyText(StringView.fromUtf8(shared.get().infoHost.view()) ?? ""),
                 id: copyText(StringView.fromUtf8(shared.get().serverId.view()) ?? ""),
                 cluster: if (options.cluster.port != 0 || options.gateway.name.view().length() > 0) eventClusterName(
                     shared.get(),
@@ -3399,6 +3498,9 @@ public struct Server {
             let _ = line.append("\n");
             let _ = line.append(gatewayAddressLines.view());
             await log(borrow shared.get().logger, line.view());
+            if (gatewayFatal) {
+                Process.exit(1);
+            }
         }
         if (wsLines.view().length() > 0) {
             await log(borrow shared.get().logger, wsLines.view());
@@ -3421,6 +3523,9 @@ public struct Server {
             let _ = line.append("\n");
             let _ = line.append(leafAddressLines.view());
             await log(borrow shared.get().logger, line.view());
+            if (leafFatal) {
+                Process.exit(1);
+            }
         }
         if (mqttLines.view().length() > 0) {
             await log(borrow shared.get().logger, mqttLines.view());
@@ -3448,6 +3553,13 @@ public struct Server {
             let _ = line.append(clientAddressLines.view());
             await log(borrow shared.get().logger, line.view());
         }
+        await advertiseFatal(
+            borrow shared.get().logger,
+            "server",
+            "ClientAdvertise",
+            options.clientAdvertise.view(),
+            borrow clientAdvertiseError,
+        );
         // The cluster port (startRouteAcceptLoop), after the client port: StartRouting waits for it.
         var routeListener: AsyncTcpListener? = null;
         if (options.cluster.port != 0) {
@@ -3475,6 +3587,13 @@ public struct Server {
             let _ = line.append(joinHostPort(routeHost, options.cluster.port).view());
             let _ = line.append("\n");
             await log(borrow shared.get().logger, line.view());
+            await advertiseFatal(
+                borrow shared.get().logger,
+                "route",
+                "Cluster.Advertise",
+                options.cluster.advertise.view(),
+                borrow routeAdvertiseError,
+            );
             if (options.cluster.tls.enabled && options.cluster.tls.insecure) {
                 await log(
                     borrow shared.get().logger,
@@ -3747,6 +3866,34 @@ async fn waitClaim(claims: borrow Channel<ClaimRequest>) -> Result<Control, Serv
         Some(c) => Control.Claim(c),
         null => Control.Done,
     });
+}
+
+/// An advertise option Go could not parse: nats-server's fatal line (`Error setting route INFO with
+/// Cluster.Advertise value of ..., err=...`), and exit status 1.
+async fn advertiseFatal(
+    logger: borrow Logger,
+    what: StringView,
+    option: StringView,
+    value: StringView,
+    error: borrow String?,
+) {
+    match (error) {
+        Some(e) => {
+            var line = String.create();
+            let _ = line.append("[FTL] Error setting ");
+            let _ = line.append(what);
+            let _ = line.append(" INFO with ");
+            let _ = line.append(option);
+            let _ = line.append(" value of ");
+            let _ = line.append(value);
+            let _ = line.append(", err=");
+            let _ = line.append(e.view());
+            let _ = line.append("\n");
+            await log(logger, line.view());
+            Process.exit(1);
+        }
+        null => {}
+    }
 }
 
 /// The cluster's name for the events (clusterName, which a local of the server's start shadows there).

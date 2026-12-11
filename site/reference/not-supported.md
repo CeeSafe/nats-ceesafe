@@ -35,7 +35,6 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `http_base_path` | Refused |
 | `write_deadline` | Refused |
 | `proxy_protocol` | Refused |
-| `client_advertise` | Refused |
 | `connect_error_reports`, `reconnect_error_reports` | Refused |
 | `no_header_support` | Refused |
 | `max_traced_msg_len` | Refused |
@@ -76,7 +75,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | a literal subject imported onto a wildcard subject | Refused |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
 | adding, removing or changing accounts, exports or imports by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
-| a reload that changes `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
+| a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
 | a reload that changes `debug` or `trace` | Applied to the server's own lines and to connections opened after it; connections already open keep their setting |
 
 ### Operator mode and JWTs
@@ -117,12 +116,12 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | Option | Status |
 |---|---|
 | `cluster { write_deadline }`, `cluster { write_timeout }` | Refused |
-| `cluster { connect_retries, connect_backoff, ping_interval, ping_max, advertise, cluster_advertise }` | Accepted, no effect |
+| `cluster { connect_retries, connect_backoff, ping_interval, ping_max }` | Accepted, no effect |
 | `cluster { authorization { timeout } }` | Accepted, no effect |
-| `gateway { connect_retries, connect_backoff, advertise, gateway_advertise, write_deadline, write_timeout }` | Accepted, no effect |
+| `gateway { connect_retries, connect_backoff, write_deadline, write_timeout }` | Accepted, no effect |
 | a gateway's later INFO updates to an inbound gateway | Not done |
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
-| `leafnodes { dial_timeout, advertise, leafnode_advertise, write_deadline, write_timeout, ping_interval, ping_max }` | Accepted, no effect |
+| `leafnodes { dial_timeout, write_deadline, write_timeout, ping_interval, ping_max }` | Accepted, no effect |
 | a leaf remote's `first_info_timeout`, `dial_timeout` | Accepted, no effect |
 | `leafnodes { authorization { timeout, proxy_required } }` | Accepted; a leaf node's login has the client authorization timeout |
 

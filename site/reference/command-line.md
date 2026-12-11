@@ -71,6 +71,8 @@ block in the file. The files are read at startup, and a bad file stops the serve
 | `--cluster`, `--cluster_listen` | url | Accept routes at this address, such as `nats://0.0.0.0:6222`. |
 | `--routes` | urls | Servers to connect to, separated by commas, such as `nats-route://a:6222,nats-route://b:6222`. These are added to any `routes` in the file. |
 | `--cluster_name` | name | The cluster's name. Without one, a name is made up. |
+| `--cluster_advertise` | host:port | The address the other servers are told to reach this one at (`cluster { advertise }`). |
+| `--client_advertise` | host:port | The address clients are told (`client_advertise`). |
 
 See [Clusters (routes)](/guide/clustering/routes).
 
