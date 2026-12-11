@@ -27,8 +27,9 @@ characters, but it is random rather than an nkey.
   JSON and JWT error messages therefore read differently.
 - **Certificate errors** give nats-server's message up to the colon. The reason after it comes from OpenSSL, not
   from Go's TLS library.
-- **Configuration errors** carry the file name but no line and column numbers:
-  `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`.
+- **Configuration errors** about an option carry the file name but no line and column numbers:
+  `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`. Errors in a
+  file's syntax, its variables and its reading are nats-server's, with the same line numbers.
 - **Unsupported options** are refused with `... is not supported yet`, where nats-server would accept them.
 
 ## Configuration

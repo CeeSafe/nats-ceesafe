@@ -3,7 +3,8 @@
 // of the map[string]any Go's conf.Parse returns. Its tests compare it with Go's own parses of the same texts.
 //
 // Where it differs from parse.go:
-// - **No positions.** Errors carry no line, since the lexer port records none.
+// - **Positions.** Lexer and variable errors carry lex.go's line; the values parsed carry none, so the option errors
+//   built on them cannot name a line and column as nats-server's do.
 // - **Multiplying out a size suffix** that overflows 64 bits is an error here; Go wraps around.
 // - **The "pedantic" mode** (ParseFileWithChecks), with token positions and digests, is not here.
 // - **Integer arrays.** Go's lexer rejects an integer right after '[' ("bar=[1, 2]", while "bar=[ 1, 2 ]" passes): a
@@ -114,6 +115,53 @@ fn fail(what: StringView, detail: Slice<u8>) -> ConfError {
 }
 
 fn noMemory() -> ConfError => fail("out of memory", []);
+
+/// A token's line, as lex.go counts them: one more than the line ends before the lexer's position.
+fn lineAt(text: Slice<u8>, pos: usize) -> u64 {
+    let end = if (pos > text.length) text.length else pos;
+    var line: u64 = 1;
+    for (i in 0..end) {
+        if (text[i] == 10u8) {
+            line += 1;
+        }
+    }
+    return line;
+}
+
+/// A token's column as lex.go counts it: from the last line end before it (lstart, the newline's own place), or from
+/// the start on the first line.
+fn columnAt(text: Slice<u8>, pos: usize) -> u64 {
+    let end = if (pos > text.length) text.length else pos;
+    var lstart: usize = 0;
+    for (i in 0..end) {
+        if (text[i] == 10u8) {
+            lstart = i;
+        }
+    }
+    return (end - lstart) as u64;
+}
+
+/// processItem's itemVariable errors: "variable reference for 'X' on line N <what><detail>".
+fn variableError(name: Slice<u8>, line: u64, what: StringView, detail: StringView) -> ConfError {
+    var m = copyText("variable reference for '");
+    let _ = m.append(StringView.fromUtf8(name) ?? "");
+    let _ = m.append("' on line ");
+    let _ = m.appendNumber(line);
+    let _ = m.append(" ");
+    let _ = m.append(what);
+    let _ = m.append(detail);
+    return ConfError { message: m };
+}
+
+/// os.ReadFile's error: "<op> <path>: <the system's text>".
+fn fileError(op: StringView, path: StringView, e: IoError) -> ConfError {
+    var m = copyText(op);
+    let _ = m.append(" ");
+    let _ = m.append(path);
+    let _ = m.append(": ");
+    let _ = m.append(ioErrorText(e));
+    return ConfError { message: m };
+}
 
 fn textOf(bytes: Slice<u8>) -> Result<String, ConfError> {
     var s = String.create();
@@ -263,6 +311,8 @@ struct ConfParser {
     dir: String;
     /// Environment variables being expanded: lookupVariable's envVarReferences, against cycles.
     expanding: Vector<String>;
+    /// The file parsed (empty for a text or an environment variable's value), for "config is invalid".
+    file: String;
 }
 
 impl ConfParser {
@@ -346,7 +396,7 @@ impl ConfParser {
                     Ok() => {}
                     Err(_) => { return Err(noMemory()); }
                 }
-                let parsed = parseWith(line.view().bytes(), this.dir.view(), borrow this.expanding);
+                let parsed = parseWith(line.view().bytes(), this.dir.view(), borrow this.expanding, "");
                 let _ = this.expanding.pop();
                 var map = parsed?;
                 let idx = map.indexOf("pkey");
@@ -410,8 +460,24 @@ impl ConfParser {
             let typ = tokens[t].typ;
             let val = tokens[t].val.view();
             if (typ == T_ERROR) {
-                return Err(fail("parse error:", val));
+                var m = copyText("Parse error on line ");
+                let _ = m.appendNumber(lineAt(text, tokens[t].pos));
+                let _ = m.append(": '");
+                let _ = m.append(StringView.fromUtf8(val) ?? "");
+                let _ = m.append("'");
+                return Err(ConfError { message: m });
             } else if (typ == T_EOF) {
+                // parse: a key with no value before the end is an error, but '}' (a JSON-like file's last brace).
+                if (t > 0 && tokens[t - 1].typ == T_KEY && tokens[t - 1].val.view() != "}".bytes()) {
+                    var m = copyText("config is invalid (");
+                    let _ = m.append(this.file.view());
+                    let _ = m.append(":");
+                    let _ = m.appendNumber(lineAt(text, tokens[t].pos));
+                    let _ = m.append(":");
+                    let _ = m.appendNumber(columnAt(text, tokens[t].pos));
+                    let _ = m.append(")");
+                    return Err(ConfError { message: m });
+                }
                 break;
             } else if (typ == T_KEY) {
                 match (this.keys.push(textOf(val)?)) {
@@ -462,9 +528,14 @@ impl ConfParser {
                 }
                 this.setValue(ConfValue.Time(textOf(val)?))?;
             } else if (typ == T_VARIABLE) {
-                match (this.lookupVariable(val)?) {
+                let line = lineAt(text, tokens[t].pos);
+                let found = match (this.lookupVariable(val)) {
+                    Ok(f) => f,
+                    Err(e) => { return Err(variableError(val, line, "could not be parsed: ", e.text())); }
+                };
+                match (found) {
                     Some(v) => { this.setValue(v)?; }
-                    null => { return Err(fail("variable reference can not be found:", val)); }
+                    null => { return Err(variableError(val, line, "can not be found", "")); }
                 }
             } else if (typ == T_INCLUDE) {
                 this.include(val)?;
@@ -475,7 +546,12 @@ impl ConfParser {
     }
 }
 
-fn parseWith(text: Slice<u8>, dir: StringView, expanding: borrow Vector<String>) -> Result<ConfMap, ConfError> {
+fn parseWith(
+    text: Slice<u8>,
+    dir: StringView,
+    expanding: borrow Vector<String>,
+    file: StringView,
+) -> Result<ConfMap, ConfError> {
     var ctxs = Vector<ConfCtx>.create();
     match (ctxs.push(ConfCtx.M(ConfMap.create()))) {
         Ok() => {}
@@ -488,7 +564,13 @@ fn parseWith(text: Slice<u8>, dir: StringView, expanding: borrow Vector<String>)
             Err(_) => { return Err(noMemory()); }
         }
     }
-    var p = ConfParser { ctxs: ctxs, keys: Vector<String>.create(), dir: textOf(dir.bytes())?, expanding: seen };
+    var p = ConfParser {
+        ctxs: ctxs,
+        keys: Vector<String>.create(),
+        dir: textOf(dir.bytes())?,
+        expanding: seen,
+        file: textOf(file.bytes())?,
+    };
     p.run(text)?;
     if (p.ctxs.length != 1) {
         return Err(fail("unterminated block or array", []));
@@ -502,21 +584,21 @@ fn parseWith(text: Slice<u8>, dir: StringView, expanding: borrow Vector<String>)
 /// conf.Parse: a config text; includes are read relative to `dir`.
 public fn parseConf(text: Slice<u8>, dir: StringView) -> Result<ConfMap, ConfError> {
     let none = Vector<String>.create();
-    return parseWith(text, dir, borrow none);
+    return parseWith(text, dir, borrow none, "");
 }
 
 /// conf.ParseFile.
 public fn parseFile(path: StringView) -> Result<ConfMap, ConfError> {
     var file = match (File.open(path)) {
         Ok(f) => f,
-        Err(_) => { return Err(fail("cannot open", path.bytes())); }
+        Err(e) => { return Err(fileError("open", path, e)); }
     };
     var text = Vector<u8>.create();
     var buffer = [0u8; 8192];
     loop {
         let n = match (file.read(mut buffer[..])) {
             Ok(n) => n,
-            Err(_) => { return Err(fail("cannot read", path.bytes())); }
+            Err(e) => { return Err(fileError("read", path, e)); }
         };
         if (n == 0) {
             break;
@@ -531,5 +613,6 @@ public fn parseFile(path: StringView) -> Result<ConfMap, ConfError> {
         Some(at) => path.sliceTo(at),
         null => "",
     };
-    return parseConf(text.view(), dir);
+    let none = Vector<String>.create();
+    return parseWith(text.view(), dir, borrow none, path);
 }

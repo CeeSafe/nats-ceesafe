@@ -4596,6 +4596,24 @@ account: account missing`), kept for configs that run today; a config variable t
 `<file>: variable reference can not be found: 'X'` where nats-server says `variable reference for 'X' on line N can
 not be found`; system events sent over routes (STATSZ, SHUTDOWN) are not traced.
 
+**Step 25: the config file's own errors, as nats-server gives them.** A file that did not parse said only `<file>:
+parse error:`; its variables' errors named no line.
+- The lexer's errors are lex.go's errorf messages, each with the line the lexer was on (`Parse error on line N:
+  '...'`), the offending character as escapeSpecial writes it (a newline as `\n`, the end as Go's NUL eof rune).
+- A lone `/` is taken as lex.go's fallthroughs take it: whitespace after a value, a terminator in an array or a
+  map, an error at the top or a block's start, dropped before a map key.
+- `variable reference for 'X' on line N can not be found` (and `could not be parsed: ...` for a cycle).
+- A key with no value at the end: `config is invalid (<file>:<line>:<col>)`; a JSON-like file's last `}` is fine.
+- No file name before these (ProcessConfigFile returns them as they are); a file that cannot be read gives the
+  system's error (`open <path>: no such file or directory`, `read <path>: is a directory`).
+Checked against nats-server: 68 broken files, one for each of lex.go's errors and more (the same first line but for
+the next item). Unit test: `parseErrorsAsNatsServerGivesThem`.
+Found by the probes: shutdown now closes every listener (client, websocket, MQTT, leaf, route, gateway) before the
+links' closing lines, as Shutdown does; a peer's redial in that window was accepted and then dropped (a rare
+`shutdownlog` difference).
+Not done: an option's error has no `<file>:<line>:<col>:` before it as nats-server's has; the values parsed carry no
+positions yet.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

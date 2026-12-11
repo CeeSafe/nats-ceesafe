@@ -231,7 +231,7 @@ NATS_TOKEN=s3cret NATS_PORT=4333 nats-ceesafe -c server.conf
 A variable that is neither a key nor an environment variable stops the server:
 
 ```text
-nats-ceesafe: server.conf: variable reference can not be found: 'NATS_PORT'
+nats-ceesafe: variable reference for 'NATS_PORT' on line 2 can not be found
 ```
 
 An environment variable may itself refer to others; a reference that loops back is an error.
@@ -266,7 +266,15 @@ Messages from checks that combine the file and the flags name no file:
 nats-ceesafe: max_payload (134217728) cannot be higher than max_pending (67108864)
 ```
 
-Parse errors carry no line number.
+A file that does not parse names the line, as nats-server's lexer gives it, and no file:
+
+```text
+nats-ceesafe: Parse error on line 3: 'Expected a map value terminator "," or a map terminator "}", but got 'b' instead.'
+nats-ceesafe: config is invalid (server.conf:12:4)
+nats-ceesafe: open server.conf: no such file or directory
+```
+
+The other errors name the file but not yet the line and column nats-server adds (`server.conf:3:1: ...`).
 
 There is no way yet to check a file without starting the server: `-t` is refused. One way to check a file is to start
 the server with it on a spare port and stop it again.
