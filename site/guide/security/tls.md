@@ -12,7 +12,7 @@ TLS 1.2 is the lowest version the server accepts, as in nats-server.
 tls {
   cert_file: "/etc/nats/certs/server.pem"
   key_file:  "/etc/nats/certs/server.key"
-  ca_file:   "/etc/nats/certs/ca.pem"     # needed for verify
+  ca_file:   "/etc/nats/certs/ca.pem"     # the authorities verify trusts
   verify:    true                         # require client certificates
   timeout:   3                            # seconds for the handshake
 }
@@ -27,7 +27,7 @@ within the timeout is closed.
 | `cert_file` | the server's certificate chain, PEM. Required. |
 | `key_file` | the certificate's private key, PEM. Required. |
 | `ca_file` | the certificates of the authorities whose client certificates are trusted, PEM |
-| `verify` | `true`: clients must present a certificate signed by one of the `ca_file` authorities |
+| `verify` | `true`: clients must present a certificate signed by one of the `ca_file` authorities, or by one of the system's root authorities when there is no `ca_file` |
 | `timeout` | the handshake timeout: seconds as a number (`2`, `0.5`) or a duration string (`"2s"`). Default 2 seconds. |
 
 The files are read when the configuration is read, so a missing or bad file stops the server at startup rather

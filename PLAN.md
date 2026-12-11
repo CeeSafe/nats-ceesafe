@@ -4614,6 +4614,14 @@ links' closing lines, as Shutdown does; a peer's redial in that window was accep
 Not done: an option's error has no `<file>:<line>:<col>:` before it as nats-server's has; the values parsed carry no
 positions yet.
 
+**Step 26: `verify` with no `ca_file`.** nats-server sets ClientCAs only from a ca_file; with none, Go checks a
+client's certificate against the system's roots. Ours trusted no roots there, so a client certificate from a public
+authority was refused (and with ceetls, which refuses every client when no root is trusted, all would be). The client,
+websocket, MQTT and leaf listeners now trust the system's roots in that case, as the route and gateway ones already
+did. Checked against nats-server: a client with no certificate and one from a private authority are refused by both.
+Found, for step 27: a client's failed TLS handshake is not logged (nats-server: `[ERR] <addr> - cid:N - TLS handshake
+error: <reason>`, `[DBG]` for a probe that hung up, with the subjects of certificates that failed verification).
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
