@@ -82,7 +82,10 @@ characters, but it is random rather than an nkey.
 - **No match cache.** nats-server caches subject match results; nats-ceesafe does not. `/subsz` reports
   `num_cache`, `cache_hit_rate`, `max_fanout` and `avg_fanout` as 0.
 - **Fewer fields** in `/varz` and in the server object of system messages, which has no `feature_flags`. Each
-  system message is therefore shorter. `/varz` has no `tls_cert_not_after`.
+  system message is therefore shorter. `/varz` has no `go`, `mem`, `cores`, `gomaxprocs`, `cpu`, `jetstream`,
+  `routes`, `remotes`, `leafnodes`, `in_client_msgs`, `in_client_bytes`, `out_client_msgs`, `out_client_bytes`,
+  `stale_connections`, `stalled_clients`, `feature_flags`, `slow_consumer_stats`, `stale_connection_stats`,
+  `disk_io_wait_stats` or `tls_cert_not_after`.
 - **`/varz`'s `gateway.gateways`** lists each remote's configured URLs; nats-server adds the URLs the remote's
   INFO gives, in an order that varies. With a made-up cluster name that a peer's name replaces, `/varz`'s
   `cluster.name` stays the made-up one.

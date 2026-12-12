@@ -4991,6 +4991,25 @@ asked for are listed, in byte order (Go's map keys); `{}` before any.
 - `varzConfigLoadTimeAndDigest` extended (`{}`, then counts in order, an uncounted path); check, fmt, and the unit
   tests, plain and under the alloc sweep.
 
+**Step 41: /varz's settings.** /varz left out the fields that come from the configuration. Now, in Varz's order:
+`auth_required`, `tls_required` and `tls_verify` (omitempty, as INFO has them) after `port`; `max_connections` and
+`max_subscriptions` (omitempty) before `ping_interval`; `http_base_path` ("") and `https_port` (0) after `http_port`,
+both refused options here; `tls_timeout` (the client TLS timeout, 2 s by default with TLS or not) and
+`write_deadline` (10 s, also refused) before `start`; `system_account` (the configured one or `$SYS`) at the end.
+A reload refreshes the ones updateVarzConfigReloadableFields refreshes: auth_required, tls_required, tls_verify,
+max_connections, tls_timeout.
+
+**Checked:**
+- The new probe `release/varzfields.py` against nats-server 2.16, four configurations (plain; accounts with a system
+  account, limits and tags; client TLS with verify and a timeout; JetStream): the keys, their order and the values
+  that do not vary by run. Same but for the fields listed as missing in `differences.md`, and `subscriptions` (the
+  `$SYS` internal subscriptions, a known difference).
+- `release/varzreload.py` with max_connections and auth_required: 19 of 19. Check, fmt, the unit tests, plain and
+  under the alloc sweep.
+
+Not done: `tls_cert_not_after` needs a certificate's expiry from ceetls_tls (`TlsCertificates` gives the DER and the
+subject only); the counters (`routes`, `remotes`, `leafnodes`, the client-only and per-kind counts) are the next step.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
