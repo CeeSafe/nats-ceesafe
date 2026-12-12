@@ -4888,6 +4888,35 @@ system account's requests.
   account list, and `$SYS.REQ.ACCOUNT.<acc>.INFO`'s mappings; with RESOLVER=mem and with CLUSTER=1, still the same.
 - Every conformance suite CI runs; check, fmt, and the unit tests, plain and under the alloc sweep.
 
+**Step 37: mapping functions in import subjects.** `$n` and `{{...}}` in an import's subjects were refused, in a
+configuration file and in an account JWT, and so was a literal subject imported onto one with wildcards. Now an
+import is installed as nats-server installs it (addMappedStreamImportWithClaim, addServiceImportWithClaim):
+- **When the import's subject has wildcards** and the other subject differs, nats-server's strict transform is made
+  from the subject to the other with its `*` numbered (transformTokenize); its complaint is the import's error,
+  `failed to create mapping transform for stream import subject from "foo.*.*" to "bar.$1": invalid mapping
+  destination: not using all of the token wildcard(s) in bar.$1` (a service import names the local subject first).
+  The other subject is kept with its placeholders as `*` (transformUntokenize), and their order with it
+  (`StreamImport.order`, `ServiceImport.order`): the k-th `*` of the target takes the source wildcard the k-th
+  placeholder names (`importPlaceholders`, `mapSubject`). A shadow subscription maps back with the same order, as
+  nats-server's `subjectTransform.reverse` does (which is not always the inverse).
+- **When it has none**, `$1` and the rest are plain text, and a literal subject may be imported onto a subject with
+  wildcards: the stream import delivers under its `to` as written, the service import sends to its subject.
+- **In an account JWT**, a local subject's `$n` references count as wildcards in the claim's validation
+  (RenamingSubject.Validate: a reference past the subject's wildcards is a blocking error); `{{wildcard(n)}}` does not
+  count, so such a claim is invalid, as in jwt.
+- `{{account-hash()}}` and the other account scoped functions, which nats-server resolves when the import is
+  installed, are refused: `account scoped mapping functions are not supported yet`.
+
+**Checked:**
+- The probe `release/importmaps.py` against nats-server: 15 configurations with `$n`, `{{wildcard(n)}}`, `*` mixed
+  with `$1`, too few or out-of-range references, `partition()`, `>` before a reference, `$` in a literal subject,
+  for stream and service imports; the startup errors and the subjects received. Same in all.
+- `release/jwtimports.sh` with nsc: nine accounts importing from one with local subjects using `$n` (those nsc takes),
+  with the full resolver and with RESOLVER=mem. Same.
+- `tests/fixtures/account_checks.txt` regenerated with jwt v2.8.3 and seven new local subject cases;
+  `imports_tests.cee` (importPlaceholdersMap, importMappingComplaints); every conformance suite CI runs; check, fmt,
+  and the unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

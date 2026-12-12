@@ -121,16 +121,21 @@ accounts {
 | `prefix` | stream imports: a token put in front of the subject. No wildcards. |
 | `to` | the subject in the importing account. For a stream, where messages arrive; for a service, the subject this account's clients send requests to. |
 
+When the import's subject has wildcards, `to` may name them in any order with `$1`-style references or
+`{{wildcard(1)}}`, as nats-server allows; `*` takes the next one. A stream import of `foo.*.*` with `to: "bar.$2.$1"`
+delivers `foo.a.b` as `bar.b.a`, and a service import of `svc.*.*` with `to: "req.$2.$1"` sends a request on `req.a.b`
+to `svc.b.a`. No other mapping function is allowed. When the subject has no wildcards, `$1` and the rest are plain text.
+
 The server checks every import against the exports when it reads the configuration. It refuses to start when:
 
 - the exporting account does not exist (`"A" account not defined for stream import`);
 - no export covers the subject, or the export names other accounts
   (`Error adding stream import "x": stream import not authorized`);
 - a stream import has both `prefix` and `to`;
-- the wildcards of `to` do not line up with those of the subject;
-- a literal subject is imported onto a wildcard subject (`a wildcard import onto a literal subject is not supported yet`);
-- a subject or `to` uses `$1` style references or `{{...}}` mapping functions
-  (`subject mapping functions are not supported yet`);
+- `to` does not use every wildcard of the subject, names one it does not have, or uses a mapping function other than
+  `{{wildcard(n)}}` (`failed to create mapping transform for stream import subject from "foo.*.*" to "bar.$1": ...`);
+- a subject, `prefix` or `to` uses an account scoped function, `{{account-hash()}}` and its kin
+  (`account scoped mapping functions are not supported yet`);
 - `share: true` or `allow_trace` is set (`share: false` is accepted).
 
 An import is satisfied by an export of the same subject, or else by the first export whose subject contains it. An
@@ -202,6 +207,6 @@ Refused at startup, with an error naming the option:
 - account `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
 - export `latency`, `account_token_position` and `allow_trace`;
 - import `share: true` and `allow_trace`;
-- `$n` references and `{{...}}` functions in import subjects.
+- `{{account-hash()}}` and the other account scoped functions in import subjects.
 
 Not followed: chained imports beyond one hop. See [Not supported yet](/reference/not-supported) for the whole list.

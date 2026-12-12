@@ -24,8 +24,11 @@ public struct StreamImport {
     public from: u32;
     /// The subject in the exporting account: the import's "subject".
     public subject: String;
-    /// The subject in the importing account: the prefix and the subject, the "to", or the subject.
+    /// The subject in the importing account: the prefix and the subject, the "to", or the subject; its `$n` and
+    /// `{{wildcard(n)}}` tokens written as `*` (transformUntokenize).
     public to: String;
+    /// For each `*` of `to` in turn, the source wildcard (from 0) it takes; empty: each takes the same-numbered one.
+    public order: Vector<u8>;
     /// When an activation token granted it (operator mode), the token's expiry in Unix seconds; 0: none.
     public expires: i64;
 }
@@ -35,10 +38,14 @@ public struct ServiceImport {
     public into: u32;
     /// The exporting account, whose clients answer them.
     public dest: u32;
-    /// The subject requests are published on in the importing account: the import's "to", or its subject.
+    /// The subject requests are published on in the importing account: the import's "to", or its subject; its `$n`
+    /// and `{{wildcard(n)}}` tokens written as `*`.
     public from: String;
     /// The subject they get in the exporting account: the import's "subject".
     public to: String;
+    /// For each `*` of `to` in turn, the wildcard of `from` (from 0) it takes: the placeholders of the import's "to"
+    /// in their order; empty: each takes the same-numbered one.
+    public order: Vector<u8>;
     public responseType: ResponseType;
     /// How long the response mapping lasts (response_threshold; nats-server's default is 2 minutes).
     public thresholdMs: u64;
@@ -78,6 +85,7 @@ public struct Imports {
                 from: s.from,
                 subject: textCopy(s.subject.view())?,
                 to: textCopy(s.to.view())?,
+                order: orderCopy(borrow s.order)?,
                 expires: s.expires,
             })?;
         }
@@ -88,6 +96,7 @@ public struct Imports {
                 dest: s.dest,
                 from: textCopy(s.from.view())?,
                 to: textCopy(s.to.view())?,
+                order: orderCopy(borrow s.order)?,
                 responseType: s.responseType,
                 thresholdMs: s.thresholdMs,
                 share: s.share,
@@ -145,32 +154,102 @@ fn tokens(s: Slice<u8>) -> Result<Vector<Span>, AllocError> {
     return Ok(out);
 }
 
-/// Whether a mapping from `source` to `target` is one nats-server's strict transform takes, when both are written
-/// with plain wildcards: as many `*` in each, and `>` last in both or in neither.
-public fn wildcardsAgree(source: Slice<u8>, target: Slice<u8>) -> bool {
-    let a = match (tokens(source)) {
-        Ok(t) => t,
-        Err(_) => { return false; }
-    };
-    let b = match (tokens(target)) {
-        Ok(t) => t,
-        Err(_) => { return false; }
-    };
-    var starsA: usize = 0;
-    var starsB: usize = 0;
-    for (i in 0..a.length) {
-        if (isStar(part(source, a[i]))) {
-            starsA += 1;
+fn orderCopy(o: borrow Vector<u8>) -> Result<Vector<u8>, AllocError> {
+    var c = Vector<u8>.create();
+    c.extend(o.view())?;
+    return Ok(c);
+}
+
+/// Whether an import subject has an account scoped mapping function (`{{account-hash...}}`), which nats-server
+/// resolves where the import is installed; not supported yet.
+public fn hasAccountFunction(subject: StringView) -> bool {
+    if (!subject.contains("{{")) {
+        return false;
+    }
+    for (token in subject.split(".")) {
+        if (isAccountFunction(token.bytes())) {
+            return true;
         }
     }
-    for (i in 0..b.length) {
-        if (isStar(part(target, b[i]))) {
-            starsB += 1;
+    return false;
+}
+
+/// The strict transform nats-server makes for an import with wildcards (NewSubjectTransformStrict from the subject
+/// with wildcards to the other with its `*` numbered): its complaint, or null when it takes the mapping.
+public fn importTransformError(source: Slice<u8>, dest: Slice<u8>) -> Result<String?, AllocError> {
+    let numbered = transformTokenize(dest)?;
+    return match (newSubjectTransform(source, numbered.view(), true)) {
+        Ok(_) => Ok(null),
+        Err(e) => Ok(Some(e.text)),
+    };
+}
+
+/// An import's mapping from `subject`, which has wildcards, to `other`: nats-server's strict transform, then
+/// `other` with its placeholders as `*` into `plain` and their order into `order`; false: out of memory; an error:
+/// the import's complaint (formatAccMapErr2: a service import names the local subject first).
+public fn importMapping(
+    service: bool,
+    subject: StringView,
+    other: StringView,
+    plain: borrow mut Vector<u8>,
+    order: borrow mut Vector<u8>,
+) -> Result<bool, String> {
+    let problem = match (importTransformError(subject.bytes(), other.bytes())) {
+        Ok(p) => p,
+        Err(_) => { return Ok(false); }
+    };
+    match (problem) {
+        Some(p) => {
+            var reason = String.create();
+            let _ = reason.append(
+                if (service) "failed to create mapping transform for service import subject from "
+                    else "failed to create mapping transform for stream import subject from ",
+            );
+            let _ = reason.append("\"");
+            let _ = reason.append(if (service) other else subject);
+            let _ = reason.append("\" to \"");
+            let _ = reason.append(if (service) subject else other);
+            let _ = reason.append("\": ");
+            let _ = reason.append(p.view());
+            return Err(reason);
+        }
+        null => {}
+    }
+    return Ok(importPlaceholders(other.bytes(), mut plain, mut order).isOk());
+}
+
+/// An import subject's placeholders (transformTokenize, then transformUntokenize): `subject` with each `*`, `$n` and
+/// `{{wildcard(n)}}` written as `*` into `plain`, and for each in turn the source wildcard (from 0) it takes into
+/// `order` (a `*` takes the next one in order, as transformTokenize numbers them).
+public fn importPlaceholders(
+    subject: Slice<u8>,
+    plain: borrow mut Vector<u8>,
+    order: borrow mut Vector<u8>,
+) -> Result<void, AllocError> {
+    plain.clear();
+    order.clear();
+    let ts = tokens(subject)?;
+    var stars: u8 = 0;
+    for (i in 0..ts.length) {
+        if (i > 0) {
+            plain.push(46u8)?;
+        }
+        let t = part(subject, ts[i]);
+        if (isStar(t)) {
+            plain.push(42u8)?;
+            order.push(stars)?;
+            stars = stars + 1;
+            continue;
+        }
+        match (wildcardPlaceholder(t)) {
+            Some(n) => {
+                plain.push(42u8)?;
+                order.push(if (n >= 1 && n <= 255) truncate<u8>(n - 1) else 255u8)?;
+            }
+            null => { plain.extend(t)?; }
         }
     }
-    let restA = isRest(part(source, a[a.length - 1]));
-    let restB = isRest(part(target, b[b.length - 1]));
-    return starsA == starsB && restA == restB;
+    return Ok();
 }
 
 /// The subject `subject`, which `source` matches, mapped onto `target`: each `*` of the target takes the token the
@@ -179,6 +258,7 @@ public fn wildcardsAgree(source: Slice<u8>, target: Slice<u8>) -> bool {
 public fn mapSubject(
     source: Slice<u8>,
     target: Slice<u8>,
+    order: borrow Vector<u8>,
     subject: Slice<u8>,
     out: borrow mut Vector<u8>,
 ) -> Result<void, AllocError> {
@@ -207,8 +287,9 @@ public fn mapSubject(
         }
         let t = part(target, tt[i]);
         if (isStar(t)) {
-            if (star < stars.length) {
-                out.extend(part(subject, stars[star]))?;
+            let from = if (star < order.length) order[star] as usize else star;
+            if (from < stars.length) {
+                out.extend(part(subject, stars[from]))?;
             }
             star += 1;
         } else if (isRest(t)) {
@@ -278,8 +359,9 @@ public fn shadowSubject(
     match (narrowed) {
         Some(n) => {
             if (mapped) {
-                // The reverse of the import's mapping.
-                mapSubject(to, from, n.view(), mut out)?;
+                // The reverse of the import's mapping as nats-server makes it (subjectTransform.reverse): the k-th
+                // wildcard of the import's subject takes the target's wildcard the k-th placeholder named.
+                mapSubject(to, from, borrow im.order, n.view(), mut out)?;
             } else {
                 out.extend(from)?;
             }

@@ -69,8 +69,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | an export's `account_token_position` | Refused (honoured in account JWTs) |
 | an export's or import's `allow_trace` | Refused |
 | an import's `share: true` | Refused |
-| `$1` references and `{{...}}` functions in import subjects | Refused: `subject mapping functions are not supported yet` |
-| a literal subject imported onto a wildcard subject | Refused |
+| `{{account-hash()}}` and the other account scoped functions in import subjects | Refused: `account scoped mapping functions are not supported yet` |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
 | adding, removing or changing accounts, exports, imports or subject mappings by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
 | a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
@@ -86,7 +85,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `resolver { interval }`: periodic exchange of JWTs between servers | Accepted, no effect |
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
-| account JWTs with external authorization (auth callout), message tracing, export latency tracking, or mapping functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
+| account JWTs with external authorization (auth callout), message tracing, export latency tracking, or account scoped functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
 | user JWTs with `src` or `times` restrictions | Refused at login |
 | user JWTs with `proxy_required` | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
