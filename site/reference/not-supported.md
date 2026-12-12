@@ -91,7 +91,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | user JWTs with `proxy_required` | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
-| after a claims update: `/accountz` | Not done: its accounts, exports, imports and mappings are the ones there were at startup, so an account pushed later is reported as not existing |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
 ### TLS

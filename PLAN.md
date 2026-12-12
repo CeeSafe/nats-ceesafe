@@ -4864,17 +4864,28 @@ work as accounts.go's AddWeightedMappings and selectMappedSubject and opts.go's 
   `<message> - <account>`.
 - `{{account-hash()}}` hashes the account's public key.
 
-/accountz is still built at startup, so with a full resolver an account pushed later is reported as not existing;
-that is the next step.
 
 **Checked:**
 - The probe `release/jwtmappings.sh` against nats-server, with nsc: plain, 50/50, 40%-and-the-rest, wildcard,
   account-hash and cluster destinations; with the full resolver, a push that removes one mapping and adds another,
   and a push with a destination that does not compile (refused, logged, the old mappings kept); with RESOLVER=mem,
   the preloaded JWT with that destination (logged, left out) and /accountz's mappings; with CLUSTER=1, the cluster's
-  destination. Same in each mode, but for /accountz after a push (the next step).
+  destination. Same in each mode, but for /accountz after a push (step 36).
 - `mapping_tests.cee` (jwtMappingsValidate, jwtMappingErrors); every conformance suite CI runs; check, fmt, and the
   unit tests, plain and under the alloc sweep.
+
+**Step 36: /accountz after a claims update.** /accountz's accounts, imports and exports, mappings and system
+account were the ones at startup (MonitorInfo was made once), so with a full resolver an account pushed later was
+reported as not existing, and the system account's `$SYS.REQ.ACCOUNT.<acc>.INFO` described it as it was. Now the
+monitoring information sits in a cell (`MonitorCell`) on the server's shared state; a claims update that changes the
+accounts makes it again from the new settings (`monitorInfoWithAccounts`: the accounts' part new, the rest copied),
+each monitoring request reads the one in force, and the router takes the new one with the accounts update for the
+system account's requests.
+
+**Checked:**
+- `release/jwtmappings.sh` with the full resolver now also the same for /accountz's mappings after each push, its
+  account list, and `$SYS.REQ.ACCOUNT.<acc>.INFO`'s mappings; with RESOLVER=mem and with CLUSTER=1, still the same.
+- Every conformance suite CI runs; check, fmt, and the unit tests, plain and under the alloc sweep.
 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
