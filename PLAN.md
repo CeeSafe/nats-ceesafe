@@ -5008,7 +5008,28 @@ max_connections, tls_timeout.
   under the alloc sweep.
 
 Not done: `tls_cert_not_after` needs a certificate's expiry from ceetls_tls (`TlsCertificates` gives the DER and the
-subject only); the counters (`routes`, `remotes`, `leafnodes`, the client-only and per-kind counts) are the next step.
+subject only); the counters are step 42.
+
+**Step 42: /varz's counters.** In Varz's order: `routes` (every route connection, pooled ones too), `remotes` (the
+servers routed to) and `leafnodes` after `total_connections`; `in_client_msgs`, `in_client_bytes`,
+`out_client_msgs` and `out_client_bytes` beside the totals; `stale_connections` and `stalled_clients` after
+`slow_consumers`; `slow_consumer_stats` and `stale_connection_stats` (clients, routes, gateways, leafs) at the end.
+- The router counts the clients' share where it counts the totals (`isClientConn`: a plain, websocket or MQTT
+  client, not a route, gateway or leaf node), and slow consumers by kind (`connKind`). statsz's `sent_to_clients`
+  and `received_from_clients` now use the clients' share too; they gave the totals.
+- Stale connections and stalls are seen by the connections' own tasks, so they count into `ConnCounters`, an `Arc`
+  shared by Shared, each client Session and every MonitorInfo: a client's pinger, and the route, gateway and leaf
+  tasks when a link ends stale; a stall when a publisher starts waiting for a slow consumer.
+
+**Checked:**
+- The probe `release/varzcounts.py` against nats-server 2.16: servers A and B in a cluster, a leaf node L of A;
+  subscribers on each, publishers on A and L. The counts above on all three servers, 52 values: same. With the
+  system account on, the client counts, links and per-kind stats still agree; the totals differ by the system
+  messages, whose sizes are a known difference.
+- `release/varzstale.py`: a client that never answers PING; stale_connections and its stats: same.
+- `release/varzfields.py`: the keys, order and values of four configurations; now different only in the fields
+  `differences.md` lists. `varzreload.py`, `httpreqstats.py`: same. Check, fmt, the unit tests, plain and under the
+  alloc sweep.
 
 ## Later phases
 

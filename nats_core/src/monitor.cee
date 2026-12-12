@@ -9,8 +9,7 @@
 // - **No match cache:** /subsz's num_cache, cache_hit_rate, max_fanout and avg_fanout are 0.
 // - **Order of /accountz lists:** accounts, exports and imports in config order; nats-server's come from maps.
 // - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, jetstream,
-//   routes, remotes, leafnodes, the client-only counters, stale and stalled counts, feature_flags, tls_cert_not_after
-//   and the per-kind stats. A remote gateway's URLs are the configured ones only.
+//   feature_flags, disk_io_wait_stats and tls_cert_not_after. A remote gateway's URLs are the configured ones only.
 // - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
 //   system account's internal ones.
 // - **Times are all UTC** (…Z). nats-server writes /connz's start and last_activity in the server's local zone.
@@ -150,6 +149,8 @@ public struct MonitorInfo {
     public configDigest: String;
     /// The HTTP requests served, by endpoint (s.httpReqStats); shared by every copy of the information.
     public httpStats: Arc<HttpReqStats>;
+    /// Stale connections and stalls, as the server's tasks count them.
+    public counters: Arc<ConnCounters>;
     /// For /accountz: the accounts by name, their imports and exports.
     public accountNames: Vector<String>;
     public links: Imports;
@@ -176,6 +177,40 @@ public struct MonitorInfo {
 /// encoder gives a map's keys).
 const HTTP_STAT_PATHS: [StringView; 9] =
     ["/accountz", "/connz", "/gatewayz", "/healthz", "/jsz", "/leafz", "/routez", "/subsz", "/varz"];
+
+/// What the connections' own tasks count for /varz: the stale connections by kind (staleStats: clients, routes,
+/// gateways, leafs) and the producers stalled (s.stalls). Shared by the server's tasks and every MonitorInfo.
+public struct ConnCounters {
+    stale: Vector<AtomicU64>;
+    stalls: AtomicU64;
+}
+
+impl ConnCounters {
+    public fn create() -> Result<ConnCounters, AllocError> {
+        var stale = Vector<AtomicU64>.create();
+        for (i in 0..4) {
+            stale.push(AtomicU64.create(0))?;
+        }
+        return Ok(ConnCounters { stale: stale, stalls: AtomicU64.create(0) });
+    }
+
+    /// A connection closed as stale: kind 0 a client, 1 a route, 2 a gateway, 3 a leaf node.
+    public fn staleOne(borrow this, kind: usize) {
+        let _ = this.stale[kind].fetchAdd(1);
+    }
+
+    /// A producer held back for a slow consumer (stalledWait).
+    public fn stalled(borrow this) {
+        let _ = this.stalls.fetchAdd(1);
+    }
+
+    public fn staleOf(borrow this, kind: usize) -> u64 => this.stale[kind].load();
+
+    public fn staleTotal(borrow this) -> u64 => this.stale[0].load() + this.stale[1].load() + this.stale[2].load() +
+        this.stale[3].load();
+
+    public fn stallCount(borrow this) -> u64 => this.stalls.load();
+}
 
 /// s.httpReqStats: how many requests each endpoint has had; only those asked for at least once are listed.
 public struct HttpReqStats {
@@ -294,6 +329,7 @@ public fn monitorInfoWithAccounts(old: borrow MonitorInfo, auth: borrow AuthConf
         configLoadNs: old.configLoadNs,
         configDigest: copyText(old.configDigest.view()),
         httpStats: old.httpStats.clone(),
+        counters: old.counters.clone(),
         accountNames: names,
         links: auth.imports.copy()?,
         mappings: SubjectMappings.compile(borrow auth.mappings, borrow auth.accounts),
@@ -659,11 +695,21 @@ public fn varzJson(
     }
     field(mut w, "connections", clients)?;
     field(mut w, "total_connections", s.totalConnections)?;
+    field(mut w, "routes", s.routes)?;
+    field(mut w, "remotes", s.remotes)?;
+    field(mut w, "leafnodes", s.leafnodes)?;
     field(mut w, "in_msgs", s.inMsgs)?;
     field(mut w, "in_bytes", s.inBytes)?;
+    field(mut w, "in_client_msgs", s.inClientMsgs)?;
+    field(mut w, "in_client_bytes", s.inClientBytes)?;
     field(mut w, "out_msgs", s.outMsgs)?;
     field(mut w, "out_bytes", s.outBytes)?;
+    field(mut w, "out_client_msgs", s.outClientMsgs)?;
+    field(mut w, "out_client_bytes", s.outClientBytes)?;
     field(mut w, "slow_consumers", s.slowConsumers)?;
+    let counters = info.counters.get();
+    field(mut w, "stale_connections", counters.staleTotal())?;
+    field(mut w, "stalled_clients", counters.stallCount())?;
     field(mut w, "subscriptions", s.subscriptions)?;
     w.key("http_req_stats")?;
     info.httpStats.get().write(mut w)?;
@@ -680,6 +726,20 @@ public fn varzJson(
     if (info.systemAccount.view().length() > 0) {
         textField(mut w, "system_account", info.systemAccount.view())?;
     }
+    // SlowConsumersStats and StaleConnectionStats: by kind of connection.
+    let kinds = ["clients", "routes", "gateways", "leafs"];
+    w.key("slow_consumer_stats")?;
+    w.beginObject()?;
+    for (k in 0..4) {
+        field(mut w, kinds[k], s.slowByKind[k])?;
+    }
+    w.endObject()?;
+    w.key("stale_connection_stats")?;
+    w.beginObject()?;
+    for (k in 0..4) {
+        field(mut w, kinds[k], counters.staleOf(k))?;
+    }
+    w.endObject()?;
     w.endObject()?;
     return w.finish();
 }
