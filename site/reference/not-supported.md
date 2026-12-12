@@ -19,7 +19,7 @@ The marks used below:
 Errors from the configuration file are printed as `nats-ceesafe: <file>: <message>`. For example:
 
 ```text
-nats-ceesafe: server.conf: tls 'min_version' is not supported yet
+nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 ```
 
 ## Server and core options
@@ -100,7 +100,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | Option | Status |
 |---|---|
 | `verify: optional` | Refused |
-| `min_version`, `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites` | Refused |
+| `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites` | Refused |
 | `handshake_first` (and `first`, `immediate`) | Refused |
 | `pinned_certs`, `verify_cert_and_check_known_urls` | Refused |
 | `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` | Refused |
@@ -108,7 +108,7 @@ nats-ceesafe: server.conf: tls 'min_version' is not supported yet
 | `ocsp_peer`, `connection_rate_limit` | Refused |
 | `insecure` in the client, leaf node hub, WebSocket and MQTT `tls` blocks | Refused (accepted for routes, gateways and leaf remotes) |
 | `tls` in a remote `gateways` entry | Refused: `gateway tls is not supported yet` |
-| `min_version` in the `leafnodes` block | Refused |
+| `min_version` in the `leafnodes` block (the lowest nats-server version a leaf node may run; `min_version` inside a `tls` block works) | Refused |
 | OCSP (`ocsp` block) | Refused as an unknown field |
 
 ## Clustering

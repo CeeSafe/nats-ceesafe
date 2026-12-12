@@ -297,6 +297,7 @@ tls {
 | `ca_file` | string | | The roots used to check the other side's certificate. |
 | `verify` | boolean | `false` | Require and check a client certificate. `verify: optional` is **refused**. |
 | `timeout` | number or duration | `2` seconds | The TLS handshake timeout: seconds as a number, or a duration string. |
+| `min_version` | string | `"1.2"` | The lowest TLS version taken, as a server and as a client: `"1.2"` or `"1.3"`. `"1.0"` and `"1.1"` are refused, as in nats-server. |
 | `insecure` | boolean | `false` | Only in `cluster`, `gateway` and leaf node remote blocks: do not check the other server's certificate chain and name. The server logs a warning. **Refused** in other `tls` blocks. |
 
 The certificate files are read when the configuration is loaded, so a bad file stops the server at startup.
@@ -304,7 +305,7 @@ The certificate files are read when the configuration is loaded, so a bad file s
 These keys are **refused**: `verify_and_map`, `verify_cert_and_check_known_urls`, `allow_insecure_cipher_suites`,
 `cipher_suites`, `curve_preferences`, `connection_rate_limit`, `pinned_certs`, `cert_store`, `cert_match_by`,
 `cert_match`, `ca_certs_match`, `cert_match_skip_invalid`, `handshake_first` (and `first`, `immediate`), `ocsp_peer`,
-`certs` / `certificates`, `min_version`. Any other key is an error. See [TLS](/guide/security/tls).
+`certs` / `certificates`. Any other key is an error. See [TLS](/guide/security/tls).
 
 ## cluster
 

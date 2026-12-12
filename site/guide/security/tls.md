@@ -4,7 +4,7 @@ TLS encrypts connections and lets each side check the other's certificate. nats-
 accepts nats-server's `tls` blocks, with the options listed below; options it does not support yet stop the server
 at startup with an error that names them.
 
-TLS 1.2 is the lowest version the server accepts, as in nats-server.
+TLS 1.2 is the lowest version the server accepts, as in nats-server; `min_version: "1.3"` raises it.
 
 ## Client connections
 
@@ -29,6 +29,7 @@ within the timeout is closed.
 | `ca_file` | the certificates of the authorities whose client certificates are trusted, PEM |
 | `verify` | `true`: clients must present a certificate signed by one of the `ca_file` authorities, or by one of the system's root authorities when there is no `ca_file` |
 | `timeout` | the handshake timeout: seconds as a number (`2`, `0.5`) or a duration string (`"2s"`). Default 2 seconds. |
+| `min_version` | the lowest TLS version taken, a string: `"1.2"` (the default) or `"1.3"`. `"1.0"` and `"1.1"` are refused, as nats-server refuses them (`unsupported TLS version: TLS 1.0`). |
 
 The files are read when the configuration is read, so a missing or bad file stops the server at startup rather
 than failing each handshake. A `tls { }` block without a certificate is refused (`missing 'key_file' in TLS
@@ -143,7 +144,8 @@ leafnodes {
 }
 ```
 
-`min_version` in the `leafnodes` block is refused as not supported yet. See [Leaf nodes](/guide/clustering/leaf-nodes).
+`min_version` in the `leafnodes` block itself (the lowest nats-server version a leaf node may run, not a TLS version) is
+refused as not supported yet; `min_version` inside a `tls` block works. See [Leaf nodes](/guide/clustering/leaf-nodes).
 
 ## WebSocket
 
@@ -184,7 +186,7 @@ The server then logs `Listening for MQTT clients on tls://0.0.0.0:8883`. See [MQ
 
 | | client `tls` | `cluster` | `gateway` | remote gateway | `leafnodes` (hub) | leaf remote | `websocket` | `mqtt` |
 |---|---|---|---|---|---|---|---|---|
-| `cert_file`, `key_file`, `ca_file`, `verify`, `timeout` | yes | yes | yes | refused | yes | yes | yes | yes |
+| `cert_file`, `key_file`, `ca_file`, `verify`, `timeout`, `min_version` | yes | yes | yes | refused | yes | yes | yes | yes |
 | `insecure` | refused | yes | yes | refused | refused | yes | refused | refused |
 
 ## Not supported yet
@@ -192,7 +194,7 @@ The server then logs `Listening for MQTT clients on tls://0.0.0.0:8883`. See [MQ
 These keys are refused in every `tls` block, with `tls '<key>' is not supported yet`:
 
 - `verify_and_map` (users from certificates), and `verify: optional`
-- `min_version`, `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites`
+- `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites`
 - `handshake_first` (and its aliases `first` and `immediate`)
 - `pinned_certs`, `verify_cert_and_check_known_urls`
 - `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` (the Windows certificate store)

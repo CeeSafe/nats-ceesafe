@@ -4698,6 +4698,24 @@ and a route's `Route connection created` came before its handshake. They now wri
     trusts in its certificate request, and ceetls's lists none.
 - `linklog.sh` and `tlshs.py` as before; unit tests plain and under the alloc sweep.
 
+**Step 30: `tls { min_version }`.** It was refused as not supported yet. nats-server's parseTLSVersion takes `"1.2"`
+and `"1.3"` and refuses the rest. `TlsOptions.minVersion` holds it, and every TLS configuration built from a block
+applies it with ceetls's `TlsConfig.minVersion`. That covers the server side of client, route, gateway, leaf node,
+WebSocket and MQTT connections, and the client side of routes, gateways and leaf remotes, as Go's `config.MinVersion`
+does. The errors are nats-server's: `error parsing tls config: unsupported TLS version: TLS 1.0` (and 1.1),
+`unknown version: <text>`, and `'min_version' wrong type: <value>`, with the value as fmt's `%v` writes an integer,
+a float or a bool. A map's `%v` is Go pointers, so it can't be matched; ours prints its type. `min_version` in the
+`leafnodes` block itself, the lowest nats-server version a leaf may run, is a different option and stays refused.
+
+**Checked:**
+- Every error, printed by nats-server's `-t` on 2026-12-12, in `conf_tests.cee`'s `tlsInConfig`, with
+  `minimum_version` an unknown field in a `tls` block, as in Go.
+- The probe `release/tlsminver.py`: each server with `min_version: "1.3"`, then clients capped at TLS 1.2 (refused
+  with a protocol_version alert), at 1.3 and uncapped (PONG); then `"1.2"` with the 1.2 client. The masked lines
+  match except the refused handshake's reason, which is ceetls's wording (`alert sent: protocol_version` against
+  Go's `client offered only unsupported versions: [303 302 301]`), as `differences.md` says of handshake reasons.
+- check, fmt, and the unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
