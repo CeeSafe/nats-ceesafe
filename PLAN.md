@@ -4959,6 +4959,22 @@ CheckConfig, main.go):
 
 Not done: /varz `config_digest` and `config_load_time` (the monitoring information is not rebuilt on a reload yet).
 
+**Step 39: /varz after a reload.** /varz had no `config_load_time` or `config_digest`, and kept the limits of the
+start after a reload changed them. Now, as updateVarzConfigReloadableFields does:
+- `config_load_time` (s.configTime: the start, then each reload, in UTC) and `config_digest` (step 38's digest; empty
+  without a file) follow `subscriptions` (MonitorInfo.configLoadNs, .configDigest). `http_req_stats`, which comes
+  between them in nats-server's Varz, is still left out.
+- A reload that succeeds rebuilds the monitoring information (`refreshMonitorInfo`): `ping_interval`, `ping_max`,
+  `auth_timeout`, `max_control_line` and `max_payload` from the new settings, the time of the reload, the new
+  file's digest. The accounts are the new settings' (a reload refuses any change to them).
+
+**Checked:**
+- The probe `release/varzreload.py` against nats-server 2.16: /varz at start and after a SIGHUP that changes the
+  five limits and a password. The values, the load time moving past the start, each digest being the one `-t` gives
+  for the file, and the two fields' place: same in 15 of 15 (the build before this step: 9 different).
+- `varzConfigLoadTimeAndDigest` in monitor_tests.cee; check, fmt, and the unit tests, plain and under the alloc
+  sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
