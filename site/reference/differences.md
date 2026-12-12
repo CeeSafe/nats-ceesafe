@@ -30,9 +30,6 @@ characters, but it is random rather than an nkey.
   three exceptions that use Go's words: a peer that hung up (`EOF`), a timeout, and a plaintext first record. A
   client certificate that failed verification is named after the reason, by its subject and SHA-256, as nats-server
   names it.
-- **A server's certificate request lists no CAs.** nats-server's lists the CAs it trusts, so a Go client (or a
-  route, gateway or leaf node from nats-server) holding a certificate from another CA sends none, and the error is
-  `tls: client didn't provide a certificate`. Here it sends that certificate, and verification refuses it.
 - **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
   Go picks ChaCha20-Poly1305 for some clients. The `TLS version ..., cipher suite ...` debug line shows the suite.
 - **Configuration errors** about an option carry the file name but no line and column numbers:

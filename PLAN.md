@@ -4716,6 +4716,14 @@ a float or a bool. A map's `%v` is Go pointers, so it can't be matched; ours pri
   Go's `client offered only unsupported versions: [303 302 301]`), as `differences.md` says of handshake reasons.
 - check, fmt, and the unit tests, plain and under the alloc sweep.
 
+**ceetls PR #41: the CAs in a certificate request.** Step 29's second expected difference is gone. ceetls's
+certificate request now names the subjects of the roots it trusts, as Go's does, so a nats-server peer holding a
+certificate from another CA sends none and the handshake fails with `certificate_required`, the same line as
+nats-server's `tls: client didn't provide a certificate` up to the wording. ceetls's client also sends no
+certificate when the server's list names none of its issuers, as Go's does. ceetls is pinned at the merge commit,
+b68a2c6. Checked: `tlslinks.sh` differs from nats-server in reasons' wording only; `tlshs.py` and `tlsminver.py`
+give the same lines as before; check, fmt, and the unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
