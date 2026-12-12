@@ -101,7 +101,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | `verify: optional` | Refused |
 | `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites` | Refused |
-| `handshake_first` (and `first`, `immediate`) | Refused |
+| `handshake_first` (and `first`, `immediate`) in the `leafnodes` block's or a leaf remote's `tls` | Refused (it works for client connections) |
 | `pinned_certs`, `verify_cert_and_check_known_urls` | Refused |
 | `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` | Refused |
 | `certs`, `certificates` | Refused |

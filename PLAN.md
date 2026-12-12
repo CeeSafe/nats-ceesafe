@@ -4724,6 +4724,33 @@ certificate when the server's list names none of its issuers, as Go's does. ceet
 b68a2c6. Checked: `tlslinks.sh` differs from nats-server in reasons' wording only; `tlshs.py` and `tlsminver.py`
 give the same lines as before; check, fmt, and the unit tests, plain and under the alloc sweep.
 
+**Step 31: `tls { handshake_first }` for client connections.** It was refused in every `tls` block. parseTLS takes
+`handshake_first` (or `first`, `immediate`) as a bool, `"true"`/`"on"`, `"false"`/`"off"`, `"auto"`/`"auto_fallback"`
+(TLS first with a 50 ms fallback) or a duration (the fallback delay; a negative one is no fallback). For clients,
+createClient then holds the INFO back: the TLS handshake comes first and the INFO goes over it. With a fallback, the
+server waits that long for any byte from the client; a client that sends nothing gets the plain INFO and shakes
+hands as usual. nats-server reads up to four bytes under a deadline and replays them into the handshake. Here
+`firstBytesWithin` peeks (`AsyncTcpStream.peekNow`, every 2 ms until the delay), so nothing is taken and ceetls's
+`acceptWithinReporting` reads the client's hello itself. Without a fallback, startup warns `Clients that are not
+using "TLS Handshake First" option will fail to connect`. A reload notes the two settings when they change, as
+nats-server's tlsHandshakeFirst options do. In the cluster, gateway, websocket and MQTT blocks, nats-server parses the
+key and does nothing with it; so does this server. In the `leafnodes` block and leaf remotes it is still refused:
+nats-server honours it there, and the leaf flow is not done.
+
+**Checked:**
+- The errors (`field "handshake_first"'s value "x" is invalid`, `field "immediate" should be a boolean or a string,
+  got int64`) and the accepted values with their fallback delays, printed by nats-server's `-t` on 2026-12-12, in
+  `conf_tests.cee`'s `tlsInConfig`.
+- A new conformance suite `tlsfirst` (`configs/tlsfirst.conf`, `handshake_first: "auto"`; added to CI): a client
+  that starts TLS at once and reads the INFO over it; two such connections; a client that waits for the plain INFO
+  after the fallback; a plaintext CONNECT after it, dropped. 4 cases, differing 0. `tls` and `tlsverify` still 0.
+- The probe `release/tlsfirst.py` (true, `"auto"`, `"300ms"`; a TLS-first client and a classic one): the same
+  outcomes and lines as nats-server's. With `true` the classic client is closed at the TLS timeout without an INFO.
+  The only difference is whether `TLS handshake timeout` comes before or after the closed line. nats-server writes
+  the two from different goroutines, and its own order varies between runs.
+- Reload from `false` to `"auto"` to `"300ms"`: the same `Reloaded:` lines as nats-server's.
+- check, fmt, and the unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

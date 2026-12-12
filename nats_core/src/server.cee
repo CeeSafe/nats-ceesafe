@@ -620,6 +620,10 @@ public struct Settings {
     tls: TlsConfig?;
     tlsVerify: bool;
     tlsTimeoutMs: u64;
+    /// handshake_first: TLS before INFO; with a fallback delay (ms, else 0), INFO first after all for a client that
+    /// sends nothing by then.
+    tlsFirst: bool;
+    tlsFirstFallbackMs: u64;
     /// INFO's auth_required: off when there is a no_auth_user, though CONNECT is still checked.
     infoAuthRequired: bool;
     maxConnections: i64;
@@ -681,6 +685,8 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         tls: tlsConfig,
         tlsVerify: options.tls.verify,
         tlsTimeoutMs: options.tls.timeoutMs,
+        tlsFirst: options.tls.handshakeFirst,
+        tlsFirstFallbackMs: options.tls.handshakeFirstFallbackMs,
         infoAuthRequired: options.auth.required() &&
             (options.auth.noAuthUser.view().length() == 0 || options.auth.sysOnlyUser.view().length() > 0),
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
@@ -722,6 +728,8 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         tls: null,
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
+        tlsFirst: false,
+        tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         ws: null,
@@ -769,6 +777,8 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         tls: null,
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
+        tlsFirst: false,
+        tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         ws: null,
@@ -2697,6 +2707,24 @@ async fn handshakeClosed(
     }
 }
 
+/// Whether the peer sends a byte (or ends the stream) within `ms`, without taking it: TLS first's fallback wait, as
+/// nats-server's read of up to four bytes under a deadline.
+async fn firstBytesWithin(tcp: borrow mut AsyncTcpStream, ms: u64) -> bool {
+    let deadline = Clock.monotonicNanos() + ms * 1000000;
+    var b = [0u8; 4];
+    loop {
+        match (tcp.peekNow(mut b[..])) {
+            Ok(Some(_)) => { return true; }
+            Ok(null) => {}
+            Err(_) => { return true; }
+        }
+        if (Clock.monotonicNanos() >= deadline) {
+            return false;
+        }
+        let _ = await Timer.sleep(2);
+    }
+}
+
 /// A client counted while it is open, unless max_connections is reached.
 async fn admitted(
     plain: AsyncTcpStream?,
@@ -2764,7 +2792,12 @@ async fn connectionBody(
         Ok(f) => f,
         Err(_) => { return Err(ServeError.NoMemory); }
     } else info;
-    if (!(await wsWrite(borrow plain, mut secure, first.view()))) {
+    // createClient: with TLS first, the INFO waits for the handshake.
+    var tlsFirst = !isWs && settings.get().tlsFirst && match (borrow settings.get().tls) {
+        Some(_) => true,
+        null => false,
+    };
+    if (!tlsFirst && !(await wsWrite(borrow plain, mut secure, first.view()))) {
         return Ok();
     }
     if (!admitted) {
@@ -2781,6 +2814,20 @@ async fn connectionBody(
         }
         await closeGently(borrow plain);
         return Ok();
+    }
+    // TLS first's fallback: a client that has sent nothing within the delay gets the INFO first after all, and then
+    // shakes hands as usual. Any byte (even the end of the stream) means a TLS-first client.
+    if (tlsFirst && settings.get().tlsFirstFallbackMs > 0) {
+        let spoke = match (borrow mut plain) {
+            Some(t) => await firstBytesWithin(mut t, settings.get().tlsFirstFallbackMs),
+            null => false,
+        };
+        if (!spoke) {
+            tlsFirst = false;
+            if (!(await wsWrite(borrow plain, mut secure, first.view()))) {
+                return Ok();
+            }
+        }
     }
     // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout. (A
     // websocket client's TLS came before its HTTP request, and its settings have none here.)
@@ -2822,6 +2869,9 @@ async fn connectionBody(
             let version = tlsVersionLine(borrow session);
             await connLine(logger, clog.get(), "[DBG] ", version.view().bytes());
             secure = session;
+            if (tlsFirst && !(await wsWrite(borrow plain, mut secure, first.view()))) {
+                return Ok();
+            }
         }
         null => {}
     }
@@ -3808,6 +3858,11 @@ public struct Server {
             // With client TLS, nats-server says so (allow_non_tls, its "TLS available" case, is not taken here).
             if (options.tls.enabled) {
                 let _ = line.append("[INF] TLS required for client connections\n");
+                if (options.tls.handshakeFirst && options.tls.handshakeFirstFallbackMs == 0) {
+                    let _ = line.append(
+                        "[WRN] Clients that are not using \"TLS Handshake First\" option will fail to connect\n",
+                    );
+                }
             }
             let _ = line.append(clientAddressLines.view());
             await log(borrow shared.get().logger, line.view());
@@ -4940,6 +4995,20 @@ async fn reload(
     await noteReloaded(shared, "logtime_utc", was.utc, now.utc);
     // diffOptions always finds the users and accounts changed (they are compared as pointers): both noted each time.
     await log(borrow shared.logger, "[INF] Reloaded: authorization users\n[INF] Reloaded: accounts\n");
+    // Then the client TLS fields that changed: handshake first and its fallback delay (tlsHandshakeFirst*).
+    if (current.tls.handshakeFirst != next.tls.handshakeFirst) {
+        await log(
+            borrow shared.logger,
+            if (next.tls.handshakeFirst) "[INF] Reloaded: Client TLS handshake first: true\n"
+                else "[INF] Reloaded: Client TLS handshake first: false\n",
+        );
+    }
+    if (current.tls.handshakeFirstFallbackMs != next.tls.handshakeFirstFallbackMs) {
+        var line = copyText("[INF] Reloaded: Client TLS handshake first fallback delay: ");
+        let _ = line.append(goDurationText(truncate<i64>(next.tls.handshakeFirstFallbackMs)).view());
+        let _ = line.append("\n");
+        await log(borrow shared.logger, line.view());
+    }
     shared.logger.setLevels(now);
     storeSettings(shared, arc.clone());
     var cmds = Vector<Cmd>.create();

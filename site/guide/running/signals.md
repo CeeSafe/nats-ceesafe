@@ -59,7 +59,9 @@ without a restart. Flags still override the file, as at startup.
 ```
 
 As on nats-server, a changed `trace`, `debug`, `trace_verbose`, `logtime` or `logtime_utc` gets its own
-`Reloaded:` line, and `authorization users` and `accounts` are noted on every reload. nats-server's last line
+`Reloaded:` line, and `authorization users` and `accounts` are noted on every reload. After them, a changed client
+`handshake_first` and its fallback delay are noted (`Reloaded: Client TLS handshake first: true`, `Reloaded: Client
+TLS handshake first fallback delay: 50ms`). nats-server's last line
 also carries a digest of the configuration (`(sha256:...)`); this server's does not.
 
 A reload needs a configuration file. A server started without `-c` logs:

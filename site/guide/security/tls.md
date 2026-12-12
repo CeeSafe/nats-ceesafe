@@ -29,6 +29,7 @@ within the timeout is closed.
 | `ca_file` | the certificates of the authorities whose client certificates are trusted, PEM |
 | `verify` | `true`: clients must present a certificate signed by one of the `ca_file` authorities, or by one of the system's root authorities when there is no `ca_file` |
 | `timeout` | the handshake timeout: seconds as a number (`2`, `0.5`) or a duration string (`"2s"`). Default 2 seconds. |
+| `handshake_first` | `true`: the client starts TLS at once, and the server sends its `INFO` over it. Clients that wait for a plain `INFO` first cannot connect, and the server warns so at startup. `"auto"`: TLS first, but a client that sends nothing within 50 ms gets the plain `INFO` and shakes hands as usual; a duration (`"300ms"`) sets that delay. `first` and `immediate` are other names for it. |
 | `min_version` | the lowest TLS version taken, a string: `"1.2"` (the default) or `"1.3"`. `"1.0"` and `"1.1"` are refused, as nats-server refuses them (`unsupported TLS version: TLS 1.0`). |
 
 The files are read when the configuration is read, so a missing or bad file stops the server at startup rather
@@ -188,6 +189,7 @@ The server then logs `Listening for MQTT clients on tls://0.0.0.0:8883`. See [MQ
 |---|---|---|---|---|---|---|---|---|
 | `cert_file`, `key_file`, `ca_file`, `verify`, `timeout`, `min_version` | yes | yes | yes | refused | yes | yes | yes | yes |
 | `insecure` | refused | yes | yes | refused | refused | yes | refused | refused |
+| `handshake_first` | yes | no effect | no effect | refused | refused | refused | no effect | no effect |
 
 ## Not supported yet
 
@@ -195,13 +197,13 @@ These keys are refused in every `tls` block, with `tls '<key>' is not supported 
 
 - `verify_and_map` (users from certificates), and `verify: optional`
 - `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites`
-- `handshake_first` (and its aliases `first` and `immediate`)
 - `pinned_certs`, `verify_cert_and_check_known_urls`
 - `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` (the Windows certificate store)
 - `certs` and `certificates` (several certificates)
 - `ocsp_peer`, `connection_rate_limit`
 
-Also refused: `tls` in a remote gateway entry, `min_version` in the `leafnodes` block, and the top-level `https`
+Also refused: `handshake_first` in the `leafnodes` block's and leaf remotes' `tls` (nats-server honours it there;
+in the cluster, gateway, websocket and MQTT blocks it has no effect on either server), `tls` in a remote gateway entry, `min_version` in the `leafnodes` block, and the top-level `https`
 and `https_port` (monitoring over HTTPS). There is no OCSP support: a top-level `ocsp` block is refused as an
 unknown field. See
 [Not supported yet](/reference/not-supported).
