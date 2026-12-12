@@ -14,7 +14,7 @@ nats-ceesafe -c /etc/nats/nats.conf -p 14222 -m 18222
 ```
 
 ```text
-nats-ceesafe: /etc/nats/nats.conf: 'mappings' is not supported yet
+nats-ceesafe: /etc/nats/nats.conf: 'https_port' is not supported yet
 ```
 
 If it reports nothing and logs `Server is ready`, every key in the file is understood. Stop it with Ctrl-C.
@@ -29,7 +29,6 @@ Common reasons for a refusal, and what to do:
 |---|---|
 | `syslog`, `remote_syslog` | log to a file (`log_file`) or to standard error |
 | `https`, `https_port`, `http_base_path` | serve monitoring over plain `http_port`, bound to loopback or a private network |
-| `mappings` | move the mapping into the clients, or stay on nats-server for now |
 | `-t` on the command line | run the server once, as above, instead |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)

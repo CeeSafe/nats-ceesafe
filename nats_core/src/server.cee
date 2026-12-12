@@ -637,6 +637,8 @@ public struct Settings {
     /// The INFO after the first PONG's auth_required: the server's, whatever a websocket block overrides (that INFO is
     /// the server's own).
     connectInfoAuth: bool;
+    /// The accounts' subject mappings, compiled; a publish is mapped before its permission is checked.
+    mappings: Arc<SubjectMappings>;
 }
 
 /// The settings for a client: a websocket client's, or the others'.
@@ -700,6 +702,12 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
             Err(_) => { return Err(ServeError.NoMemory); }
         } else null,
         connectInfoAuth: options.auth.required(),
+        mappings: match (Arc<SubjectMappings>.create(
+            SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
+        )) {
+            Ok(m) => m,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
     });
 }
 
@@ -736,6 +744,12 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         isWs: false,
         mqtt: null,
         connectInfoAuth: options.auth.required(),
+        mappings: match (Arc<SubjectMappings>.create(
+            SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
+        )) {
+            Ok(m) => m,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
     });
 }
 
@@ -785,6 +799,12 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         isWs: true,
         mqtt: null,
         connectInfoAuth: options.auth.required(),
+        mappings: match (Arc<SubjectMappings>.create(
+            SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
+        )) {
+            Ok(m) => m,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
     });
 }
 
@@ -823,6 +843,12 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
         }
     }
     c.system = a.system;
+    for (i in 0..a.mappings.length) {
+        match (c.mappings.push(copyMappingConfig(borrow a.mappings[i]))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+    }
     // The imports: a claims update hands the router these (adoptAccounts), so without them every import ended.
     c.imports = match (a.imports.copy()) {
         Ok(i) => i,
@@ -1762,6 +1788,15 @@ async fn handle(
             }
         }
         Op.Pub(subject, reply, hdr, message) => {
+            // A mapping whose weights left no destination (the rest is lost): received, delivered nowhere.
+            if (subject.length == 0) {
+                if (session.verbose) {
+                    await flush(session, commands, answer)?;
+                    let _ = sendText(out, pending, "+OK\r\n");
+                }
+                queueCmd(session, Cmd.Dropped(session.id, message.length as u64))?;
+                return Ok(Next.Go);
+            }
             // processPub reports a pedantic subject with wildcards and goes on; processInboundClientMsg then checks
             // the publish permission (a violation gets no +OK), sends verbose's +OK, and delivers.
             let badSubject = session.pedantic && !isValidLiteralSubject(subject.view());
@@ -1957,9 +1992,23 @@ async fn reader(
                 lo += 1;
             }
             loop {
-                let op = match (ops.pop()) {
+                var op = match (ops.pop()) {
                     Some(o) => o,
                     null => { break; }
+                };
+                // selectMappedSubject: a publish goes to the subject its account's mappings pick, before its
+                // permission is checked (traced as `<<- [MAPPING from -> to]`).
+                let mapped: Vector<u8>? = match (borrow op) {
+                    Op.Pub(subject, _, _, _) => if (session.connected &&
+                        settings.get().mappings.get().has(session.account)) match (settings.get().mappings.get().select(
+                        session.account,
+                        subject.view(),
+                        shared.cluster.name.view(),
+                    )) {
+                        Ok(m) => m,
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    } else null,
+                    _ => null,
                 };
                 // readLoop's activity for the ping timer: messages, interest changes, and processPing.
                 let active = match (borrow op) {
@@ -1973,8 +2022,17 @@ async fn reader(
                     lastIn.get().store(Clock.monotonicNanos());
                 }
                 if (clog.trace) {
-                    await traceIn(borrow shared.logger, clog, borrow op);
+                    await traceIn(borrow shared.logger, clog, borrow op, borrow mapped);
                     await traceSids(borrow shared.logger, clog, borrow op);
+                }
+                match (mapped) {
+                    Some(to) => {
+                        op = match (op) {
+                            Op.Pub(_, reply, hdr, message) => Op.Pub(to, reply, hdr, message),
+                            other => other,
+                        };
+                    }
+                    null => {}
                 }
                 match (await handle(
                     op,
@@ -3565,6 +3623,10 @@ public struct Server {
         router.limitSubscriptions(options.maxSubscriptions);
         router.keepClosed(options.maxClosedClients);
         router.setTags(borrow options.auth.accountTags);
+        router.setMappings(
+            SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
+            shared.get().cluster.name.view(),
+        );
         match (router.setLazyAccounts(borrow options.auth.jwtAccounts)) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -3774,6 +3836,7 @@ public struct Server {
                 Ok(c) => c,
                 Err(_) => { return Err(ServeError.NoMemory); }
             },
+            mappings: SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
             systemAccount: copyText(
                 if (options.auth.system != NO_SYSTEM) options.auth.accounts[options.auth.system as usize].view()
                     else "",
@@ -4776,6 +4839,9 @@ fn accountsText(o: borrow ServerOptions) -> String {
     for (i in 0..o.auth.accounts.length) {
         let _ = s.append(o.auth.accounts[i].view());
         let _ = s.append(";");
+    }
+    for (i in 0..o.auth.mappings.length) {
+        mappingText(borrow o.auth.mappings[i], mut s);
     }
     let l = borrow o.auth.imports;
     for (i in 0..l.streams.length) {

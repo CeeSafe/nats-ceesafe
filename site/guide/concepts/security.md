@@ -97,7 +97,7 @@ See [TLS](/guide/security/tls).
 
 ## What is refused
 
-Some security features of nats-server are not in nats-ceesafe yet: auth callout, subject mappings, TLS certificate
+Some security features of nats-server are not in nats-ceesafe yet: auth callout, subject mappings in account JWTs, TLS certificate
 identities, users restricted by source network or time of day, and a few others. When the configuration file asks
 for one of them, the server refuses to start and names the option. A user JWT that carries such a restriction is
 refused at login. The full list is in [Not supported yet](/reference/not-supported).

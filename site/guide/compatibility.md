@@ -40,7 +40,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 
 | Area | State |
 |---|---|
-| **Core NATS:** the client protocol, subjects and wildcards, queue groups, headers, request and reply, PING and PONG, slow consumers, `max_payload`, `max_pending` | done |
+| **Core NATS:** the client protocol, subjects and wildcards, queue groups, headers, request and reply, PING and PONG, slow consumers, `max_payload`, `max_pending`, subject mappings | done |
 | **Security:** users and passwords (bcrypt), tokens, nkeys, permissions, accounts with imports and exports, operator mode with JWTs (memory and directory resolvers, claims updates), TLS and verified client certificates | done |
 | **Operations:** the config file format, config reload, the monitoring endpoints `/varz`, `/connz`, `/subsz`, `/accountz`, `/jsz`, `/raftz`, `/healthz`, `/routez`, `/leafz`, `/gatewayz`, the system account and its requests, logging to a file (SIGUSR1 reopens it), lame duck mode (SIGUSR2) | done |
 | **Clustering:** routes, leaf nodes, gateways, mixed with nats-server nodes | done |
@@ -49,14 +49,13 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 | **JetStream, the rest:** stream snapshots and restore (alone and clustered), JetStream limits from config and JWTs (with tiers), domains over leaf nodes | done |
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server | done |
-| **Not yet:** auth callout, subject mappings, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
+| **Not yet:** auth callout, subject mappings in account JWTs, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
 
 ## What is refused
 
 An option nats-ceesafe does not implement stops the server at startup, with an error that names it. For example:
 
 ```text
-nats-ceesafe: nats.conf: 'mappings' is not supported yet
 nats-ceesafe: nats.conf: 'https_port' is not supported yet
 nats-ceesafe: -t (testing the configuration) is not supported yet
 ```

@@ -1,0 +1,516 @@
+// Subject mappings (PLAN.md, after 1.0, step 34): an account's `mappings` (and the top level's, for $G), as
+// nats-server's accounts.go has them (AddWeightedMappings, selectMappedSubject) and opts.go parses them
+// (parseAccountMappings, parseAccountMapDest). A client's or leaf node's publish, and a service import's request in
+// the exporting account, go to the subject a mapping picks.
+
+import json.JsonWriter;
+import json.JsonWriteError;
+
+/// One configured destination of a mapping: its subject, its weight in percent, and the cluster it is for (empty:
+/// any).
+public struct MapDestConfig {
+    public subject: String;
+    public weight: u8;
+    public cluster: String;
+}
+
+/// A mapping as configured, kept to be compiled again for each holder (connections' settings, the router) and to
+/// compare on a reload.
+public struct MappingConfig {
+    public account: u32;
+    public src: String;
+    public dests: Vector<MapDestConfig>;
+}
+
+/// A compiled destination: its transform, and its weight added to those before it (sorted by weight).
+struct MapTarget {
+    transform: SubjectTransform;
+    upTo: u8;
+}
+
+/// A cluster's own destinations.
+struct ClusterTargets {
+    cluster: String;
+    targets: Vector<MapTarget>;
+}
+
+/// A compiled mapping (nats-server's mapping): its source, whether it has wildcards, its destinations, and the ones
+/// for named clusters.
+struct SubjectMapping {
+    account: u32;
+    src: Vector<u8>;
+    wc: bool;
+    targets: Vector<MapTarget>;
+    clusters: Vector<ClusterTargets>;
+}
+
+/// Every account's mappings, in the order they were added (a source added again replaces its mapping in place).
+public struct SubjectMappings {
+    list: Vector<SubjectMapping>;
+}
+
+fn mapText(a: StringView, b: StringView, c: StringView) -> String {
+    var s = String.create();
+    let _ = s.append(a);
+    let _ = s.append(b);
+    let _ = s.append(c);
+    return s;
+}
+
+/// [aA]ccount-[hH]ash...'s arguments when the token is that function: each letter after a dash in either case.
+fn accountFnArgs(token: Slice<u8>, name: StringView) -> Vector<Vector<u8>>? {
+    let n = name.bytes();
+    var positions = Vector<usize>.create();
+    for (k in 0..n.length) {
+        if (k == 0 || n[k - 1] == 45u8) {
+            if (!positions.push(k).isOk()) {
+                return null;
+            }
+        }
+    }
+    let variants = 1usize << positions.length;
+    for (v in 0..variants) {
+        var spelled = Vector<u8>.create();
+        if (!spelled.extend(n).isOk()) {
+            return null;
+        }
+        for (k in 0..positions.length) {
+            let at = positions[k];
+            let upper = ((v >> k) & 1) == 1;
+            spelled[at] = if (upper) spelled[at] & 0xdf else spelled[at] | 32u8;
+        }
+        match (trFunctionArgsExact(token, spelled.view())) {
+            Some(a) => { return a; }
+            null => {}
+        }
+    }
+    return null;
+}
+
+/// expandSubjectPlaceholders for a mapping: {{account-hash()}} is the account's name hash (getHash); the import and
+/// leaf remote ones have no value here.
+fn expandAccountFunctions(subject: StringView, account: StringView) -> Result<String, String> {
+    var out = String.create();
+    if (!subject.contains("{{")) {
+        let _ = out.append(subject);
+        return Ok(out);
+    }
+    var first = true;
+    for (token in subject.split(".")) {
+        if (!first) {
+            let _ = out.append(".");
+        }
+        first = false;
+        let t = token.bytes();
+        let l = t.length;
+        let isFunction = l > 4 && t[0] == 123u8 && t[1] == 123u8 && t[l - 2] == 125u8 && t[l - 1] == 125u8;
+        var done = false;
+        if (isFunction) {
+            let names = ["account-hash-import", "account-hash-leaf-remote", "account-hash"];
+            for (k in 0..names.length) {
+                if (done) {
+                    break;
+                }
+                match (accountFnArgs(t, names[k])) {
+                    Some(args) => {
+                        if (args.length > 1 || trTrim(args[0].view()).length != 0) {
+                            return Err(mapText(TR_TOO_MANY, " in ", token));
+                        }
+                        if (k < 2) {
+                            return Err(mapText(TR_NOT_AVAILABLE, " in ", token));
+                        }
+                        let hash = hashSize(account.bytes(), 8);
+                        let _ = out.append(StringView.fromUtf8(hash.view()) ?? "");
+                        done = true;
+                    }
+                    null => {}
+                }
+            }
+        }
+        if (!done) {
+            let _ = out.append(token);
+        }
+    }
+    return Ok(out);
+}
+
+/// transformTokenize: a source's '*' tokens as $1, $2, ... for the destination that keeps the subject.
+fn transformTokenize(subject: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    var n: u64 = 1;
+    var start: usize = 0;
+    for (i in 0..subject.length + 1) {
+        if (i == subject.length || subject[i] == 46u8) {
+            if (start > 0) {
+                out.push(46u8)?;
+            }
+            if (subject[start..i] == "*".bytes()) {
+                out.push(36u8)?;
+                appendDecimal(mut out, n)?;
+                n += 1;
+            } else {
+                out.extend(subject[start..i])?;
+            }
+            start = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+/// processDestinations: the source itself, at the weight left over, unless it is listed (then the rest is lost);
+/// sorted by weight, each weight then added to those before it.
+fn finishTargets(
+    targets: Vector<MapTarget>,
+    src: Slice<u8>,
+    wc: bool,
+    srcListed: bool,
+) -> Result<Vector<MapTarget>, String> {
+    var list = targets;
+    var total: u64 = 0;
+    for (i in 0..list.length) {
+        total += list[i].upTo as u64;
+    }
+    if (total != 100 && !srcListed) {
+        let dest = match (if (wc) transformTokenize(src) else {
+            var d = Vector<u8>.create();
+            match (d.extend(src)) {
+                Ok() => Ok(d),
+                Err(e) => Err(e),
+            }
+        }) {
+            Ok(d) => d,
+            Err(_) => { return Err(copyText("no memory")); }
+        };
+        let tr = match (newSubjectTransform(src, dest.view(), false)) {
+            Ok(Some(t)) => t,
+            Ok(null) => { return Err(copyText("invalid mapping destination")); }
+            Err(e) => { return Err(e.text); }
+        };
+        let left = if (list.length == 0 || total >= 100) 100u8 else truncate<u8>(100 - total);
+        if (list.push(MapTarget { transform: tr, upTo: left }).isErr()) {
+            return Err(copyText("no memory"));
+        }
+    }
+    // A stable sort by weight (slices.SortFunc on equal weights keeps no promise; insertion keeps the order given).
+    for (i in 1..list.length) {
+        var j = i;
+        while (j > 0 && list[j - 1].upTo > list[j].upTo) {
+            list.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    var sum: u8 = 0;
+    for (i in 0..list.length) {
+        list[i].upTo = list[i].upTo + sum;
+        sum = list[i].upTo;
+    }
+    return Ok(list);
+}
+
+/// AddWeightedMappings: the mapping compiled, or nats-server's error for it.
+fn compileMapping(config: borrow MappingConfig, accountName: StringView) -> Result<SubjectMapping, String> {
+    let srcText = expandAccountFunctions(config.src.view(), accountName)?;
+    let src = srcText.view().bytes();
+    if (!isValidSubject(src)) {
+        return Err(copyText("invalid subject"));
+    }
+    let wc = hasWildcard(src);
+    var seen = Vector<String>.create();
+    var weights = Vector<String>.create();
+    var totals = Vector<u64>.create();
+    var targets = Vector<MapTarget>.create();
+    var clusters = Vector<ClusterTargets>.create();
+    for (i in 0..config.dests.length) {
+        let d = borrow config.dests[i];
+        let destText = expandAccountFunctions(d.subject.view(), accountName)?;
+        for (k in 0..seen.length) {
+            if (seen[k].view() == destText.view()) {
+                var e = copyText("duplicate entry for ");
+                let _ = e.append(q(destText.view()).view());
+                return Err(e);
+            }
+        }
+        if (d.weight > 100) {
+            return Err(copyText("individual weights need to be <= 100"));
+        }
+        var found = false;
+        for (k in 0..weights.length) {
+            if (weights[k].view() == d.cluster.view()) {
+                totals[k] = totals[k] + d.weight as u64;
+                if (totals[k] > 100) {
+                    return Err(copyText("total weight needs to be <= 100"));
+                }
+                found = true;
+            }
+        }
+        if (!found) {
+            if (weights.push(copyText(d.cluster.view())).isErr()) {
+                return Err(copyText("no memory"));
+            }
+            if (totals.push(d.weight as u64).isErr()) {
+                return Err(copyText("no memory"));
+            }
+        }
+        match (validateMapping(src, destText.view().bytes())) {
+            Some(e) => { return Err(e.text); }
+            null => {}
+        }
+        let tr = match (newSubjectTransform(src, destText.view().bytes(), false)) {
+            Ok(Some(t)) => t,
+            Ok(null) => { return Err(copyText("invalid mapping destination")); }
+            Err(e) => { return Err(e.text); }
+        };
+        if (seen.push(destText).isErr()) {
+            return Err(copyText("no memory"));
+        }
+        let target = MapTarget { transform: tr, upTo: d.weight };
+        if (d.cluster.view().length() == 0) {
+            if (targets.push(target).isErr()) {
+                return Err(copyText("no memory"));
+            }
+        } else {
+            var at: usize? = null;
+            for (k in 0..clusters.length) {
+                if (at.isNull() && clusters[k].cluster.view() == d.cluster.view()) {
+                    at = k;
+                }
+            }
+            match (at) {
+                Some(k) => {
+                    if (clusters[k].targets.push(target).isErr()) {
+                        return Err(copyText("no memory"));
+                    }
+                }
+                null => {
+                    var one = Vector<MapTarget>.create();
+                    if (one.push(target).isErr()) {
+                        return Err(copyText("no memory"));
+                    }
+                    if (clusters.push(ClusterTargets { cluster: copyText(d.cluster.view()), targets: one }).isErr()) {
+                        return Err(copyText("no memory"));
+                    }
+                }
+            }
+        }
+    }
+    var srcListed = false;
+    for (k in 0..seen.length) {
+        srcListed = srcListed || seen[k].view().bytes() == src;
+    }
+    let main = finishTargets(targets, src, wc, srcListed)?;
+    var finished = Vector<ClusterTargets>.create();
+    loop {
+        let c = match (clusters.pop()) {
+            Some(c) => c,
+            null => { break; }
+        };
+        let t = finishTargets(c.targets, src, wc, srcListed)?;
+        if (finished.push(ClusterTargets { cluster: c.cluster, targets: t }).isErr()) {
+            return Err(copyText("no memory"));
+        }
+    }
+    var srcOwned = Vector<u8>.create();
+    let _ = srcOwned.extend(src);
+    return Ok(SubjectMapping { account: config.account, src: srcOwned, wc: wc, targets: main, clusters: finished });
+}
+
+/// The mapping's error as parseAccountMappings writes it: `Error adding mapping for "<src>" to "<dest>" : <err>`
+/// for a single destination given as a string, `Error adding mapping for "<src>" : <err>` for a list or a map.
+public fn checkMapping(config: borrow MappingConfig, accountName: StringView, plain: bool) -> String? {
+    return match (compileMapping(config, accountName)) {
+        Ok(_) => null,
+        Err(e) => {
+            var s = copyText("Error adding mapping for ");
+            let _ = s.append(q(config.src.view()).view());
+            if (plain && config.dests.length == 1) {
+                let _ = s.append(" to ");
+                let _ = s.append(q(config.dests[0].subject.view()).view());
+            }
+            let _ = s.append(" : ");
+            let _ = s.append(e.view());
+            Some(s)
+        }
+    };
+}
+
+fn mapDestJson(w: borrow mut JsonWriter, t: borrow MapTarget, cluster: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("subject")?;
+    w.string(StringView.fromUtf8(t.transform.destination()) ?? "")?;
+    w.key("weight")?;
+    w.u64(t.upTo as u64)?;
+    if (cluster.length() > 0) {
+        w.key("cluster")?;
+        w.string(cluster)?;
+    }
+    w.endObject()?;
+    return Ok();
+}
+
+/// A configured mapping copied.
+public fn copyMappingConfig(c: borrow MappingConfig) -> MappingConfig {
+    var dests = Vector<MapDestConfig>.create();
+    for (i in 0..c.dests.length) {
+        let d = borrow c.dests[i];
+        let _ = dests.push(
+            MapDestConfig {
+                subject: copyText(d.subject.view()),
+                weight: d.weight,
+                cluster: copyText(d.cluster.view()),
+            },
+        );
+    }
+    return MappingConfig { account: c.account, src: copyText(c.src.view()), dests: dests };
+}
+
+/// A mapping's text, for a reload to tell whether it changed.
+public fn mappingText(c: borrow MappingConfig, into: borrow mut String) {
+    let _ = into.append("M");
+    let _ = into.appendNumber(c.account as u64);
+    let _ = into.append(",");
+    let _ = into.append(c.src.view());
+    for (i in 0..c.dests.length) {
+        let _ = into.append(",");
+        let _ = into.append(c.dests[i].subject.view());
+        let _ = into.append("/");
+        let _ = into.appendNumber(c.dests[i].weight as u64);
+        let _ = into.append("/");
+        let _ = into.append(c.dests[i].cluster.view());
+    }
+    let _ = into.append(";");
+}
+
+impl SubjectMappings {
+    public fn none() -> SubjectMappings => SubjectMappings { list: Vector<SubjectMapping>.create() };
+
+    /// The configured mappings compiled (they were checked when the configuration was read). A source given again
+    /// for an account replaces its mapping in place, as AddWeightedMappings does.
+    public fn compile(configs: borrow Vector<MappingConfig>, accounts: borrow Vector<String>) -> SubjectMappings {
+        var list = Vector<SubjectMapping>.create();
+        for (i in 0..configs.length) {
+            let a = configs[i].account as usize;
+            let name = if (a < accounts.length) accounts[a].view() else "$G";
+            match (compileMapping(borrow configs[i], name)) {
+                Ok(m) => {
+                    var at: usize? = null;
+                    for (k in 0..list.length) {
+                        if (at.isNull() && list[k].account == m.account && list[k].src.view() == m.src.view()) {
+                            at = k;
+                        }
+                    }
+                    match (at) {
+                        Some(k) => { list[k] = m; }
+                        null => { let _ = list.push(m); }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        return SubjectMappings { list: list };
+    }
+
+    /// /accountz's `mappings` for the account (ExtMap): each source, in sorted order as Go writes a map, with its
+    /// destinations' subjects and summed weights, the clusters' after the rest. Nothing when it has none.
+    public fn writeAccountz(borrow this, account: u32, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        var order = Vector<usize>.create();
+        for (i in 0..this.list.length) {
+            if (this.list[i].account == account) {
+                var j = order.length;
+                let _ = order.push(i);
+                while (j > 0 && bytesLess(this.list[i].src.view(), this.list[order[j - 1]].src.view())) {
+                    order.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        }
+        if (order.length == 0) {
+            return Ok();
+        }
+        w.key("mappings")?;
+        w.beginObject()?;
+        for (k in 0..order.length) {
+            let m = borrow this.list[order[k]];
+            w.key(StringView.fromUtf8(m.src.view()) ?? "")?;
+            w.beginArray()?;
+            for (t in 0..m.targets.length) {
+                mapDestJson(w, borrow m.targets[t], "")?;
+            }
+            for (c in 0..m.clusters.length) {
+                for (t in 0..m.clusters[c].targets.length) {
+                    mapDestJson(w, borrow m.clusters[c].targets[t], m.clusters[c].cluster.view())?;
+                }
+            }
+            w.endArray()?;
+        }
+        w.endObject()?;
+        return Ok();
+    }
+
+    /// Whether the account has any mapping (hasMappings).
+    public fn has(borrow this, account: u32) -> bool {
+        for (i in 0..this.list.length) {
+            if (this.list[i].account == account) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The account's mapping sources, which leaf nodes are told of as interest (initLeafNodeSmapAndSendSubs).
+    public fn sources(borrow this, account: u32) -> Result<Vector<Vector<u8>>, AllocError> {
+        var out = Vector<Vector<u8>>.create();
+        for (i in 0..this.list.length) {
+            if (this.list[i].account == account) {
+                var s = Vector<u8>.create();
+                s.extend(this.list[i].src.view())?;
+                out.push(s)?;
+            }
+        }
+        return Ok(out);
+    }
+
+    /// selectMappedSubject: the subject a publish to `subject` goes to, when a mapping of the account takes it (the
+    /// first that matches, in order); empty when the weights left no destination. `cluster` picks a cluster's own
+    /// destinations, when it has them.
+    public fn select(
+        borrow this,
+        account: u32,
+        subject: Slice<u8>,
+        cluster: StringView,
+    ) -> Result<Vector<u8>?, AllocError> {
+        for (i in 0..this.list.length) {
+            let m = borrow this.list[i];
+            if (m.account != account) {
+                continue;
+            }
+            let hit = if (m.wc) isSubsetMatch(subject, m.src.view()) else m.src.view() == subject;
+            if (!hit) {
+                continue;
+            }
+            var pick: usize? = null;
+            for (c in 0..m.clusters.length) {
+                if (m.clusters[c].cluster.view() == cluster) {
+                    pick = c;
+                }
+            }
+            let targets = match (pick) {
+                Some(c) => borrow m.clusters[c].targets,
+                null => borrow m.targets,
+            };
+            if (targets.length == 1 && targets[0].upTo == 100) {
+                return Ok(Some(targets[0].transform.transformSubject(subject)?));
+            }
+            let w = match (Random.below(100)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            for (k in 0..targets.length) {
+                if (w < targets[k].upTo as u64) {
+                    return Ok(Some(targets[k].transform.transformSubject(subject)?));
+                }
+            }
+            return Ok(Some(Vector<u8>.create()));
+        }
+        return Ok(null);
+    }
+}

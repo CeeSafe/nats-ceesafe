@@ -256,7 +256,7 @@ Any problem stops the server before it listens, with exit status 1 and a message
 
 ```text
 nats-ceesafe: server.conf: unknown field "prof_port"
-nats-ceesafe: server.conf: 'mappings' is not supported yet
+nats-ceesafe: server.conf: 'https_port' is not supported yet
 nats-ceesafe: server.conf: invalid lame_duck_duration of 20s, minimum is 30 seconds
 ```
 

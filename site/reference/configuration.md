@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `'mappings' is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `'https_port' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -107,7 +107,7 @@ See [Logging](/guide/running/logging).
 | `resolver` / `account_resolver` / `accounts_resolver` | string or map | none | Where account JWTs come from in operator mode. See [`resolver`](#resolver). |
 | `resolver_preload` | map | none | Account public keys mapped to their JWTs, loaded at startup. |
 | `trusted` / `trusted_keys` | | | **Refused.** Use `operator`. |
-| `mappings` / `maps` | | | **Refused.** Subject mappings are not supported yet. |
+| `mappings` / `maps` | map | none | Subject mappings for the global account (`$G`). See [`mappings`](#mappings). |
 
 ### Other blocks
 
@@ -133,7 +133,7 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | `no_header_support` | Headers are always supported. |
 | `max_traced_msg_len` | |
 | `https`, `https_port`, `http_base_path` | See [Monitoring](#monitoring). |
-| `trusted`, `trusted_keys`, `mappings`, `maps` | See [Security](#security). |
+| `trusted`, `trusted_keys` | See [Security](#security). |
 
 ## authorization
 
@@ -226,7 +226,7 @@ accounts {
 | `exports` | list | Streams and services the account offers. See [exports](#exports). |
 | `imports` | list | Streams and services the account takes from others. See [imports](#imports). |
 | `jetstream` | boolean, string or map | Turn on JetStream for the account, with optional [limits](#account-jetstream-limits). |
-| `mappings` / `maps` | | **Refused.** |
+| `mappings` / `maps` | map | The account's subject mappings. See [`mappings`](#mappings). |
 | `limits` | | **Refused.** |
 | `default_permissions` | | **Refused.** |
 | `nkey` | | **Refused.** |
@@ -274,6 +274,29 @@ account. Every limit defaults to no limit.
 | `disk_max_stream_bytes` / `store_max_stream_bytes` | size | The largest `max_bytes` of one file stream. |
 | `max_ack_pending` | integer | The largest `max_ack_pending` of one consumer. |
 | `cluster_traffic` | | **Refused.** |
+
+## mappings
+
+Subject mappings change the subject a message is published to. The top-level `mappings` block applies to the global
+account, `$G`; an account's own `mappings` block applies to that account. Each key is a source subject (wildcards
+allowed), and its value is one of these:
+
+- **A destination subject:** `"orders.*.*": "orders.{{wildcard(2)}}.{{wildcard(1)}}"`.
+- **A list of weighted destinations:** `"svc": [ {dest: "svc.v1", weight: 90}, {dest: "svc.v2", weight: "10%"} ]`.
+- **One weighted destination, as a map:** `"svc": {dest: "svc.v1", weight: 50}`.
+
+| Key in a destination | Type | Description |
+| --- | --- | --- |
+| `dest` / `destination` | string | The subject the message goes to. Its tokens may be literal, `$n` or a mapping function: `{{wildcard(n)}}`, `{{partition(n, ...)}}`, `{{split(n, sep)}}`, `{{splitFromLeft(n, i)}}`, `{{splitFromRight(n, i)}}`, `{{sliceFromLeft(n, i)}}`, `{{sliceFromRight(n, i)}}`, `{{left(n, i)}}`, `{{right(n, i)}}`, `{{random(n)}}` and `{{account-hash()}}`. |
+| `weight` | integer or string | Required. A percentage from 0 to 100, such as `40` or `"40%"`. The weights of one source may total at most 100. |
+| `cluster` | string | The destination applies only on servers of this cluster. Servers of other clusters use the destinations without a `cluster`. |
+
+When the weights total less than 100, the rest of the messages keep their subject, unless the source subject is
+itself one of the destinations: then the rest are dropped. A client's or leaf node's publish is mapped before its
+publish permission is checked, so a permission names the mapped subject. A service import's request is mapped by
+the exporting account's mappings. Leaf nodes are told of the sources as interest, so that their messages on them
+reach this server to be mapped. With `trace` on, each mapped message has a `<<- [MAPPING <from> -> <to>]` line.
+`/accountz?acc=<name>` lists an account's mappings. A reload that changes a mapping is refused.
 
 ## tls
 

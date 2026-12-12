@@ -46,8 +46,9 @@ An account entry accepts these keys:
 | `exports` | subjects this account shares; see [Exports](#exports) |
 | `imports` | subjects this account takes from others; see [Imports](#imports) |
 | `jetstream` | JetStream for the account: `enabled`, `disabled`, or a map of limits; see [Limits](/guide/jetstream/limits) |
+| `mappings` (or `maps`) | subject mappings for the account's publishes; see [`mappings`](/reference/configuration#mappings) |
 
-`mappings` (and `maps`), `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
+`limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
 as not supported yet. Any other key is refused as unknown.
 
 ## Exports
@@ -198,7 +199,6 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- account `mappings` and top-level `mappings` (subject mapping);
 - account `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
 - export `latency`, `account_token_position` and `allow_trace`;
 - import `share: true` and `allow_trace`;

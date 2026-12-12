@@ -30,7 +30,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `syslog: true`, `-s`, `--syslog` | Refused |
 | `remote_syslog`, `-r`, `--remote_syslog` | Refused |
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
-| `mappings` (and `maps`): subject mapping | Refused |
 | `https`, `https_port`: monitoring over HTTPS | Refused |
 | `http_base_path` | Refused |
 | `write_deadline` | Refused |
@@ -62,7 +61,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| an account's `mappings` (or `maps`) | Refused |
 | an account's `limits` | Refused |
 | an account's `default_permissions` | Refused (the server-wide `default_permissions` works) |
 | an account's `nkey` | Refused |
@@ -74,7 +72,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `$1` references and `{{...}}` functions in import subjects | Refused: `subject mapping functions are not supported yet` |
 | a literal subject imported onto a wildcard subject | Refused |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
-| adding, removing or changing accounts, exports or imports by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
+| adding, removing or changing accounts, exports, imports or subject mappings by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
 | a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
 | a reload that changes `debug` or `trace` | Applied to the server's own lines and to connections opened after it; connections already open keep their setting |
 

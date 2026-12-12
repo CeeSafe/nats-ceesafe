@@ -4817,6 +4817,35 @@ and adjustPingInterval do (`linkPinger` in routes.cee):
 **Kept differences:** configuration warnings are logged as `[WRN]` lines naming the file, where nats-server prints
 them to standard error with the line and column (now in `differences.md`).
 
+**Step 34: subject mappings.** `mappings` (and `maps`) at the top level and in accounts were refused. They now
+work as accounts.go's AddWeightedMappings and selectMappedSubject and opts.go's parseAccountMappings have them
+(`mappings.cee`, on the subject transforms JetStream already had):
+- **Config:** a source subject maps to a destination, a list of weighted destinations or one as a map (`dest` /
+  `destination`, `weight` as a number or `"40%"`, `cluster`). nats-server's errors, word for word: a missing or
+  invalid weight, an unknown field, a source that is not a subject, and AddWeightedMappings' duplicate entries,
+  weights over 100 and invalid destinations (`Error adding mapping for "foo.*" to "bar.{{wildcard(2)}}" : ...`).
+  `{{account-hash()}}` is the account's name hash; the import and leaf-remote variants have no value here.
+- **Weights:** the source itself takes what the weights leave, unless it is listed (then the rest is lost);
+  destinations are sorted by weight and summed, and a random draw out of 100 picks one. A cluster's own
+  destinations apply on its servers.
+- **Where it applies:** a client's publish (NATS, WebSocket, and MQTT, whose publishes go through the same reader)
+  is mapped in the connection's reader before its permission is checked, so permissions name the mapped subject,
+  and traced as `<<- [MAPPING from -> to]`. A leaf node's message is mapped in the router. A service import's
+  request is mapped by the exporting account. Leaf nodes are told of the sources as interest
+  (initLeafNodeSmapAndSendSubs). A message whose mapping left no destination is counted and dropped.
+- **/accountz** lists an account's mappings (ExtMap: sources sorted, each destination's summed weight).
+- **A reload** that changes a mapping is refused with the accounts' message. Subject mappings in account JWTs are
+  still refused.
+
+**Checked:**
+- The probe `release/mappings.py` against nats-server: plain, wildcard, partition and split destinations, 100%,
+  50/50, lossy and kept-remainder weights over 200 messages, cluster-scoped destinations with and without the
+  cluster, a permission that names only the mapped subject, `{{account-hash()}}`, a service import mapped by its
+  exporter, /accountz's mappings, the trace lines, 12 config errors, and a nats-server leaf publishing through a
+  hub with mappings: 17 cases, differing 0.
+- `mapping_tests.cee`; every conformance suite CI runs; check, fmt, and the unit tests, plain and under the alloc
+  sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
