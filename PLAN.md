@@ -4685,7 +4685,8 @@ and a route's `Route connection created` came before its handshake. They now wri
   writes neither for a leaf). `Route connection created` now comes after them, as createRoute writes it.
 
 **The ceetls change behind it:** ceetls PR #40 adds `TlsStream.connectWithinReporting`, the dialing side of
-`acceptWithinReporting`: the certificates a refused server presented.
+`acceptWithinReporting`: the certificates a refused server presented. ceetls is pinned at its merge commit,
+68386a6.
 
 **Checked:**
 - The probe `release/tlslinks.sh` (a hub with TLS on its cluster, gateway and a leaf remote; nats-server peers with a
