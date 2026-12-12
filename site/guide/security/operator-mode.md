@@ -241,15 +241,21 @@ What the server reads from an account JWT:
   limits (`mem_storage`, `disk_storage`, `streams`, `consumer`, `max_ack_pending`, and per-replica tiers). A missing
   `conn` is read as zero connections, as nats-server reads it.
 - **Default permissions**, for users that have none of their own.
+- **Subject mappings**, as in the [`mappings`](/reference/configuration#mappings) block: each source with its
+  weighted destinations (a weight left out is 100) and their clusters. A JWT whose mappings break jwt's rules (a
+  subject that is not one, or weights over 100) makes the account unusable. A claims update whose destination does
+  not compile is answered with `jwt validation failed` and logged, and the account keeps its mappings; in a
+  MEMORY resolver's JWT, such a mapping is logged (`Error adding subject mapping ...`) and left out. A claims update
+  replaces the account's mappings.
 - **Exports and imports**, public or private. A private export is imported with an activation token, which must be
   signed by the exporting account (or one of its signing keys), be within its times and not be revoked by the export.
   `account_token_position` is honoured in JWT exports. An import that is not authorized, or whose subjects do not
   fit, is left out, and the rest of the account works.
 - **Tags** and the account's name, for scoped signing key templates.
 
-An account JWT with subject mappings, external authorization (auth callout), message tracing, latency tracking on an
-export, or `$n` or `{{...}}` mapping functions in an import, is not supported. With a MEMORY resolver the server
-refuses to start (`account JWT <key>: subject mappings are not supported yet`); with a directory resolver the account
+An account JWT with external authorization (auth callout), message tracing, latency tracking on an export, or `$n`
+or `{{...}}` mapping functions in an import, is not supported. With a MEMORY resolver the server refuses to start
+(`account JWT <key>: external authorizations are not supported yet`); with a directory resolver the account
 cannot be used, and a claims update is answered with `jwt validation failed`.
 
 ## User JWTs
@@ -313,7 +319,7 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
 | more than one operator | refused at startup: `only one operator is supported yet` |
 | `trusted`, `trusted_keys` | refused at startup |
-| account JWTs with mappings, auth callout, tracing, export latency, import mapping functions | refused at startup (MEMORY), or the account is unusable (directory) |
+| account JWTs with auth callout, tracing, export latency, import mapping functions | refused at startup (MEMORY), or the account is unusable (directory) |
 | users with `src` or `times` | refused at login |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |
 | a connected client's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |

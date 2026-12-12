@@ -4847,6 +4847,35 @@ work as accounts.go's AddWeightedMappings and selectMappedSubject and opts.go's 
 - `mapping_tests.cee`; every conformance suite CI runs; check, fmt, and the unit tests, plain and under the alloc
   sweep.
 
+**Step 35: subject mappings in account JWTs.** An account JWT with `mappings` was refused (MEMORY) or unusable
+(directory). Now it is read as updateAccountClaims reads it, onto step 34's mappings:
+- **Validation:** jwt's Mapping.Validate (a source or destination that is not a subject, a weight over 100, weights
+  over 100 in all, per cluster and for the rest) makes the account invalid, as verifyAccountClaims' blocking issues
+  do. A weight that does not decode (not a uint8) makes the JWT not decode. A weight left out is 100
+  (WeightedMapping.GetWeight).
+- **A claims update** checks each mapping as AddWeightedMappings would add it (claimValidate's
+  validateAccountClaimMappings): one that does not compile is answered `jwt validation failed` with
+  `mapping "bad.*" -> "bad.{{nope(1)}}": invalid mapping destination: ...` (or `mapping "a": duplicate entry for
+  "b"`), and the account keeps its mappings. An update that is taken replaces the account's mappings, for new
+  connections' settings and the router.
+- **At startup** (a MEMORY preload, or a stored JWT), a mapping that does not compile is logged,
+  `[ERR] Error adding subject mapping "bad.*" for account [<key>/<name>]: ...`, and left out.
+- **Claims answers are logged** as respondToUpdate logs them: `[ERR] <message> - <account> - <error>`, or at debug
+  `<message> - <account>`.
+- `{{account-hash()}}` hashes the account's public key.
+
+/accountz is still built at startup, so with a full resolver an account pushed later is reported as not existing;
+that is the next step.
+
+**Checked:**
+- The probe `release/jwtmappings.sh` against nats-server, with nsc: plain, 50/50, 40%-and-the-rest, wildcard,
+  account-hash and cluster destinations; with the full resolver, a push that removes one mapping and adds another,
+  and a push with a destination that does not compile (refused, logged, the old mappings kept); with RESOLVER=mem,
+  the preloaded JWT with that destination (logged, left out) and /accountz's mappings; with CLUSTER=1, the cluster's
+  destination. Same in each mode, but for /accountz after a push (the next step).
+- `mapping_tests.cee` (jwtMappingsValidate, jwtMappingErrors); every conformance suite CI runs; check, fmt, and the
+  unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

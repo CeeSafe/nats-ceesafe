@@ -86,11 +86,12 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `resolver { interval }`: periodic exchange of JWTs between servers | Accepted, no effect |
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
-| account JWTs with subject mappings, external authorization (auth callout), message tracing, export latency tracking, or mapping functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
+| account JWTs with external authorization (auth callout), message tracing, export latency tracking, or mapping functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
 | user JWTs with `src` or `times` restrictions | Refused at login |
 | user JWTs with `proxy_required` | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
+| after a claims update: `/accountz` | Not done: its accounts, exports, imports and mappings are the ones there were at startup, so an account pushed later is reported as not existing |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
 ### TLS

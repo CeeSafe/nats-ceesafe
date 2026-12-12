@@ -10,8 +10,10 @@
 //   subject, within its times and not revoked by the export.
 // - **An import** that is not authorized, or whose subjects do not map, is left out (nats-server logs it and goes
 //   on). An activation's expiry is kept with the import, which ends with it.
-// - **Features this server does not have** make the config fail: subject mappings, external authorization, message
-//   tracing, latency tracking, and `$n` references in an import's local subject.
+// - **Features this server does not have** make the config fail: external authorization, message tracing, latency
+//   tracking, and `$n` references in an import's local subject.
+// - **Subject mappings** (jwt's Mapping) are read into the account's mappings; Mapping.Validate's problems make the
+//   account invalid.
 
 import json.JsonValue;
 
@@ -146,6 +148,131 @@ fn present(v: (borrow JsonValue)?) -> bool => match (v) {
     }
     null => false,
 };
+
+/// A mapping destination's weight as jwt's WeightedMapping decodes it (a uint8, 0 when left out), or null when it
+/// does not decode.
+fn jwtMapWeight(d: borrow JsonValue) -> u8? {
+    return match (d.get("weight")) {
+        Some(w) => {
+            if (w.isNull()) {
+                Some(0u8)
+            } else {
+                match (w.asI64()) {
+                    Some(n) => checkedTruncate<u8>(n),
+                    null => null,
+                }
+            }
+        }
+        null => Some(0u8),
+    };
+}
+
+/// A destination's `subject` (or `cluster`): "" when left out, null when it is not a string.
+fn jwtMapText(d: borrow JsonValue, cluster: bool) -> StringView? {
+    return match (d.get(if (cluster) "cluster" else "subject")) {
+        Some(v) => if (v.isNull()) Some("") else v.asStr(),
+        null => Some(""),
+    };
+}
+
+/// jwt's Mapping.Validate on an account JWT's `mappings`: whether it has no blocking problem (a source or destination
+/// that is not a subject, a weight over 100, or weights over 100 in all, per cluster and for the rest); null when it
+/// does not decode.
+fn jwtMappingsValid(m: (borrow JsonValue)?) -> bool? {
+    let map = match (m) {
+        Some(v) => v,
+        null => { return Some(true); }
+    };
+    if (map.isNull()) {
+        return Some(true);
+    }
+    let obj = match (map.asObject()) {
+        Some(o) => o,
+        null => { return null; }
+    };
+    var valid = true;
+    for (k in 0..obj.length()) {
+        valid = valid && !jwtSubjectBad(obj.keyAt(k));
+        let list = obj.valueAt(k);
+        if (list.isNull()) {
+            continue;
+        }
+        if (list.asArray().isNull()) {
+            return null;
+        }
+        var clusters = Vector<String>.create();
+        var totals = Vector<u64>.create();
+        var total: u64 = 0;
+        for (i in 0..list.length()) {
+            let d = match (list.at(i)) {
+                Some(x) => x,
+                null => { continue; }
+            };
+            if (d.asObject().isNull()) {
+                return null;
+            }
+            let subject = jwtMapText(d, false) ?? { return null; };
+            let cluster = jwtMapText(d, true) ?? { return null; };
+            let raw = jwtMapWeight(d) ?? { return null; };
+            let weight: u64 = if (raw == 0) 100 else raw as u64;
+            valid = valid && !jwtSubjectBad(subject) && weight <= 100;
+            if (cluster.length() > 0) {
+                var found = false;
+                for (c in 0..clusters.length) {
+                    if (clusters[c].view() == cluster) {
+                        totals[c] = totals[c] + weight;
+                        valid = valid && totals[c] <= 100;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    var name = String.create();
+                    if (name.append(cluster).isErr() || clusters.push(name).isErr() || totals.push(weight).isErr()) {
+                        return null;
+                    }
+                    valid = valid && weight <= 100;
+                }
+            } else {
+                total += weight;
+            }
+        }
+        valid = valid && total <= 100;
+    }
+    return Some(valid);
+}
+
+/// An account JWT's `mappings` (it decodes and validates: jwtMappingsValid), as the account's mappings: each source
+/// with its destinations, a weight left out (0) taken as 100 (WeightedMapping.GetWeight).
+public fn jwtMappingConfigs(nats: borrow JsonValue, account: u32) -> Result<Vector<MappingConfig>, AllocError> {
+    var out = Vector<MappingConfig>.create();
+    let obj = match (nats.get("mappings")) {
+        Some(m) => match (m.asObject()) {
+            Some(o) => o,
+            null => { return Ok(out); }
+        },
+        null => { return Ok(out); }
+    };
+    for (k in 0..obj.length()) {
+        var dests = Vector<MapDestConfig>.create();
+        let list = obj.valueAt(k);
+        for (i in 0..list.length()) {
+            let d = match (list.at(i)) {
+                Some(x) => x,
+                null => { continue; }
+            };
+            let raw = jwtMapWeight(d) ?? 0;
+            var subject = String.create();
+            subject.append(jwtMapText(d, false) ?? "")?;
+            var cluster = String.create();
+            cluster.append(jwtMapText(d, true) ?? "")?;
+            dests.push(MapDestConfig { subject: subject, weight: if (raw == 0) 100 else raw, cluster: cluster })?;
+        }
+        var src = String.create();
+        src.append(obj.keyAt(k))?;
+        out.push(MappingConfig { account: account, src: src, dests: dests })?;
+    }
+    return Ok(out);
+}
 
 fn invalidAccountJwt() -> ConfError {
     var s = String.create();
@@ -304,9 +431,10 @@ fn linkDecodes(item: borrow JsonValue) -> bool {
 /// AccountClaims.Validate's blocking issues, but for its times, which are checked when the account is used.
 /// `Err` for what this server does not support (the config fails); `Ok(false)` for an invalid account.
 public fn accountJwtValid(key: StringView, nats: borrow JsonValue) -> Result<bool, ConfError> {
-    if (present(nats.get("mappings"))) {
-        return Err(unsupported("subject mappings", key));
-    }
+    let mappingsValid = match (jwtMappingsValid(nats.get("mappings"))) {
+        Some(v) => v,
+        null => { return Err(invalidAccountJwt()); }
+    };
     match (nats.get("authorization")) {
         Some(a) => {
             if (present(a.get("auth_users"))) {
@@ -318,7 +446,7 @@ public fn accountJwtValid(key: StringView, nats: borrow JsonValue) -> Result<boo
     if (present(nats.get("trace"))) {
         return Err(unsupported("message traces", key));
     }
-    var valid = true;
+    var valid = mappingsValid;
     // OperatorLimits.Validate: a tier named "" (the flat limits beside tiers are dropped when it decodes).
     match (nats.get("limits")) {
         Some(l) => {

@@ -49,7 +49,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 | **JetStream, the rest:** stream snapshots and restore (alone and clustered), JetStream limits from config and JWTs (with tiers), domains over leaf nodes | done |
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server | done |
-| **Not yet:** auth callout, subject mappings in account JWTs, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
+| **Not yet:** auth callout, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
 
 ## What is refused
 
