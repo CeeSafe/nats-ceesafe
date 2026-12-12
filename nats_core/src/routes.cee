@@ -125,7 +125,7 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
             await Timer.sleep(1000)?;
             continue;
         }
-        match (await dialHost(url.host.view(), url.port)) {
+        match (await routeDial(shared.get(), url.host.view(), url.port)) {
             Ok(stream) => {
                 attempts = 0;
                 connected = true;
@@ -462,10 +462,14 @@ async fn linkLine(
         }
         Err(_) => {}
     }
+    // As net.Conn's RemoteAddr: an IPv6 address in brackets.
+    let shown = StringView.fromUtf8(ip.view()) ?? "";
+    let v6 = shown.contains(":");
     var line = String.create();
     let _ = line.append(level);
-    let _ = line.append(StringView.fromUtf8(ip.view()) ?? "");
-    let _ = line.append(":");
+    let _ = line.append(if (v6) "[" else "");
+    let _ = line.append(shown);
+    let _ = line.append(if (v6) "]:" else ":");
     let _ = line.appendNumber(port as u64);
     let _ = line.append(" - ");
     let _ = line.append(tag);
@@ -596,6 +600,24 @@ async fn dialHost(host: StringView, port: u16) -> Result<AsyncTcpStream, AsyncEr
         Some(e) => Err(e),
         null => await AsyncTcpStream.connect(bareHost(host), port),
     };
+}
+
+/// connectToRoute's dial: one of the host's addresses at random (getRandomIP), and the "Trying to connect" line that
+/// names it. A name that does not resolve has no line: its error is the dial's.
+async fn routeDial(shared: borrow Shared, host: StringView, port: u16) -> Result<AsyncTcpStream, AsyncError> {
+    let address = match (await randomAddress(host, port)) {
+        Ok(a) => a,
+        Err(_) => { return await dialHost(host, port); }
+    };
+    var line = copyText("[DBG] Trying to connect to route on ");
+    let _ = line.append(host);
+    let _ = line.append(":");
+    let _ = line.appendNumber(port as u64);
+    let _ = line.append(" (");
+    let _ = line.append(addressText(address).view());
+    let _ = line.append(")\n");
+    await log(borrow shared.logger, line.view());
+    return await AsyncTcpStream.connectTo(address);
 }
 
 /// Go's error for a listener that could not be opened: "listen tcp <host>:<port>: bind: address already in use", or
@@ -1225,6 +1247,7 @@ async fn routeConnectionBody(
             if (!hello.extend(info.view()).isOk()) {
                 return Err(ServeError.NoMemory);
             }
+            await linkLine(borrow shared.get().logger, "[DBG] ", borrow address, "rid", id, "Route connect msg sent");
             if (!await wire.write(hello.view())) {
                 return Ok(RouteEnd.Closed(String.create()));
             }
@@ -1578,7 +1601,7 @@ async fn routeConnectionBody(
         RouteWire.Tls(s) => { session = s; }
         RouteWire.Ws(_) => { return Ok(RouteEnd.Closed(String.create())); }
     }
-    let _ = await routeTasks(
+    let stale = await routeTasks(
         borrow plain,
         mut session,
         mut parser,
@@ -1596,7 +1619,13 @@ async fn routeConnectionBody(
         if (auto) Some(
             RouteAuto { level: writing.clone(), pingSent: pingSent.clone(), thresholds: copyU64s(borrow thresholds) },
         ) else null,
+        LinkKind.Route,
+        borrow address,
+        "rid",
     );
+    if (match (stale) { Ok(b) => b, Err(_) => false }) {
+        end.reason = copyText("Stale Connection");
+    }
     // The URL it was dialed at, or took on from a solicited duplicate, for its closing line.
     let adopted = routeHostOf(shared.get(), key.view());
     if (adopted.view().length() > 0) {
@@ -1689,6 +1718,7 @@ async fn routeReader(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     unanswered: borrow Arc<AtomicU64>,
+    lastIn: borrow Arc<AtomicU64>,
     auto: borrow (RouteAuto?),
 ) -> Result<void, ServeError> {
     var buffer = Vector<u8>.create();
@@ -1721,6 +1751,18 @@ async fn routeReader(
         ops.clear();
         if (!input.feed(parser, buffer.view()[0..n], mut ops)) {
             break;
+        }
+        // The link's last activity for its ping timer (lastIn): messages, interest or a PING, not a PONG or an INFO.
+        var active = false;
+        for (k in 0..ops.length) {
+            match (borrow ops[k]) {
+                RouteOp.Pong => {}
+                RouteOp.Info(_) => {}
+                _ => { active = true; }
+            }
+        }
+        if (active) {
+            lastIn.get().store(nowNs());
         }
         var cmds = Vector<Cmd>.create();
         var failed = false;
@@ -1914,21 +1956,119 @@ async fn announceUrls(shared: borrow Shared, commands: borrow Channel<Batch>, cl
     }
 }
 
-/// A route's PINGs, every two minutes; with two unanswered, the route ends (routeStale).
-async fn routePinger(
+/// adjustPingInterval's caps: routes ping at least every 30 s (routeMaxPingInterval), gateways every 15 s.
+const ROUTE_MAX_PING_MS: u64 = 30000;
+const GATEWAY_MAX_PING_MS: u64 = 15000;
+
+/// The kind of link a ping timer runs on. A leaf connection is a spoke when it dialed a hub, or when the server that
+/// dialed it said it is a hub: a spoke always sends its PINGs.
+enum LinkKind {
+    Route,
+    Gateway,
+    Leaf(bool),
+}
+
+/// What nats-server's kindString calls the link, in its "Ping Timer" line.
+fn linkKindName(kind: LinkKind) -> StringView => match (kind) {
+    LinkKind.Route => "Router",
+    LinkKind.Gateway => "Gateway",
+    LinkKind.Leaf(_) => "Leafnode",
+};
+
+/// setPingTimer's interval and processPingTimer's ping_max for a link: the block's own when set, else the server's,
+/// with adjustPingInterval's caps for routes and gateways.
+fn linkPingSettings(shared: borrow Shared, kind: LinkKind) -> (u64, u64) {
+    let main = clientSettings(shared, false);
+    var interval = main.get().pingIntervalMs;
+    var maxOut = main.get().maxPingsOut;
+    let mine = match (kind) {
+        LinkKind.Route => shared.cluster.pingIntervalMs,
+        LinkKind.Gateway => shared.gateway.pingIntervalMs,
+        LinkKind.Leaf(_) => shared.leafnodes.pingIntervalMs,
+    };
+    let mineMax = match (kind) {
+        LinkKind.Route => shared.cluster.maxPingsOut,
+        LinkKind.Gateway => shared.gateway.maxPingsOut,
+        LinkKind.Leaf(_) => shared.leafnodes.maxPingsOut,
+    };
+    if (mine > 0) {
+        interval = mine;
+    }
+    if (mineMax > 0) {
+        maxOut = mineMax;
+    }
+    return (capLinkPing(kind, interval), maxOut);
+}
+
+fn capLinkPing(kind: LinkKind, interval: u64) -> u64 => match (kind) {
+    LinkKind.Route => if (interval > ROUTE_MAX_PING_MS) ROUTE_MAX_PING_MS else interval,
+    LinkKind.Gateway => if (interval > GATEWAY_MAX_PING_MS) GATEWAY_MAX_PING_MS else interval,
+    LinkKind.Leaf(_) => interval,
+};
+
+/// A link's ping timer, as nats-server's (setFirstPingTimer, setPingTimer, processPingTimer):
+/// - **The first PING** comes after the shorter of the interval and 1 s (firstPingInterval), plus up to a fifth more
+///   at random; the later ones each interval.
+/// - **Routes, gateways and spoke leaf connections** always send it. A hub's leaf connection skips it while the leaf
+///   was active within the interval (messages, interest or a PING) and a round trip was measured in the last hour.
+/// - **With ping_max PINGs unanswered,** the link is sent `-ERR 'Stale Connection'` and ends; `stale` is set.
+async fn linkPinger(
+    shared: borrow Shared,
+    kind: LinkKind,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     unanswered: borrow Arc<AtomicU64>,
     pingSent: borrow Arc<AtomicU64>,
+    lastIn: borrow Arc<AtomicU64>,
+    stale: borrow Arc<AtomicU64>,
 ) -> Result<void, ServeError> {
+    let (interval, _) = linkPingSettings(shared, kind);
+    let first = capLinkPing(kind, if (interval > 1000) 1000 else interval);
+    var delay = first + match (Random.below(first / 5 + 1)) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
+    var lastPing: u64 = 0;
+    // Whether a PONG came back (c.rtt != 0): until then each firing sends a PING.
+    var measured = false;
+    let always = match (kind) {
+        LinkKind.Leaf(spoke) => spoke,
+        _ => true,
+    };
+    var text = String.create();
+    let _ = text.append(linkKindName(kind));
+    let _ = text.append(" Ping Timer");
     loop {
-        await Timer.sleep(120000)?;
-        if (unanswered.get().load() >= 2) {
+        await Timer.sleep(delay)?;
+        await linkLine(borrow shared.logger, "[DBG] ", address, tag, id, text.view());
+        let (every, maxOut) = linkPingSettings(shared, kind);
+        delay = every;
+        let at = nowNs();
+        measured = measured || (lastPing != 0 && unanswered.get().load() == 0);
+        let needRtt = !measured || at < lastPing || at - lastPing > 3600000000000;
+        let heard = lastIn.get().load();
+        let idle = if (at > heard) at - heard else 0;
+        if (!always && !needRtt && idle < every * 1000000) {
+            var note = String.create();
+            let _ = note.append("Delaying PING due to remote client data or ping ");
+            let _ = note.append(goDurationText(truncate<i64>((idle + 500000000) / 1000000000 * 1000)).view());
+            let _ = note.append(" ago");
+            await linkLine(borrow shared.logger, "[DBG] ", address, tag, id, note.view());
+            continue;
+        }
+        if (unanswered.get().load() + 1 > maxOut) {
+            await linkLine(borrow shared.logger, "[DBG] ", address, tag, id, "Stale Client Connection - Closing");
+            stale.get().store(1);
+            let _ = sendText(out, pending, "-ERR 'Stale Connection'\r\n");
             out.close();
             return Ok();
         }
         let _ = unanswered.get().fetchAdd(1);
-        pingSent.get().store(nowNs());
+        lastPing = at;
+        pingSent.get().store(at);
         if (!sendText(out, pending, "PING\r\n")) {
             return Ok();
         }
@@ -2003,7 +2143,7 @@ async fn implicitRoutes(
 /// An implicit route: tried a few times, not solicited again once it ends.
 async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
     for (attempt in 0..3) {
-        match (await dialHost(url.host.view(), url.port)) {
+        match (await routeDial(shared.get(), url.host.view(), url.port)) {
             Ok(stream) => {
                 let id = shared.get().nextRoute.fetchAdd(1);
                 let again = RouteUrl {
@@ -2133,7 +2273,7 @@ async fn extraRoute(
             continue;
         }
         told = false;
-        match (await dialHost(url.host.view(), url.port)) {
+        match (await routeDial(shared.get(), url.host.view(), url.port)) {
             Ok(stream) => {
                 let id = shared.get().nextRoute.fetchAdd(1);
                 match (await routeConnection(
@@ -2224,7 +2364,18 @@ async fn routeTasks(
     writing: borrow Arc<AtomicU64>,
     pingSent: borrow Arc<AtomicU64>,
     auto: RouteAuto?,
-) -> Result<void, ServeError> {
+    kind: LinkKind,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+) -> Result<bool, ServeError> {
+    let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(nowNs()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let stale = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     match (session) {
         Some(tls) => {
             let inbound = match (Channel<Vector<u8>>.create(64)) {
@@ -2255,11 +2406,26 @@ async fn routeTasks(
                         out,
                         pending,
                         unanswered,
+                        borrow lastIn,
                         borrow auto,
                     ),
                 );
                 scope.spawn(async () => await routeWriter(plain, borrow toPump, out, pending, writing));
-                scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+                scope.spawn(
+                    async () => await linkPinger(
+                        shared,
+                        kind,
+                        address,
+                        tag,
+                        id,
+                        out,
+                        pending,
+                        unanswered,
+                        pingSent,
+                        borrow lastIn,
+                        borrow stale,
+                    ),
+                );
                 scope.spawn(async () => await tlsPump(mut tls, borrow toPump, borrow wirePending, borrow inbound));
             });
         }
@@ -2279,13 +2445,28 @@ async fn routeTasks(
                         out,
                         pending,
                         unanswered,
+                        borrow lastIn,
                         borrow auto,
                     ),
                 );
                 scope.spawn(async () => await routeWriter(plain, null, out, pending, writing));
-                scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+                scope.spawn(
+                    async () => await linkPinger(
+                        shared,
+                        kind,
+                        address,
+                        tag,
+                        id,
+                        out,
+                        pending,
+                        unanswered,
+                        pingSent,
+                        borrow lastIn,
+                        borrow stale,
+                    ),
+                );
             });
         }
     }
-    return Ok();
+    return Ok(stale.get().load() != 0);
 }

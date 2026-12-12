@@ -335,7 +335,9 @@ cluster {
 | `accounts` | list | none | Accounts that get a route of their own. A name may appear once. |
 | `compression` | string, boolean or map | `accept` | Route compression. See [compression](#compression). |
 | `advertise` / `cluster_advertise` | string | none | The `host:port` (or host, with the route port) the other servers are told to reach this one at, instead of the address they see. |
-| `connect_retries`, `connect_backoff`, `ping_interval`, `ping_max` | | | **Ignored.** Routes keep nats-server's defaults. |
+| `ping_interval` | duration | the server's | How often a route is pinged. At most 30 s: a longer interval is taken as 30 s, with a warning. |
+| `ping_max` | integer | the server's | How many pings to a route may go unanswered before it is closed as a stale connection. |
+| `connect_retries`, `connect_backoff` | | | **Ignored.** Routes keep nats-server's defaults. |
 | `write_deadline` / `write_timeout` | | | **Refused.** |
 
 Any other key is an error. See [Clusters (routes)](/guide/clustering/routes).
@@ -386,6 +388,8 @@ gateway {
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
 | `reject_unknown` / `reject_unknown_cluster` | boolean | `false` | Refuse gateway connections from clusters not listed in `gateways`. |
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
+| `ping_interval` | duration | the server's | How often a gateway connection is pinged. At most 15 s: a longer interval is taken as 15 s, with a warning. |
+| `ping_max` | integer | the server's | How many pings to a gateway may go unanswered before its connection is closed as a stale connection. |
 | `connect_retries`, `connect_backoff`, `write_deadline` / `write_timeout` | | | **Ignored.** |
 
 Any other key is an error. See [Gateways](/guide/clustering/gateways).
@@ -418,7 +422,9 @@ leafnodes {
 | `remotes` | list | none | The leaf node connections this server makes. See [remotes](#remotes). |
 | `min_version` / `minimum_version` | | | **Refused.** |
 | `advertise` / `leafnode_advertise` | string | none | The `host:port` (or host, with the leafnode port) leaf nodes are told to reconnect to. |
-| `dial_timeout`, `write_deadline`, `write_timeout`, `ping_interval`, `ping_max` | | | **Ignored.** |
+| `ping_interval` | duration | the server's | How often a leaf node connection is pinged. |
+| `ping_max` | integer | the server's | How many pings to a leaf node may go unanswered before its connection is closed as a stale connection. |
+| `dial_timeout`, `write_deadline`, `write_timeout` | | | **Ignored.** |
 
 Any other key is an error.
 

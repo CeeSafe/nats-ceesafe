@@ -100,6 +100,9 @@ public struct LeafOptions {
     public reconnectMs: u64;
     /// authorization's timeout, in milliseconds (0: not set); /varz reports it.
     public authTimeoutMs: u64;
+    /// ping_interval (ms) and ping_max for its connections (0: the server's).
+    public pingIntervalMs: u64;
+    public maxPingsOut: u64;
 }
 
 /// A remote's URLs to dial (leafNodeCfg's urls and curURL): the configured ones, shuffled unless no_randomize, with
@@ -352,6 +355,8 @@ public fn noLeafnodes() -> LeafOptions => LeafOptions {
     remotes: Vector<LeafRemote>.create(),
     reconnectMs: 1000,
     authTimeoutMs: 0,
+    pingIntervalMs: 0,
+    maxPingsOut: 0,
 };
 
 public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
@@ -387,6 +392,8 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
         remotes: remotes,
         reconnectMs: o.reconnectMs,
         authTimeoutMs: o.authTimeoutMs,
+        pingIntervalMs: o.pingIntervalMs,
+        maxPingsOut: o.maxPingsOut,
     };
 }
 
@@ -1270,6 +1277,8 @@ async fn leafAcceptedBody(
         isolated,
         jsRules.mapDomain,
         LeafzAbout { name: leafName, compression: settled, websocket: false },
+        mut end,
+        tag,
     );
     return Ok();
 }
@@ -1316,6 +1325,8 @@ async fn leafRun(
     isolated: bool,
     mapDomain: bool,
     about: LeafzAbout,
+    end: borrow mut LinkEnd,
+    tag: StringView,
 ) -> Result<u64, ServeError> {
     let reconnect = shared.get().leafnodes.reconnectMs;
     var parser = handshakeParser;
@@ -1416,7 +1427,7 @@ async fn leafRun(
     match (socket) {
         Some(w) => {
             var ws = w;
-            let _ = await leafWsTasks(
+            let stale = await leafWsTasks(
                 mut ws,
                 mut parser,
                 mut input,
@@ -1437,10 +1448,16 @@ async fn leafRun(
                         thresholds: copyU64s(borrow thresholds),
                     },
                 ) else null,
+                LinkKind.Leaf(spoke),
+                borrow address,
+                tag,
             );
+            if (match (stale) { Ok(b) => b, Err(_) => false }) {
+                end.reason = copyText("Stale Connection");
+            }
         }
         null => {
-            let _ = await routeTasks(
+            let stale = await routeTasks(
                 borrow plain,
                 mut session,
                 mut parser,
@@ -1462,7 +1479,13 @@ async fn leafRun(
                         thresholds: copyU64s(borrow thresholds),
                     },
                 ) else null,
+                LinkKind.Leaf(spoke),
+                borrow address,
+                tag,
             );
+            if (match (stale) { Ok(b) => b, Err(_) => false }) {
+                end.reason = copyText("Stale Connection");
+            }
         }
     }
     // handleLeafNodeLoop: the other side found a loop; this server waits 30 s before connecting again.
@@ -1495,7 +1518,18 @@ async fn leafWsTasks(
     writing: borrow Arc<AtomicU64>,
     pingSent: borrow Arc<AtomicU64>,
     auto: RouteAuto?,
-) -> Result<void, ServeError> {
+    kind: LinkKind,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+) -> Result<bool, ServeError> {
+    let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(nowNs()))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let stale = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     let inbound = match (Channel<Vector<u8>>.create(64)) {
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -1529,14 +1563,29 @@ async fn leafWsTasks(
                 out,
                 pending,
                 unanswered,
+                borrow lastIn,
                 borrow auto,
             ),
         );
         scope.spawn(async () => await routeWriter(borrow none, borrow toPump, out, pending, borrow unpacked));
-        scope.spawn(async () => await routePinger(out, pending, unanswered, pingSent));
+        scope.spawn(
+            async () => await linkPinger(
+                shared,
+                kind,
+                address,
+                tag,
+                id,
+                out,
+                pending,
+                unanswered,
+                pingSent,
+                borrow lastIn,
+                borrow stale,
+            ),
+        );
         scope.spawn(async () => await wsLeafPump(wire, borrow toPump, borrow wirePending, borrow inbound, writing));
     });
-    return Ok();
+    return Ok(stale.get().load() != 0);
 }
 
 /// A leaf's CONNECT (sendLeafConnect): this server's id and name, whether it is the hub, its cluster, the compression
@@ -1701,7 +1750,7 @@ async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>
             Some(parsed) => {
                 var url = parsed;
                 let tlsName = leafDialAuth(shared.get(), index, mut url);
-                match (await dialHost(url.host.view(), url.port)) {
+                match (await leafDial(shared.get(), url.host.view(), url.port)) {
                     Ok(stream) => {
                         attempts = 0;
                         connected = true;
@@ -1736,6 +1785,32 @@ async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>
         }
         await Timer.sleep(delay)?;
     }
+}
+
+/// connectToRemoteLeafNode's dial: a host name resolved to one of its addresses at random (getRandomIP), and the
+/// "Trying to connect" line, which names that address too. A name that does not resolve has no line: its error is
+/// the dial's.
+async fn leafDial(shared: borrow Shared, host: StringView, port: u16) -> Result<AsyncTcpStream, AsyncError> {
+    var line = copyText("[DBG] Trying to connect as leafnode to remote server on \"");
+    let _ = line.append(host);
+    let _ = line.append(":");
+    let _ = line.appendNumber(port as u64);
+    let _ = line.append("\"");
+    if (!hostIsIp(host)) {
+        match (await randomAddress(host, port)) {
+            Ok(address) => {
+                let _ = line.append(" (");
+                let _ = line.append(addressText(address).view());
+                let _ = line.append(")\n");
+                await log(borrow shared.logger, line.view());
+                return await AsyncTcpStream.connectTo(address);
+            }
+            Err(_) => { return await dialHost(host, port); }
+        }
+    }
+    let _ = line.append("\n");
+    await log(borrow shared.logger, line.view());
+    return await dialHost(host, port);
 }
 
 /// One connection to a hub (createLeafNode, processLeafnodeInfo for the soliciting side): the hub's INFO; when the
@@ -2045,6 +2120,14 @@ async fn leafSolicitedBody(
     if (!await routeSend(mut wire, level, connect.view())) {
         return Ok(reconnect);
     }
+    await linkLine(
+        borrow shared.get().logger,
+        "[DBG] ",
+        borrow address,
+        if (overWs) "lid_ws" else "lid",
+        id,
+        "Remote leafnode connect msg sent",
+    );
     // The hub's INFO naming the account (connect_info), or its refusal.
     if (infoOnConnect) {
         match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
@@ -2128,6 +2211,8 @@ async fn leafSolicitedBody(
             compression: settled,
             websocket: isWs,
         },
+        mut end,
+        if (overWs) "lid_ws" else "lid",
     );
     return Ok(reconnect);
 }

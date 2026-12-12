@@ -115,12 +115,12 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `cluster { write_deadline }`, `cluster { write_timeout }` | Refused |
-| `cluster { connect_retries, connect_backoff, ping_interval, ping_max }` | Accepted, no effect |
+| `cluster { connect_retries, connect_backoff }` | Accepted, no effect |
 | `cluster { authorization { timeout } }` | Accepted, no effect |
 | `gateway { connect_retries, connect_backoff, write_deadline, write_timeout }` | Accepted, no effect |
 | a gateway's later INFO updates to an inbound gateway | Not done |
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
-| `leafnodes { dial_timeout, write_deadline, write_timeout, ping_interval, ping_max }` | Accepted, no effect |
+| `leafnodes { dial_timeout, write_deadline, write_timeout }` | Accepted, no effect |
 | a leaf remote's `dial_timeout` | Accepted, no effect |
 | `leafnodes { authorization { timeout, proxy_required } }` | Accepted; a leaf node's login has the client authorization timeout |
 

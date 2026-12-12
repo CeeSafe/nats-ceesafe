@@ -4771,13 +4771,51 @@ refused. They are now done, as createLeafNode does them:
 - The probe `release/leaftlsfirst.py`: hub and remote in mixed pairs with nats-server (both TLS first; hub `"auto"`
   with a classic remote; hub `"300ms"` with a TLS-first remote; and the two mismatches), with the side under test
   either way: whether the link forms, and that side's lines, up to the attempt the shutdown cuts off. At ceetls
-  8023f8a: 10 cases, differing 0, on each of three runs. The `tls`, `tlsverify` and `tlsfirst` suites stay at 0. Three debug lines nats-ceesafe doesn't write on any leaf link (`Trying to connect as leafnode
-  to remote server on ...`, `Remote leafnode connect msg sent`, `Leafnode Ping Timer`) are left out of the
-  comparison. They are a gap of their own, not taken up here.
+  8023f8a: 10 cases, differing 0, on each of three runs. The `tls`, `tlsverify` and `tlsfirst` suites stay at 0.
+  Three debug lines nats-ceesafe didn't write on any leaf link (`Trying to connect as leafnode to remote server on
+  ...`, `Remote leafnode connect msg sent`, `Leafnode Ping Timer`) were left out of the comparison; step 33 adds
+  them, and the probe now compares every line.
 - A remote against a listener that never sends anything: `Leafnode connection closed: Read Error` after 1 s, as
   nats-server.
 - `first_info_timeout` and the leaf `handshake_first` values in `leaf_tests.cee` and `conf_tests.cee`.
 - check, fmt, and the unit tests, plain and under the alloc sweep.
+
+**Step 33: ping timers on routes, gateways and leaf nodes.** Links pinged every two minutes and ended after two
+unanswered PINGs, whatever their configuration; `ping_interval` and `ping_max` were ignored in `cluster` and
+`leafnodes` and unknown fields in `gateway`. Now, as client.go's setFirstPingTimer, setPingTimer, processPingTimer
+and adjustPingInterval do (`linkPinger` in routes.cee):
+- **The schedule:** the first PING after the shorter of the interval and 1 s (firstPingInterval), plus up to a fifth
+  more at random; then one each interval. The interval is the block's `ping_interval`, else the server's; routes'
+  is capped at 30 s and gateways' at 15 s, so by default a route pings every 30 s and a gateway every 15 s. A
+  config over the cap gets nats-server's warning (`Cluster 'ping_interval' will reset to 30s which is the max for
+  routes`, and the gateway's).
+- **Who pings:** routes, gateways and spoke leaf connections always do. A hub's leaf connection skips a PING while
+  the leaf was active within the interval (messages, interest or a PING) and a round trip was measured within the
+  hour, with `Delaying PING due to remote client data or ping <d> ago`. "Measured" means a PONG came back
+  (`c.rtt != 0`); the client pinger had taken it as "a PING was sent", and now takes it as nats-server does.
+- **Stale links:** with `ping_max` PINGs unanswered (the block's, else the server's), the link is sent
+  `-ERR 'Stale Connection'` and closes as `Stale Connection`; `routeTasks` reports it to the caller that writes the
+  closing line.
+- **Debug lines:** `<Kind> Ping Timer` (Router, Gateway, Leafnode, Client) at each firing and `Stale Client
+  Connection - Closing`, for links and clients, not MQTT connections, which have no ping timer in nats-server.
+  `Trying to connect to route on <host:port> (<ip:port>)` and `Route connect msg sent` for routes, `Trying to
+  connect as leafnode to remote server on "<host:port>"` (with the address a name resolved to) and `Remote
+  leafnode connect msg sent` for remotes. A remote with a host name now dials one of its addresses at random, as
+  getRandomIP does.
+- **IPv6 peers** in link lines are written in brackets (`[::1]:7422 - lid:3`), as client lines already were.
+
+**Checked:**
+- The probe `release/linkping.py`, the side under test against nats-server, and the same with nats-server on both
+  sides: a route and a gateway at `ping_interval: "2s"`, a leaf hub and a spoke (dialing `localhost`), a fake leaf
+  that never answers (`ping_max: 2`: PING, PING, `-ERR 'Stale Connection'`, closed as `Stale Connection`),
+  clients at 1 s (one answering, one publishing, so `Delaying PING`), and the two cap warnings. 8 cases, differing
+  0 on three runs; counts of timer and dial lines may differ by one at the window's edges.
+- `release/leaftlsfirst.py` with nothing left out: 10 cases, differing 0.
+- Every conformance suite CI runs, differing 0.
+- `linkPingOptions` in `leaf_tests.cee`; check, fmt, and the unit tests, plain and under the alloc sweep.
+
+**Kept differences:** configuration warnings are logged as `[WRN]` lines naming the file, where nats-server prints
+them to standard error with the line and column (now in `differences.md`).
 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
