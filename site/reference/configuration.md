@@ -297,7 +297,7 @@ tls {
 | `ca_file` | string | | The roots used to check the other side's certificate. |
 | `verify` | boolean | `false` | Require and check a client certificate. `verify: optional` is **refused**. |
 | `timeout` | number or duration | `2` seconds | The TLS handshake timeout: seconds as a number, or a duration string. |
-| `handshake_first` (`first`, `immediate`) | boolean, `"auto"` or duration | `false` | Client connections only: clients start TLS before the server's `INFO`. `"auto"` or a duration (default 50 ms with `"auto"`) lets a client that sends nothing by then get the plain `INFO` first. **Refused** in leaf node `tls` blocks; no effect in cluster, gateway, websocket and MQTT blocks, as in nats-server. |
+| `handshake_first` (`first`, `immediate`) | boolean, `"auto"` or duration | `false` | Clients (and, in the `leafnodes` block, leaf nodes) start TLS before the server's `INFO`. `"auto"` or a duration (default 50 ms with `"auto"`) lets one that sends nothing by then get the plain `INFO` first. In a leaf remote's `tls`, the remote starts TLS before reading the hub's `INFO`. No effect in cluster, gateway, websocket and MQTT blocks, as in nats-server. |
 | `min_version` | string | `"1.2"` | The lowest TLS version taken, as a server and as a client: `"1.2"` or `"1.3"`. `"1.0"` and `"1.1"` are refused, as in nats-server. |
 | `insecure` | boolean | `false` | Only in `cluster`, `gateway` and leaf node remote blocks: do not check the other server's certificate chain and name. The server logs a warning. **Refused** in other `tls` blocks. |
 
@@ -455,7 +455,8 @@ Each entry in `remotes` is a map.
 | `disabled` | boolean | `false` | Leave this remote out. |
 | `no_randomize` / `dont_randomize` | boolean | `false` | Dial the URLs in the order given instead of a random order. |
 | `ignore_discovered_servers` | boolean | `false` | Do not dial the URLs the hub lists in its INFO. |
-| `first_info_timeout`, `dial_timeout` | | | **Ignored.** |
+| `first_info_timeout` | duration | `1s` | How long the hub has to send its `INFO`; then the connection is closed (`Read Error`) and dialled again. |
+| `dial_timeout` | | | **Ignored.** |
 | `jetstream_cluster_migrate` / `js_cluster_migrate` | | | **Refused.** |
 | `proxy` | | | **Refused.** |
 

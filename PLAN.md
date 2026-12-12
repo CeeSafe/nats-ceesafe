@@ -4751,6 +4751,34 @@ nats-server honours it there, and the leaf flow is not done.
 - Reload from `false` to `"auto"` to `"300ms"`: the same `Reloaded:` lines as nats-server's.
 - check, fmt, and the unit tests, plain and under the alloc sweep.
 
+**Step 32: leaf nodes' `handshake_first`, and a remote's `first_info_timeout`.** Step 31 left both leaf sides
+refused. They are now done, as createLeafNode does them:
+- **The hub (the `leafnodes` block's `tls`):** the INFO waits for the TLS handshake and goes over it. With a
+  fallback delay, a leaf that sends nothing by then gets the plain INFO first (`firstBytesWithin`, as for clients).
+- **A remote (its `tls`):** it shakes hands as soon as it has dialed, before reading the hub's INFO
+  (leafClientHandshakeIfNeeded). The TLS that otherwise follows a `tls_required` INFO is skipped. There is no
+  fallback on this side, and `ws://`/`wss://` remotes ignore the option, as in nats-server.
+- **`first_info_timeout`** was accepted and ignored, so a remote could wait forever for a hub that never sends an
+  INFO. A remote now gives up after it (default 1 s; 0 means the default), as nats-server's read deadline does, and
+  closes as a `Read Error`. Async.timeout cancels the pending read, which then ends as a peer's close would, so the
+  time taken tells a deadline from a hang-up.
+- **ceetls PR #42 (open):** a ceetls client now fails with `NotTls`/`Handshake(0)` when the server's first record
+  isn't TLS, as Go's does ("first record does not look like a TLS handshake", logged at debug for a leaf). Before
+  it, a TLS-first remote dialing a classic hub logs `alert sent: decode_error` at [ERR]. The pin moves to its merge
+  commit when it lands.
+
+**Checked:**
+- The probe `release/leaftlsfirst.py`: hub and remote in mixed pairs with nats-server (both TLS first; hub `"auto"`
+  with a classic remote; hub `"300ms"` with a TLS-first remote; and the two mismatches), with the side under test
+  either way: whether the link forms, and that side's lines. With nats-ceesafe pinned to PR #42's d5561d9: 10
+  cases, differing 0. Three debug lines nats-ceesafe doesn't write on any leaf link (`Trying to connect as leafnode
+  to remote server on ...`, `Remote leafnode connect msg sent`, `Leafnode Ping Timer`) are left out of the
+  comparison. They are a gap of their own, not taken up here.
+- A remote against a listener that never sends anything: `Leafnode connection closed: Read Error` after 1 s, as
+  nats-server.
+- `first_info_timeout` and the leaf `handshake_first` values in `leaf_tests.cee` and `conf_tests.cee`.
+- check, fmt, and the unit tests, plain and under the alloc sweep.
+
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 

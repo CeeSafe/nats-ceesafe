@@ -101,7 +101,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | `verify: optional` | Refused |
 | `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites` | Refused |
-| `handshake_first` (and `first`, `immediate`) in the `leafnodes` block's or a leaf remote's `tls` | Refused (it works for client connections) |
 | `pinned_certs`, `verify_cert_and_check_known_urls` | Refused |
 | `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` | Refused |
 | `certs`, `certificates` | Refused |
@@ -122,7 +121,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | a gateway's later INFO updates to an inbound gateway | Not done |
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
 | `leafnodes { dial_timeout, write_deadline, write_timeout, ping_interval, ping_max }` | Accepted, no effect |
-| a leaf remote's `first_info_timeout`, `dial_timeout` | Accepted, no effect |
+| a leaf remote's `dial_timeout` | Accepted, no effect |
 | `leafnodes { authorization { timeout, proxy_required } }` | Accepted; a leaf node's login has the client authorization timeout |
 
 ## JetStream

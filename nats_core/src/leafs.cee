@@ -48,6 +48,8 @@ public struct LeafRemote {
     /// leafnode_urls are not dialed.
     public noRandomize: bool;
     public ignoreDiscovered: bool;
+    /// first_info_timeout: how long a dialed hub has to send its INFO (DEFAULT_LEAFNODE_INFO_WAIT: 1 s).
+    public firstInfoMs: u64;
 }
 
 /// A leaf connection's permissions: publish, what may be sent over it; subscribe, what may be taken from it and what
@@ -329,6 +331,7 @@ public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
         wsCompression: r.wsCompression,
         noRandomize: r.noRandomize,
         ignoreDiscovered: r.ignoreDiscovered,
+        firstInfoMs: r.firstInfoMs,
         wsNoMasking: r.wsNoMasking,
     };
 }
@@ -846,11 +849,12 @@ async fn leafAcceptLoop(
 /// compresses (then both sides switch, and this server's INFO goes again, compressed); its CONNECT, checked; the INFO
 /// naming its account; then its operations to the router until it ends.
 async fn leafConnection(
-    stream: AsyncTcpStream,
+    accepted: AsyncTcpStream,
     id: u64,
     shared: Arc<Shared>,
     commands: Channel<Batch>,
 ) -> Result<void, ServeError> {
+    var stream = accepted;
     let _ = stream.setNoDelay(true);
     let address = stream.peerAddress();
     let startNs = nowNs();
@@ -864,14 +868,20 @@ async fn leafConnection(
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    // The INFO in the clear; with TLS, then the handshake (the leaf starts it once it has read tls_required).
-    if (!(await stream.write(info.view())).isOk()) {
-        return Ok();
-    }
     let tls = match (borrow shared.get().leafTls) {
         Some(_) => true,
         null => false,
     };
+    // The INFO in the clear; with TLS, then the handshake (the leaf starts it once it has read tls_required). With
+    // handshake_first, the handshake comes first and the INFO goes over it; with a fallback delay too, a leaf that
+    // sends nothing by then gets the INFO in the clear after all.
+    var tlsFirst = tls && shared.get().leafnodes.tls.handshakeFirst;
+    if (tlsFirst && shared.get().leafnodes.tls.handshakeFirstFallbackMs > 0) {
+        tlsFirst = await firstBytesWithin(mut stream, shared.get().leafnodes.tls.handshakeFirstFallbackMs);
+    }
+    if (!tlsFirst && !(await stream.write(info.view())).isOk()) {
+        return Ok();
+    }
     if (tls) {
         // createLeafNode's line comes before the handshake, then doTLSHandshake's; a failure closes it
         // (TLSHandshakeError), which /connz keeps as closed.
@@ -888,7 +898,13 @@ async fn leafConnection(
             var presented = Vector<Vector<u8>>.create();
             let timeout = shared.get().leafnodes.tls.timeoutMs;
             match (await TlsStream.acceptWithinReporting(stream, config, timeout, mut presented)) {
-                Ok(session) => RouteWire.Tls(session),
+                Ok(session) => {
+                    var secured = RouteWire.Tls(session);
+                    if (tlsFirst && !await secured.write(info.view())) {
+                        return Ok();
+                    }
+                    secured
+                }
                 Err(e) => {
                     await leafHandshakeFailed(
                         shared.get(),
@@ -1864,15 +1880,60 @@ async fn leafSolicitedBody(
             }
         }
     }
+    // handshake_first (leafClientHandshakeIfNeeded before the INFO): the handshake, then the hub's INFO over it.
+    let tlsFirst = !isWs && remote.tls.handshakeFirst;
+    if (tlsFirst) {
+        let tcp = match (wire) {
+            RouteWire.Tcp(s) => s,
+            _ => { return Ok(reconnect); }
+        };
+        let tlsOptions = remote.tls.copy();
+        let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
+            Ok(c) => c,
+            Err(_) => { return Ok(reconnect); }
+        };
+        let session = match (await leafDialTls(
+            tcp,
+            borrow config,
+            tlsName.view(),
+            remote.tls.timeoutMs,
+            borrow shared.get().logger,
+            borrow address,
+            "lid",
+            id,
+            end,
+        )) {
+            Some(s) => s,
+            null => { return Ok(reconnect); }
+        };
+        wire = RouteWire.Tls(session);
+    }
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
     // The hub's later INFOs update this remote's URLs.
     input.leafRemote = truncate<i64>(index);
     var ops = Vector<RouteOp>.create();
     var level: u64 = 0;
-    var info = match (await leafRead(mut wire, mut parser, mut input, mut ops, 0)) {
-        Some(LeafHello.Info(json)) => json,
-        _ => { return Ok(reconnect); }
+    // The hub's INFO, within first_info_timeout (a read deadline on nats-server: its expiry closes the connection
+    // as a Read Error). A websocket's INFO has no deadline there. Async.timeout cancels the read, which then ends as
+    // the peer's close would: the time taken tells them apart.
+    let infoMs = if (isWs) 0 else remote.firstInfoMs;
+    let infoStart = Clock.monotonicNanos();
+    let heard: Result<LeafHello?, ServeError> = if (infoMs == 0) Ok(
+        await leafRead(mut wire, mut parser, mut input, mut ops, 0),
+    ) else await Async.timeout(
+        infoMs,
+        ServeError.Closed,
+        async () => Ok(await leafRead(mut wire, mut parser, mut input, mut ops, 0)),
+    );
+    var info = match (heard) {
+        Ok(Some(LeafHello.Info(json))) => json,
+        _ => {
+            if (infoMs > 0 && Clock.monotonicNanos() - infoStart >= infoMs * 1000000) {
+                end.reason = copyText("Read Error");
+            }
+            return Ok(reconnect);
+        }
     };
     // A leafnode port's INFO has a client id or info_on_connect: anything else is another port.
     let first = match (Json.parse(info.view())) {
@@ -1884,7 +1945,7 @@ async fn leafSolicitedBody(
         return Ok(reconnect);
     }
     // TLS when the hub requires it, the remote has a tls block, or its URL is tls:// (leafClientHandshakeIfNeeded).
-    if (!isWs &&
+    if (!isWs && !tlsFirst &&
         (jsonFlag(borrow first, "tls_required") || remote.tls.enabled || urlText.view().startsWith("tls://"))) {
         let tcp = match (wire) {
             RouteWire.Tcp(s) => s,

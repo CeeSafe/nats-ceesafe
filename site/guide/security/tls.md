@@ -189,7 +189,7 @@ The server then logs `Listening for MQTT clients on tls://0.0.0.0:8883`. See [MQ
 |---|---|---|---|---|---|---|---|---|
 | `cert_file`, `key_file`, `ca_file`, `verify`, `timeout`, `min_version` | yes | yes | yes | refused | yes | yes | yes | yes |
 | `insecure` | refused | yes | yes | refused | refused | yes | refused | refused |
-| `handshake_first` | yes | no effect | no effect | refused | refused | refused | no effect | no effect |
+| `handshake_first` | yes | no effect | no effect | refused | yes | yes | no effect | no effect |
 
 ## Not supported yet
 
@@ -202,8 +202,11 @@ These keys are refused in every `tls` block, with `tls '<key>' is not supported 
 - `certs` and `certificates` (several certificates)
 - `ocsp_peer`, `connection_rate_limit`
 
-Also refused: `handshake_first` in the `leafnodes` block's and leaf remotes' `tls` (nats-server honours it there;
-in the cluster, gateway, websocket and MQTT blocks it has no effect on either server), `tls` in a remote gateway entry, `min_version` in the `leafnodes` block, and the top-level `https`
+`handshake_first` has no effect in the cluster, gateway, websocket and MQTT blocks, on either server. In the
+`leafnodes` block it works as for clients, fallback included. In a leaf remote's `tls`, the remote starts TLS before
+reading the hub's `INFO` (there is no fallback on that side; a `ws://` or `wss://` remote ignores it).
+
+Also refused: `tls` in a remote gateway entry, `min_version` in the `leafnodes` block, and the top-level `https`
 and `https_port` (monitoring over HTTPS). There is no OCSP support: a top-level `ocsp` block is refused as an
 unknown field. See
 [Not supported yet](/reference/not-supported).

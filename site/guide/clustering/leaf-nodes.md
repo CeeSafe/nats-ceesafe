@@ -164,7 +164,8 @@ The URLs are tried in a random order, or in the order given with `no_randomize` 
 dialled again after a connection ends, after the `reconnect` delay, and after a failed dial, after that delay and up
 to as long again. The URLs a hub lists in its INFO (`leafnode_urls`, or its WebSocket URLs for a `ws://` remote) are
 dialled first, with the configured URL's user and password, unless `ignore_discovered_servers` is `true`.
-`first_info_timeout` and `dial_timeout` are accepted and have no effect.
+A hub that sends no `INFO` within `first_info_timeout` (1 second unless set) is hung up on (`Leafnode connection
+closed: Read Error`) and dialled again. `dial_timeout` is accepted and has no effect.
 
 `proxy` and `jetstream_cluster_migrate` (also `js_cluster_migrate`) are refused as not supported yet.
 
