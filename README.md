@@ -37,7 +37,7 @@ store that keeps messages on disk is planned after 1.0.
 
 ## Building
 
-You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.82 (the version CI and the Docker image pin), a C
+You need [ceesafec](https://ceesafe.github.io/CeeSafe/) 0.95.84 (the version CI and the Docker image pin), a C
 compiler, git, and [CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs) checked out next to the directory that holds
 this repository. TLS comes from [ceetls](https://github.com/CeeSafe/ceetls), written in CeeSafe, which the first build
 fetches with git at the commit the manifests name; nothing links OpenSSL.

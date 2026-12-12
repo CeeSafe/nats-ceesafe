@@ -55,7 +55,7 @@ You need:
 
 - **ceesafec**, the CeeSafe compiler. CI pins the version it builds with in
   [.github/workflows/ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml); main builds
-  with v0.95.82, and 1.0.0 was built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
+  with v0.95.84, and 1.0.0 was built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
 - **git**: `ceesafec fetch` takes the TLS library, [ceetls](https://github.com/CeeSafe/ceetls), from GitHub at the
   commit the manifests name.
 - **[CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs)**, checked out beside the directory that holds this

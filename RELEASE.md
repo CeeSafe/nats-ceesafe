@@ -71,7 +71,7 @@ These are the things that stand between this tree and something another person c
    `CEESAFELIBS_COMMIT` in CI; a release would rather have git dependencies on tagged CeeSafeLibs commits (or a
    vendored copy) recorded in `ceesafe.lock`. ceetls is already named by git at one commit and locked. Nothing links
    OpenSSL any more, so there is no system library to find per platform.
-4. **The toolchain.** Pin the `ceesafec` version a release is built with (v0.95.82 now, pinned in CI, docker.yml and the Dockerfile)
+4. **The toolchain.** Pin the `ceesafec` version a release is built with (v0.95.84 now, pinned in CI, docker.yml and the Dockerfile)
    in the README and the release notes.
 5. **The executable.** The package is named `nats_ceesafe`, so a plain `ceesafec build` writes `out/nats_ceesafe`;
    CI and the README build with `-o out/nats-ceesafe`, the released name. `-v` and `--version` print
