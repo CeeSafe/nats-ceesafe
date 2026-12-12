@@ -4975,6 +4975,22 @@ start after a reload changed them. Now, as updateVarzConfigReloadableFields does
 - `varzConfigLoadTimeAndDigest` in monitor_tests.cee; check, fmt, and the unit tests, plain and under the alloc
   sweep.
 
+**Step 40: /varz `http_req_stats`.** The last field step 39 left out between `subscriptions` and `config_load_time`.
+`HttpReqStats` (monitor.cee) holds one atomic count per endpoint nats-server counts and this server serves
+(`/accountz`, `/connz`, `/gatewayz`, `/healthz`, `/jsz`, `/leafz`, `/routez`, `/subsz`, `/varz`), in an `Arc` that
+every copy of the MonitorInfo shares, so a reload or a claims update keeps the counts and the system account's VARZ
+gives them too. As in nats-server's handlers: a GET counts before its reply, so a /varz counts itself; /connz and
+/routez count only once their query is read (a bad `state` or `subs` is a 400 not counted), the others first of all,
+a bad query too; `/subscriptionsz` counts as `/subsz`; `/raftz` and unknown paths are not counted. Only the endpoints
+asked for are listed, in byte order (Go's map keys); `{}` before any.
+
+**Checked:**
+- The probe `release/httpreqstats.py` against nats-server 2.16: 16 requests (each endpoint, bad queries for /connz,
+  /routez and /leafz, the alias, an unknown path, a /varz with a query), then /varz and `$SYS.REQ.SERVER.PING.VARZ`.
+  The statuses, and http_req_stats in both: same.
+- `varzConfigLoadTimeAndDigest` extended (`{}`, then counts in order, an uncounted path); check, fmt, and the unit
+  tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

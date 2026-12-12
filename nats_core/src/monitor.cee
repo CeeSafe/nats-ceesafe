@@ -9,7 +9,7 @@
 // - **No match cache:** /subsz's num_cache, cache_hit_rate, max_fanout and avg_fanout are 0.
 // - **Order of /accountz lists:** accounts, exports and imports in config order; nats-server's come from maps.
 // - **Fewer fields.** /varz leaves out what phase 1 has no part of: go, gomaxprocs, cpu, mem, jetstream,
-//   tls_timeout, write_deadline, http_req_stats, feature_flags, system_account, tls_cert_not_after
+//   tls_timeout, write_deadline, feature_flags, system_account, tls_cert_not_after
 //   and the per-kind stats. A remote gateway's URLs are the configured ones only.
 // - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
 //   system account's internal ones.
@@ -140,6 +140,8 @@ public struct MonitorInfo {
     /// config_digest; empty without a file).
     public configLoadNs: u64;
     public configDigest: String;
+    /// The HTTP requests served, by endpoint (s.httpReqStats); shared by every copy of the information.
+    public httpStats: Arc<HttpReqStats>;
     /// For /accountz: the accounts by name, their imports and exports.
     public accountNames: Vector<String>;
     public links: Imports;
@@ -160,6 +162,47 @@ public struct MonitorInfo {
     public clusterName: String;
     public gateway: GatewayOptions;
     public leafnodes: LeafOptions;
+}
+
+/// The paths nats-server counts in /varz http_req_stats that this server serves, in byte order (the order Go's
+/// encoder gives a map's keys).
+const HTTP_STAT_PATHS: [StringView; 9] =
+    ["/accountz", "/connz", "/gatewayz", "/healthz", "/jsz", "/leafz", "/routez", "/subsz", "/varz"];
+
+/// s.httpReqStats: how many requests each endpoint has had; only those asked for at least once are listed.
+public struct HttpReqStats {
+    counts: Vector<AtomicU64>;
+}
+
+impl HttpReqStats {
+    public fn create() -> Result<HttpReqStats, AllocError> {
+        var counts = Vector<AtomicU64>.create();
+        for (i in 0..HTTP_STAT_PATHS.length) {
+            counts.push(AtomicU64.create(0))?;
+        }
+        return Ok(HttpReqStats { counts: counts });
+    }
+
+    /// One more request for `path` (one of HTTP_STAT_PATHS).
+    public fn count(borrow this, path: StringView) {
+        for (i in 0..HTTP_STAT_PATHS.length) {
+            if (HTTP_STAT_PATHS[i] == path) {
+                let _ = this.counts[i].fetchAdd(1);
+            }
+        }
+    }
+
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        for (i in 0..HTTP_STAT_PATHS.length) {
+            let n = this.counts[i].load();
+            if (n > 0) {
+                field(mut w, HTTP_STAT_PATHS[i], n)?;
+            }
+        }
+        w.endObject()?;
+        return Ok();
+    }
 }
 
 /// The monitoring information in force, for the monitor's requests and the system account's: replaced when a claims
@@ -236,6 +279,7 @@ public fn monitorInfoWithAccounts(old: borrow MonitorInfo, auth: borrow AuthConf
         startNs: old.startNs,
         configLoadNs: old.configLoadNs,
         configDigest: copyText(old.configDigest.view()),
+        httpStats: old.httpStats.clone(),
         accountNames: names,
         links: auth.imports.copy()?,
         mappings: SubjectMappings.compile(borrow auth.mappings, borrow auth.accounts),
@@ -581,6 +625,8 @@ public fn varzJson(
     field(mut w, "out_bytes", s.outBytes)?;
     field(mut w, "slow_consumers", s.slowConsumers)?;
     field(mut w, "subscriptions", s.subscriptions)?;
+    w.key("http_req_stats")?;
+    info.httpStats.get().write(mut w)?;
     textField(mut w, "config_load_time", formatTime(info.configLoadNs).view())?;
     textField(mut w, "config_digest", info.configDigest.view())?;
     if (info.tags.length > 0) {
@@ -1817,6 +1863,23 @@ async fn serveRequest(
         Some(q) => target.sliceFrom(q + 1),
         null => "",
     };
+    // s.httpReqStats: /connz and /routez count a request once its query is read, the others first of all.
+    if (method == "GET") {
+        let stats = info.get().httpStats.get();
+        if (path == "/subscriptionsz") {
+            stats.count("/subsz");
+        } else if (path == "/routez") {
+            if (linkzSubsOf(query).isOk()) {
+                stats.count(path);
+            }
+        } else if (path == "/connz") {
+            if (connzQuery(query).isOk()) {
+                stats.count(path);
+            }
+        } else {
+            stats.count(path);
+        }
+    }
     let now = nowNs();
     let reply = if (method != "GET") {
         response("405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed\n".bytes())
