@@ -33,7 +33,7 @@ Without the time:
 Warnings about the configuration file come first, before the startup banner:
 
 ```text
-[41250] 2026/12/10 09:10:01.817310 [WRN] server.conf: ping_interval should be converted to a duration
+[41250] 2026/12/10 09:10:01.817310 [WRN] server.conf: invalid use of field "ping_interval": ping_interval should be converted to a duration
 ```
 
 ## Options

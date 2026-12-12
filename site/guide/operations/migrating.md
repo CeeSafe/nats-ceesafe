@@ -6,18 +6,25 @@ what to check.
 
 ## 1. Check the configuration
 
-Start nats-ceesafe once with your existing file, on spare ports if the real ones are in use. It reads the same keys
-as nats-server, and refuses at startup any it does not support yet, naming the option:
+Check your existing file with `-t`, which reads it as the server does at start and exits without opening a port. It
+reads the same keys as nats-server, and refuses any it does not support yet, naming the option:
 
 ```sh
-nats-ceesafe -c /etc/nats/nats.conf -p 14222 -m 18222
+nats-ceesafe -t -c /etc/nats/nats.conf
 ```
 
 ```text
 nats-ceesafe: /etc/nats/nats.conf: 'https_port' is not supported yet
 ```
 
-If it reports nothing and logs `Server is ready`, every key in the file is understood. Stop it with Ctrl-C.
+A file that passes prints `configuration file /etc/nats/nats.conf is valid (sha256:...)`, with the digest nats-server
+prints for it. To see the server run with it too, start it once on spare ports if the real ones are in use:
+
+```sh
+nats-ceesafe -c /etc/nats/nats.conf -p 14222 -m 18222
+```
+
+When it logs `Server is ready`, stop it with Ctrl-C.
 
 Flags override the file here as they do for nats-server, so the trial ports above do not change the file. If the
 file enables JetStream, point the trial at a scratch `store_dir`, or leave JetStream off for it, so that it does not
@@ -29,7 +36,6 @@ Common reasons for a refusal, and what to do:
 |---|---|
 | `syslog`, `remote_syslog` | log to a file (`log_file`) or to standard error |
 | `https`, `https_port`, `http_base_path` | serve monitoring over plain `http_port`, bound to loopback or a private network |
-| `-t` on the command line | run the server once, as above, instead |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)
 lists the small behaviours that differ on purpose.

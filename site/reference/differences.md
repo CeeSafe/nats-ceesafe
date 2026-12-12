@@ -33,8 +33,9 @@ characters, but it is random rather than an nkey.
 - **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
   Go picks ChaCha20-Poly1305 for some clients. The `TLS version ..., cipher suite ...` debug line shows the suite.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
-  `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...`. Errors in a
-  file's syntax, its variables and its reading are nats-server's, with the same line numbers.
+  `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...` (and a blank
+  line after the errors). Errors in a file's syntax, its variables and its reading are nats-server's, with the same
+  line numbers.
 - **Configuration warnings** (such as `Cluster 'ping_interval' will reset to 30s which is the max for routes`) have
   nats-server's text, but are logged as `[WRN]` lines naming the file, where nats-server prints them to standard
   error with the line and column before it starts logging.

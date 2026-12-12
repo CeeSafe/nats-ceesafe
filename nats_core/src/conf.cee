@@ -616,3 +616,248 @@ public fn parseFile(path: StringView) -> Result<ConfMap, ConfError> {
     let none = Vector<String>.create();
     return parseWith(text.view(), dir, borrow none, path);
 }
+
+// The config digest: conf.ParseFileWithChecksDigest's configDigest, "sha256:" and the hex of the SHA-256 of
+// encoding/json's Encoder output for the parsed map (keys sorted, HTML characters escaped, a newline at the end).
+// nats-server prints it for -t and gives it as /varz config_digest.
+//
+// Where it differs: a string that is not UTF-8 is "" here (textOf), where Go's encoder writes U+FFFD for each bad
+// byte, so such a file's digest is not nats-server's.
+
+/// configDigest: "sha256:<hex>" for a parsed config.
+public fn configDigest(m: borrow ConfMap) -> Result<String, AllocError> {
+    var json = Vector<u8>.create();
+    confJsonMap(mut json, m)?;
+    json.push(10u8)?;
+    let sum = Sha256.of(json.view());
+    var out = String.create();
+    out.append("sha256:")?;
+    for (i in 0..32) {
+        out.appendHex(sum[i] as u64, 2, false)?;
+    }
+    return Ok(out);
+}
+
+fn confJsonValue(out: borrow mut Vector<u8>, v: borrow ConfValue) -> Result<void, AllocError> {
+    match (v) {
+        ConfValue.Str(s) => { confJsonString(mut out, s.view().bytes())?; }
+        ConfValue.Int(n) => {
+            out.appendNumber(n)?;
+        }
+        ConfValue.Float(f) => { confJsonFloat(mut out, f)?; }
+        ConfValue.Bool(b) => { out.extend((if (b) "true" else "false").bytes())?; }
+        // time.Time's MarshalJSON: RFC 3339, which the Zulu form the parser keeps already is.
+        ConfValue.Time(t) => { confJsonString(mut out, t.view().bytes())?; }
+        ConfValue.Array(items) => {
+            out.push(91u8)?;
+            for (i in 0..items.length) {
+                if (i > 0) {
+                    out.push(44u8)?;
+                }
+                confJsonValue(mut out, items[i])?;
+            }
+            out.push(93u8)?;
+        }
+        ConfValue.Map(m) => { confJsonMap(mut out, m)?; }
+    }
+    return Ok();
+}
+
+/// A map with its keys in byte order, as encoding/json sorts a map's keys.
+fn confJsonMap(out: borrow mut Vector<u8>, m: borrow ConfMap) -> Result<void, AllocError> {
+    var order = Vector<usize>.create();
+    for (i in 0..m.length()) {
+        order.push(i)?;
+    }
+    for (i in 1..order.length) {
+        var j = i;
+        while (j > 0 && m.keyAt(order[j - 1]).compare(m.keyAt(order[j])) > 0) {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    out.push(123u8)?;
+    for (k in 0..order.length) {
+        if (k > 0) {
+            out.push(44u8)?;
+        }
+        confJsonString(mut out, m.keyAt(order[k]).bytes())?;
+        out.push(58u8)?;
+        confJsonValue(mut out, m.valueAt(order[k]))?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// encoding/json's appendString with HTML escaping: \" \\ \b \f \n \r \t, other controls and < > & as \u00XX,
+/// U+2028 and U+2029 as   and  .
+fn confJsonString(out: borrow mut Vector<u8>, b: Slice<u8>) -> Result<void, AllocError> {
+    out.push(34u8)?;
+    var i: usize = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (c == 34u8) {
+            out.extend("\\\"".bytes())?;
+        } else if (c == 92u8) {
+            out.extend("\\\\".bytes())?;
+        } else if (c == 8u8) {
+            out.extend("\\b".bytes())?;
+        } else if (c == 12u8) {
+            out.extend("\\f".bytes())?;
+        } else if (c == 10u8) {
+            out.extend("\\n".bytes())?;
+        } else if (c == 13u8) {
+            out.extend("\\r".bytes())?;
+        } else if (c == 9u8) {
+            out.extend("\\t".bytes())?;
+        } else if (c < 32u8 || c == 60u8 || c == 62u8 || c == 38u8) {
+            out.extend("\\u00".bytes())?;
+            out.appendHex(c as u64, 2, false)?;
+        } else if (c == 0xE2u8 && i + 2 < b.length && b[i + 1] == 0x80u8 &&
+            (b[i + 2] == 0xA8u8 || b[i + 2] == 0xA9u8)) {
+            out.extend((if (b[i + 2] == 0xA8u8) "\\u2028" else "\\u2029").bytes())?;
+            i += 3;
+            continue;
+        } else {
+            out.push(c)?;
+        }
+        i += 1;
+    }
+    out.push(34u8)?;
+    return Ok();
+}
+
+/// encoding/json's floatEncoder: strconv's shortest form, 'f' from 1e-6 up to 1e21 and 'e' outside it, with a
+/// one-digit negative exponent written without its 0 (1e-7, not 1e-07).
+fn confJsonFloat(out: borrow mut Vector<u8>, f: f64) -> Result<void, AllocError> {
+    let negative = f < 0.0 || (f == 0.0 && 1.0 / f < 0.0);
+    let abs = if (negative) -f else f;
+    if (negative) {
+        out.push(45u8)?;
+    }
+    if (abs == 0.0) {
+        out.push(48u8)?;
+        return Ok();
+    }
+    if (abs < 1e17 && abs >= 1e-6) {
+        // The fewest decimals that read back the same: the shortest digits, laid out in 'f'.
+        for (d in 0..30u32) {
+            var trial = String.create();
+            trial.appendFixed(abs, d)?;
+            if ((trial.view().parseFloat<f64>() ?? -1.0) == abs) {
+                out.extend(trial.view().bytes())?;
+                return Ok();
+            }
+        }
+    }
+    // The shortest significant digits and the power of ten of the first: abs = 0.d1d2... * 10^point.
+    var digits = Vector<u8>.create();
+    var point: i64 = 0;
+    if (abs >= 1.0) {
+        var whole = String.create();
+        whole.appendFixed(abs, 0)?;
+        let w = whole.view().bytes();
+        point = truncate<i64>(w.length);
+        for (p in 1..18usize) {
+            // p digits, or p + 1 when the rounding carried (999 → 1000); either way worth 10^(point - p) each.
+            let cand = roundDigits(w, p)?;
+            var text = String.create();
+            text.append(cand.view())?;
+            var k = truncate<i64>(p);
+            while (k < point) {
+                text.append("0")?;
+                k += 1;
+            }
+            if ((text.view().parseFloat<f64>() ?? -1.0) == abs) {
+                if (cand.view().length() > p) {
+                    point += 1;
+                }
+                digits = cand.intoBytes();
+                break;
+            }
+        }
+    } else {
+        var fixed = String.create();
+        fixed.appendFixed(abs, 340)?;
+        let fb = fixed.view().bytes();
+        var zeros: u32 = 0;
+        var at: usize = 2;
+        while (at < fb.length && fb[at] == 48u8) {
+            zeros += 1;
+            at += 1;
+        }
+        for (p in 1..18u32) {
+            var trial = String.create();
+            trial.appendFixed(abs, zeros + p)?;
+            if ((trial.view().parseFloat<f64>() ?? -1.0) == abs) {
+                let tb = trial.view().bytes();
+                // After "0." and the zeros (or one zero fewer, when the rounding carried into them).
+                var s: usize = 2;
+                while (s < tb.length && tb[s] == 48u8) {
+                    s += 1;
+                }
+                point = -(truncate<i64>(s - 2));
+                for (k in s..tb.length) {
+                    digits.push(tb[k])?;
+                }
+                break;
+            }
+        }
+    }
+    // Trailing zeros are not significant.
+    var n = digits.length;
+    while (n > 1 && digits[n - 1] == 48u8) {
+        n -= 1;
+    }
+    let d = digits.view()[0..n];
+    if (abs < 1e21 && abs >= 1.0) {
+        out.extend(d)?;
+        var k = truncate<i64>(n);
+        while (k < point) {
+            out.push(48u8)?;
+            k += 1;
+        }
+        return Ok();
+    }
+    out.push(d[0])?;
+    if (n > 1) {
+        out.push(46u8)?;
+        out.extend(d[1..n])?;
+    }
+    let exponent = point - 1;
+    out.push(101u8)?;
+    out.push(if (exponent < 0) 45u8 else 43u8)?;
+    let e = if (exponent < 0) -exponent else exponent;
+    if (e < 10 && exponent >= 0) {
+        out.push(48u8)?;
+    }
+    out.appendNumber(e)?;
+    return Ok();
+}
+
+/// The first p digits of a decimal integer's digits, rounded half up on the next one (a carry may add a digit).
+fn roundDigits(w: Slice<u8>, p: usize) -> Result<String, AllocError> {
+    var s = Vector<u8>.create();
+    for (i in 0..p) {
+        s.push(if (i < w.length) w[i] else 48u8)?;
+    }
+    if (p < w.length && w[p] >= 53u8) {
+        var i = p;
+        var carry = true;
+        while (carry && i > 0) {
+            i -= 1;
+            if (s[i] == 57u8) {
+                s[i] = 48u8;
+            } else {
+                s[i] += 1u8;
+                carry = false;
+            }
+        }
+        if (carry) {
+            s.insert(0, 49u8)?;
+        }
+    }
+    var out = String.create();
+    out.append(StringView.fromUtf8(s.view()) ?? "")?;
+    return Ok(out);
+}

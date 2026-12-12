@@ -4920,6 +4920,45 @@ import is installed as nats-server installs it (addMappedStreamImportWithClaim, 
 With this, the gaps this section set out to fix are done. What `site/reference/not-supported.md` still lists as
 not done (the subject match cache, stream moves, MQTT log lines and the rest) is larger work, not taken up here.
 
+## After 1.0: the refused list (2026-12-12)
+
+The items of `site/reference/not-supported.md` that are refused today, taken one at a time, smallest first.
+
+**Step 38: `-t` and `--test_reload`.** `-t` was refused. Now it does what nats-server's does (ConfigureOptions with
+CheckConfig, main.go):
+- The file and the flags are read and checked as at start (`optionsFromArguments`: the config, the operator, the
+  system account, the links, the TLS files), then `nats-ceesafe: configuration file <file> is valid (<digest>)` goes
+  to standard error, status 0. No port, log file or store is opened.
+- **The digest** is conf.ParseFileWithChecksDigest's: `sha256:` and the SHA-256 of encoding/json's Encoder output for
+  the parsed map (`configDigest` in conf.cee: keys sorted, `<`, `>`, `&`, U+2028 and U+2029 escaped, floats in
+  strconv's shortest form, `f` from 1e-6 to 1e21 and `e` outside it, a newline at the end). It is kept in
+  `ServerOptions.configDigest`.
+- With `-t`, the file's warnings fail the check (status 1), as ProcessConfigFile's processConfigErr does there; `-t`
+  without `-c` gives `must specify [-c, --config] option to check configuration file syntax`.
+- `--test_reload <file>` (only with `-t`, else `--test_reload can only be used together with -t`): the same flags over
+  that file (prepareReloadOptions), then the reload's own refusal (`reloadRefusal`); a refusal is printed with status
+  3, nats-server's ErrConfigReloadNotSupported, as `CliError.NeedsRestart`. The file's warnings do not fail it.
+- Found on the way: nats-server's configWarningErr writes `invalid use of field "<key>": ` before its reason; ours did
+  not. The duration and MQTT `consumer_replicas` warnings now do (`fieldWarning`); the two `ping_interval will reset`
+  warnings are plain configErrs in Go too.
+
+**Checked:**
+- `tests/fixtures/conf_digest_go.txt`: nats-server's digest of each of the 49 texts of the parser's corpus, and
+  `conf_digest_more_go.txt` of 14 more (floats in both forms, a negative zero, HTML characters, U+2028, a control
+  character), written by tools' `confdigest` (ParseFileWithChecksDigest); `digestsAsNatsServerGivesThem` matches
+  all of them. `checkingTheConfiguration` in reload_tests.cee.
+- The probe `release/checkconfig.sh`, 19 command lines against nats-server 2.16: the digests (with variables, an
+  include, HTML characters, U+2028), missing and broken files, warnings, a TLS file that is not there, and reloads
+  that are allowed, refused, or allowed because a flag overrides the file. Same stderr and status in 15. The other 4
+  are the known difference of option errors: no `<file>:<line>:<col>:`, and no blank line after them.
+- Found on the way too: a TLS certificate, key or CA file that could not be read said `cannot read`; it now gives the
+  system's reason as Go does (`open <file>: no such file or directory`).
+
+- The refusal gate `release/refuse.sh` without `-t`, and with the mapping entries that steps 34 to 37 made work
+  replaced by `{{account-hash()}}` in an import, still refused: 17 refused of 17.
+
+Not done: /varz `config_digest` and `config_load_time` (the monitoring information is not rebuilt on a reload yet).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

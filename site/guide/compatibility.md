@@ -57,7 +57,7 @@ An option nats-ceesafe does not implement stops the server at startup, with an e
 
 ```text
 nats-ceesafe: nats.conf: 'https_port' is not supported yet
-nats-ceesafe: -t (testing the configuration) is not supported yet
+nats-ceesafe: syslog is not supported yet
 ```
 
 A key that nats-server does not know either is refused as nats-server refuses it:
@@ -66,8 +66,8 @@ A key that nats-server does not know either is refused as nats-server refuses it
 nats-ceesafe: nats.conf: unknown field "foo_bar"
 ```
 
-The full list is in [Not supported yet](/reference/not-supported). Starting the server once with your configuration
-is the quickest check.
+The full list is in [Not supported yet](/reference/not-supported). `nats-ceesafe -t -c nats.conf` checks a file without
+starting the server.
 
 ## Kept differences
 

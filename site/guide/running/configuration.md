@@ -143,7 +143,7 @@ Always quote a duration. Without quotes, `2m` is read as a size (2,000,000), and
 count of seconds. For the top-level duration keys an integer is taken as seconds, with a warning in the log:
 
 ```text
-[WRN] server.conf: ping_interval should be converted to a duration
+[WRN] server.conf: invalid use of field "ping_interval": ping_interval should be converted to a duration
 ```
 
 ## Blocks
@@ -276,8 +276,18 @@ nats-ceesafe: open server.conf: no such file or directory
 
 The other errors name the file but not yet the line and column nats-server adds (`server.conf:3:1: ...`).
 
-There is no way yet to check a file without starting the server: `-t` is refused. One way to check a file is to start
-the server with it on a spare port and stop it again.
+To check a file without starting the server, give `-t`. It reads the file and the flags as the server does at start,
+without opening a port or the JetStream store, prints the file's digest (nats-server's, the same for the same file)
+and exits:
+
+```sh
+$ nats-ceesafe -t -c server.conf
+nats-ceesafe: configuration file server.conf is valid (sha256:85c184f0fbeaeb64e4f16f783817c3095b8c86a9cf75e080e2f64bd802af1cbe)
+```
+
+With `-t`, a warning about the file is an error too, as in nats-server. Add `--test_reload <file>` to check as well
+whether a server running with this configuration could reload to that file, or would need a restart (exit status
+3). See the [command line](/reference/command-line#checking-a-configuration).
 
 ## Reloading the file
 

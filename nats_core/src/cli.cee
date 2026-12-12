@@ -3,6 +3,8 @@
 // arguments, so the flags still win over the file, as prepareReloadOptions keeps them.
 //
 //   -c, --config <file>           a config file in nats-server's format (flags override it)
+//   -t                            check the configuration and exit (with -c; the file's digest is printed)
+//   --test_reload <file>          with -t, whether a server running with these options can reload that file
 //   -a, --addr, --net <host>      the address to listen on (default 0.0.0.0)
 //   -p, --port <port>             the client port (default 4222)
 //   -n, --name, --server_name <n> the server name (default: the server ID)
@@ -23,13 +25,16 @@
 //   --ports_file_dir <dir>        write the listeners' URLs to <dir>/<program>_<pid>.ports
 
 public const USAGE: StringView =
-    "usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n]\n";
+    "usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n] [-t [--test_reload file]]\n";
 
 public enum CliError {
     /// Flags that are not nats-ceesafe's, or a value that is not a number.
     Usage,
     /// The config file or the TLS files: the message to print.
     Failed(String),
+    /// -t with --test_reload: the configuration is valid, but changing to it requires a restart (nats-server's
+    /// ErrConfigReloadNotSupported, exit status 3).
+    NeedsRestart(String),
 }
 
 fn cliSwitch(flag: StringView) -> bool => flag == "--tls" || flag == "--tlsverify" || flag == "-js" ||
@@ -88,7 +93,7 @@ public fn optionsFromArguments(
     var c: usize = 0;
     while (c < args.length) {
         let flag = args[c].view();
-        if (cliSwitch(flag)) {
+        if (cliSwitch(flag) || flag == "-t") {
             c += 1;
             continue;
         }
@@ -100,6 +105,10 @@ public fn optionsFromArguments(
                 Ok(m) => m,
                 Err(e) => { return Err(cliFailed(e.text(), "", "")); }
             };
+            match (configDigest(borrow config)) {
+                Ok(d) => { options.configDigest = d; }
+                Err(_) => { return Err(cliFailed("out of memory", "", "")); }
+            }
             match (applyConfig(borrow config, mut options)) {
                 Ok(report) => {
                     for (w in 0..report.warnings.length) {
@@ -124,7 +133,9 @@ public fn optionsFromArguments(
             continue;
         }
         if (flag == "-t") {
-            return Err(cliFailed("-t (testing the configuration) is not supported yet", "", ""));
+            options.checkConfig = true;
+            i += 1;
+            continue;
         }
         if (logSwitch(flag)) {
             applyLogSwitch(flag, mut options.logging)?;
@@ -187,6 +198,8 @@ public fn optionsFromArguments(
                 cliSet(mut r, part.trim());
                 let _ = options.cluster.routes.push(r);
             }
+        } else if (flag == "--test_reload" || flag == "-test_reload") {
+            cliSet(mut options.checkReloadTo, value);
         } else if (flag == "--client_advertise") {
             cliSet(mut options.clientAdvertise, value);
         } else if (flag == "--cluster_advertise") {
@@ -210,6 +223,15 @@ public fn optionsFromArguments(
         }
         i += 2;
     }
+    if (options.checkConfig) {
+        if (options.configFile.view().length() == 0) {
+            return Err(cliFailed("must specify [-c, --config] option to check configuration file syntax", "", ""));
+        }
+        // ProcessConfigFile's warnings are an error when the configuration is checked.
+        if (warnings.length > 0) {
+            return Err(CliError.Failed(warningsText(warnings)));
+        }
+    }
     match (setUpOperator(mut options)) {
         Ok() => {}
         Err(e) => { return Err(cliFailed(e.text(), "", "")); }
@@ -228,5 +250,64 @@ public fn optionsFromArguments(
             Err(e) => { return Err(cliFailed(e.text(), "", "")); }
         }
     }
+    if (options.checkConfig) {
+        if (options.checkReloadTo.view().length() > 0) {
+            checkReload(args, borrow options)?;
+        }
+    } else if (options.checkReloadTo.view().length() > 0) {
+        return Err(cliFailed("--test_reload can only be used together with -t", "", ""));
+    }
     return Ok(options);
+}
+
+/// processConfigErr's text for warnings alone: one per line.
+fn warningsText(warnings: borrow Vector<String>) -> String {
+    var s = String.create();
+    for (w in 0..warnings.length) {
+        if (w > 0) {
+            let _ = s.append("\n");
+        }
+        let _ = s.append(warnings[w].view());
+    }
+    return s;
+}
+
+/// checkReload (-t --test_reload <file>): the options a reload would read, the same flags over that file instead of
+/// the -c one (prepareReloadOptions), and the reload's own refusal (reloadRefusal) when it would be refused.
+fn checkReload(args: borrow Vector<String>, current: borrow ServerOptions) -> Result<void, CliError> {
+    var again = Vector<String>.create();
+    var i: usize = 0;
+    while (i < args.length) {
+        let flag = args[i].view();
+        if (flag == "-t") {
+            i += 1;
+            continue;
+        }
+        if ((flag == "--test_reload" || flag == "-test_reload") && i + 1 < args.length) {
+            i += 2;
+            continue;
+        }
+        var a = String.create();
+        if ((flag == "-c" || flag == "--config") && i + 1 < args.length) {
+            cliSet(mut a, flag);
+            let _ = again.push(a);
+            var file = String.create();
+            cliSet(mut file, current.checkReloadTo.view());
+            let _ = again.push(file);
+            i += 2;
+            continue;
+        }
+        cliSet(mut a, flag);
+        let _ = again.push(a);
+        i += 1;
+    }
+    var warnings = Vector<String>.create();
+    // The file's warnings do not stop it (checkReload's ProcessConfigFile keeps them).
+    var next = optionsFromArguments(borrow again, mut warnings)?;
+    keepSysOnlyUser(current, mut next);
+    match (reloadRefusal(current, borrow next)) {
+        Some(reason) => { return Err(CliError.NeedsRestart(reason)); }
+        null => {}
+    }
+    return Ok();
 }

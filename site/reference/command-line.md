@@ -24,6 +24,8 @@ the [configuration reference](/reference/configuration).
 | Flag | Value | Meaning |
 | --- | --- | --- |
 | `-c`, `--config` | file | Read this configuration file. |
+| `-t` | | Check the configuration and exit; needs `-c`. See [Checking a configuration](#checking-a-configuration). |
+| `--test_reload` | file | With `-t`: check whether a server running with this configuration could reload to this file. |
 | `-a`, `--addr`, `--net` | host | The address the client listener binds to. Default `0.0.0.0`. |
 | `-p`, `--port` | port | The client port. Default `4222`. Must be a number from 0 to 65535. |
 | `-n`, `--name`, `--server_name` | name | The server's name. Default: the server ID. |
@@ -109,12 +111,43 @@ These flags are recognised but not supported yet. Each stops the server with exi
 
 | Flag | Message |
 | --- | --- |
-| `-t` | `-t (testing the configuration) is not supported yet` |
 | `-s`, `--syslog` | `syslog is not supported yet` |
 | `-r`, `--remote_syslog` | `remote syslog is not supported yet` |
 
 Any other flag of nats-server's, such as `--signal`, `--no_advertise`, `--connect_retries`, `-ms` or `--https_port`,
 is not known to this server and gets the usage line.
+
+## Checking a configuration
+
+`-t` reads the file named by `-c` and the other flags as the server does at start, then exits without opening a port,
+the log file or the JetStream store. On success it prints the file's digest to standard error, the SHA-256 that
+nats-server computes for the same file:
+
+```sh
+$ nats-ceesafe -t -c server.conf
+nats-ceesafe: configuration file server.conf is valid (sha256:85c184f0fbeaeb64e4f16f783817c3095b8c86a9cf75e080e2f64bd802af1cbe)
+$ echo $?
+0
+```
+
+As in nats-server, a warning about the file (such as `invalid use of field "ping_interval": ping_interval should be
+converted to a duration`) fails the check with status 1, and `-t` without `-c` is an error:
+`must specify [-c, --config] option to check configuration file syntax`.
+
+`--test_reload <file>` adds a second check: whether a server running with this configuration could reload to `<file>`
+on SIGHUP. The flags apply over that file as they would on the reload. Warnings in it do not fail the check.
+
+```sh
+$ nats-ceesafe -t -c server.conf --test_reload new.conf
+nats-ceesafe: configuration file server.conf is valid (sha256:...)
+nats-ceesafe: configuration file new.conf can be reloaded
+$ nats-ceesafe -t -c server.conf --test_reload other-port.conf
+nats-ceesafe: config reload not supported for Port: old=4222, new=4333
+$ echo $?
+3
+```
+
+`--test_reload` without `-t` is refused: `--test_reload can only be used together with -t`.
 
 ## Usage line and exit status
 
@@ -122,16 +155,17 @@ A flag the server does not know, a flag without its value, or a value that is no
 the usage line to standard error and exits with status 2:
 
 ```text
-usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n]
+usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n] [-t [--test_reload file]]
 ```
 
 There is no help flag. `-h` and `--help` are unknown flags, so they print the usage line too.
 
 | Status | When |
 | --- | --- |
-| `0` | `-v`; or the server shut down normally, after a signal. |
+| `0` | `-v`; `-t` found the configuration valid; or the server shut down normally, after a signal. |
 | `1` | A configuration error or refused setting (`nats-ceesafe: <file>: <message>`), a refused flag, TLS files that cannot be used, a log file that cannot be opened, a pid file that cannot be written, or a client port that cannot be bound. |
 | `2` | The usage line was printed. |
+| `3` | `-t --test_reload`: the configuration is valid, but changing to the other file needs a restart. |
 
 ```sh
 $ nats-ceesafe -c server.conf
