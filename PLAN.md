@@ -5031,6 +5031,16 @@ servers routed to) and `leafnodes` after `total_connections`; `in_client_msgs`, 
   `differences.md` lists. `varzreload.py`, `httpreqstats.py`: same. Check, fmt, the unit tests, plain and under the
   alloc sweep.
 
+**Step 43: /varz's `jetstream` and `cores`.** `jetstream` (between `websocket` and `tls_timeout`) is JetStreamVarz,
+written by the router with statsz's `writeJetStreamVarz`, now with the store directory for /varz (`withDir`), and `{}`
+without JetStream; it rides in the Snapshot as JSON. `cores` (Thread.cpuCount, as statsz has it) follows `uptime`.
+
+**Checked:** /varz of a JetStream server against nats-server 2.16: the `jetstream` object the same but for
+`max_memory` (256 MiB on macOS, a known difference) and `max_storage` (the disk's free space); the fields' places and
+`cores`. `varzfields.py`: now different only in `go`, `mem`, `gomaxprocs`, `cpu`, `feature_flags`,
+`disk_io_wait_stats` and `tls_cert_not_after`. `varzcounts.py`: 52 of 52. Check, fmt, the unit tests, plain and under
+the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
