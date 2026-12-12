@@ -4730,7 +4730,8 @@ give the same lines as before; check, fmt, and the unit tests, plain and under t
 createClient then holds the INFO back: the TLS handshake comes first and the INFO goes over it. With a fallback, the
 server waits that long for any byte from the client; a client that sends nothing gets the plain INFO and shakes
 hands as usual. nats-server reads up to four bytes under a deadline and replays them into the handshake. Here
-`firstBytesWithin` peeks (`AsyncTcpStream.peekNow`, every 2 ms until the delay), so nothing is taken and ceetls's
+`firstBytesWithin` peeks (since ceesafec v0.95.82, `AsyncTcpStream.peek` under `Async.timeout`, which parks until
+bytes arrive; before it, `peekNow` every 2 ms), so nothing is taken and ceetls's
 `acceptWithinReporting` reads the client's hello itself. Without a fallback, startup warns `Clients that are not
 using "TLS Handshake First" option will fail to connect`. A reload notes the two settings when they change, as
 nats-server's tlsHandshakeFirst options do. In the cluster, gateway, websocket and MQTT blocks, nats-server parses the

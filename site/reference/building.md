@@ -8,7 +8,7 @@ a short version, see [Installation](/guide/installation#building-from-source).
 
 | What | Version on main | Where it is pinned |
 |---|---|---|
-| ceesafec | v0.95.80 | `CEESAFE_VERSION` in [ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml), [docker.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/docker.yml) and the [Dockerfile](https://github.com/CeeSafe/nats-ceesafe/blob/main/Dockerfile) |
+| ceesafec | v0.95.82 | `CEESAFE_VERSION` in [ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml), [docker.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/docker.yml) and the [Dockerfile](https://github.com/CeeSafe/nats-ceesafe/blob/main/Dockerfile) |
 | CeeSafeLibs | commit `02964bcd891cc9314694df24bcb07eb40f5fb599` | `CEESAFELIBS_COMMIT` in ci.yml and docker.yml |
 | ceetls (`ceetls_tls`, `ceetls_pkey`) | commit `8023f8ae019c982546fcb2718383c4641e8049c1` | `rev` in nats_core's and conformance's `ceesafe.toml` (and their `ceesafe.lock`) |
 | A C compiler | the system's | `build-essential` on Debian |
@@ -27,7 +27,7 @@ Download it from the [CeeSafe releases](https://github.com/CeeSafe/CeeSafe/relea
 
 ```sh
 mkdir -p "$HOME/.ceesafe/bin"
-curl -fsSL https://github.com/CeeSafe/CeeSafe/releases/download/v0.95.80/ceesafec-linux-x64.tar.gz \
+curl -fsSL https://github.com/CeeSafe/CeeSafe/releases/download/v0.95.82/ceesafec-linux-x64.tar.gz \
   | tar xz -C "$HOME/.ceesafe/bin"
 export PATH="$HOME/.ceesafe/bin:$PATH"
 ceesafec --version
@@ -131,7 +131,7 @@ docker buildx build \
   -t nats-ceesafe .
 ```
 
-The compiler version is the build argument `CEESAFE_VERSION` (default `v0.95.80`). The build stage runs
+The compiler version is the build argument `CEESAFE_VERSION` (default `v0.95.82`). The build stage runs
 `out/nats-ceesafe --version`, so a binary that does not start fails the build.
 
 ## Repository layout
