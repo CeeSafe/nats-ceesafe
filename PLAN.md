@@ -4762,16 +4762,16 @@ refused. They are now done, as createLeafNode does them:
   INFO. A remote now gives up after it (default 1 s; 0 means the default), as nats-server's read deadline does, and
   closes as a `Read Error`. Async.timeout cancels the pending read, which then ends as a peer's close would, so the
   time taken tells a deadline from a hang-up.
-- **ceetls PR #42 (open):** a ceetls client now fails with `NotTls`/`Handshake(0)` when the server's first record
-  isn't TLS, as Go's does ("first record does not look like a TLS handshake", logged at debug for a leaf). Before
-  it, a TLS-first remote dialing a classic hub logs `alert sent: decode_error` at [ERR]. The pin moves to its merge
-  commit when it lands.
+- **ceetls PR #42:** a ceetls client now fails with `NotTls`/`Handshake(0)` when the server's first record isn't
+  TLS, as Go's does ("first record does not look like a TLS handshake", logged at debug for a leaf). Before it, a
+  TLS-first remote dialing a classic hub logged `alert sent: decode_error` at [ERR]. ceetls is pinned at its merge
+  commit, 8023f8a.
 
 **Checked:**
 - The probe `release/leaftlsfirst.py`: hub and remote in mixed pairs with nats-server (both TLS first; hub `"auto"`
   with a classic remote; hub `"300ms"` with a TLS-first remote; and the two mismatches), with the side under test
-  either way: whether the link forms, and that side's lines. With nats-ceesafe pinned to PR #42's d5561d9: 10
-  cases, differing 0. Three debug lines nats-ceesafe doesn't write on any leaf link (`Trying to connect as leafnode
+  either way: whether the link forms, and that side's lines, up to the attempt the shutdown cuts off. At ceetls
+  8023f8a: 10 cases, differing 0, on each of three runs. The `tls`, `tlsverify` and `tlsfirst` suites stay at 0. Three debug lines nats-ceesafe doesn't write on any leaf link (`Trying to connect as leafnode
   to remote server on ...`, `Remote leafnode connect msg sent`, `Leafnode Ping Timer`) are left out of the
   comparison. They are a gap of their own, not taken up here.
 - A remote against a listener that never sends anything: `Leafnode connection closed: Read Error` after 1 s, as

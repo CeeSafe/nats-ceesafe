@@ -10,7 +10,7 @@ a short version, see [Installation](/guide/installation#building-from-source).
 |---|---|---|
 | ceesafec | v0.95.80 | `CEESAFE_VERSION` in [ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml), [docker.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/docker.yml) and the [Dockerfile](https://github.com/CeeSafe/nats-ceesafe/blob/main/Dockerfile) |
 | CeeSafeLibs | commit `02964bcd891cc9314694df24bcb07eb40f5fb599` | `CEESAFELIBS_COMMIT` in ci.yml and docker.yml |
-| ceetls (`ceetls_tls`, `ceetls_pkey`) | commit `b68a2c63ecc36229f15f363affd58ecbac2f8126` | `rev` in nats_core's and conformance's `ceesafe.toml` (and their `ceesafe.lock`) |
+| ceetls (`ceetls_tls`, `ceetls_pkey`) | commit `8023f8ae019c982546fcb2718383c4641e8049c1` | `rev` in nats_core's and conformance's `ceesafe.toml` (and their `ceesafe.lock`) |
 | A C compiler | the system's | `build-essential` on Debian |
 
 1.0.0 itself was built with ceesafec v0.95.66, and with CeeSafeLibs' `tls` and `pkey` over OpenSSL 3 (see
