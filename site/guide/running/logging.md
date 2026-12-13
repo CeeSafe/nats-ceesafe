@@ -94,6 +94,10 @@ subscription is removed. A payload follows its message as `MSG_PAYLOAD`, with th
 [TRC] 127.0.0.1:54074 - cid:1 - "demo" - <-> [DELSUB 1]
 ```
 
+A traced `CONNECT` keeps its secrets out of the log, as nats-server's does: the values of `pass`, `auth_token`,
+`nkey`, `sig` and `proxy_sig` are written as `[REDACTED]`, as in
+`<<- [CONNECT {"user":"demo","pass":"[REDACTED]"}]`.
+
 Each line names the connection: its address and port, then its kind and number (`cid` for clients, `wid` for
 WebSocket clients, `mid` and `mid_ws` for MQTT clients). After the `CONNECT`, the client's name, and its account and
 user when it has them, are added in quotes.

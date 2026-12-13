@@ -5247,7 +5247,26 @@ sweep.
 
 Seen while checking, not syslog's: nats-server writes `"pass":"[REDACTED]"` in a traced CONNECT
 (removeSecretsFromTrace), where this server writes the password; it also has a debug line `Created system account:
-"$SYS"` and traces its system account's own publications (`ACCOUNT - <<- [PUB ...]`). Next: step 55.
+"$SYS"` and traces its system account's own publications (`ACCOUNT - <<- [PUB ...]`). The first two: step 55.
+
+**Step 55: a traced CONNECT's secrets, and the system account's debug line.** traceIn passes a CONNECT through
+removeSecretsFromTrace (trace.cee). It replaces client.go's two patterns, applied in turn, each value becoming
+`[REDACTED]`. prefixAuthPat: `auth_token` or `pass` and the fewest non-space bytes after them (so `password` and
+`passport` too). exactAuthPat: `proxy_sig`, `nkey` or `sig` at the start or after a byte that is not a word's.
+Each is followed by `"?\s*[:=]\s*"?`, the value running to `"`, `,`, CR, LF or `}`. A hand-written matcher, as
+lib/std has no regular expressions. SetDefaultSystemAccount's `[DBG] Created system account: "$SYS"` is logged
+after the banner when $SYS is made at start: no system_account, no account by that name, no no_system_account
+(ServerOptions.systemAccountCreated, set by setUpSystemAccount). Not done: nats-server traces the system account's
+own publications (`ACCOUNT - <<- [PUB $SYS...]`); this server does not (differences.md).
+
+**Checked:** unit test `redactsAsNatsServer` holds the 44 cases of nats-server's own TestRemovePassFromTrace,
+TestRemoveAuthTokenFromTrace and TestRemoveNKeyFromTrace (log_test.go, v2.15.3), each with its expected output, all
+passing. The probe `release/redact.py` against nats-server 2.16 runs eight CONNECTs with -DV: user and password,
+spaces around the colon, token, `password` and `passport`, nkey and sig, names that contain the keys, empty values,
+no secrets: 8 of 8 the same. The system account's line from both servers with no accounts (logged), and not with
+system_account "$SYS", an account named $SYS, no_system_account or system_account naming another account; with
+JetStream, after the banner in both. logging.md describes the redaction. Check, fmt, the unit tests, plain and under
+the alloc sweep.
 
 ## Later phases
 

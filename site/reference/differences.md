@@ -71,6 +71,8 @@ characters, but it is random rather than an nkey.
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
+- **The system account's own messages** (its events and replies, which nats-server traces as `ACCOUNT - <<- [PUB
+  $SYS...]`) are not traced.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
 - **Routes, gateways and leaf nodes** write nats-server's lines as each link opens, registers and closes, when a
   dial fails, and around each TLS handshake. Their other lines differ, and there are no other debug or trace lines
