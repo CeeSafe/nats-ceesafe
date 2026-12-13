@@ -62,7 +62,7 @@ This page lists every key the server reads from a configuration file, block by b
 | `http` | string or integer | | `host:port` or a port for the monitoring listener. Sets the monitoring host and port together. |
 | `https` | | | **Refused.** HTTPS monitoring is not supported yet. |
 | `https_port` | | | **Refused.** |
-| `http_base_path` | | | **Refused.** |
+| `http_base_path` | string | `""` | A prefix for every monitoring endpoint, normalized as nats-server does (`mon`, `/mon/` and `/a/../mon` all mean `/mon`). `/varz` shows it as written. A reload cannot change it. |
 
 See [Monitoring and the system account](/guide/running/monitoring) and [Monitoring endpoints](/reference/monitoring).
 
@@ -132,7 +132,7 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | `reconnect_error_reports` | |
 | `no_header_support` | Headers are always supported. |
 | `max_traced_msg_len` | |
-| `https`, `https_port`, `http_base_path` | See [Monitoring](#monitoring). |
+| `https`, `https_port` | See [Monitoring](#monitoring). |
 | `trusted`, `trusted_keys` | See [Security](#security). |
 
 ## authorization

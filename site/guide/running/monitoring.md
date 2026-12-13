@@ -32,8 +32,10 @@ The log confirms it:
 [INF] Starting http monitor on 127.0.0.1:8222
 ```
 
-The monitor speaks plain HTTP only. `https`, `https_port` and `http_base_path` are not supported yet and stop the
-server at startup:
+`http_base_path` serves every endpoint under a prefix, as nats-server does: with `http_base_path: /mon`, `/varz` is
+at `/mon/varz` and the index page is at `/mon`. Anything outside the prefix is `404`.
+
+The monitor speaks plain HTTP only. `https` and `https_port` are not supported yet and stop the server at startup:
 
 ```text
 nats-ceesafe: nats.conf: 'https_port' is not supported yet

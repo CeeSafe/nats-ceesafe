@@ -5118,6 +5118,22 @@ header that is not JSON, the system account's own, from a non-system account; NS
 cluster of two, and the same cluster mixed each way (nats-ceesafe asking nats-server and the reverse): 45 of 45
 the same. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 48: `http_base_path`, the index page, and clean paths.** `http_base_path` is read and no longer refused. The
+endpoints are served under normalizeBasePath of it (rooted, path.Clean'ed, empty meaning `/`), as path.Join(base,
+endpoint) registers them: the base itself is the index page, a path outside the base or `<base>/` is 404, and
+`/varz`'s `http_base_path` is the value as written. A reload that changes it fails as nats-server's does, "config
+reload not supported for HTTPBasePath: old=…, new=…". The index page (HandleRoot) is served at the base, counted
+as `/` in `http_req_stats`: the same links, relative to the base, to the endpoints nats-ceesafe serves, with its
+own name and source in place of nats-server's NATS logo and link (a difference in differences.md). A path that
+is not clean gets Go's ServeMux 307 to cleanPath of it, the query kept, with http.Redirect's body for GET.
+
+**Checked:** the probe `release/basepath.py` against nats-server 2.16: six base paths (`mon`, `/mon/`, `/a/../mon`,
+`/a/b`, empty, `/`), seventeen request paths each (the root, endpoints in and out of the base, trailing slashes,
+`//`, `..`, case), status, content type, Location and the kind of body, then `/varz`'s `http_base_path` and
+`http_req_stats`: 108 of 108 the same. A reload changing the base: the same error line. httpreqstats 3/3,
+varzreload 19/19. Unit tests `cleanPathAsNetHttp` and `basePathNormalized`. Check, fmt, the unit tests, plain and
+under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

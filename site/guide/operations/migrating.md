@@ -35,7 +35,7 @@ Common reasons for a refusal, and what to do:
 | Refused | What to do |
 |---|---|
 | `syslog`, `remote_syslog` | log to a file (`log_file`) or to standard error |
-| `https`, `https_port`, `http_base_path` | serve monitoring over plain `http_port`, bound to loopback or a private network |
+| `https`, `https_port` | serve monitoring over plain `http_port`, bound to loopback or a private network |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)
 lists the small behaviours that differ on purpose.

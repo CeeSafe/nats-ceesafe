@@ -11,19 +11,21 @@ and [nats_core/src/router.cee](https://github.com/CeeSafe/nats-ceesafe/blob/main
 | Where | Setting |
 |---|---|
 | Command line | `-m <port>`, `--http_port <port>` |
-| Config file | `http_port: <port>`, `monitor_port: <port>`, `http: "<host>:<port>"` |
-| Refused at startup | `https`, `https_port`, `http_base_path` |
+| Config file | `http_port: <port>`, `monitor_port: <port>`, `http: "<host>:<port>"`, `http_base_path: <prefix>` |
+| Refused at startup | `https`, `https_port` |
 
 Without a host, the monitor listens on all interfaces (`0.0.0.0`).
 
 ## HTTP endpoints
 
 All endpoints answer `GET` only; any other method gets `405 Method Not Allowed`. An unknown path gets
-`404 page not found`. A parameter with a value that does not parse gets `400 Bad Request` with Go's error text (for
+`404 page not found`. With `http_base_path`, the endpoints are under the prefix and the index page is the prefix
+itself. A path that is not clean (`//`, `/./`, `/../`) gets a `307` to its clean form, as Go's HTTP server sends it. A parameter with a value that does not parse gets `400 Bad Request` with Go's error text (for
 example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are ignored.
 
 | Endpoint | Parameters read | Notes |
 |---|---|---|
+| `/` (the base path) | none | An HTML index with a link to each endpoint below. |
 | `/healthz` | none | Always `{"status":"ok"}` while the server runs. nats-server's `js-enabled-only` and similar options are not read. |
 | `/varz` | none | Identity, settings and counters. `version` is the protocol version (`2.16.0`), not nats-ceesafe's own. `config_digest` is the configuration file's digest, the one `-t` prints. A reload updates `config_load_time`, `config_digest` and the limits (`ping_interval`, `ping_max`, `auth_timeout`, `max_control_line`, `max_payload`). `http_req_stats` counts the requests each endpoint has had, as nats-server counts them. |
 | `/connz` | `subs` (`1`/`true`: subjects; `detail`: sid, queue, messages), `sort` (`cid`, `start`, `subs`, `pending`, `msgs_to`, `msgs_from`, `bytes_to`, `bytes_from`, `last`, `idle`, `uptime`, `rtt`, and with `state=closed`, `stop` and `reason`), `offset`, `limit` (default 1024), `cid`, `acc`, `user`, `mqtt_client`, `auth` (`authorized_user`, `account`, `issuer_key`), `state` (`open`, `closed`, `any`/`all`) | Clients and leaf nodes, not routes or gateways. Closed connections are the last `max_closed_clients` (10,000) to close, with `stop` and `reason`, their subscriptions as they were, and the user a refused login tried. With `auth`, the `jwt`, `name_tag` and `tags` fields are not given. Bad values get nats-server's 400 text. |
@@ -35,8 +37,7 @@ example `strconv.Atoi: parsing "x": invalid syntax`). Parameters not listed are 
 | `/gatewayz` | `gw_name`, `accs`, `acc_name`, `subs` (`1`/`true`, `detail`) | This cluster's gateway (`name`, `host`, `port`), `outbound_gateways` by remote cluster (`configured`, `connection`) and `inbound_gateways` (a list per remote cluster). With `accs` or `acc_name`, each account: always `Interest-Only` (this server switches every account at once, as nats-server does), and on outbound connections the interest heard (`num_subs`, `num_queue_subs`, the subscriptions with `subs`). `host` is the listen host as configured (`0.0.0.0` when none), where nats-server gives one of the machine's addresses. |
 | `/raftz` | `acc`, `group` | The Raft groups of the account (the system account by default), or one group. `404 No Raft nodes registered` when the server has no Raft group, as on a single server. |
 
-Not served: `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz`, `/profilez` and the
-index page at `/`.
+Not served: `/accstatz`, `/stacksz`, `/ipqueuesz`, `/expvarz` and `/profilez`.
 
 ## System account requests
 

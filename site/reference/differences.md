@@ -93,6 +93,8 @@ characters, but it is random rather than an nkey.
 - **JWT exports in `/accountz`** are listed without their token settings.
 - **A cluster name adopted after start** (from peers) is not in the events' server object; the name configured, or
   made up at start, is.
+- **The index page** (`/`, or the base path) links to the endpoints nats-ceesafe serves, with nats-ceesafe's name
+  and source. It has no NATS logo, and no links to `/accstatz` or `/debug/vars`, which are not served.
 - **HTTP.** The monitoring listener serves one request per connection (`Connection: close`) and answers `GET` only.
 
 ## Timing

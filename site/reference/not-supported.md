@@ -30,7 +30,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `remote_syslog`, `-r`, `--remote_syslog` | Refused |
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
 | `https`, `https_port`: monitoring over HTTPS | Refused |
-| `http_base_path` | Refused |
 | `write_deadline` | Refused |
 | `proxy_protocol` | Refused |
 | `connect_error_reports`, `reconnect_error_reports` | Refused |
@@ -171,7 +170,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Item | Status |
 |---|---|
-| `/stacksz`, `/ipqueuesz`, `/accstatz`, `/debug/vars`, and the `/` index page | Not served (404) |
+| `/stacksz`, `/ipqueuesz`, `/accstatz`, `/debug/vars` | Not served (404) |
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
