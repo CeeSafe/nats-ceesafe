@@ -79,6 +79,9 @@ characters, but it is random rather than an nkey.
   zone has them.
 - **An integer just before `]` in a list** (`[5]`, `[1, 2]`) is read; nats-server's lexer stops there with
   `Expected an array value terminator "," or an array terminator "]"`. A space before the `]` is read by both.
+- **Several operators, a directory resolver and no system account** stop the start with `using nats based account
+  resolver - the system account needs to be specified in configuration or the operator jwt`; nats-server checks
+  only the first operator for it and crashes when the resolver starts.
 - **A PROXY header cut short.** With `proxy_protocol`, a connection that sends part of a header's first six bytes and
   then closes is closed when the header's time is up (10 s), with an `i/o timeout` warning; nats-server notices the
   end at once and says `unexpected EOF`.

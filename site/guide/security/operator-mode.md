@@ -125,14 +125,23 @@ operator: "/etc/nats/operator.jwt"      # a file holding the operator JWT
 operator: eyJ0eXAiOiJKV1Qi...           # or the JWT itself
 ```
 
-`operators` is accepted as the key's name too, and the value may be a list, but it must hold exactly one operator
-(`only one operator is supported yet`). The JWT must be a self-signed operator JWT.
+`operators`, `root_operators`, `root_operator`, `roots` and `root` are accepted as the key's name too. The value may
+be a list of operators, files or JWTs:
 
-With an operator, the configuration may not define users (`operators do not allow users to be configured
-directly`), tokens, or accounts (`operators do not allow Accounts to be configured directly`), nor `trusted_keys`
-(`conflicting options for 'TrustedKeys' and 'TrustedOperators'`).
+```text
+operators: ["/etc/nats/o1.jwt", "/etc/nats/o2.jwt"]
+```
 
-At startup the server logs the operator, as nats-server does:
+Each JWT must be a self-signed operator JWT. With several operators, accounts signed by any of them are trusted, each
+by its own rules (its signing keys, its `strict_signing_key_usage`). Claims updates to a directory resolver are
+checked against the first operator only, as nats-server checks them.
+
+With an operator, the configuration may not define a list of users (`operators do not allow users to be configured
+directly`) or accounts (`operators do not allow Accounts to be configured directly`), nor `trusted_keys`
+(`conflicting options for 'TrustedKeys' and 'TrustedOperators'`). A single `user` and `password`, or a `token`, is
+allowed, as nats-server allows it, but no one can log in with it.
+
+At startup the server logs each operator, as nats-server does:
 
 ```text
 [INF] Trusted Operators
@@ -145,12 +154,18 @@ At startup the server logs the operator, as nats-server does:
 
 The warning comes when no system account is named.
 
+A reload cannot change the operators: `config reload not supported for TrustedOperators: old=[...], new=[...]`,
+with each operator's claims as indented JSON, as nats-server prints them. The same operators in another order are
+no change.
+
 The operator JWT's settings that the server honours:
 
 - **Signing keys.** Accounts signed by any of them are trusted.
-- **`strict_signing_key_usage`.** Accounts must be signed by a signing key, not by the operator's own key.
-- **`system_account`.** Used when the configuration does not name one. If both name one, they must be the same
-  (`system_account in config and operator JWT must be identical`).
+- **`strict_signing_key_usage`.** Accounts must be signed by a signing key, not by the operator's own key, and the
+  users of such an account must be signed by one of the account's signing keys, not by the account's own key.
+- **`system_account`.** With one operator, used when the configuration does not name one; with several, only the
+  configuration names it. When the configuration names one and an operator names one too, the configuration's must
+  be one of the operators' (`system_account in config and operator JWT must be identical`).
 - **`assert_server_version`.** The server refuses to start if it requires a later version than `2.16.0`, the
   NATS server version this server reports.
 
@@ -362,7 +377,6 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 |---|---|
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
-| more than one operator | refused at startup: `only one operator is supported yet` |
 | account JWTs with auth callout, tracing, export latency, account scoped functions in imports | refused at startup (MEMORY), or the account is unusable (directory) |
 | users with `src` or `times` | refused at login |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |

@@ -110,7 +110,7 @@ See [Logging](/guide/running/logging).
 | `reconnect_error_reports` | integer | `1` | The same, for a link that was connected before. |
 | `no_header_support` | boolean | `false` | Turn message headers off, as nats-server does. Every INFO and CONNECT says `headers: false`. A client's HPUB closes its connection, and `no_responders` is refused with `-ERR 'no responders requires headers support'`. Other servers send their messages here without headers. A reload cannot change it. |
 | `no_system_account` / `no_system` / `no_sys_acc` | boolean | `false` | Run without a system account. |
-| `operator` / `operators` | string or list | none | Operator mode: the operator JWT, or the path of a file holding it. A list may hold only one operator. See [Operator mode and JWTs](/guide/security/operator-mode). |
+| `operator` / `operators` | string or list | none | Operator mode: the operator JWT, or the path of a file holding it, or a list of them. `root_operators`, `root_operator`, `roots` and `root` are other names for it. A reload cannot change it. See [Operator mode and JWTs](/guide/security/operator-mode). |
 | `resolver` / `account_resolver` / `accounts_resolver` | string or map | none | Where account JWTs come from in operator mode. See [`resolver`](#resolver). |
 | `resolver_preload` | map | none | Account public keys mapped to their JWTs, loaded at startup. |
 | `trusted` / `trusted_keys` | string or list | none | Operator public keys whose account JWTs are trusted, without an operator JWT. Not with `operator`, nor with a directory resolver. A reload cannot change them. See [Trusted keys](/guide/security/operator-mode#trusted-keys). |

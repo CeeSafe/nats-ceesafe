@@ -5381,6 +5381,53 @@ mem), jwtimports and leaflimit the same. Unit tests `trustedKeysParse`, `trusted
 ("Trusted keys", the start lines, no system account), configuration, monitoring, authentication, not-supported,
 differences. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 59: more than one operator, and strict signing for users.** `operator` takes a list, as opts.go reads it.
+It also answers to `root_operators`, `root_operator`, `roots` and `root`. The errors are `error parsing operators:
+unsupported type <T>` for the value and `... *conf.token where string is expected` for an entry. An operator file's
+error now names the config file first, as a configErr does.
+
+setUpOperator reads each JWT, then validateTrustedOperators:
+- Users lists are refused. A single user, password or token is allowed but never checked (as in nats-server).
+- With one operator, its system_account fills the config's. A named one must be an operator's when any operator
+  names one.
+- Each operator's assert_server_version is checked.
+
+OperatorTrust now carries:
+- `trusted`: Go's TrustedKeys. Each operator's own key unless it is strict, and its signing keys; trusted_keys too.
+  Accounts are trusted by these.
+- `strictKeys`: the strict operators' signing keys (strictSigningKeyUsage). An account issued by one has
+  `ownKeySigns` false, so its own key signs no user. This was a gap for one operator too: such users were accepted.
+- `key`, `signingKeys` and `strict` stay the first operator's, which the directory resolver's claims requests check
+  (getOperatorKeys).
+
+The start lists every operator.
+
+Reload:
+- `operator` is no longer pinned. It is compared as diffOptions compares TrustedOperators: sorted by issuer, each
+  printed as its claims' MarshalIndent (the JWT payload re-indented, goIndentJson).
+- Adding operators to a server without them is the TrustedKeys refusal, with the keys they bring.
+- A reload's system account error now comes after the changes the reload refuses (optionsForReload), as nats-server
+  resolves the account only when it applies the reload.
+- Multi-line reload errors are one log entry: the logger's LOG_CONTINUE byte keeps a newline inside its entry.
+
+Kept difference: several operators with a directory resolver and no system account. nats-server checks only the first
+operator and then crashes in DirAccResolver.Start. We refuse the config with the single-operator message.
+
+**Checked:** the probe `release/operators.py` against nats-server 2.16, 24 cases, 24 the same. The fixtures are
+operators O and O2 with accounts A and B, and O3, whose signing key issues C. C's own key signs W and its signing key
+W2; `release/strictop` re-signs O3 as strict. Each case compares what U, V, W and W2 get, /varz's system_account and
+the lines:
+- Two and three operators, inline and as files, `root_operators`, a list of one, O3 alone, strict and not.
+- The system account: the second operator's, none, neither operator's.
+- A directory resolver.
+- With trusted_keys, a single user, a users list, a bool, a bool in the list, a missing file, no resolver.
+- Reloads: the same operators, one added, removed, reordered.
+
+trusted.py 25/25; conformance operator 14/0, links 13/0 (MEMORY and directory), scoped 12/0, accounts 8/0, core
+36/0; jwtmappings (full, mem), jwtimports, leaflimit the same. Unit tests `operatorListsParse` and
+`claimsIndentedAsGo`. Docs: operator mode, configuration, not-supported, differences. Check, fmt, the unit tests,
+plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -160,22 +160,39 @@ fn operatorToken(text: StringView) -> Result<Vector<u8>, ConfError> {
     }
 }
 
-/// configureResolver and the preloads: the operator, then each account. Without an operator, trusted_keys alone
+/// configureResolver and the preloads: the operators, then each account. Without an operator, trusted_keys alone
 /// (processTrustedKeys) trust accounts the same way; nothing without either.
 public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfError> {
-    if (options.operatorJwt.view().length() == 0) {
+    if (options.operatorJwts.length == 0) {
         return setUpTrustedKeys(mut options);
     }
-    let token = operatorToken(options.operatorJwt.view())?;
-    let op = match (decodeJwt(token.view())) {
-        Ok(j) => j,
-        Err(e) => { return Err(opError("error parsing operator JWT: ", e.view())); }
-    };
-    if (op.kind.view() != "operator" || op.issuer.view() != op.subject.view()) {
-        return Err(opError("error parsing operator JWT: not a self-signed operator JWT", ""));
+    // readOperatorJWT, each in order.
+    var operators = Vector<Jwt>.create();
+    var payloads = Vector<String>.create();
+    for (i in 0..options.operatorJwts.length) {
+        // A configErr: the config file's name comes first, as with the other errors of its keys.
+        let token = match (operatorToken(options.operatorJwts[i].view())) {
+            Ok(t) => t,
+            Err(e) => { return Err(inConfigFile(options.configFile.view(), e.text())); }
+        };
+        pushed(payloads.push(jwtPayloadText(token.view())))?;
+        let op = match (decodeJwt(token.view())) {
+            Ok(j) => j,
+            Err(e) => {
+                let text = opError("error parsing operator JWT: ", e.view());
+                return Err(inConfigFile(options.configFile.view(), text.text()));
+            }
+        };
+        if (op.kind.view() != "operator" || op.issuer.view() != op.subject.view()) {
+            return Err(inConfigFile(
+                options.configFile.view(),
+                "error parsing operator JWT: not a self-signed operator JWT",
+            ));
+        }
+        pushed(operators.push(op))?;
     }
-    if (options.auth.users.length > 0 ||
-        options.auth.user.view().length() > 0 || options.auth.token.view().length() > 0) {
+    // validateTrustedOperators: users and nkeys lists; a single user, password or token is allowed (and unused).
+    if (options.auth.users.length > 0) {
         return Err(opError("operators do not allow users to be configured directly", ""));
     }
     if (options.auth.accounts.length > 1) {
@@ -191,100 +208,190 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     if (options.trustedKeys.length > 0) {
         return Err(opError("conflicting options for 'TrustedKeys' and 'TrustedOperators'", ""));
     }
-    // validateTrustedOperators: the system account, from the config or else the operator's JWT, the same in both
-    // when both name one; and one there must be for a directory resolver, whose requests are the system account's.
-    let opNats = op.claims.get("nats");
-    let opSystem = match (opNats) {
-        Some(n) => match (n.get("system_account")) {
-            Some(v) => v.asStr() ?? "",
-            null => "",
-        },
-        null => "",
-    };
+    // The system account: with one operator, its JWT's when the config names none (opts.go). Then
+    // validateTrustedOperators: a named one must be an operator's when any operator names one; and one there must be
+    // for a directory resolver, whose requests are the system account's.
+    if (operators.length == 1 && options.systemAccount.view().length() == 0) {
+        let named = operatorText(borrow operators[0], "system_account");
+        if (named.view().length() > 0) {
+            pushed(options.systemAccount.append(named.view()))?;
+        }
+    }
     if (options.systemAccount.view().length() > 0) {
-        if (opSystem.length() > 0 && opSystem != options.systemAccount.view()) {
+        var foundSys = false;
+        var foundNonEmpty = false;
+        for (i in 0..operators.length) {
+            let named = operatorText(borrow operators[i], "system_account");
+            foundNonEmpty = foundNonEmpty || named.view().length() > 0;
+            foundSys = foundSys || named.view() == options.systemAccount.view();
+        }
+        if (foundNonEmpty && !foundSys) {
             return Err(opError("system_account in config and operator JWT must be identical", ""));
         }
-    } else if (opSystem.length() > 0) {
-        options.systemAccount.clear();
-        pushed(options.systemAccount.append(opSystem))?;
     } else if (directory) {
+        // nats-server checks the first operator only, and with several operators and none named it crashes when the
+        // resolver starts; this server refuses them all alike.
         return Err(opError(
             "using nats based account resolver - the system account needs to be specified in configuration or the operator jwt",
             "",
         ));
     }
     // assert_server_version: an operator that expects a later server.
-    let wanted = match (opNats) {
-        Some(n) => match (n.get("assert_server_version")) {
-            Some(v) => v.asStr() ?? "",
-            null => "",
-        },
-        null => "",
-    };
-    if (wanted.length() > 0) {
-        match (versionProblem(op.subject.view(), wanted, PROTOCOL_VERSION)) {
-            Some(e) => { return Err(e); }
-            null => {}
+    for (i in 0..operators.length) {
+        let wanted = operatorText(borrow operators[i], "assert_server_version");
+        if (wanted.view().length() > 0) {
+            match (versionProblem(operators[i].subject.view(), wanted.view(), PROTOCOL_VERSION)) {
+                Some(e) => { return Err(e); }
+                null => {}
+            }
         }
     }
-    var trust = OperatorTrust { key: ownText(op.subject.view()), signingKeys: Vector<String>.create(), strict: false };
-    // strict_signing_key_usage: accounts must be signed by one of the operator's signing keys, not by its own key.
-    var strict = false;
-    match (op.claims.get("nats")) {
-        Some(n) => {
-            strict = match (n.get("strict_signing_key_usage")) {
-                Some(v) => v.asBool() ?? false,
-                null => false,
-            };
-            trust.signingKeys = match (strings(n.get("signing_keys"))) {
-                Ok(list) => list,
-                Err(_) => { return Err(opError("out of memory", "")); }
-            };
+    // The trust: the first operator's for claims requests; TrustedKeys and the strict signing keys from all.
+    var trust = OperatorTrust {
+        key: ownText(operators[0].subject.view()),
+        signingKeys: Vector<String>.create(),
+        strict: false,
+        trusted: Vector<String>.create(),
+        strictKeys: Vector<String>.create(),
+    };
+    for (i in 0..operators.length) {
+        var signing = Vector<String>.create();
+        var strict = false;
+        match (operators[i].claims.get("nats")) {
+            Some(n) => {
+                signing = match (strings(n.get("signing_keys"))) {
+                    Ok(list) => list,
+                    Err(_) => { return Err(opError("out of memory", "")); }
+                };
+                strict = match (n.get("strict_signing_key_usage")) {
+                    Some(v) => v.asBool() ?? false,
+                    null => false,
+                };
+            }
+            null => {}
         }
-        null => {}
+        if (!strict) {
+            pushed(trust.trusted.push(ownText(operators[i].subject.view())))?;
+        }
+        for (k in 0..signing.length) {
+            pushed(trust.trusted.push(ownText(signing[k].view())))?;
+            if (strict) {
+                pushed(trust.strictKeys.push(ownText(signing[k].view())))?;
+            }
+            if (i == 0) {
+                pushed(trust.signingKeys.push(ownText(signing[k].view())))?;
+            }
+        }
+        if (i == 0) {
+            trust.strict = strict;
+        }
     }
     if (directory) {
         storeDirectory(mut options)?;
         options.resolverDirShown = goAbsPath(options.resolverDir.view());
     }
-    trust.strict = strict;
     let none = Vector<String>.create();
     buildJwtAccounts(mut options, borrow trust, directory, borrow none)?;
     options.auth.operator = trust;
-    options.operatorBanner = operatorBanner(borrow op, options.systemAccount.view().length() == 0)?;
+    options.operatorBanner = operatorBanner(borrow operators, options.systemAccount.view().length() == 0)?;
+    // Sorted by issuer, as imposeOrder sorts TrustedOperators before a reload compares them.
+    options.operatorClaims = Vector<String>.create();
+    var used = Vector<bool>.create();
+    for (i in 0..operators.length) {
+        pushed(used.push(false))?;
+    }
+    for (n in 0..operators.length) {
+        var best: usize? = null;
+        for (i in 0..operators.length) {
+            if (!used[i]) {
+                best = match (best) {
+                    Some(b) => if (operators[i].issuer.view().compare(operators[b].issuer.view()) < 0) i else b,
+                    null => i,
+                };
+            }
+        }
+        let b = best ?? 0;
+        used[b] = true;
+        pushed(options.operatorClaims.push(ownText(payloads[b].view())))?;
+    }
     return Ok();
 }
 
-/// Start's lines about the operator: "Trusted Operators", its audience, name, issue and expiry times, and the
-/// warning when no system account is named.
-fn operatorBanner(op: borrow Jwt, noSystem: bool) -> Result<String, ConfError> {
-    let audience = match (op.claims.get("aud")) {
-        Some(v) => v.asStr() ?? "",
-        null => "",
-    };
-    var b = String.create();
-    var q = Vector<u8>.create();
-    goQuoteFull(mut q, audience.bytes());
-    pushed(b.append("[INF] Trusted Operators\n[INF]   System  : "))?;
-    pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
-    q.clear();
-    goQuoteFull(mut q, op.name.view().bytes());
-    pushed(b.append("\n[INF]   Operator: "))?;
-    pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
-    pushed(b.append("\n[INF]   Issued  : "))?;
-    pushed(b.append(goLocalTime(op.issuedAt).view()))?;
-    pushed(b.append("\n[INF]   Expires : "))?;
-    if (op.expires == 0) {
-        pushed(b.append("Never"))?;
-    } else {
-        pushed(b.append(goLocalTime(op.expires).view()))?;
+/// An error about a key of the config file, with the file's name first (without Go's line and column).
+fn inConfigFile(file: StringView, message: StringView) -> ConfError {
+    if (file.length() == 0) {
+        return opError(message, "");
     }
-    pushed(b.append("\n"))?;
+    var s = String.create();
+    let _ = s.append(file);
+    let _ = s.append(": ");
+    let _ = s.append(message);
+    return ConfError { message: s };
+}
+
+/// A text field of an operator JWT's `nats` claims, or "".
+fn operatorText(op: borrow Jwt, field: StringView) -> String => match (op.claims.get("nats")) {
+    Some(n) => match (n.get(field)) {
+        Some(v) => ownText(v.asStr() ?? ""),
+        null => String.create(),
+    },
+    null => String.create(),
+};
+
+/// Start's lines about the operators: "Trusted Operators", then each one's audience, name, issue and expiry times,
+/// and the warning when no system account is named.
+fn operatorBanner(operators: borrow Vector<Jwt>, noSystem: bool) -> Result<String, ConfError> {
+    var b = String.create();
+    pushed(b.append("[INF] Trusted Operators\n"))?;
+    for (i in 0..operators.length) {
+        let op = borrow operators[i];
+        let audience = match (op.claims.get("aud")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        };
+        var q = Vector<u8>.create();
+        goQuoteFull(mut q, audience.bytes());
+        pushed(b.append("[INF]   System  : "))?;
+        pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
+        q.clear();
+        goQuoteFull(mut q, op.name.view().bytes());
+        pushed(b.append("\n[INF]   Operator: "))?;
+        pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
+        pushed(b.append("\n[INF]   Issued  : "))?;
+        pushed(b.append(goLocalTime(op.issuedAt).view()))?;
+        pushed(b.append("\n[INF]   Expires : "))?;
+        if (op.expires == 0) {
+            pushed(b.append("Never"))?;
+        } else {
+            pushed(b.append(goLocalTime(op.expires).view()))?;
+        }
+        pushed(b.append("\n"))?;
+    }
     if (noSystem) {
         pushed(b.append("[WRN] Trusted Operators should utilize a System Account\n"))?;
     }
     return Ok(b);
+}
+
+/// A JWT's claims, the JSON its second part holds, as text ("" when it does not decode).
+fn jwtPayloadText(token: Slice<u8>) -> String {
+    var out = String.create();
+    var part = 0;
+    var from: usize = 0;
+    for (i in 0..token.length + 1) {
+        if (i == token.length || token[i] == 46) {
+            if (part == 1) {
+                match (base64Part(token[from..i])) {
+                    Some(bytes) => { let _ = out.append(StringView.fromUtf8(bytes.view()) ?? ""); }
+                    null => {}
+                }
+                return out;
+            }
+            part += 1;
+            from = i + 1;
+        }
+    }
+    return out;
 }
 
 /// time.Unix(seconds, 0).String(): `2006-01-02 15:04:05 -0700 MST`, in the local zone. The zone's name is written
@@ -337,13 +444,16 @@ fn setUpTrustedKeys(options: borrow mut ServerOptions) -> Result<void, ConfError
     if (options.auth.accounts.length > 1) {
         return Err(opError("trusted_keys with accounts in the configuration is not supported yet", ""));
     }
+    // No operator: getOperatorKeys finds no key for claims requests.
     var trust = OperatorTrust {
-        key: ownText(options.trustedKeys[0].view()),
+        key: String.create(),
         signingKeys: Vector<String>.create(),
         strict: false,
+        trusted: Vector<String>.create(),
+        strictKeys: Vector<String>.create(),
     };
-    for (k in 1..options.trustedKeys.length) {
-        pushed(trust.signingKeys.push(ownText(options.trustedKeys[k].view())))?;
+    for (k in 0..options.trustedKeys.length) {
+        pushed(trust.trusted.push(ownText(options.trustedKeys[k].view())))?;
     }
     let directory = options.resolverDir.view().length() > 0;
     if (directory) {
@@ -583,9 +693,14 @@ fn buildJwtAccounts(
                 return Err(opError("invalid account JWT", ""));
             }
         };
-        var trusted = !strict && j.issuer.view() == trust.key.view();
-        for (k in 0..trust.signingKeys.length) {
-            trusted = trusted || j.issuer.view() == trust.signingKeys[k].view();
+        // isTrustedIssuer: any operator's.
+        var trusted = false;
+        for (k in 0..trust.trusted.length) {
+            trusted = trusted || j.issuer.view() == trust.trusted[k].view();
+        }
+        var ownKeySigns = true;
+        for (k in 0..trust.strictKeys.length) {
+            ownKeySigns = ownKeySigns && j.issuer.view() != trust.strictKeys[k].view();
         }
         if (j.kind.view() != "account" || !trusted) {
             // A MEMORY resolver stores a preload it can decode without checking who signed it, as the directory's
@@ -617,6 +732,7 @@ fn buildJwtAccounts(
         };
         let valid = checked && j.subject.view() == key;
         var acc = AccountJwt {
+            ownKeySigns: ownKeySigns,
             valid: valid,
             notBefore: j.notBefore,
             signingKeys: Vector<String>.create(),
@@ -762,6 +878,7 @@ fn placeholder(
 ) -> Result<void, ConfError> {
     pushed(options.auth.accounts.push(keyText(key)?))?;
     pushed(options.auth.jwtAccounts.push(AccountJwt {
+        ownKeySigns: true,
         valid: false,
         notBefore: 0,
         signingKeys: Vector<String>.create(),
@@ -806,6 +923,8 @@ public fn rebuildJwtAccounts(options: borrow mut ServerOptions) -> Result<void, 
             key: keyText(t.key.view())?,
             signingKeys: copyKeys(borrow t.signingKeys)?,
             strict: t.strict,
+            trusted: copyKeys(borrow t.trusted)?,
+            strictKeys: copyKeys(borrow t.strictKeys)?,
         },
         null => { return Ok(); }
     };
@@ -906,6 +1025,9 @@ public fn identifyJwt(config: borrow AuthConfig, token: Slice<u8>, sig: Slice<u8
     };
     // hasIssuer: the account's key, a signing key, or a scoped one, whose template the user gets.
     var scope: usize? = null;
+    if (j.issuer.view() == accountKey && !acc.ownKeySigns) {
+        return Identity.Denied;
+    }
     if (j.issuer.view() != accountKey) {
         var signing = false;
         for (k in 0..acc.signingKeys.length) {
