@@ -5179,10 +5179,9 @@ again and to -1; and the flag then a reload of the same file: 10 of 10 the same 
 apart, their interleaving being a kept difference). Unit tests `tracedPayloadCut` and `maxTracedMsgLenOption`.
 Check, fmt, the unit tests, plain and under the alloc sweep.
 
-**Syslog (`syslog`, `remote_syslog`, `-s`, `-r`): waiting on CeeSafe.** Go's log/syslog needs a Unix datagram
-socket (/dev/log, /var/run/syslog and /var/run/log are SOCK_DGRAM) and the host name (the remote form's
-hostname field), and lib/std has neither. Both were sent to the CeeSafe session on 2026-12-13. They stay refused
-until a ceesafec release has them.
+**Syslog (`syslog`, `remote_syslog`, `-s`, `-r`): waiting on CeeSafe, then step 54.** Go's log/syslog needs a Unix
+datagram socket and the host name, which lib/std did not have. Both were sent to the CeeSafe session on 2026-12-13
+(ADR 0347), released in ceesafec v0.95.87 (pins moved in 875e9ea), and used in step 54.
 
 **Step 52: monitoring over HTTPS (`https_port`, `https`, `-ms`, `--https_port`).** Read, and no longer refused.
 StartMonitoring's checks: HTTP and HTTPS ports together are fatal ("can't specify both HTTP (a) and HTTPs (b)
@@ -5214,7 +5213,7 @@ it is kept while bytes move, and closed when nothing was written. Progress is co
 everything sent since the queue was last empty, as nats-server's flush takes all that is pending. Its recovery logs
 "Slow Consumer Recovered: Flush took 1.523s with ...". /varz reports write_deadline and, when set, write_timeout.
 A reload changes the deadline for new connections, with "Reloaded: write_deadline = 2.5s", and refuses a change of
-WriteTimeout ("old=, new=retry"). Links (routes, gateways, leaf nodes) get no deadline yet: step 54.
+WriteTimeout ("old=, new=retry"). Links (routes, gateways, leaf nodes) get no deadline yet: a later step.
 
 **Checked:** the probe `release/writedeadline.py` against nats-server 2.16. A subscriber with a 4 KiB receive buffer
 stops reading under a 16 MB flood, with write_deadline "1s": closed by default, with close, and over TLS. With
@@ -5223,6 +5222,32 @@ Recovered. It also covers /varz's fields and counts, /connz's closed reason, an 
 reload of each option, and a bad policy: 10 of 10 the same, twice (chunk and byte counts masked:
 differences.md). Unit test `writeDeadlineParsesAndReloads`. Check, fmt, the unit tests, plain and under the alloc
 sweep.
+
+**Step 54: `syslog` and `remote_syslog` (`-s`, `-r`).** Read, and no longer refused (syslog.cee). As ConfigureLogger
+does, log_file comes first, then remote_syslog, then syslog. openSyslog dials at start, and failure is fatal with
+log.Fatalf's text (no date: differences.md). NewSysLogger is unixSyslog: a datagram socket, then a stream socket, at
+/dev/log, /var/run/syslog and /var/run/log, with the daemon facility and `<PRI>Jan _2 15:04:05 tag[pid]: text`.
+NewRemoteSysLogger takes the URL apart as getNetworkAndAddr with url.Parse does, giving "error invalid network
+type", "first path segment in URL cannot contain colon" and "missing port in address". It dials udp, tcp or unix
+(a stream socket) with facility 0 and `<PRI>RFC3339 hostname tag[pid]: text` (unix without the host name, with
+the short time). The tag is the program's base name, and the host name is Environment.hostName (ADR 0347). Each
+line goes as one message: [INF] and [TRC] Notice, [WRN] Warning, [ERR] Err, [FTL] Crit, [DBG] Debug, with debug and
+trace gating as before. A failed write dials once more and writes again (writeAndRetry). A reload that changes
+either key is refused with the other logging keys ("config reload not supported yet for syslog").
+
+**Checked:** the probe `release/syslog.py` against nats-server 2.16 runs UDP, TCP and Unix-stream listeners, the
+file key and -r, with -DV and debug, by name and by address. It checks that log_file wins, and the fatal cases: a
+bad network, a colon in the first segment, a missing port, a refused dial, a missing socket. Each message's
+priority, time form, host name, pid and text were compared: 11 of 11 the same, three runs. The banner, the
+system-account debug and trace lines and trace order differ on standard error too: masked. On Linux,
+`release/syslog_local.py` compares journald's entries (facility 3, priority, identifier, pid, message) for
+`syslog: true`, plain and with debug: 2 of 2 the same, twice. On macOS both servers start with -s and print
+nothing. Unit tests `syslogFlagsAndKeys` and `syslogTargets`. Check, fmt, the unit tests, plain and under the alloc
+sweep.
+
+Seen while checking, not syslog's: nats-server writes `"pass":"[REDACTED]"` in a traced CONNECT
+(removeSecretsFromTrace), where this server writes the password; it also has a debug line `Created system account:
+"$SYS"` and traces its system account's own publications (`ACCOUNT - <<- [PUB ...]`). Next: step 55.
 
 ## Later phases
 

@@ -57,7 +57,6 @@ An option nats-ceesafe does not implement stops the server at startup, with an e
 
 ```text
 nats-ceesafe: nats.conf: 'proxy_protocol' is not supported yet
-nats-ceesafe: syslog is not supported yet
 ```
 
 A key that nats-server does not know either is refused as nats-server refuses it:

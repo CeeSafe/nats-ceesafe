@@ -66,7 +66,8 @@ characters, but it is random rather than an nkey.
 - **The JetStream cluster's health check** at start says only `JetStream has not established contact with a meta
   leader`. A restarted server that already knows its leader by then writes nothing there, where nats-server goes on
   to check its streams and consumers (`JetStream stream '...' is not current`).
-- **"error opening file"** for a log file that cannot be opened has no date in front.
+- **"error opening file"** for a log file that cannot be opened has no date in front, nor do syslog's fatal errors
+  (`error connecting to syslog: ...`, `error invalid network type: ...`).
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.

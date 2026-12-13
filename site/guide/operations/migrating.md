@@ -34,7 +34,7 @@ Common reasons for a refusal, and what to do:
 
 | Refused | What to do |
 |---|---|
-| `syslog`, `remote_syslog` | log to a file (`log_file`) or to standard error |
+| `proxy_protocol` | let the load balancer pass plain TCP through, without the PROXY header |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)
 lists the small behaviours that differ on purpose.

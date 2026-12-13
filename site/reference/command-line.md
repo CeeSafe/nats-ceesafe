@@ -100,6 +100,8 @@ See [Enabling JetStream](/guide/jetstream/enabling).
 | `-T`, `--logtime` | | Put the time on log lines (the default). `-T=true` and `--logtime=true` are the same. |
 | `-T=false`, `--logtime=false` | | Leave the time off log lines. |
 | `-l`, `--log` | file | Append the log to this file instead of standard error. |
+| `-s`, `--syslog` | | Log to the local syslog daemon. |
+| `-r`, `--remote_syslog` | URL | Log to a syslog server: `udp://host:port`, `tcp://host:port` or `unix:///path`. |
 | `--max_traced_msg_len` | length | The longest payload a trace line shows. It wins over the file's `max_traced_msg_len` at startup; a reload takes the file's value. |
 | `--log_size_limit` | bytes | Rotate the log file past this size. A plain number; units are not accepted here. |
 | `-P`, `--pid` | file | Write the process ID to this file. |
@@ -107,14 +109,7 @@ See [Enabling JetStream](/guide/jetstream/enabling).
 
 There is no flag for `log_max_num` or `logtime_utc`; set them in the file. See [Logging](/guide/running/logging).
 
-## Refused flags
-
-These flags are recognised but not supported yet. Each stops the server with exit status 1 and a message.
-
-| Flag | Message |
-| --- | --- |
-| `-s`, `--syslog` | `syslog is not supported yet` |
-| `-r`, `--remote_syslog` | `remote syslog is not supported yet` |
+## Other flags
 
 Any other flag of nats-server's, such as `--signal`, `--no_advertise` or `--connect_retries`,
 is not known to this server and gets the usage line.

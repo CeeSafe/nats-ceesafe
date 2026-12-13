@@ -1,0 +1,453 @@
+// Syslog (PLAN.md, after 1.0, step 54): nats-server's logger/syslog.go over Go's log/syslog.
+//
+// `syslog: true` (-s) writes to the local syslog daemon: Go's unixSyslog tries a datagram socket, then a stream
+// socket, at /dev/log, /var/run/syslog and /var/run/log, with the daemon facility, and each message is
+// `<PRI>Jan _2 15:04:05 tag[pid]: text`. `remote_syslog` (-r) dials udp://host:port, tcp://host:port or
+// unix:///path (a stream socket) with facility 0 (LOG_DEBUG's priority, as syslog.Dial is given it), and each message
+// is `<PRI>2006-01-02T15:04:05Z07:00 hostname tag[pid]: text`; a local (unix) one drops the host name and uses the
+// short time, as netConn.writeString does. The tag is the program's name. The text has no label: the severity
+// says it (Notice for [INF] and [TRC], Warning, Err, Crit for [FTL], Debug). A write that fails dials again once and
+// writes again (writeAndRetry); what fails then is dropped.
+
+/// A connection to the syslog daemon (Go's serverConn).
+public enum SyslogConn {
+    Gram(AsyncUnixDatagram),
+    Unix(AsyncUnixStream),
+    Udp(AsyncUdpSocket, SocketAddress),
+    Tcp(AsyncTcpStream),
+    Closed,
+}
+
+public const SYSLOG_LOCAL: u8 = 0;
+public const SYSLOG_UDP: u8 = 1;
+public const SYSLOG_TCP: u8 = 2;
+public const SYSLOG_UNIX: u8 = 3;
+
+/// The syslog writer (syslog.Writer): where it writes, and what each message carries.
+public struct SyslogSink {
+    conn: SyslogConn;
+    /// SYSLOG_*: the local daemon, or remote_syslog's network.
+    network: u8;
+    /// remote_syslog's host:port or path.
+    address: String;
+    /// The facility, shifted (LOG_DAEMON for the local daemon, 0 for a remote one).
+    facility: u8;
+    /// "tag[pid]: ".
+    tagPid: String;
+    /// os.Hostname, for a remote network one.
+    hostName: String;
+}
+
+/// GetSysLoggerTag: the program's name, without its directory.
+fn syslogTag() -> String {
+    let name = Process.argument(0) ?? "nats-ceesafe";
+    let b = name.bytes();
+    var start: usize = 0;
+    for (i in 0..b.length) {
+        if (b[i] == 47u8) {
+            start = i + 1;
+        }
+    }
+    return copyText(StringView.fromUtf8(b[start..b.length]) ?? name);
+}
+
+/// Go's text for a failed unix dial's system error.
+fn unixDialReason(e: IoError) -> StringView => match (e) {
+    IoError.NotFound => "connect: no such file or directory",
+    IoError.ConnectionRefused => "connect: connection refused",
+    IoError.PermissionDenied => "connect: permission denied",
+    IoError.Other(_) => "connect: protocol wrong type for socket",
+    _ => "connect: connection failed",
+};
+
+/// unixSyslog: the first socket that takes a connection, datagram ones first.
+async fn localSyslog() -> SyslogConn? {
+    // unixSyslog's logPaths.
+    let paths = ["/dev/log", "/var/run/syslog", "/var/run/log"];
+    for (i in 0..paths.length) {
+        match (AsyncUnixDatagram.connect(paths[i])) {
+            Ok(s) => { return Some(SyslogConn.Gram(s)); }
+            Err(_) => {}
+        }
+    }
+    for (i in 0..paths.length) {
+        match (await AsyncUnixStream.connect(paths[i])) {
+            Ok(s) => { return Some(SyslogConn.Unix(s)); }
+            Err(_) => {}
+        }
+    }
+    return null;
+}
+
+/// net.SplitHostPort, for remote_syslog's host: null with Go's reason when there is no port.
+fn splitSyslogHost(host: StringView) -> Result<(String, u16), String> {
+    let b = host.bytes();
+    var colon: usize? = null;
+    for (i in 0..b.length) {
+        if (b[i] == 58u8) {
+            colon = i;
+        }
+    }
+    let at = match (colon) {
+        Some(c) => c,
+        null => {
+            var s = copyText("address ");
+            let _ = s.append(host);
+            let _ = s.append(": missing port in address");
+            return Err(s);
+        }
+    };
+    var name = b[0..at];
+    if (name.length >= 2 && name[0] == 91u8 && name[name.length - 1] == 93u8) {
+        name = name[1..name.length - 1];
+    }
+    let portText = StringView.fromUtf8(b[at + 1..b.length]) ?? "";
+    let port = match (portText.parseInt<u16>()) {
+        Some(p) => p,
+        null => {
+            var s = copyText("address ");
+            let _ = s.append(portText);
+            let _ = s.append(": invalid port");
+            return Err(s);
+        }
+    };
+    return Ok((copyText(StringView.fromUtf8(name) ?? ""), port));
+}
+
+/// A remote syslog's dial (net.Dial): Go's error text when it fails.
+async fn dialSyslog(network: u8, address: StringView) -> Result<SyslogConn, String> {
+    if (network == SYSLOG_LOCAL) {
+        return match (await localSyslog()) {
+            Some(c) => Ok(c),
+            null => Err(copyText("Unix syslog delivery error")),
+        };
+    }
+    if (network == SYSLOG_UNIX) {
+        var e = copyText("dial unix ");
+        let _ = e.append(address);
+        let _ = e.append(": ");
+        return match (await AsyncUnixStream.connect(address)) {
+            Ok(s) => Ok(SyslogConn.Unix(s)),
+            Err(AsyncError.Io(io)) => {
+                let _ = e.append(unixDialReason(io));
+                Err(e)
+            }
+            Err(_) => {
+                let _ = e.append("connect: connection failed");
+                Err(e)
+            }
+        };
+    }
+    let kind = if (network == SYSLOG_UDP) "udp" else "tcp";
+    if (address.length() == 0) {
+        var e = copyText("dial ");
+        let _ = e.append(kind);
+        let _ = e.append(": missing address");
+        return Err(e);
+    }
+    let (host, port) = match (splitSyslogHost(address)) {
+        Ok(hp) => hp,
+        Err(reason) => {
+            var e = copyText("dial ");
+            let _ = e.append(kind);
+            let _ = e.append(": ");
+            let _ = e.append(reason.view());
+            return Err(e);
+        }
+    };
+    let addresses = match (await AsyncDns.resolve(host.view(), port)) {
+        Ok(a) => a,
+        Err(_) => {
+            var e = copyText("dial ");
+            let _ = e.append(kind);
+            let _ = e.append(": lookup ");
+            let _ = e.append(host.view());
+            let _ = e.append(": no such host");
+            return Err(e);
+        }
+    };
+    if (network == SYSLOG_UDP) {
+        // A UDP "dial" only picks the address: the first one.
+        let to = addresses[0];
+        let local = match (to) {
+            SocketAddress.V4(_, _) => SocketAddress.V4([0u8; 4], 0),
+            SocketAddress.V6(_, _, _) => SocketAddress.V6([0u8; 16], 0, 0),
+        };
+        return match (AsyncUdpSocket.bind(local, UdpOptions.defaults())) {
+            Ok(s) => Ok(SyslogConn.Udp(s, to)),
+            Err(_) => {
+                var e = copyText("dial udp ");
+                let _ = e.append(address);
+                let _ = e.append(": socket: cannot create");
+                Err(e)
+            }
+        };
+    }
+    var last: AsyncError? = null;
+    for (i in 0..addresses.length) {
+        match (await AsyncTcpStream.connectTo(addresses[i])) {
+            Ok(s) => { return Ok(SyslogConn.Tcp(s)); }
+            Err(e) => { last = e; }
+        }
+    }
+    let reason = match (last) {
+        Some(e) => dialError(host.view(), port, borrow e),
+        null => copyText("dial tcp: connection failed"),
+    };
+    return Err(reason);
+}
+
+/// getNetworkAndAddr: remote_syslog's URL taken apart as url.Parse does it: the network and its address, or the
+/// fatal text (url.Parse's error, or "error invalid network type").
+public fn syslogTarget(url: StringView) -> Result<(u8, String), String> {
+    let b = url.bytes();
+    // getScheme: letters, then letters, digits, + - ., up to the first ':'.
+    var schemeEnd: usize? = null;
+    for (i in 0..b.length) {
+        let c = b[i];
+        let letter = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8);
+        if (letter) {
+            continue;
+        }
+        if (i > 0 && ((c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8)) {
+            continue;
+        }
+        if (c == 58u8 && i > 0) {
+            schemeEnd = i;
+        }
+        break;
+    }
+    let scheme = match (schemeEnd) {
+        Some(e) => StringView.fromUtf8(b[0..e]) ?? "",
+        null => "",
+    };
+    let rest = match (schemeEnd) {
+        Some(e) => b[e + 1..b.length],
+        null => b,
+    };
+    if (scheme.length() == 0) {
+        // A path whose first segment has a colon cannot be told from a scheme.
+        var firstSegment = rest;
+        for (i in 0..rest.length) {
+            if (rest[i] == 47u8) {
+                firstSegment = rest[0..i];
+                break;
+            }
+        }
+        for (i in 0..firstSegment.length) {
+            if (firstSegment[i] == 58u8) {
+                var e = copyText("parse ");
+                let _ = e.append(quotedBytes(b).view());
+                let _ = e.append(": first path segment in URL cannot contain colon");
+                return Err(e);
+            }
+        }
+    }
+    let lower = lowerText(scheme.bytes());
+    // The authority after "//", and the path after it.
+    var host = "".bytes();
+    var path = rest;
+    if (rest.length >= 2 && rest[0] == 47u8 && rest[1] == 47u8) {
+        let after = rest[2..rest.length];
+        var end = after.length;
+        for (i in 0..after.length) {
+            if (after[i] == 47u8 || after[i] == 63u8 || after[i] == 35u8) {
+                end = i;
+                break;
+            }
+        }
+        host = after[0..end];
+        path = after[end..after.length];
+    }
+    // A query or fragment is not part of the path.
+    var pathEnd = path.length;
+    for (i in 0..path.length) {
+        if (path[i] == 63u8 || path[i] == 35u8) {
+            pathEnd = i;
+            break;
+        }
+    }
+    path = path[0..pathEnd];
+    if (lower.view() == "udp" || lower.view() == "tcp") {
+        return Ok((if (lower.view() == "udp") SYSLOG_UDP else SYSLOG_TCP, copyText(StringView.fromUtf8(host) ?? "")));
+    }
+    if (lower.view() == "unix") {
+        return Ok((SYSLOG_UNIX, copyText(StringView.fromUtf8(path) ?? "")));
+    }
+    var e = copyText("error invalid network type: ");
+    let _ = e.append(quotedBytes(lower.view().bytes()).view());
+    return Err(e);
+}
+
+/// NewSysLogger and NewRemoteSysLogger: the writer, dialled; `Err` with log.Fatalf's text when it cannot be.
+public async fn openSyslog(o: borrow LogOptions) -> Result<AsyncMutex<SyslogSink>?, LogError> {
+    // ConfigureLogger: a log file comes first, then remote syslog, then the local one.
+    if (o.file.view().length() > 0 || (o.remoteSyslog.view().length() == 0 && !o.syslog)) {
+        return Ok(null);
+    }
+    var network = SYSLOG_LOCAL;
+    var address = String.create();
+    if (o.remoteSyslog.view().length() > 0) {
+        match (syslogTarget(o.remoteSyslog.view())) {
+            Ok(t) => {
+                let (n, a) = t;
+                network = n;
+                address = a;
+            }
+            Err(text) => { return Err(LogError.Open(text)); }
+        }
+    }
+    let conn = match (await dialSyslog(network, address.view())) {
+        Ok(c) => c,
+        Err(reason) => {
+            var text = copyText("error connecting to syslog: ");
+            let _ = text.append(quotedBytes(reason.view().bytes()).view());
+            return Err(LogError.Open(text));
+        }
+    };
+    var tagPid = syslogTag();
+    let _ = tagPid.append("[");
+    let _ = tagPid.appendNumber(Process.id());
+    let _ = tagPid.append("]: ");
+    let hostName = match (Environment.hostName()) {
+        Ok(h) => h,
+        Err(_) => copyText("localhost"),
+    };
+    let sink = SyslogSink {
+        conn: conn,
+        network: network,
+        address: address,
+        facility: if (network == SYSLOG_LOCAL) 24u8 else 0u8,
+        tagPid: tagPid,
+        hostName: hostName,
+    };
+    return match (AsyncMutex<SyslogSink>.create(sink)) {
+        Ok(m) => Ok(Some(m)),
+        Err(_) => Err(LogError.NoMemory),
+    };
+}
+
+/// The severity a line's label is written with (SysLogger's methods).
+public fn syslogSeverity(label: Slice<u8>) -> u8 => if (label == "WRN".bytes()) 4u8
+    else if (label == "ERR".bytes()) 3u8
+    else if (label == "FTL".bytes()) 2u8
+    else if (label == "DBG".bytes()) 7u8
+    else 5u8;
+
+/// "Jan _2 15:04:05" (time.Stamp) or "2006-01-02T15:04:05Z07:00" (time.RFC3339), in local time.
+fn syslogTime(out: borrow mut String, rfc3339: bool) {
+    let now = Clock.now();
+    let offset = Clock.localOffset(now) as i64;
+    let seconds = now.seconds + offset;
+    let days = (if (seconds >= 0) seconds else seconds - 86399) / 86400;
+    let c = civil(days);
+    let inDay = seconds - days * 86400;
+    if (rfc3339) {
+        pad(mut out, truncate<u64>(c.y), 4);
+        let _ = out.append("-");
+        pad(mut out, c.m as u64, 2);
+        let _ = out.append("-");
+        pad(mut out, c.d as u64, 2);
+        let _ = out.append("T");
+    } else {
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let _ = out.append(months[(c.m as usize) - 1]);
+        let _ = out.append(if (c.d < 10) "  " else " ");
+        let _ = out.appendNumber(c.d as u64);
+        let _ = out.append(" ");
+    }
+    pad(mut out, truncate<u64>(inDay / 3600), 2);
+    let _ = out.append(":");
+    pad(mut out, truncate<u64>(inDay / 60 % 60), 2);
+    let _ = out.append(":");
+    pad(mut out, truncate<u64>(inDay % 60), 2);
+    if (!rfc3339) {
+        return;
+    }
+    if (offset == 0) {
+        let _ = out.append("Z");
+        return;
+    }
+    let _ = out.append(if (offset < 0) "-" else "+");
+    let abs = truncate<u64>(if (offset < 0) -offset else offset);
+    pad(mut out, abs / 3600, 2);
+    let _ = out.append(":");
+    pad(mut out, abs / 60 % 60, 2);
+}
+
+impl SyslogSink {
+    /// netConn.writeString: one message, ended with a newline.
+    fn message(borrow this, severity: u8, text: Slice<u8>) -> String {
+        var m = copyText("<");
+        let _ = m.appendNumber((this.facility | severity) as u64);
+        let _ = m.append(">");
+        let local = this.network == SYSLOG_LOCAL || this.network == SYSLOG_UNIX;
+        syslogTime(mut m, !local);
+        let _ = m.append(" ");
+        if (!local) {
+            let _ = m.append(this.hostName.view());
+            let _ = m.append(" ");
+        }
+        let _ = m.append(this.tagPid.view());
+        let _ = m.append(StringView.fromUtf8(text) ?? "");
+        if (text.length == 0 || text[text.length - 1] != 10u8) {
+            let _ = m.append("\n");
+        }
+        return m;
+    }
+
+    async fn send(borrow mut this, bytes: Slice<u8>) -> bool {
+        return match (borrow mut this.conn) {
+            SyslogConn.Gram(s) => (await s.send(bytes)).isOk(),
+            SyslogConn.Unix(s) => (await s.write(bytes)).isOk(),
+            SyslogConn.Udp(s, to) => (await s.sendTo(bytes, to)).isOk(),
+            SyslogConn.Tcp(s) => (await s.write(bytes)).isOk(),
+            SyslogConn.Closed => false,
+        };
+    }
+
+    /// writeAndRetry: written, or the connection dialled again and written once more.
+    async fn write(borrow mut this, severity: u8, text: Slice<u8>) {
+        let m = this.message(severity, text);
+        if (await this.send(m.view().bytes())) {
+            return;
+        }
+        this.conn = SyslogConn.Closed;
+        match (await dialSyslog(this.network, this.address.view())) {
+            Ok(c) => { this.conn = c; }
+            Err(_) => { return; }
+        }
+        let _ = await this.send(m.view().bytes());
+    }
+}
+
+/// `text`'s lines (`[LVL] message`, as Logger.format reads them) to syslog, each with its severity; [DBG] and [TRC]
+/// only when they are on.
+async fn syslogLines(logger: borrow Logger, m: borrow AsyncMutex<SyslogSink>, text: Slice<u8>) {
+    let g = match (await m.lock()) {
+        Ok(g) => g,
+        Err(_) => { return; }
+    };
+    var guard = g;
+    let sink = guard.data();
+    var label: Slice<u8> = "INF".bytes();
+    var start: usize = 0;
+    for (i in 0..text.length + 1) {
+        if (i < text.length && text[i] != 10u8) {
+            continue;
+        }
+        var line = text[start..i];
+        start = i + 1;
+        if (line.length == 0) {
+            continue;
+        }
+        if (line.length >= 5 && line[0] == 91u8 && line[4] == 93u8) {
+            label = line[1..4];
+            line = if (line.length > 5 && line[5] == 32u8) line[6..line.length] else line[5..line.length];
+        }
+        if ((label == "DBG".bytes() && !logger.debugOn()) || (label == "TRC".bytes() && !logger.traceOn())) {
+            continue;
+        }
+        await sink.write(syslogSeverity(label), line);
+    }
+}

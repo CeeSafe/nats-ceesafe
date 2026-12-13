@@ -92,8 +92,8 @@ See [Signals, reload and lame duck mode](/guide/running/signals).
 | `log_max_num` | integer | `0` (keep all) | The most log files to keep after rotation, the current one included. |
 | `pid_file` | string | none | Write the process ID to this file at startup. |
 | `ports_file_dir` | string | none | Write a JSON file listing the listeners' URLs to this directory. |
-| `syslog` | boolean | `false` | **Refused** when `true`. `false` is accepted. |
-| `remote_syslog` | string | none | **Refused** when not empty. |
+| `syslog` | boolean | `false` | Log to the local syslog daemon (unless `log_file` or `remote_syslog` is set). See [Logging](/guide/running/logging#syslog). |
+| `remote_syslog` | string | none | Log to a syslog server: `udp://host:port`, `tcp://host:port` or `unix:///path` (unless `log_file` is set). |
 
 See [Logging](/guide/running/logging).
 

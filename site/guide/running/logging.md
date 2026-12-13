@@ -52,8 +52,8 @@ Warnings about the configuration file come first, before the startup banner:
 | `log_max_num` | | `0` | The most log files to keep after rotation. `0` keeps all. |
 | `pid_file` | `-P`, `--pid` | none | Write the process ID to this file. |
 | `ports_file_dir` | `--ports_file_dir` | none | Write the listeners' URLs to a file in this directory. |
-| `syslog` | `-s`, `--syslog` | `false` | **Refused** when on. |
-| `remote_syslog` | `-r`, `--remote_syslog` | none | **Refused** when set. |
+| `syslog` | `-s`, `--syslog` | `false` | Log to the local syslog daemon. See [Syslog](#syslog). |
+| `remote_syslog` | `-r`, `--remote_syslog` | none | Log to a syslog server: `udp://host:port`, `tcp://host:port` or `unix:///path`. |
 
 A configuration with logging set:
 
@@ -209,5 +209,22 @@ The file is written when the server is ready and removed at shutdown. If it cann
 
 ## Syslog
 
-Syslog is not supported yet. `syslog: true`, a non-empty `remote_syslog`, `-s` and `-r` all stop the server at
-startup. To send the log to syslog or journald, let the service manager collect standard error.
+With `syslog: true` (`-s`) the log goes to the local syslog daemon instead of standard error, and with
+`remote_syslog` (`-r`) to a syslog server, as nats-server sends it:
+
+- **Which one.** `log_file` comes first, then `remote_syslog`, then `syslog`.
+- **The local daemon** is reached at `/dev/log`, `/var/run/syslog` or `/var/run/log`, as a datagram socket and
+  then as a stream socket. Messages have the daemon facility, and look like
+  `<29>Dec 13 15:04:05 nats-ceesafe[1234]: Server is ready`. On Linux they land in the journal
+  (`journalctl -t nats-ceesafe`).
+- **A syslog server** is `udp://host:port`, `tcp://host:port` or `unix:///path` (a stream socket). Messages have
+  facility 0 and the time in RFC 3339 with the host name:
+  `<5>2026-12-13T15:04:05+03:00 myhost nats-ceesafe[1234]: Server is ready`. A message that cannot be sent is
+  sent again once over a new connection, then dropped.
+- **Severities.** `[INF]` and `[TRC]` lines are Notice, `[WRN]` Warning, `[ERR]` Error, `[FTL]` Critical and `[DBG]`
+  Debug. The text has no label, pid or time of its own, and `debug` and `trace` still decide which lines are sent.
+- **The tag** is the program's name, as it was started.
+- **When it cannot connect**, the server stops at startup with nats-server's message, such as
+  `error connecting to syslog: "dial tcp 127.0.0.1:601: connect: connection refused"` or
+  `error invalid network type: "http"`.
+- **A reload** that changes `syslog` or `remote_syslog` is refused for now, as one that changes `log_file` is.
