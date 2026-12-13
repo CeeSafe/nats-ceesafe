@@ -5041,6 +5041,24 @@ without JetStream; it rides in the Snapshot as JSON. `cores` (Thread.cpuCount, a
 `disk_io_wait_stats` and `tls_cert_not_after`. `varzcounts.py`: 52 of 52. Check, fmt, the unit tests, plain and under
 the alloc sweep.
 
+**Step 44: /varz's `tls_cert_not_after`.** The expiry of each TLS block's certificate, in RFC 3339 UTC and left out
+without TLS, as nats-server's tlsCertNotAfter gives it: last in Varz, and last in its `cluster`, `gateway`, `leaf`,
+`mqtt` and `websocket` objects. ceetls_tls had no way to read a certificate's dates; the ceetls session added
+`TlsCertificates.notAfter` (ceetls PR #46), and the pin moves to its merge, 4c40e11, which also brings #43 to
+#45 (the TLS 1.2 client's extended master secret optional, CA-signed certificates in ceetls_pkey).
+- `certNotAfter` (secure.cee) reads the first certificate of a block's cert_file; `certNotAfters` gives the six, in
+  the options, read with them by `optionsFromArguments`: at start, and in a reload's blocking task (async code may
+  not read files), so a reload that changes a certificate changes the date.
+
+**Checked:**
+- The probe `release/varzcert.py` against nats-server 2.16: six self-signed certificates of different lifetimes, one
+  for each block, then a reload that gives the server another: the twelve dates, same.
+- The unit test `varzTlsCertNotAfter`: otherroute.pem's date as openssl gives it, none without TLS or for a file
+  that is not a certificate, and the field's place. `varzfields.py`: now different only in `go`, `mem`,
+  `gomaxprocs`, `cpu`, `feature_flags` and `disk_io_wait_stats`. `varzcounts.py`, `varzreload.py`: same. Check, fmt,
+  the unit tests, plain and under the alloc sweep. The TLS probes (`tlsfirst.py`, `tlshs.py`, `tlsminver.py`,
+  `tlslinks.sh`, `leaftlsfirst.py`): the same output with the old pin and the new.
+
 **Step 45: clustered JetStream without routes.** nats-server takes a server with a cluster or a gateway port as
 clustered (standAloneMode); with no routes it stops after JetStream's banner: `Starting JetStream cluster`, `Took`,
 then `[FTL] Can't start JetStream: JetStream cluster requires configured routes or solicited leafnode for the system
