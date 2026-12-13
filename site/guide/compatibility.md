@@ -56,7 +56,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 An option nats-ceesafe does not implement stops the server at startup, with an error that names it. For example:
 
 ```text
-nats-ceesafe: nats.conf: 'https_port' is not supported yet
+nats-ceesafe: nats.conf: 'write_deadline' is not supported yet
 nats-ceesafe: syslog is not supported yet
 ```
 

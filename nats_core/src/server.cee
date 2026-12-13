@@ -38,6 +38,9 @@ public struct ServerOptions {
     public authTimeoutMs: u64;
     /// The monitoring port (-m, http_port); 0, the default, serves no monitoring.
     public httpPort: u16;
+    /// The HTTPS monitoring port (-ms, https_port, https): monitoring over the server's TLS (its tls block), with no
+    /// client certificates asked for.
+    public httpsPort: u16;
     /// Its host; empty for the client host.
     public httpHost: String;
     /// http_base_path as written: the monitoring endpoints' prefix (normalized when served), shown in /varz.
@@ -125,6 +128,7 @@ public struct ServerOptions {
         auth: AuthConfig.none(),
         authTimeoutMs: 2000,
         httpPort: 0,
+        httpsPort: 0,
         httpHost: String.create(),
         httpBasePath: String.create(),
         noHeaderSupport: false,
@@ -3916,14 +3920,52 @@ public struct Server {
         let httpHost = copyText(if (options.httpHost.view().length() > 0) options.httpHost.view()
             else if (options.host.view().length() > 0) options.host.view()
             else "0.0.0.0");
+        // StartMonitoring: HTTP or HTTPS, never both; HTTPS needs the server's TLS.
         var monitorListener: AsyncTcpListener? = null;
-        if (options.httpPort > 0) {
-            monitorListener = await bindHost(httpHost.view(), options.httpPort)?;
+        var monitorTls: TlsConfig? = null;
+        var monitorProblem = String.create();
+        if (options.httpPort > 0 && options.httpsPort > 0) {
+            let _ = monitorProblem.append("can't specify both HTTP (");
+            let _ = monitorProblem.appendNumber(options.httpPort as u64);
+            let _ = monitorProblem.append(") and HTTPs (");
+            let _ = monitorProblem.appendNumber(options.httpsPort as u64);
+            let _ = monitorProblem.append(") ports");
+        } else if (options.httpsPort > 0 && !options.tls.enabled) {
+            let _ = monitorProblem.append("TLS cert and key required for HTTPS");
+        } else if (options.httpsPort > 0) {
+            // getMonitoringTLSConfig: the server's TLS configuration, ClientAuth NoClientCert.
+            let monitorTlsOptions = borrow options.tls;
+            var config = match (await Async.blocking(() => serverTlsConfig(monitorTlsOptions))) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.Tls); }
+            };
+            config.verifyPeer(false);
+            monitorTls = config;
         }
+        let monitorPort = if (options.httpsPort > 0) options.httpsPort else options.httpPort;
+        if (monitorProblem.view().length() == 0 && monitorPort > 0) {
+            match (await bindHost(httpHost.view(), monitorPort)) {
+                Ok(l) => { monitorListener = l; }
+                Err(e) => {
+                    let _ = monitorProblem.append("can't listen to the monitor port: ");
+                    let _ = monitorProblem.append(listenError(httpHost.view(), monitorPort, e).view());
+                }
+            }
+        }
+        if (monitorProblem.view().length() > 0) {
+            var line = copyText("[FTL] Can't start monitoring: ");
+            let _ = line.append(monitorProblem.view());
+            let _ = line.append("\n");
+            await log(borrow shared.get().logger, line.view());
+            return Err(ServeError.Closed);
+        }
+        let monitorScheme = if (monitorTls.isSome()) "https" else "http";
         match (borrow monitorListener) {
             Some(m) => {
                 var line = String.create();
-                let _ = line.append("[INF] Starting http monitor on ");
+                let _ = line.append("[INF] Starting ");
+                let _ = line.append(monitorScheme);
+                let _ = line.append(" monitor on ");
                 let _ = line.append(joinHostPort(httpHost.view(), m.port()?).view());
                 let _ = line.append("\n");
                 await log(borrow shared.get().logger, line.view());
@@ -3954,6 +3996,7 @@ public struct Server {
             httpHost: copyText(httpHost.view()),
             httpBasePath: copyText(options.httpBasePath.view()),
             httpPort: options.httpPort,
+            httpsPort: options.httpsPort,
             maxPayload: options.maxPayload,
             maxPending: options.maxPending,
             maxControlLine: options.maxControlLine,
@@ -4174,7 +4217,7 @@ public struct Server {
             };
             portUrl(mut urls.nats, if (options.tls.enabled) "tls" else "nats", shared.get().host.view(), port)?;
             match (borrow monitorListener) {
-                Some(m) => { portUrl(mut urls.monitoring, "http", httpHost.view().bytes(), m.port()?)?; }
+                Some(m) => { portUrl(mut urls.monitoring, monitorScheme, httpHost.view().bytes(), m.port()?)?; }
                 null => {}
             }
             match (borrow routeListener) {
@@ -4267,7 +4310,13 @@ public struct Server {
                 null => Ok(),
             });
             s.spawn(async () => match (borrow monitorListener) {
-                Some(l) => await serveMonitor(l, shared.get().monitor.clone(), monitorCommands.clone()),
+                Some(l) => await serveMonitor(
+                    l,
+                    borrow monitorTls,
+                    shared.clone(),
+                    shared.get().monitor.clone(),
+                    monitorCommands.clone(),
+                ),
                 null => Ok(),
             });
             s.spawn(async () => {
@@ -5139,6 +5188,9 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
     }
     if (old.httpPort != new.httpPort) {
         return refusal("HTTPPort", numberText(old.httpPort as i64).view(), numberText(new.httpPort as i64).view());
+    }
+    if (old.httpsPort != new.httpsPort) {
+        return refusal("HTTPSPort", numberText(old.httpsPort as i64).view(), numberText(new.httpsPort as i64).view());
     }
     if (old.httpBasePath.view() != new.httpBasePath.view()) {
         return refusal("HTTPBasePath", old.httpBasePath.view(), new.httpBasePath.view());

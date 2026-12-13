@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `'https_port' is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `'write_deadline' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -60,8 +60,8 @@ This page lists every key the server reads from a configuration file, block by b
 | --- | --- | --- | --- |
 | `http_port` / `monitor_port` | integer | none | The HTTP monitoring port. Without it (or `-m`) there is no monitoring listener. |
 | `http` | string or integer | | `host:port` or a port for the monitoring listener. Sets the monitoring host and port together. |
-| `https` | | | **Refused.** HTTPS monitoring is not supported yet. |
-| `https_port` | | | **Refused.** |
+| `https` | string or integer | | `host:port` or a port for monitoring over HTTPS, with the server's `tls` block. |
+| `https_port` | integer | none | The HTTPS monitoring port. Needs `tls`; not together with `http_port`. |
 | `http_base_path` | string | `""` | A prefix for every monitoring endpoint, normalized as nats-server does (`mon`, `/mon/` and `/a/../mon` all mean `/mon`). `/varz` shows it as written. A reload cannot change it. |
 
 See [Monitoring and the system account](/guide/running/monitoring) and [Monitoring endpoints](/reference/monitoring).
@@ -132,7 +132,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | --- | --- |
 | `write_deadline` | |
 | `proxy_protocol` | |
-| `https`, `https_port` | See [Monitoring](#monitoring). |
 | `trusted`, `trusted_keys` | See [Security](#security). |
 
 ## authorization

@@ -16,6 +16,8 @@
 //   With auth it gives authorized_user, account and issuer_key, not the jwt, name_tag or tags.
 // - **HTTP:** one request per connection (Connection: close), GET only, 8 KiB of request at most.
 
+import ceetls_tls.TlsConfig;
+import ceetls_tls.TlsStream;
 import json.Json;
 import json.JsonWriter;
 import json.JsonWriteError;
@@ -145,6 +147,7 @@ public struct MonitorInfo {
     /// http_base_path as written (/varz shows it so); the endpoints are served under normalizeBasePath of it.
     public httpBasePath: String;
     public httpPort: u16;
+    public httpsPort: u16;
     public maxPayload: i64;
     public maxPending: u64;
     public maxControlLine: usize;
@@ -334,6 +337,7 @@ public fn monitorInfoWithAccounts(old: borrow MonitorInfo, auth: borrow AuthConf
         httpHost: copyText(old.httpHost.view()),
         httpBasePath: copyText(old.httpBasePath.view()),
         httpPort: old.httpPort,
+        httpsPort: old.httpsPort,
         maxPayload: old.maxPayload,
         maxPending: old.maxPending,
         maxControlLine: old.maxControlLine,
@@ -621,8 +625,7 @@ public fn varzJson(
     textField(mut w, "http_host", info.httpHost.view())?;
     field(mut w, "http_port", info.httpPort as u64)?;
     textField(mut w, "http_base_path", info.httpBasePath.view())?;
-    // https_port is a refused option: always its default.
-    field(mut w, "https_port", 0)?;
+    field(mut w, "https_port", info.httpsPort as u64)?;
     w.key("auth_timeout")?;
     writeSeconds(mut w, info.authTimeoutMs)?;
     field(mut w, "max_control_line", info.maxControlLine as u64)?;
@@ -2099,11 +2102,50 @@ async fn snapshotOf(
     };
 }
 
+/// A monitoring connection: plain, or over TLS for HTTPS.
+enum MonitorWire {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+}
+
+impl MonitorWire {
+    async fn read(borrow mut this, buf: SliceMut<u8>) -> Result<usize, ServeError> {
+        return match (this) {
+            MonitorWire.Plain(s) => match (await s.read(buf)) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(ServeError.Closed),
+            },
+            MonitorWire.Secure(s) => match (await s.read(buf)) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(ServeError.Closed),
+            },
+        };
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, ServeError> {
+        return match (this) {
+            MonitorWire.Plain(s) => match (await s.write(bytes)) {
+                Ok() => Ok(),
+                Err(_) => Err(ServeError.Closed),
+            },
+            MonitorWire.Secure(s) => {
+                match (await s.write(bytes)) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.Closed); }
+                }
+                let _ = await s.shutdown();
+                Ok()
+            }
+        };
+    }
+}
+
 async fn serveRequest(
-    stream: AsyncTcpStream,
+    wire: MonitorWire,
     info: Arc<MonitorInfo>,
     commands: Channel<Batch>,
 ) -> Result<void, ServeError> {
+    var stream = wire;
     var head = Vector<u8>.create();
     var buf = [0u8; 4096];
     loop {
@@ -2226,8 +2268,77 @@ async fn serveRequest(
     return Ok();
 }
 
+/// tlsRecordHeaderLooksLikeHTTP: the first five bytes of a plain HTTP request.
+fn looksLikeHttp(b: Slice<u8>) -> bool {
+    let starts = ["GET /", "HEAD ", "POST ", "PUT /", "OPTIO"];
+    for (i in 0..starts.length) {
+        if (b == starts[i].bytes()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The first five bytes, as many as come within `ms` (the record header the TLS handshake reads first).
+async fn firstFive(tcp: borrow mut AsyncTcpStream, ms: u64) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let deadline = Clock.monotonicNanos() + ms * 1000000;
+    var b = [0u8; 5];
+    loop {
+        let peeked: Result<usize, AsyncError> = await Async.timeout(
+            ms,
+            AsyncError.TimedOut,
+            async () => await tcp.peek(mut b[..]),
+        );
+        match (peeked) {
+            Ok(n) => {
+                if (n >= 5 || n == 0 || Clock.monotonicNanos() >= deadline) {
+                    let _ = out.extend(b[0..n]);
+                    return out;
+                }
+            }
+            Err(_) => { return out; }
+        }
+        let _ = await Timer.sleep(5);
+    }
+}
+
+/// An HTTPS connection's handshake (net/http's conn.serve): a plain HTTP request gets the 400 Go sends, and a failed
+/// handshake is logged as captureHTTPServerLog logs the http.Server's "http: TLS handshake error", with "monitoring: ".
+async fn monitorHandshake(stream: AsyncTcpStream, config: TlsConfig, shared: Arc<Shared>) -> MonitorWire? {
+    var tcp = stream;
+    // tlsHandshakeTimeout: the ReadHeaderTimeout, 5 s.
+    let first = await firstFive(mut tcp, 5000);
+    let ends = socketEnds(borrow tcp);
+    if (looksLikeHttp(first.view())) {
+        let _ = await tcp.write(
+            "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n".bytes(),
+        );
+        var line = copyText("[ERR] monitoring: TLS handshake error from ");
+        let _ = line.append(ends.remote.view());
+        let _ = line.append(": client sent an HTTP request to an HTTPS server\n");
+        await logTo(borrow shared.get().logger, line.view());
+        return null;
+    }
+    return match (await TlsStream.acceptWithin(tcp, borrow config, 5000)) {
+        Ok(session) => MonitorWire.Secure(session),
+        Err(e) => {
+            var line = copyText("[ERR] monitoring: TLS handshake error from ");
+            let _ = line.append(ends.remote.view());
+            let _ = line.append(": ");
+            let none = Vector<Vector<u8>>.create();
+            let _ = line.append(tlsHandshakeReason(e, borrow none, ends.local.view(), ends.remote.view()).view());
+            let _ = line.append("\n");
+            await logTo(borrow shared.get().logger, line.view());
+            null
+        }
+    };
+}
+
 async fn monitorLoop(
     listener: borrow AsyncTcpListener,
+    tls: borrow (TlsConfig?),
+    shared: borrow Arc<Shared>,
     set: borrow TaskSet<ServeError>,
     cell: borrow Arc<MonitorCell>,
     commands: borrow Channel<Batch>,
@@ -2240,23 +2351,37 @@ async fn monitorLoop(
             Some(i) => i,
             null => { continue; }
         };
+        let config: TlsConfig? = match (tls) {
+            Some(c) => Some(c.clone()),
+            null => null,
+        };
+        let sharedHere = shared.clone();
         await set.spawnSend(async move () => {
+            let wire = match (config) {
+                Some(c) => match (await monitorHandshake(stream, c, sharedHere)) {
+                    Some(w) => w,
+                    null => { return Ok(); }
+                },
+                null => MonitorWire.Plain(stream),
+            };
             // A failed request ends that request only.
-            let _ = await serveRequest(stream, infoHere, mine);
+            let _ = await serveRequest(wire, infoHere, mine);
             return Ok();
         })?;
     }
 }
 
-/// Serves monitoring on `listener` until cancelled.
-public async fn serveMonitor(
+/// Serves monitoring on `listener` until cancelled: over TLS when `tls` is given (HTTPS).
+async fn serveMonitor(
     listener: borrow AsyncTcpListener,
+    tls: borrow (TlsConfig?),
+    shared: Arc<Shared>,
     cell: Arc<MonitorCell>,
     commands: Channel<Batch>,
 ) -> Result<void, ServeError> {
     return await Async.tasks(
         1024,
         ServeError.NoMemory,
-        async (set) => await monitorLoop(listener, set, borrow cell, borrow commands),
+        async (set) => await monitorLoop(listener, tls, borrow shared, set, borrow cell, borrow commands),
     );
 }

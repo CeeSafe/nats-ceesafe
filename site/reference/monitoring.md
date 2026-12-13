@@ -10,11 +10,17 @@ and [nats_core/src/router.cee](https://github.com/CeeSafe/nats-ceesafe/blob/main
 
 | Where | Setting |
 |---|---|
-| Command line | `-m <port>`, `--http_port <port>` |
-| Config file | `http_port: <port>`, `monitor_port: <port>`, `http: "<host>:<port>"`, `http_base_path: <prefix>` |
-| Refused at startup | `https`, `https_port` |
+| Command line | `-m <port>`, `--http_port <port>`; HTTPS: `-ms <port>`, `--https_port <port>` |
+| Config file | `http_port: <port>`, `monitor_port: <port>`, `http: "<host>:<port>"`, `http_base_path: <prefix>`; HTTPS: `https_port: <port>`, `https: "<host>:<port>"` |
 
 Without a host, the monitor listens on all interfaces (`0.0.0.0`).
+
+HTTPS monitoring uses the server's `tls` block: its certificate and key, with no client certificate asked for, even
+when `verify` is set. Without a `tls` block the server stops with
+`Can't start monitoring: TLS cert and key required for HTTPS`, and setting both an HTTP and an HTTPS port stops it
+with `can't specify both HTTP (...) and HTTPs (...) ports`, as nats-server does. A plain HTTP request to the HTTPS
+port gets `400 Bad Request` and the log line `monitoring: TLS handshake error from <address>: client sent an HTTP
+request to an HTTPS server`.
 
 ## HTTP endpoints
 

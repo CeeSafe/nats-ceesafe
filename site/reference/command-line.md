@@ -30,6 +30,7 @@ the [configuration reference](/reference/configuration).
 | `-p`, `--port` | port | The client port. Default `4222`. Must be a number from 0 to 65535. |
 | `-n`, `--name`, `--server_name` | name | The server's name. Default: the server ID. |
 | `-m`, `--http_port` | port | Serve HTTP monitoring on this port. See [Monitoring endpoints](/reference/monitoring). |
+| `-ms`, `--https_port` | port | Serve monitoring over HTTPS on this port, with the server's TLS. |
 | `--ping_interval` | seconds | How often idle clients are pinged, in whole seconds. Default `120`. |
 | `--workers` | n | The number of executor threads. Default `1`. See [Performance](/guide/operations/performance). |
 | `-v`, `--version` | | Print the version and exit with status 0. |
@@ -115,7 +116,7 @@ These flags are recognised but not supported yet. Each stops the server with exi
 | `-s`, `--syslog` | `syslog is not supported yet` |
 | `-r`, `--remote_syslog` | `remote syslog is not supported yet` |
 
-Any other flag of nats-server's, such as `--signal`, `--no_advertise`, `--connect_retries`, `-ms` or `--https_port`,
+Any other flag of nats-server's, such as `--signal`, `--no_advertise` or `--connect_retries`,
 is not known to this server and gets the usage line.
 
 ## Checking a configuration
@@ -156,7 +157,7 @@ A flag the server does not know, a flag without its value, or a value that is no
 the usage line to standard error and exits with status 2:
 
 ```text
-usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n] [-t [--test_reload file]]
+usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [-ms https_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n] [-t [--test_reload file]]
 ```
 
 There is no help flag. `-h` and `--help` are unknown flags, so they print the usage line too.

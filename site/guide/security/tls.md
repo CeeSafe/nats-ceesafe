@@ -206,7 +206,9 @@ These keys are refused in every `tls` block, with `tls '<key>' is not supported 
 `leafnodes` block it works as for clients, fallback included. In a leaf remote's `tls`, the remote starts TLS before
 reading the hub's `INFO` (there is no fallback on that side; a `ws://` or `wss://` remote ignores it).
 
-Also refused: `tls` in a remote gateway entry, `min_version` in the `leafnodes` block, and the top-level `https`
-and `https_port` (monitoring over HTTPS). There is no OCSP support: a top-level `ocsp` block is refused as an
+Monitoring over HTTPS (`https_port`, `https`, `-ms`) uses the top-level `tls` block's certificate and key, and asks
+for no client certificate. See [Monitoring endpoints](/reference/monitoring).
+
+Also refused: `tls` in a remote gateway entry and `min_version` in the `leafnodes` block. There is no OCSP support: a top-level `ocsp` block is refused as an
 unknown field. See
 [Not supported yet](/reference/not-supported).

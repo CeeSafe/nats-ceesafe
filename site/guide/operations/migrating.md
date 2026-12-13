@@ -14,7 +14,7 @@ nats-ceesafe -t -c /etc/nats/nats.conf
 ```
 
 ```text
-nats-ceesafe: /etc/nats/nats.conf: 'https_port' is not supported yet
+nats-ceesafe: /etc/nats/nats.conf: 'write_deadline' is not supported yet
 ```
 
 A file that passes prints `configuration file /etc/nats/nats.conf is valid (sha256:...)`, with the digest nats-server
@@ -35,7 +35,6 @@ Common reasons for a refusal, and what to do:
 | Refused | What to do |
 |---|---|
 | `syslog`, `remote_syslog` | log to a file (`log_file`) or to standard error |
-| `https`, `https_port` | serve monitoring over plain `http_port`, bound to loopback or a private network |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)
 lists the small behaviours that differ on purpose.

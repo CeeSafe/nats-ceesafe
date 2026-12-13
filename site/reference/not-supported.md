@@ -29,7 +29,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `syslog: true`, `-s`, `--syslog` | Refused |
 | `remote_syslog`, `-r`, `--remote_syslog` | Refused |
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
-| `https`, `https_port`: monitoring over HTTPS | Refused |
 | `write_deadline` | Refused |
 | `proxy_protocol` | Refused |
 | `trusted`, `trusted_keys` | Refused |

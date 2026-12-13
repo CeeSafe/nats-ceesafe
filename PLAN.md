@@ -5179,6 +5179,30 @@ again and to -1; and the flag then a reload of the same file: 10 of 10 the same 
 apart, their interleaving being a kept difference). Unit tests `tracedPayloadCut` and `maxTracedMsgLenOption`.
 Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Syslog (`syslog`, `remote_syslog`, `-s`, `-r`): waiting on CeeSafe.** Go's log/syslog needs a Unix datagram
+socket (/dev/log, /var/run/syslog and /var/run/log are SOCK_DGRAM) and the host name (the remote form's
+hostname field), and lib/std has neither. Both were sent to the CeeSafe session on 2026-12-13. They stay refused
+until a ceesafec release has them.
+
+**Step 52: monitoring over HTTPS (`https_port`, `https`, `-ms`, `--https_port`).** Read, and no longer refused.
+StartMonitoring's checks: HTTP and HTTPS ports together are fatal ("can't specify both HTTP (a) and HTTPs (b)
+ports"), as is HTTPS without the server's tls ("TLS cert and key required for HTTPS"), each logged as "[FTL] Can't
+start monitoring: ...". A bind failure is now the same fatal line, "can't listen to the monitor port: ...", where
+before it ended the server with no line. The listener serves over the top-level tls block's configuration, with no
+client certificate asked for (getMonitoringTLSConfig), and logs "Starting https monitor on". Each connection's
+handshake runs in its own task, bounded by the 5-second ReadHeaderTimeout. A plain HTTP request gets net/http's
+"400 Bad Request ... Client sent an HTTP request to an HTTPS server.", and a failed handshake logs the http.Server
+line through captureHTTPServerLog: "[ERR] monitoring: TLS handshake error from <addr>: <reason>". /varz reports
+https_port, and the ports file reports an https:// monitoring URL. A reload refuses a change of HTTPSPort.
+
+**Checked:** the probe `release/httpsmon.py` against nats-server 2.16. It covers https_port with tls (/varz and
+/connz over TLS, a client certificate offered and not asked for, a plain HTTP request, a broken handshake), https
+"host:port", -ms, https_port without tls, and both ports: 5 of 5 the same. Six runs in a row matched; a broken
+handshake's reason is the TLS library's own (differences.md). basepath 108/108, varzreload 19/19 and httpreqstats
+3/3 still pass. A monitor port already taken on 127.0.0.1 gives the same fatal line from both servers.
+Unit test `httpsMonitoringParsesAndPinsReload`. Check, fmt, the unit tests, plain and under the
+alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
