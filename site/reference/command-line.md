@@ -99,6 +99,7 @@ See [Enabling JetStream](/guide/jetstream/enabling).
 | `-T`, `--logtime` | | Put the time on log lines (the default). `-T=true` and `--logtime=true` are the same. |
 | `-T=false`, `--logtime=false` | | Leave the time off log lines. |
 | `-l`, `--log` | file | Append the log to this file instead of standard error. |
+| `--max_traced_msg_len` | length | The longest payload a trace line shows. It wins over the file's `max_traced_msg_len` at startup; a reload takes the file's value. |
 | `--log_size_limit` | bytes | Rotate the log file past this size. A plain number; units are not accepted here. |
 | `-P`, `--pid` | file | Write the process ID to this file. |
 | `--ports_file_dir` | directory | Write the listeners' URLs to a file in this directory. |

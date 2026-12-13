@@ -47,6 +47,7 @@ Warnings about the configuration file come first, before the startup banner:
 | `logtime` | `-T`, `-T=false` | `true` | Put the date and time on each line. |
 | `logtime_utc` | | `false` | Write the time in UTC. |
 | `log_file` / `logfile` | `-l`, `--log` | none | Append the log to this file. |
+| `max_traced_msg_len` | `--max_traced_msg_len` | `0` | The longest message payload a `MSG_PAYLOAD` trace line shows; a longer one is cut there and ends in `...`. `0` or less shows it all. A reload can change it. The flag wins over the file at startup, but a reload takes the file's value, as nats-server does. |
 | `log_size_limit` | `--log_size_limit` | `0` | Rotate the file past this many bytes. `0` means never. |
 | `log_max_num` | | `0` | The most log files to keep after rotation. `0` keeps all. |
 | `pid_file` | `-P`, `--pid` | none | Write the process ID to this file. |

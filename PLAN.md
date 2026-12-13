@@ -5164,6 +5164,21 @@ same (the first four attempts compared: the leaf's random delay varies the rest)
 the system account's route from the start too, so each failed route attempt is in its log twice (differences.md).
 Unit test `errorReportsParseAndReload`. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 51: `max_traced_msg_len`.** Read, from the file and from `--max_traced_msg_len`, and no longer refused. The
+logger keeps it beside its levels, so a reload changes it (setLevels). A MSG_PAYLOAD trace line, in or out, whose
+payload is longer cuts it as traceMsgInternal does: the first max bytes, quoted, with `...` inside the quotes; 0 or
+less shows it all. The flag is applied after the file, as nats-server parses its flags again after the file; a
+reload takes the file's value (maxTracedInFile), since MergeOptions with FlagSnapshot leaves it out. A change
+logs nats-server's notice, "Reloaded: max_traced_msg_len = 6", after the client TLS lines and before the error
+report values (the Options fields' order).
+
+**Checked:** the probe `release/tracedlen.py` against nats-server 2.16, with `-V`: five payloads (plain, exactly
+the limit, quotes and control characters, bytes that are not UTF-8, a character cut in two) and a message with
+headers, for no limit, 5, 10, 1, 0 and -3; the flag without and with a file; a reload from none to 6, to 6
+again and to -1; and the flag then a reload of the same file: 10 of 10 the same (the in and out lines compared
+apart, their interleaving being a kept difference). Unit tests `tracedPayloadCut` and `maxTracedMsgLenOption`.
+Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

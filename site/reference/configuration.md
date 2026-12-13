@@ -85,6 +85,7 @@ See [Signals, reload and lame duck mode](/guide/running/signals).
 | `logtime` | boolean | `true` | Put the date and time on each log line. |
 | `logtime_utc` | boolean | `false` | Write the time in UTC instead of local time. |
 | `log_file` / `logfile` | string | none (standard error) | Append log lines to this file instead of standard error. |
+| `max_traced_msg_len` | integer | `0` (no limit) | The longest message payload a trace line shows, cut with `...` after it. A reload can change it, with the notice `Reloaded: max_traced_msg_len = <n>`. |
 | `log_size_limit` | size | `0` (no limit) | Rotate the log file when it grows past this many bytes. |
 | `log_max_num` | integer | `0` (keep all) | The most log files to keep after rotation, the current one included. |
 | `pid_file` | string | none | Write the process ID to this file at startup. |
@@ -131,7 +132,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | --- | --- |
 | `write_deadline` | |
 | `proxy_protocol` | |
-| `max_traced_msg_len` | |
 | `https`, `https_port` | See [Monitoring](#monitoring). |
 | `trusted`, `trusted_keys` | See [Security](#security). |
 
