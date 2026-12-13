@@ -95,6 +95,9 @@ characters, but it is random rather than an nkey.
   made up at start, is.
 - **The index page** (`/`, or the base path) links to the endpoints nats-ceesafe serves, with nats-ceesafe's name
   and source. It has no NATS logo, and no links to `/accstatz` or `/debug/vars`, which are not served.
+- **An unreachable route** is dialed once per attempt. With a system account, nats-server also dials that
+  account's own route from the start, so its log shows each failed attempt twice. nats-ceesafe opens the account's
+  route once the other server has answered.
 - **HTTP.** The monitoring listener serves one request per connection (`Connection: close`) and answers `GET` only.
 
 ## Timing

@@ -102,6 +102,8 @@ See [Logging](/guide/running/logging).
 | `accounts` | map or list | none | Accounts, their users, exports, imports and JetStream limits. See [`accounts`](#accounts). |
 | `tls` | map | none | TLS for client connections. See [`tls`](#tls). |
 | `system_account` / `system` | string | `$SYS` | The name of the system account. If no account has the name, a `$SYS` account is made; any other missing name is an error. |
+| `connect_error_reports` | integer | `3600` | A route, leaf node or gateway that has never connected logs a failed dial as an error at the first attempt and every this many attempts; the others are debug lines. A reload can change it. |
+| `reconnect_error_reports` | integer | `1` | The same, for a link that was connected before. |
 | `no_header_support` | boolean | `false` | Turn message headers off, as nats-server does. Every INFO and CONNECT says `headers: false`. A client's HPUB closes its connection, and `no_responders` is refused with `-ERR 'no responders requires headers support'`. Other servers send their messages here without headers. A reload cannot change it. |
 | `no_system_account` / `no_system` / `no_sys_acc` | boolean | `false` | Run without a system account. |
 | `operator` / `operators` | string or list | none | Operator mode: the operator JWT, or the path of a file holding it. A list may hold only one operator. See [Operator mode and JWTs](/guide/security/operator-mode). |
@@ -129,8 +131,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | --- | --- |
 | `write_deadline` | |
 | `proxy_protocol` | |
-| `connect_error_reports` | |
-| `reconnect_error_reports` | |
 | `max_traced_msg_len` | |
 | `https`, `https_port` | See [Monitoring](#monitoring). |
 | `trusted`, `trusted_keys` | See [Security](#security). |

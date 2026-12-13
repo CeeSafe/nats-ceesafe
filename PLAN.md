@@ -5149,6 +5149,21 @@ nats-server, all nats-ceesafe, and mixed both ways (the server without headers b
 same. The reload line, the same. Unit test `monitorAndHeaderOptionsParseAndPinReload`. Check, fmt, the unit
 tests, plain and under the alloc sweep.
 
+**Step 50: `connect_error_reports` and `reconnect_error_reports`.** Read, and no longer refused. They are in the live
+settings (0 meaning nats-server's defaults, 3600 and 1), and shouldReportConnectErr reads them: a failed route,
+leaf or gateway dial is an error at the first attempt and each multiple of the value for a link never up
+(connect_error_reports) or one that was (reconnect_error_reports), else a debug line, where before the defaults
+were fixed and the other attempts not logged at all. The gateway's "Connecting to ..." line is a notice or a
+debug line the same way, and its "Error getting IP for" is always an error, as in nats-server. A reload applies
+them, with nats-server's notices ("Reloaded: connect_error_reports = 5", after the client TLS lines).
+
+**Checked:** the probe `release/errreports.py` against nats-server 2.16: a route, a leaf remote and a gateway that
+never answer, for six seconds, with the defaults, `connect_error_reports: 2` and `-1`, with and without `-D`; then
+each link up, its peer stopped, and the redials with `reconnect_error_reports: 3`; and four reloads: 24 of 24 the
+same (the first four attempts compared: the leaf's random delay varies the rest). Seen and kept: nats-server dials
+the system account's route from the start too, so each failed route attempt is in its log twice (differences.md).
+Unit test `errorReportsParseAndReload`. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
