@@ -114,6 +114,11 @@ A change to any of these refuses the reload. The name in the message is nats-ser
 | the monitoring host | `HTTPHost` |
 | `http_port`, `monitor_port`, `http` | `HTTPPort` |
 | `max_pending` | `MaxPending` |
+| `https_port`, `https` | `HTTPSPort` |
+| `http_base_path` | `HTTPBasePath` |
+| `write_timeout` | `WriteTimeout` |
+| `no_header_support` | `NoHeaderSupport` |
+| `proxy_protocol` | `ProxyProtocol` |
 | `max_subscriptions` | `MaxSubs` |
 | `no_auth_user`, when added or changed | `NoAuthUser` |
 | anything in `websocket` but its TLS files | `Websocket` |

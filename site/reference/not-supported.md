@@ -27,7 +27,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
-| `proxy_protocol` | Refused |
 | `trusted`, `trusted_keys` | Refused |
 | more than one `operator` | Refused: `only one operator is supported yet` |
 | any key the server does not know, such as `ocsp` | Refused: `unknown field "ocsp"` |

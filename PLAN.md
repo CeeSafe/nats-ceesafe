@@ -5290,6 +5290,44 @@ closed): 11 of 11 the same, twice. Conformance core 36/0, links 13/0, tls 8/0, t
 Unit test `linkWriteDeadlinesParse`. Docs: routes, gateways, leaf nodes, messages, configuration and not-supported
 (three rows gone). Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 57: `proxy_protocol`.** Read (no longer refused); proxyproto.cee is client_proxyproto.go. With it, the start
+logs `PROXY protocol enabled for client connections` after the client port's line, and a client's first INFO has no
+`client_ip`. After that INFO (or, with TLS first, before the handshake), readProxyHeader reads a version 1 or
+version 2 header. Unlike Go, it does not read and replay: the first six bytes are peeked, and a header, once
+recognised, is read to its last byte (version 1 a byte at a time to its CRLF, version 2 by its lengths). So what is
+not a header, or follows one, reaches the TLS handshake or the parser untouched.
+- **Waits:** as createClient's and readProxyProtoHeader's. Up to 5 s for six bytes. When none came, `EOF` (tlsMixConn's
+  empty buffer). With only part of a signature, 5 s more, then `read tcp L->R: i/o timeout`.
+- **Results:** the header's source address is c.host and c.port, for /connz, events, the closed ring and later INFOs.
+  The log prefix keeps the balancer's, as Go's ncs does. LOCAL, UNKNOWN and UNSPEC are no address.
+- **Errors:** each of Go's texts. A failed header is logged as `[WRN] Error reading PROXY protocol header from <addr>: <err>`
+  and closed as a protocol violation (closedBeforeRegistering, which handshakeClosed now uses). Before that, as much
+  is read as Go had read, so the peer sees an orderly close or a reset as with nats-server.
+- **parseGoIp:** net.ParseIP, written out (lib/std has no address parser); proxyPort is strconv.ParseUint(s, 10, 16).
+- **Reload:** refused as reload.go's default case refuses it (`ProxyProtocol`).
+- **Not covered:** websocket and MQTT clients, as in nats-server.
+- **Kept difference** (differences.md): a connection that sends part of a signature and then closes cannot be told
+  from a stalled one by peeking, so it gets the timeout after 10 s rather than `unexpected EOF`.
+
+**Checked:** the probe `release/proxyproto.py` against nats-server 2.16, 41 cases. Each compares the first INFO's
+client_ip, what the client gets (including whether the close is a reset), the server's lines, and /connz open and
+closed:
+- v1 TCP4, TCP6 and an IPv4-mapped TCP6; UNKNOWN with and without addresses; a header in its own write.
+- v2 IPv4, IPv6, with TLVs, LOCAL with and without addresses, PROXY with UNSPEC.
+- No header, including a first write shorter than six bytes.
+- Each v1 error: address, family mismatches, protocol, fields, ports, length, empty. Each v2 error: signature,
+  version, command, UDP, unix, short addresses.
+- Ends of stream inside v1 and v2; a silent client (5 s) and a partly silent one (10 s).
+- TLS after v1 and v2 headers, without one and with a bad one; TLS first with and without a header (INFO then
+  carries the header's client_ip).
+- A reload turning it on.
+
+41 of 41 the same, twice. Unit tests: `proxyAddressesAsGo` (net.ParseIP and strconv.ParseUint's answers from Go
+1.27 for 50 texts) and `proxyProtocolParsesAndPinsReload`. Docs: production ("Behind a load balancer"),
+configuration, signals (the reload refusals, with the earlier steps' missing rows), not-supported, differences, and
+the refusal examples, which now name `tls 'cipher_suites'`. Check, fmt, the unit tests, plain and under the alloc
+sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

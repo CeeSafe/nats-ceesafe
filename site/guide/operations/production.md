@@ -79,6 +79,23 @@ See [Authentication](/guide/security/authentication), [Authorization](/guide/sec
 
 See [Monitoring and the system account](/guide/running/monitoring).
 
+### Behind a load balancer
+
+With `proxy_protocol: true`, a client connection may start with a PROXY protocol header (version 1, the text one,
+or version 2, the binary one), which a TCP load balancer such as HAProxy or an AWS NLB sends ahead of the client's
+bytes. As in nats-server:
+
+- The start says `PROXY protocol enabled for client connections`.
+- The client's address from the header is what `/connz`, the system events and later INFOs (`client_ip`) show. The
+  first INFO has no `client_ip`, as it would be the balancer's. Log lines keep the balancer's address.
+- A connection without a header is taken as it is, and so is one whose header is `LOCAL` or `UNKNOWN` (a health
+  check). The header comes before TLS, which then follows as usual, `handshake_first` too.
+- A header that cannot be read closes the connection as a protocol violation, with a warning such as
+  `Error reading PROXY protocol header from 10.0.0.5:41234: invalid PROXY protocol header: invalid address`.
+- The header is waited for up to 5 seconds, then 5 more when only part of it came.
+
+It applies to the client port only, not to websocket or MQTT clients. A reload cannot turn it on or off.
+
 ## 7. Keep the logs
 
 Log to a file with `log_file` (or `-l`). Either let the server rotate it with `log_size_limit` (and `log_max_num` to

@@ -47,6 +47,8 @@ public struct ServerOptions {
     public httpBasePath: String;
     /// no_header_support: the server takes and gives no headers (supportsHeaders false).
     public noHeaderSupport: bool;
+    /// proxy_protocol: client connections may start with a PROXY header, which gives the client's address.
+    public proxyProtocol: bool;
     /// TLS for client connections (tls { ... }, --tls ...).
     public tls: TlsOptions;
     /// Whether the auth timeout was set; if not, with TLS it is the TLS timeout plus 1 s (getDefaultAuthTimeout).
@@ -138,6 +140,7 @@ public struct ServerOptions {
         httpHost: String.create(),
         httpBasePath: String.create(),
         noHeaderSupport: false,
+        proxyProtocol: false,
         tls: TlsOptions.none(),
         authTimeoutSet: false,
         maxConnections: 65536,
@@ -669,6 +672,8 @@ public struct Settings {
     /// handshake_first: TLS before INFO; with a fallback delay (ms, else 0), INFO first after all for a client that
     /// sends nothing by then.
     tlsFirst: bool;
+    /// proxy_protocol, for the client port's connections (not websocket or MQTT ones).
+    proxyProtocol: bool;
     tlsFirstFallbackMs: u64;
     /// INFO's auth_required: off when there is a no_auth_user, though CONNECT is still checked.
     infoAuthRequired: bool;
@@ -750,6 +755,7 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         tlsVerify: options.tls.verify,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: options.tls.handshakeFirst,
+        proxyProtocol: options.proxyProtocol,
         tlsFirstFallbackMs: options.tls.handshakeFirstFallbackMs,
         infoAuthRequired: options.auth.required() &&
             (options.auth.noAuthUser.view().length() == 0 || options.auth.sysOnlyUser.view().length() > 0),
@@ -803,6 +809,7 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: false,
+        proxyProtocol: false,
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
@@ -862,6 +869,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: false,
+        proxyProtocol: false,
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
@@ -1244,8 +1252,11 @@ fn infoLineWith(
     }
     w.extend(",\"client_id\":".bytes())?;
     appendDecimal(mut w, clientId)?;
-    w.extend(",\"client_ip\":".bytes())?;
-    jsonString(mut w, clientIp)?;
+    // omitempty: none in a PROXY port's first INFO.
+    if (clientIp.length > 0) {
+        w.extend(",\"client_ip\":".bytes())?;
+        jsonString(mut w, clientIp)?;
+    }
     if (nonce.length > 0) {
         w.extend(",\"nonce\":".bytes())?;
         jsonString(mut w, nonce)?;
@@ -3117,7 +3128,23 @@ async fn handshakeClosed(
     startNs: u64,
     mqtt: bool,
 ) {
-    await connClosed(borrow s.logger, clog, CLOSED_TLS_HANDSHAKE, s.maxPending);
+    await closedBeforeRegistering(s, clog, commands, id, ip, port, startNs, mqtt, CLOSED_TLS_HANDSHAKE);
+}
+
+/// A client closed before it was registered (a failed TLS handshake or PROXY header): its closing line, and its
+/// entry among the closed connections.
+async fn closedBeforeRegistering(
+    s: borrow Shared,
+    clog: borrow ConnLog,
+    commands: Channel<Batch>,
+    id: u64,
+    ip: borrow Vector<u8>,
+    port: u16,
+    startNs: u64,
+    mqtt: bool,
+    reason: u8,
+) {
+    await connClosed(borrow s.logger, clog, reason, s.maxPending);
     var cmds = Vector<Cmd>.create();
     let info = unregisteredInfo(
         id,
@@ -3126,7 +3153,7 @@ async fn handshakeClosed(
         startNs,
         mqtt,
         false,
-        CLOSED_TLS_HANDSHAKE,
+        reason,
     );
     if (cmds.push(Cmd.Unregistered(info)).isOk()) {
         let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
@@ -3209,8 +3236,8 @@ async fn connectionBody(
     var plain = plainIn;
     var secure = secureIn;
     let isWs = ws.isSome();
-    let clientIp = peer.ip;
-    let clientPort = peer.port;
+    var clientIp = peer.ip;
+    var clientPort = peer.port;
     // createClient: when it began (before any TLS handshake), the connection's label in log lines, and its first.
     let startNs = nowNs();
     let clog = connLog(
@@ -3231,7 +3258,17 @@ async fn connectionBody(
             Err(_) => { return Err(ServeError.NoMemory); }
         };
     }
-    let info = match (infoLine(shared.get(), settings.get(), id, clientIp.view(), false, "$G", nonce.view())) {
+    // With proxy_protocol, the first INFO has no client_ip: it would be the proxy's.
+    let proxied = settings.get().proxyProtocol && !isWs;
+    let info = match (infoLine(
+        shared.get(),
+        settings.get(),
+        id,
+        if (proxied) "".bytes() else clientIp.view(),
+        false,
+        "$G",
+        nonce.view(),
+    )) {
         Ok(line) => line,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -3276,6 +3313,45 @@ async fn connectionBody(
             }
         }
     }
+    // The PROXY header, sent in plain ahead of everything else (TLS too), and read to its end only.
+    if (proxied) {
+        let header = match (borrow plain) {
+            Some(tcp) => await readProxyHeader(tcp),
+            null => ProxyHeader.None,
+        };
+        match (header) {
+            ProxyHeader.None => {}
+            ProxyHeader.Source(ip, port) => {
+                clientIp = copyBytesOf(ip.view().bytes());
+                clientPort = port;
+            }
+            ProxyHeader.Failed(e) => {
+                var line = String.create();
+                let _ = line.append("[WRN] Error reading PROXY protocol header from ");
+                let ends = match (borrow plain) {
+                    Some(tcp) => socketEnds(tcp),
+                    null => SocketEnds { local: String.create(), remote: String.create() },
+                };
+                let _ = line.append(ends.remote.view());
+                let _ = line.append(": ");
+                let _ = line.append(e.view());
+                let _ = line.append("\n");
+                await log(borrow shared.get().logger, line.view());
+                await closedBeforeRegistering(
+                    shared.get(),
+                    clog.get(),
+                    commands,
+                    id,
+                    borrow clientIp,
+                    clientPort,
+                    startNs,
+                    false,
+                    CLOSED_PROTOCOL,
+                );
+                return Ok();
+            }
+        }
+    }
     // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout. (A
     // websocket client's TLS came before its HTTP request, and its settings have none here.)
     match (borrow settings.get().tls) {
@@ -3316,7 +3392,21 @@ async fn connectionBody(
             let version = tlsVersionLine(borrow session);
             await connLine(logger, clog.get(), "[DBG] ", version.view().bytes());
             secure = session;
-            if (tlsFirst && !(await wsWrite(borrow plain, mut secure, first.view()))) {
+            // The INFO that waited for the handshake: after a PROXY header, with the client's address.
+            let late = if (tlsFirst && proxied) match (infoLine(
+                shared.get(),
+                settings.get(),
+                id,
+                clientIp.view(),
+                false,
+                "$G",
+                nonce.view(),
+            )) {
+                Ok(line) => line,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            } else Vector<u8>.create();
+            let shown = if (late.length > 0) late.view() else first.view();
+            if (tlsFirst && !(await wsWrite(borrow plain, mut secure, shown))) {
                 return Ok();
             }
         }
@@ -4424,6 +4514,9 @@ public struct Server {
             let _ = line.append("[INF] Listening for client connections on ");
             let _ = line.append(joinHostPort(StringView.fromUtf8(shared.get().host.view()) ?? "", port).view());
             let _ = line.append("\n");
+            if (options.proxyProtocol) {
+                let _ = line.append("[INF] PROXY protocol enabled for client connections\n");
+            }
             // With client TLS, nats-server says so (allow_non_tls, its "TLS available" case, is not taken here).
             if (options.tls.enabled) {
                 let _ = line.append("[INF] TLS required for client connections\n");
@@ -5459,6 +5552,13 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
         return refusal("ServerName", old.serverName.view(), new.serverName.view());
     }
     // reload.go has no option for these: its default case refuses them.
+    if (old.proxyProtocol != new.proxyProtocol) {
+        return refusal(
+            "ProxyProtocol",
+            if (old.proxyProtocol) "true" else "false",
+            if (new.proxyProtocol) "true" else "false",
+        );
+    }
     if (old.noHeaderSupport != new.noHeaderSupport) {
         return refusal(
             "NoHeaderSupport",

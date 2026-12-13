@@ -56,7 +56,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 An option nats-ceesafe does not implement stops the server at startup, with an error that names it. For example:
 
 ```text
-nats-ceesafe: nats.conf: 'proxy_protocol' is not supported yet
+nats-ceesafe: nats.conf: tls 'cipher_suites' is not supported yet
 ```
 
 A key that nats-server does not know either is refused as nats-server refuses it:

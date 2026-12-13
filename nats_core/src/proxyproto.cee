@@ -1,0 +1,553 @@
+// The PROXY protocol on the client port (PLAN.md, after 1.0, step 57), as nats-server's client_proxyproto.go reads it:
+// a version 1 (text) or version 2 (binary) header that a load balancer sends ahead of the client's own bytes, which
+// gives the client's address. Bytes that are no header are the client's: they are only peeked at, and a header is
+// read to its last byte and no further, so what follows reaches the TLS handshake or the protocol parser untouched.
+
+/// The version 2 signature.
+const PROXY_V2_SIG: [u8; 12] = [13u8, 10u8, 13u8, 10u8, 0u8, 13u8, 10u8, 81u8, 85u8, 73u8, 84u8, 10u8];
+
+/// proxyProtoReadTimeout: how long the first bytes are waited for, and then the header.
+const PROXY_READ_MS: u64 = 5000;
+
+/// proxyProtoV1MaxLineLen less the "PROXY " already read.
+const PROXY_V1_MAX_REST: usize = 101;
+
+/// What the start of a client connection said.
+public enum ProxyHeader {
+    /// No header (the bytes are the client's own), or LOCAL / UNKNOWN (a health check): the connection's own address.
+    None,
+    /// The client's address, as Go's net.IP.String writes it, and its port.
+    Source(String, u16),
+    /// readProxyProtoHeader's error, for "Error reading PROXY protocol header from <address>: <error>".
+    Failed(String),
+}
+
+fn proxyText(parts: Slice<StringView>) -> String {
+    var s = String.create();
+    for (i in 0..parts.length) {
+        let _ = s.append(parts[i]);
+    }
+    return s;
+}
+
+fn proxyHex(b: u8) -> String {
+    var v = Vector<u8>.create();
+    let _ = v.extend("0x".bytes());
+    let _ = v.appendHex(b as u64, 2, false);
+    return copyText(StringView.fromUtf8(v.view()) ?? "");
+}
+
+/// Go's error for a read that ran out of time: `read tcp <local>-><remote>: i/o timeout`.
+fn proxyTimeoutText(tcp: borrow AsyncTcpStream) -> String {
+    let ends = socketEnds(tcp);
+    return proxyText(["read tcp ", ends.local.view(), "->", ends.remote.view(), ": i/o timeout"][..]);
+}
+
+fn msUntil(deadline: u64) -> u64 {
+    let now = Clock.monotonicNanos();
+    return if (deadline > now) (deadline - now + 999999) / 1000000 else 0;
+}
+
+/// io.ReadFull of `n` bytes before `deadline`: Go's error text when it falls short ("EOF" when nothing came,
+/// "unexpected EOF" when some did, the i/o timeout when time ran out).
+async fn proxyReadFull(tcp: borrow AsyncTcpStream, n: usize, deadline: u64) -> Result<Vector<u8>, String> {
+    var buf = Vector<u8>.create();
+    if (!buf.resize(n, 0u8).isOk()) {
+        return Err(copyText("out of memory"));
+    }
+    var got: usize = 0;
+    while (got < n) {
+        let ms = msUntil(deadline);
+        if (ms == 0) {
+            return Err(proxyTimeoutText(tcp));
+        }
+        let read: Result<usize, AsyncError> = await Async.timeout(
+            ms,
+            AsyncError.TimedOut,
+            async () => await tcp.read(mut buf.viewMut()[got..n]),
+        );
+        match (read) {
+            Ok(0) => { return Err(copyText(if (got == 0) "EOF" else "unexpected EOF")); }
+            Ok(k) => { got += k; }
+            Err(AsyncError.TimedOut) => { return Err(proxyTimeoutText(tcp)); }
+            Err(_) => { return Err(copyText(if (got == 0) "EOF" else "unexpected EOF")); }
+        }
+    }
+    return Ok(buf);
+}
+
+/// io.CopyN to io.Discard: `n` bytes read and dropped; "EOF" when the stream ends first.
+async fn proxyDiscard(tcp: borrow AsyncTcpStream, n: usize, deadline: u64) -> Result<void, String> {
+    return match (await proxyReadFull(tcp, n, deadline)) {
+        Ok(_) => Ok(),
+        Err(e) => Err(if (e.view() == "unexpected EOF") copyText("EOF") else e),
+    };
+}
+
+/// What the peer has sent and not yet been read, up to `into`'s length; 0 when nothing.
+fn peekedNow(tcp: borrow AsyncTcpStream, into: SliceMut<u8>) -> usize {
+    return match (tcp.peekNow(into)) {
+        Ok(Some(n)) => n,
+        _ => 0,
+    };
+}
+
+fn isPrefixOf(have: Slice<u8>, of: Slice<u8>) -> bool => have.length <= of.length && have == of[0..have.length];
+
+/// The first six bytes, peeked: detectProxyProtoVersion's read, after createClient's wait for them. Some(n) when the
+/// six are there (n is 6) or when what came cannot start a header; null when the wait ended first.
+async fn proxyFirstSix(tcp: borrow AsyncTcpStream, into: borrow mut [u8; 6], until: u64) -> Result<usize, String> {
+    loop {
+        let ms = msUntil(until);
+        if (ms == 0) {
+            return Err(String.create());
+        }
+        let peeked: Result<usize, AsyncError> = await Async.timeout(
+            ms,
+            AsyncError.TimedOut,
+            async () => await tcp.peek(mut into[..]),
+        );
+        let n = match (peeked) {
+            Ok(n) => n,
+            Err(AsyncError.TimedOut) => { return Err(String.create()); }
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            return Ok(0);
+        }
+        if (n >= 6 || (!isPrefixOf(into[0..n], "PROXY ".bytes()) && !isPrefixOf(into[0..n], PROXY_V2_SIG[0..6]))) {
+            return Ok(n);
+        }
+        // A start of a header, in pieces: look again shortly.
+        let _ = await Timer.sleep(2);
+        let more = peekedNow(tcp, mut into[..]);
+        if (more >= 6) {
+            return Ok(more);
+        }
+    }
+}
+
+/// readProxyProtoHeader on a fresh client connection.
+public async fn readProxyHeader(tcp: borrow AsyncTcpStream) -> ProxyHeader {
+    let start = Clock.monotonicNanos();
+    let firstWait = start + PROXY_READ_MS * 1000000;
+    var head = [0u8; 6];
+    // createClient waits up to the timeout for six bytes; with some but not six, readProxyProtoHeader then gives
+    // itself as long again.
+    var n: usize = 0;
+    var deadline: u64 = 0;
+    match (await proxyFirstSix(tcp, mut head, firstWait)) {
+        Ok(k) => {
+            n = k;
+            deadline = Clock.monotonicNanos() + PROXY_READ_MS * 1000000;
+        }
+        Err(_) => {
+            // Nothing within the wait: tlsMixConn's empty buffer answers the next read with EOF at once.
+            if (peekedNow(tcp, mut head[..]) == 0) {
+                return ProxyHeader.Failed(copyText("failed to read protocol version: EOF"));
+            }
+            deadline = firstWait + PROXY_READ_MS * 1000000;
+            match (await proxyFirstSix(tcp, mut head, deadline)) {
+                Ok(k) => { n = k; }
+                Err(_) => {
+                    // Go had read what came: take it, so that the close is not a reset.
+                    let k = peekedNow(tcp, mut head[..]);
+                    if (k > 0) {
+                        let _ = await tcp.read(mut head[0..k]);
+                    }
+                    return ProxyHeader.Failed(
+                        proxyText(["failed to read protocol version: ", proxyTimeoutText(tcp).view()][..]),
+                    );
+                }
+            }
+        }
+    }
+    if (n == 0) {
+        return ProxyHeader.Failed(copyText("failed to read protocol version: EOF"));
+    }
+    if (n < 6) {
+        return ProxyHeader.None;
+    }
+    if (head[..] == "PROXY ".bytes()) {
+        let _ = await proxyReadFull(tcp, 6, deadline);
+        return await proxyV1(tcp, deadline);
+    }
+    if (head[..] == PROXY_V2_SIG[0..6]) {
+        let _ = await proxyReadFull(tcp, 6, deadline);
+        return await proxyV2(tcp, deadline);
+    }
+    return ProxyHeader.None;
+}
+
+fn isFieldSpace(c: u8) -> bool => c == 32u8 || (c >= 9u8 && c <= 13u8);
+
+/// strconv.ParseUint(s, 10, 16), or its error.
+public fn proxyPort(s: StringView) -> Result<u16, String> {
+    let b = s.bytes();
+    var syntax = b.length == 0;
+    var n: u64 = 0;
+    for (i in 0..b.length) {
+        if (b[i] < 48u8 || b[i] > 57u8) {
+            syntax = true;
+            break;
+        }
+        n = n * 10 + (b[i] - 48u8) as u64;
+        if (n > 65535) {
+            var q = Vector<u8>.create();
+            goQuoteFull(mut q, b);
+            return Err(proxyText(
+                ["strconv.ParseUint: parsing ", StringView.fromUtf8(q.view()) ?? "", ": value out of range"][..],
+            ));
+        }
+    }
+    if (syntax) {
+        var q = Vector<u8>.create();
+        goQuoteFull(mut q, b);
+        return Err(
+            proxyText(["strconv.ParseUint: parsing ", StringView.fromUtf8(q.view()) ?? "", ": invalid syntax"][..]),
+        );
+    }
+    return Ok(truncate<u16>(n));
+}
+
+/// netip's parseIPv4 of `b`, into `out` from `at`.
+fn ipv4Into(b: Slice<u8>, out: borrow mut [u8; 16], at: usize) -> bool {
+    var field: usize = 0;
+    var value: u64 = 0;
+    var digits: usize = 0;
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (c >= 48u8 && c <= 57u8) {
+            // A leading zero is refused ("01").
+            if (digits == 1 && value == 0) {
+                return false;
+            }
+            value = value * 10 + (c - 48u8) as u64;
+            digits += 1;
+            if (value > 255) {
+                return false;
+            }
+        } else if (c == 46u8) {
+            if (digits == 0 || field == 3) {
+                return false;
+            }
+            out[at + field] = truncate<u8>(value);
+            field += 1;
+            value = 0;
+            digits = 0;
+        } else {
+            return false;
+        }
+    }
+    if (digits == 0 || field != 3) {
+        return false;
+    }
+    out[at + 3] = truncate<u8>(value);
+    return true;
+}
+
+fn hexValue(c: u8) -> u64? => if (c >= 48u8 && c <= 57u8) Some((c - 48u8) as u64)
+    else if (c >= 97u8 && c <= 102u8) Some((c - 87u8) as u64)
+    else if (c >= 65u8 && c <= 70u8) Some((c - 55u8) as u64)
+    else null;
+
+/// netip's parseIPv6 (no zone).
+fn ipv6Of(text: Slice<u8>) -> [u8; 16]? {
+    var ip = [0u8; 16];
+    var ellipsis: usize = 99;
+    var s: usize = 0;
+    if (text.length >= 2 && text[0] == 58u8 && text[1] == 58u8) {
+        ellipsis = 0;
+        s = 2;
+        if (s == text.length) {
+            return Some(ip);
+        }
+    }
+    var i: usize = 0;
+    while (i < 16) {
+        var off = s;
+        var acc: u64 = 0;
+        while (off < text.length) {
+            match (hexValue(text[off])) {
+                Some(d) => {
+                    acc = acc * 16 + d;
+                    off += 1;
+                    if (off - s > 4) {
+                        return null;
+                    }
+                }
+                null => { break; }
+            }
+        }
+        if (off == s) {
+            return null;
+        }
+        if (off < text.length && text[off] == 46u8) {
+            // An IPv4 tail: it takes the last four bytes.
+            if (ellipsis == 99 && i != 12) {
+                return null;
+            }
+            if (i + 4 > 16 || !ipv4Into(text[s..text.length], mut ip, i)) {
+                return null;
+            }
+            i += 4;
+            s = text.length;
+            break;
+        }
+        ip[i] = truncate<u8>(acc >> 8);
+        ip[i + 1] = truncate<u8>(acc & 255);
+        i += 2;
+        s = off;
+        if (s == text.length) {
+            break;
+        }
+        if (text[s] != 58u8 || s + 1 == text.length) {
+            return null;
+        }
+        s += 1;
+        if (text[s] == 58u8) {
+            if (ellipsis != 99) {
+                return null;
+            }
+            ellipsis = i;
+            s += 1;
+            if (s == text.length) {
+                break;
+            }
+        }
+    }
+    if (s != text.length) {
+        return null;
+    }
+    if (i < 16) {
+        if (ellipsis == 99) {
+            return null;
+        }
+        let n = 16 - i;
+        var j = i;
+        while (j > ellipsis) {
+            j -= 1;
+            ip[j + n] = ip[j];
+        }
+        for (k in ellipsis..ellipsis + n) {
+            ip[k] = 0u8;
+        }
+    } else if (ellipsis != 99) {
+        return null;
+    }
+    return Some(ip);
+}
+
+/// net.ParseIP: an IPv4 or IPv6 address as text (no zone), null when it is none.
+public fn parseGoIp(text: StringView) -> SocketAddress? {
+    let b = text.bytes();
+    for (i in 0..b.length) {
+        if (b[i] == 46u8) {
+            var v4 = [0u8; 16];
+            if (!ipv4Into(b, mut v4, 0)) {
+                return null;
+            }
+            return Some(SocketAddress.V4([v4[0], v4[1], v4[2], v4[3]], 0));
+        }
+        if (b[i] == 58u8) {
+            return match (ipv6Of(b)) {
+                Some(ip) => Some(SocketAddress.V6(ip, 0, 0)),
+                null => null,
+            };
+        }
+    }
+    return null;
+}
+
+fn sourceOf(address: SocketAddress, port: u16) -> ProxyHeader {
+    var v = Vector<u8>.create();
+    let _ = appendIp(mut v, address);
+    return ProxyHeader.Source(copyText(StringView.fromUtf8(v.view()) ?? ""), port);
+}
+
+/// After a header failed: what else had come, read as Go's one read of the line would have, so that the connection
+/// closes as nats-server's does.
+async fn proxyV1Failed(tcp: borrow AsyncTcpStream, have: usize, text: String) -> ProxyHeader {
+    if (have < PROXY_V1_MAX_REST) {
+        var rest = [0u8; 101];
+        let n = peekedNow(tcp, mut rest[0..PROXY_V1_MAX_REST - have]);
+        if (n > 0) {
+            let _ = await tcp.read(mut rest[0..n]);
+        }
+    }
+    return ProxyHeader.Failed(text);
+}
+
+/// readProxyProtoV1Header, "PROXY " read: the line, a byte at a time to its CRLF.
+async fn proxyV1(tcp: borrow AsyncTcpStream, deadline: u64) -> ProxyHeader {
+    var line = Vector<u8>.create();
+    var found = false;
+    while (line.length < PROXY_V1_MAX_REST) {
+        match (await proxyReadFull(tcp, 1, deadline)) {
+            Ok(b) => { let _ = line.push(b[0]); }
+            Err(e) => {
+                let why = if (e.view() == "unexpected EOF") copyText("EOF") else e;
+                return ProxyHeader.Failed(proxyText(["failed to read v1 line: ", why.view()][..]));
+            }
+        }
+        let n = line.length;
+        if (n >= 2 && line[n - 2] == 13u8 && line[n - 1] == 10u8) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return ProxyHeader.Failed(copyText("invalid PROXY protocol header: v1 line too long"));
+    }
+    let have = line.length;
+    // strings.Fields.
+    var parts = Vector<String>.create();
+    var at: usize = 0;
+    let body = line.view()[0..have - 2];
+    while (at < body.length) {
+        while (at < body.length && isFieldSpace(body[at])) {
+            at += 1;
+        }
+        let from = at;
+        while (at < body.length && !isFieldSpace(body[at])) {
+            at += 1;
+        }
+        if (at > from) {
+            let _ = parts.push(copyText(StringView.fromUtf8(body[from..at]) ?? ""));
+        }
+    }
+    if (parts.length < 1) {
+        return await proxyV1Failed(tcp, have, copyText("invalid PROXY protocol header: invalid v1 format"));
+    }
+    if (parts[0].view() == "UNKNOWN") {
+        return ProxyHeader.None;
+    }
+    if (parts.length != 5) {
+        return await proxyV1Failed(tcp, have, copyText("invalid PROXY protocol header: invalid v1 format"));
+    }
+    let src = parseGoIp(parts[1].view());
+    let dst = parseGoIp(parts[2].view());
+    if (src.isNull() || dst.isNull()) {
+        return await proxyV1Failed(tcp, have, copyText("invalid PROXY protocol header: invalid address"));
+    }
+    let srcPort = match (proxyPort(parts[3].view())) {
+        Ok(p) => p,
+        Err(e) => { return await proxyV1Failed(tcp, have, proxyText(["invalid source port: ", e.view()][..])); }
+    };
+    match (proxyPort(parts[4].view())) {
+        Ok(_) => {}
+        Err(e) => { return await proxyV1Failed(tcp, have, proxyText(["invalid dest port: ", e.view()][..])); }
+    }
+    let protocol = parts[0].view();
+    let srcV6 = parts[1].view().contains(":");
+    let dstV6 = parts[2].view().contains(":");
+    if (protocol == "TCP4" && (srcV6 || dstV6)) {
+        return await proxyV1Failed(tcp, have, copyText("invalid PROXY protocol header: TCP4 with IPv6 address"));
+    }
+    if (protocol == "TCP6" && (!srcV6 || !dstV6)) {
+        return await proxyV1Failed(tcp, have, copyText("invalid PROXY protocol header: TCP6 with IPv4 address"));
+    }
+    if (protocol != "TCP4" && protocol != "TCP6") {
+        return await proxyV1Failed(
+            tcp,
+            have,
+            proxyText(["invalid PROXY protocol header: invalid protocol ", protocol][..]),
+        );
+    }
+    return match (src) {
+        Some(a) => sourceOf(a, srcPort),
+        null => ProxyHeader.None,
+    };
+}
+
+/// readProxyProtoHeader's version 2, the first six bytes of the signature read.
+async fn proxyV2(tcp: borrow AsyncTcpStream, deadline: u64) -> ProxyHeader {
+    let rest = match (await proxyReadFull(tcp, 6, deadline)) {
+        Ok(b) => b,
+        Err(e) => { return ProxyHeader.Failed(proxyText(["failed to read v2 signature: ", e.view()][..])); }
+    };
+    if (rest.view() != PROXY_V2_SIG[6..12]) {
+        return ProxyHeader.Failed(copyText("invalid PROXY protocol header: invalid signature"));
+    }
+    let header = match (await proxyReadFull(tcp, 4, deadline)) {
+        Ok(b) => b,
+        Err(e) => { return ProxyHeader.Failed(proxyText(["failed to read v2 header: ", e.view()][..])); }
+    };
+    let version = header[0] & 240u8;
+    let command = header[0] & 15u8;
+    if (version != 32u8) {
+        return ProxyHeader.Failed(
+            proxyText(["invalid PROXY protocol header: invalid version ", proxyHex(version).view()][..]),
+        );
+    }
+    let family = header[1] & 240u8;
+    let protocol = header[1] & 15u8;
+    let length = (header[2] as usize) * 256 + header[3] as usize;
+    if (command == 0u8) {
+        if (length > 0) {
+            match (await proxyDiscard(tcp, length, deadline)) {
+                Ok() => {}
+                Err(e) => {
+                    return ProxyHeader.Failed(
+                        proxyText(["failed to discard LOCAL command address data: ", e.view()][..]),
+                    );
+                }
+            }
+        }
+        return ProxyHeader.None;
+    }
+    if (command != 1u8) {
+        return ProxyHeader.Failed(proxyText(["unknown PROXY protocol command: ", proxyHex(command).view()][..]));
+    }
+    if (protocol != 1u8) {
+        return ProxyHeader.Failed(
+            copyText("unsupported PROXY protocol feature: only STREAM protocol supported"),
+        );
+    }
+    if (family == 16u8 || family == 32u8) {
+        let v4 = family == 16u8;
+        let need: usize = if (v4) 12 else 36;
+        if (length < need) {
+            var t = String.create();
+            let _ = t.append(if (v4) "IPv4" else "IPv6");
+            let _ = t.append(" address data too short: ");
+            let _ = t.appendNumber(length as u64);
+            let _ = t.append(" bytes");
+            return ProxyHeader.Failed(t);
+        }
+        let data = match (await proxyReadFull(tcp, length, deadline)) {
+            Ok(b) => b,
+            Err(e) => {
+                return ProxyHeader.Failed(
+                    proxyText(["failed to read ", if (v4) "IPv4" else "IPv6", " address data: ", e.view()][..]),
+                );
+            }
+        };
+        if (v4) {
+            let port = (data[8] as u16) * 256 + data[9] as u16;
+            return sourceOf(SocketAddress.V4([data[0], data[1], data[2], data[3]], 0), port);
+        }
+        var ip = [0u8; 16];
+        for (i in 0..16) {
+            ip[i] = data[i];
+        }
+        let port = (data[32] as u16) * 256 + data[33] as u16;
+        return sourceOf(SocketAddress.V6(ip, 0, 0), port);
+    }
+    if (family == 0u8) {
+        if (length > 0) {
+            match (await proxyDiscard(tcp, length, deadline)) {
+                Ok() => {}
+                Err(e) => {
+                    return ProxyHeader.Failed(
+                        proxyText(["failed to discard UNSPEC address address data: ", e.view()][..]),
+                    );
+                }
+            }
+        }
+        return ProxyHeader.None;
+    }
+    return ProxyHeader.Failed(
+        proxyText(["unsupported PROXY protocol feature: unsupported address family ", proxyHex(family).view()][..]),
+    );
+}

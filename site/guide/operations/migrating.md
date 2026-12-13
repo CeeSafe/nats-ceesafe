@@ -14,7 +14,7 @@ nats-ceesafe -t -c /etc/nats/nats.conf
 ```
 
 ```text
-nats-ceesafe: /etc/nats/nats.conf: 'proxy_protocol' is not supported yet
+nats-ceesafe: /etc/nats/nats.conf: tls 'cipher_suites' is not supported yet
 ```
 
 A file that passes prints `configuration file /etc/nats/nats.conf is valid (sha256:...)`, with the digest nats-server
@@ -34,7 +34,7 @@ Common reasons for a refusal, and what to do:
 
 | Refused | What to do |
 |---|---|
-| `proxy_protocol` | let the load balancer pass plain TCP through, without the PROXY header |
+| `cipher_suites`, `curve_preferences` | remove them: the server's own choice of TLS 1.2 and 1.3 suites and curves applies |
 
 [Not supported yet](/reference/not-supported) has the full list. [Differences from nats-server](/reference/differences)
 lists the small behaviours that differ on purpose.
