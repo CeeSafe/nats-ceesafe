@@ -102,6 +102,7 @@ See [Logging](/guide/running/logging).
 | `accounts` | map or list | none | Accounts, their users, exports, imports and JetStream limits. See [`accounts`](#accounts). |
 | `tls` | map | none | TLS for client connections. See [`tls`](#tls). |
 | `system_account` / `system` | string | `$SYS` | The name of the system account. If no account has the name, a `$SYS` account is made; any other missing name is an error. |
+| `no_header_support` | boolean | `false` | Turn message headers off, as nats-server does. Every INFO and CONNECT says `headers: false`. A client's HPUB closes its connection, and `no_responders` is refused with `-ERR 'no responders requires headers support'`. Other servers send their messages here without headers. A reload cannot change it. |
 | `no_system_account` / `no_system` / `no_sys_acc` | boolean | `false` | Run without a system account. |
 | `operator` / `operators` | string or list | none | Operator mode: the operator JWT, or the path of a file holding it. A list may hold only one operator. See [Operator mode and JWTs](/guide/security/operator-mode). |
 | `resolver` / `account_resolver` / `accounts_resolver` | string or map | none | Where account JWTs come from in operator mode. See [`resolver`](#resolver). |
@@ -130,7 +131,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 | `proxy_protocol` | |
 | `connect_error_reports` | |
 | `reconnect_error_reports` | |
-| `no_header_support` | Headers are always supported. |
 | `max_traced_msg_len` | |
 | `https`, `https_port` | See [Monitoring](#monitoring). |
 | `trusted`, `trusted_keys` | See [Security](#security). |

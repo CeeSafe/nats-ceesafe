@@ -5134,6 +5134,21 @@ is not clean gets Go's ServeMux 307 to cleanPath of it, the query kept, with htt
 varzreload 19/19. Unit tests `cleanPathAsNetHttp` and `basePathNormalized`. Check, fmt, the unit tests, plain and
 under the alloc sweep.
 
+**Step 49: `no_header_support`.** Read, and no longer refused: supportsHeaders is false. The client INFO, the route
+INFO and CONNECT, the leaf INFO and CONNECT and the gateway INFO say `headers: false`; a client's CONNECT headers
+are taken as false, so HPUB closes it and `no_responders` gets "no responders requires headers support". Each link
+now has nats-server's c.headers: supportsHeaders and the other side's own (a route's INFO, a leaf's CONNECT or the
+hub's INFO, an outbound gateway's INFO), and a message with headers to a link without them goes without them,
+as deliverMsg strips c.pa.hdr (an RMSG or LMSG, or an LMSG with a 0 header size when it carries an origin). A
+reload that changes it fails: "config reload not supported for NoHeaderSupport: old=false, new=true".
+
+**Checked:** the probe `release/noheaders.py` against nats-server 2.16, on one server (INFO, HPUB with and without
+CONNECT headers, `no_responders`), over a route (each direction, subscribers with and without headers) and a
+leaf, then a control set with headers on: a route, a leaf each way and a gateway, HMSG all the way. Run all
+nats-server, all nats-ceesafe, and mixed both ways (the server without headers being each in turn): 39 of 39 the
+same. The reload line, the same. Unit test `monitorAndHeaderOptionsParseAndPinReload`. Check, fmt, the unit
+tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

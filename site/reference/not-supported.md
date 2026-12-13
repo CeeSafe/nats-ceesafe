@@ -33,7 +33,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `write_deadline` | Refused |
 | `proxy_protocol` | Refused |
 | `connect_error_reports`, `reconnect_error_reports` | Refused |
-| `no_header_support` | Refused |
 | `max_traced_msg_len` | Refused |
 | `trusted`, `trusted_keys` | Refused |
 | more than one `operator` | Refused: `only one operator is supported yet` |
