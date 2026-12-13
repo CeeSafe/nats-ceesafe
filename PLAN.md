@@ -5041,6 +5041,23 @@ without JetStream; it rides in the Snapshot as JSON. `cores` (Thread.cpuCount, a
 `disk_io_wait_stats` and `tls_cert_not_after`. `varzcounts.py`: 52 of 52. Check, fmt, the unit tests, plain and under
 the alloc sweep.
 
+**Step 45: clustered JetStream without routes.** nats-server takes a server with a cluster or a gateway port as
+clustered (standAloneMode); with no routes it stops after JetStream's banner: `Starting JetStream cluster`, `Took`,
+then `[FTL] Can't start JetStream: JetStream cluster requires configured routes or solicited leafnode for the system
+account`, exit 1. This server ran on, standalone. Found by the step 44 probe, whose first config had a cluster port
+and JetStream.
+- The same lines and exit, from JetStream's task (`setNoRoutes`).
+- canExtendOtherDomain (a leaf node remote in the system account whose deny_imports leave `$NRG.>` alone) is the
+  exception: nats-server then clusters over the leaf node, which is not done here, so with no routes that is refused
+  with the options (`jetstream cluster over a leaf node in the system account is not supported yet`). A standalone
+  server with such a remote logs nats-server's two notices that it does not extend the domain (`setNoExtend`).
+
+**Checked:**
+- The probe `release/jsnoroutes.py` against nats-server 2.16, six configs: a cluster port, a gateway port, routes, a
+  system leaf node with and without `$NRG.>` denied, and a standalone server with one. The lines and exit status:
+  same, but for the refused one.
+- The unit test `jetStreamClusterOverALeafIsRefused`. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

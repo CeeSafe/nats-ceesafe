@@ -155,7 +155,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_atomic is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused |
 | a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |
 | message scheduling | Not done |
-| extending a JetStream over a leaf node (observer mode) | Not done |
+| extending a JetStream over a leaf node (observer mode) | Not done; a cluster or gateway port without routes and with a leaf node remote in the system account, which nats-server clusters over the leaf node, is refused at startup |
 | `default_js_domain` | Refused as an unknown field |
 | several advisories (quorum lost, out of storage, API limit, domain leader) | Not done |
 
