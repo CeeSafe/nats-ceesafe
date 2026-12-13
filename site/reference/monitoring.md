@@ -60,6 +60,9 @@ server answers). The body may carry the endpoint's options as JSON, and, for `PI
 | `HEALTHZ` | health |
 | `IDZ` | name, host and id |
 | `ROUTEZ`, `GATEWAYZ`, `LEAFZ` | as `/routez`, `/gatewayz` and `/leafz`, with nats-server's options (`subscriptions`, `subscriptions_detail`; `name`, `accounts`, `account_name`; `account`) |
+| `KICK` | `{"cid":N}`: closes that client or leaf node connection (reason `Kicked`); errors `no such client or leafnode id`. Server id form only |
+| `LDM` | `{"cid":N}`: sends that client the lame duck mode INFO; errors `no such client id`, `client does not support Lame Duck Mode or is not ready to receive the notification`. Server id form only |
+| `RELOAD` | reloads the configuration as `SIGHUP` does; a failed reload's reason is the error. Server id form only |
 
 ### Account requests
 
@@ -100,7 +103,7 @@ Answered only with the full directory resolver in operator mode:
 
 ### Not answered
 
-`PROFILEZ`, `EXPVARZ`, `IPQUEUESZ`, `KICK`, `LDM` and `RELOAD` have no responder: a request gets "no responders".
+`PROFILEZ`, `EXPVARZ` and `IPQUEUESZ` have no responder: a request gets "no responders".
 
 ## Events
 

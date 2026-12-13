@@ -38,6 +38,8 @@ public struct ConnHandle {
     /// Where the connection's tasks keep why it ended, for a client's: the router leaves its own reason there when it
     /// closes the connection (a websocket close frame names it).
     endReason: Arc<AtomicU64>?;
+    /// A client's log prefix and levels, for the lines the router has logged for it (LDM's).
+    log: Arc<ConnLog>?;
 }
 
 /// A connection's permissions after a reload: the reader takes them when `version` moves.
@@ -171,6 +173,8 @@ public const CLOSED_DUPLICATE_CLIENT_ID: u8 = 16;
 public const CLOSED_SERVER_SHUTDOWN: u8 = 17;
 /// TLSHandshakeError: a client, MQTT client or leaf whose TLS handshake failed, before it registered.
 public const CLOSED_TLS_HANDSHAKE: u8 = 18;
+/// Kicked: closed by a $SYS.REQ.SERVER.<id>.KICK request.
+public const CLOSED_KICKED: u8 = 19;
 
 /// The router's reason for closing a connection, left where its tasks keep theirs, unless they have one already.
 fn noteEnd(endReason: borrow (Arc<AtomicU64>?), reason: u8) {
@@ -240,6 +244,7 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_DUPLICATE_CLIENT_ID) "Duplicate Client ID"
     else if (reason == CLOSED_SERVER_SHUTDOWN) "Server Shutdown"
     else if (reason == CLOSED_TLS_HANDSHAKE) "TLS Handshake Failure"
+    else if (reason == CLOSED_KICKED) "Kicked"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -317,6 +322,12 @@ const REMOTE_STATSZ: u8 = 26;
 const REMOTE_SHUTDOWN: u8 = 27;
 /// $SYS.REQ.SERVER.<PING or id>.RAFTZ (subscribed after the others).
 const SERVER_RAFTZ: u8 = 30;
+/// $SYS.REQ.SERVER.<id>.KICK, .LDM and .RELOAD (with the id only). LDM's INFO and the reload are the control task's.
+const SERVER_KICK: u8 = 34;
+public const SERVER_LDM: u8 = 35;
+public const SERVER_RELOAD: u8 = 36;
+/// A line for the control task to log, which the router has no logger for.
+public const SYS_LOG: u8 = 37;
 
 /// A reply given to a client without its _GR_ prefix: what it saw, the routed subject, and until when.
 struct GwReply {
@@ -730,6 +741,10 @@ public enum Cmd {
     /// runLameDuckMode's notice: the clients and leaf connections to close (their ids, in no order), and the
     /// clients' INFO with `ldm` (sendLDMToClients).
     LameDuck(InfoParts, InfoParts?, Channel<Vector<u64>>),
+    /// An LDM request's INFO for one client (lame duck mode's, made by the control task) and the request's reply.
+    LdmClient(u64, InfoParts, InfoParts?, Vector<u8>),
+    /// The answer to a control request (a reload's): the reply subject, and the error when it failed.
+    ControlAnswer(Vector<u8>, String?),
     /// A client or leaf connection closed by lame duck mode (ServerShutdown).
     CloseClient(u64),
 }
@@ -786,6 +801,8 @@ struct Conn {
     connected: bool;
     closeReason: u8;
     endReason: Arc<AtomicU64>?;
+    /// The client's log prefix (ConnHandle.log).
+    log: Arc<ConnLog>?;
     issuerKey: String;
     userName: String;
     /// The connection's own subscription limit (a JWT user's), -1 for none.
@@ -1538,6 +1555,7 @@ public struct Router {
             ws: false,
             mqtt: false,
             endReason: null,
+            log: null,
         }))?;
         this.totalConnections -= 1;
         match (this.conns.getMut(borrow SYSTEM_CONN)) {
@@ -1614,6 +1632,17 @@ public struct Router {
                 if (!ok) {
                     return Err(RouterError.NoMemory);
                 }
+            }
+        }
+        // The server's own controls, by its id only (initEventTracking's reload, kick and LDM handlers).
+        let controls = ["RELOAD", "KICK", "LDM"];
+        let controlKinds = [SERVER_RELOAD, SERVER_KICK, SERVER_LDM];
+        for (i in 0..controls.length) {
+            var s = String.create();
+            let ok = s.append("$SYS.REQ.SERVER.").isOk() && s.append(serverId.view()).isOk() && s.append(".").isOk() &&
+                s.append(controls[i]).isOk() && subjects.push(s).isOk() && kinds.push(controlKinds[i]).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
             }
         }
         for (i in 0..subjects.length) {
@@ -2651,24 +2680,30 @@ public struct Router {
                 Some(p) => p,
                 null => { continue; }
             };
-            var line = Vector<u8>.create();
-            var middle = String.create();
-            let _ = middle.append(",\"client_id\":");
-            let _ = middle.appendNumber(ids[k]);
-            let _ = middle.append(",\"client_ip\":\"");
-            match (this.conns.get(borrow ids[k])) {
-                Some(c) => { let _ = middle.append(c.ip.view()); }
-                null => {}
-            }
-            let _ = middle.append("\"");
-            let ok = line.extend(parts.head.view()).isOk() && line.extend(middle.view().bytes()).isOk() &&
-                line.extend(parts.tail.view()).isOk();
-            if (!ok) {
-                return Err(RouterError.NoMemory);
-            }
+            let line = this.clientInfoLine(ids[k], parts)?;
             this.routeLine(ids[k], line.view())?;
         }
         return Ok();
+    }
+
+    /// A client's INFO from the parts: its client_id and client_ip between them.
+    fn clientInfoLine(borrow this, id: u64, parts: borrow InfoParts) -> Result<Vector<u8>, RouterError> {
+        var line = Vector<u8>.create();
+        var middle = String.create();
+        let _ = middle.append(",\"client_id\":");
+        let _ = middle.appendNumber(id);
+        let _ = middle.append(",\"client_ip\":\"");
+        match (this.conns.get(borrow id)) {
+            Some(c) => { let _ = middle.append(c.ip.view()); }
+            null => {}
+        }
+        let _ = middle.append("\"");
+        let ok = line.extend(parts.head.view()).isOk() && line.extend(middle.view().bytes()).isOk() &&
+            line.extend(parts.tail.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(line);
     }
 
     /// A route registered: it is told of the interest here.
@@ -4617,6 +4652,33 @@ public struct Router {
         return Ok(out);
     }
 
+    /// A ServerAPIResponse without data or error: `{"server":{...}}`.
+    fn done(borrow mut this) -> Result<Vector<u8>, AllocError> {
+        var out = Vector<u8>.create();
+        out.extend("{\"server\":".bytes())?;
+        this.serverInfo(mut out)?;
+        out.push(125u8)?;
+        return Ok(out);
+    }
+
+    /// Work for the control task, after this batch: an LDM's INFO, a reload, or a line to log (SYS_LOG).
+    fn controlLater(borrow mut this, kind: u8, reply: Slice<u8>, body: Slice<u8>) -> Result<void, AllocError> {
+        var c = ClaimRequest {
+            kind: kind,
+            subject: Vector<u8>.create(),
+            reply: Vector<u8>.create(),
+            body: Vector<u8>.create(),
+        };
+        c.reply.extend(reply)?;
+        c.body.extend(body)?;
+        this.claimRequests.push(c)?;
+        return Ok();
+    }
+
+    /// A line for the control task to log.
+    fn logLater(borrow mut this, line: String) -> Result<void, AllocError> =>
+        this.controlLater(SYS_LOG, "".bytes(), line.view().bytes());
+
     /// An ApiError response: `{"server":{...},"data":null,"error":{...}}` (the data is left out for a bad request).
     fn failure(borrow mut this, code: u64, description: Slice<u8>, withData: bool) -> Result<Vector<u8>, AllocError> {
         var out = Vector<u8>.create();
@@ -4684,6 +4746,22 @@ public struct Router {
             this.userInfoJson(mut data, req.from)?;
             return Ok(this.wrapped("data", data.view())?);
         }
+        // KICK and LDM read their request (KickClientReq, LDMClientReq) first: one that does not decode is logged,
+        // and not answered.
+        var cid: u64 = 0;
+        if (req.kind == SERVER_KICK || req.kind == SERVER_LDM) {
+            match (requestCid(req.body.view())?) {
+                Ok(n) => { cid = n; }
+                Err(e) => {
+                    var line = String.create();
+                    line.append("[ERR] SYSTEM - Error unmarshalling kick client request: ")?;
+                    line.append(e.view())?;
+                    line.append("\n")?;
+                    this.logLater(line)?;
+                    return Ok(null);
+                }
+            }
+        }
         // The options a request may carry (EventFilterOptions and the endpoint's own).
         let text = StringView.fromUtf8(req.body.view()) ?? "";
         let trimmed = text.trim();
@@ -4704,6 +4782,48 @@ public struct Router {
         }
         let now = nowNs();
         let kind = req.kind;
+        if (kind == SERVER_KICK) {
+            // DisconnectClientByID: a client (websocket and MQTT ones too) or a leaf node, closed as Kicked.
+            let found = match (this.conns.get(borrow cid)) {
+                Some(c) => cid != SYSTEM_CONN && c.live && !c.route && !c.gwIn && !c.gwOut,
+                null => false,
+            };
+            if (!found) {
+                return Ok(this.failure(500, "no such client or leafnode id".bytes(), false)?);
+            }
+            match (this.endClient(cid, "", CLOSED_KICKED)) {
+                Ok() => {}
+                Err(_) => { return Err(AllocError.OutOfMemory); }
+            }
+            return Ok(this.done()?);
+        }
+        if (kind == SERVER_LDM) {
+            // LDMClientByID: a client that takes INFO (protocol 1, connected); the control task makes the INFO.
+            let state = match (this.conns.get(borrow cid)) {
+                Some(c) => if (cid == SYSTEM_CONN || !c.live || c.route || c.gwIn || c.gwOut || c.leaf) 0
+                    else if (c.connected && c.protocol >= 1) 2 else 1,
+                null => 0,
+            };
+            if (state == 0) {
+                return Ok(this.failure(500, "no such client id".bytes(), false)?);
+            }
+            if (state == 1) {
+                return Ok(this.failure(
+                    500,
+                    "client does not support Lame Duck Mode or is not ready to receive the notification".bytes(),
+                    false,
+                )?);
+            }
+            var body = String.create();
+            body.appendNumber(cid)?;
+            this.controlLater(SERVER_LDM, req.reply.view(), body.view().bytes())?;
+            return Ok(null);
+        }
+        if (kind == SERVER_RELOAD) {
+            // Reload: the control task's, which answers when it is done.
+            this.controlLater(SERVER_RELOAD, req.reply.view(), "".bytes())?;
+            return Ok(null);
+        }
         if (kind == SERVER_STATSZ) {
             var data = Vector<u8>.create();
             this.statszObject(mut data)?;
@@ -5591,6 +5711,7 @@ public struct Router {
                 var sids = HashMap<Vector<u8>, u32>.create();
                 let conn = Conn {
                     endReason: handle.endReason,
+                    log: handle.log,
                     ws: handle.ws,
                     mqtt: handle.mqtt,
                     mqttClient: Vector<u8>.create(),
@@ -5978,6 +6099,73 @@ public struct Router {
                     this.asyncInfo(borrow main, borrow main)?;
                 }
                 let _ = reply.trySend(ids);
+            }
+            Cmd.LdmClient(id, parts, wsParts, reply) => {
+                // The client may have gone since the request: then it is not found, as nats-server would say.
+                var label: String? = null;
+                var isWs = false;
+                let there = match (this.conns.get(borrow id)) {
+                    Some(c) => {
+                        isWs = c.ws;
+                        match (borrow c.log) {
+                            Some(l) => {
+                                if (l.get().debug) {
+                                    label = l.get().prefix();
+                                }
+                            }
+                            null => {}
+                        }
+                        c.live
+                    }
+                    null => false,
+                };
+                let made: Vector<u8>? = if (!there) null else if (isWs) match (borrow wsParts) {
+                    Some(p) => Some(this.clientInfoLine(id, p)?),
+                    null => null,
+                } else Some(this.clientInfoLine(id, borrow parts)?);
+                var body = Vector<u8>.create();
+                match (made) {
+                    Some(line) => {
+                        this.routeLine(id, line.view())?;
+                        match (label) {
+                            Some(l) => {
+                                var text = String.create();
+                                let ok = text.append("[DBG] ").isOk() && text.append(l.view()).isOk() &&
+                                    text.append(" - Sending Lame Duck Mode info to client\n").isOk();
+                                if (!ok || !this.logLater(text).isOk()) {
+                                    return Err(RouterError.NoMemory);
+                                }
+                            }
+                            null => {}
+                        }
+                        body = match (this.done()) {
+                            Ok(b) => b,
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        };
+                    }
+                    null => {
+                        body = match (this.failure(500, "no such client id".bytes(), false)) {
+                            Ok(b) => b,
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        };
+                    }
+                }
+                if (reply.length > 0) {
+                    this.systemPublish(reply.view(), body)?;
+                }
+            }
+            Cmd.ControlAnswer(reply, failure) => {
+                let built = match (borrow failure) {
+                    Some(f) => this.failure(500, f.view().bytes(), false),
+                    null => this.done(),
+                };
+                let body = match (built) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                if (reply.length > 0) {
+                    this.systemPublish(reply.view(), body)?;
+                }
             }
             Cmd.CloseClient(id) => { this.endClient(id, "", CLOSED_SERVER_SHUTDOWN)?; }
             Cmd.CloseAll(links) => {
@@ -7761,3 +7949,32 @@ fn isClientConn(c: borrow Conn) -> bool => !(c.route || c.gwIn || c.gwOut || c.l
 
 /// The kind's place in scStats and staleStats: clients, routes, gateways, leafs.
 fn connKind(c: borrow Conn) -> usize => if (c.route) 1 else if (c.gwIn || c.gwOut) 2 else if (c.leaf) 3 else 0;
+
+/// KickClientReq's and LDMClientReq's `cid`, as encoding/json takes it: an error's text when the request does not
+/// decode (no body, or a truncated one: "unexpected end of JSON input"). A missing cid is 0, which no client has.
+fn requestCid(body: Slice<u8>) -> Result<Result<u64, String>, AllocError> {
+    let text = (StringView.fromUtf8(body) ?? "").trim();
+    if (text.length() == 0) {
+        return Ok(Err(copyText("unexpected end of JSON input")));
+    }
+    let doc = match (Json.parse(text.bytes())) {
+        Ok(d) => d,
+        Err(_) => {
+            return Ok(Err(copyText(if (text.endsWith("}") || text.endsWith("]")) "invalid character in the request"
+                else "unexpected end of JSON input")));
+        }
+    };
+    if (doc.isNull()) {
+        return Ok(Ok(0));
+    }
+    if (!doc.isObject()) {
+        return Ok(Err(copyText("json: cannot unmarshal the request into a client request")));
+    }
+    return Ok(match (doc.get("cid")) {
+        Some(v) => if (v.isNull()) Ok(0) else match (v.asU64()) {
+            Some(n) => Ok(n),
+            null => Err(copyText("json: cannot unmarshal the cid into Go struct field of type uint64")),
+        },
+        null => Ok(0),
+    });
+}

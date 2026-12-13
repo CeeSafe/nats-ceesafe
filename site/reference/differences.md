@@ -57,7 +57,6 @@ characters, but it is random rather than an nkey.
 - **Refused clients are logged as nats-server logs them**: `authentication error - User "bob"` for a failed login,
   `Publish Violation - Subject "orders.secret"` and `Subscription Violation - Subject "...", SID 1` for a permissions
   violation, including a publish refused under `allow_responses` (a reply the client was not given).
-- **No configuration digest.** "Using configuration file" is not followed by `(sha256:...)`.
 - **JetStream's banner** is written once the JetStream task knows its limits, so it can come after "Server is ready".
   In a cluster, its `Starting JetStream cluster` lines therefore come after `Cluster name is ...`.
 - **The JetStream cluster's health check** at start says only `JetStream has not established contact with a meta
@@ -102,6 +101,9 @@ characters, but it is random rather than an nkey.
   `$SYS.REQ.USER.INFO`) and then `PING`, nats-ceesafe sends the answer before the `PONG`. nats-server answers from a
   separate send loop, so its answer can come after the `PONG` of the same read. A client that waits for the answer
   rather than for the `PONG` sees no difference.
+- **`LDM` and a client that has not sent `PING`.** nats-server sends the lame duck INFO to a client only after it
+  answered the client's first `PING`; nats-ceesafe sends it once the client's `CONNECT` is processed. Clients send
+  `PING` straight after `CONNECT`, so only a raw connection can tell.
 
 ## Accounts and JWTs
 

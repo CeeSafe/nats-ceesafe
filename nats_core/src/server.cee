@@ -689,8 +689,7 @@ fn settingsOf(shared: borrow Shared) -> Arc<Settings> {
 /// The settings `options` give; the TLS configuration is made already (Server.serve and the reload read its files on a
 /// worker thread).
 fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<Settings, ServeError> {
-    let authTimeoutMs = if (options.tls.enabled && !options.authTimeoutSet) options.tls.timeoutMs + 1000
-        else options.authTimeoutMs;
+    let authTimeoutMs = effectiveAuthTimeoutMs(options);
     return Ok(Settings {
         maxPayload: options.maxPayload,
         maxControlLine: options.maxControlLine,
@@ -3057,6 +3056,7 @@ async fn connectionBody(
         ws: isWs,
         mqtt: false,
         endReason: endReason.clone(),
+        log: Some(clog.clone()),
     };
     match (register.push(Cmd.Register(id, handle))) {
         Ok() => {}
@@ -4344,7 +4344,10 @@ fn startBanner(
         (!plaintextPasswords(borrow options.auth) ||
             b.append("[WRN] Plaintext passwords detected, use nkeys or bcrypt\n").isOk()) &&
         (options.configFile.view().length() == 0 || (b.append("[INF] Using configuration file: ").isOk() &&
-            b.append(options.configFile.view()).isOk() && b.append(" \n").isOk()));
+            b.append(options.configFile.view()).isOk() && b.append(" ").isOk() &&
+            (options.configDigest.view().length() == 0 ||
+                (b.append("(").isOk() && b.append(options.configDigest.view()).isOk() && b.append(")").isOk())) &&
+            b.append("\n").isOk()));
     if (!made) {
         return Err(ServeError.NoMemory);
     }
@@ -4531,8 +4534,8 @@ async fn controlLoop(
                             null => await reload(shared.get(), commands, args, first),
                         };
                         match (reloaded) {
-                            Some(applied) => { latest = applied; }
-                            null => {}
+                            Ok(applied) => { latest = applied; }
+                            Err(e) => { await reloadFailed(logger, e.view()); }
                         }
                     }
                     ProcessSignal.User1 => { await reopenLogFile(logger); }
@@ -4551,6 +4554,47 @@ async fn controlLoop(
                 }
             }
             Control.Claim(request) => {
+                if (request.kind == SYS_LOG) {
+                    await log(borrow shared.get().logger, StringView.fromUtf8(request.body.view()) ?? "");
+                    continue;
+                }
+                if (request.kind == SERVER_RELOAD) {
+                    // $SYS.REQ.SERVER.<id>.RELOAD: Reload, answered with its error instead of logging it.
+                    let reloaded = match (latest) {
+                        Some(o) => await reload(shared.get(), commands, args, o),
+                        null => await reload(shared.get(), commands, args, first),
+                    };
+                    var failure: String? = null;
+                    match (reloaded) {
+                        Ok(applied) => { latest = applied; }
+                        Err(e) => { failure = if (e.view().length() > 0) e else copyText("out of memory"); }
+                    }
+                    let _ = await tell(commands, Cmd.ControlAnswer(request.reply, failure));
+                    continue;
+                }
+                if (request.kind == SERVER_LDM) {
+                    // $SYS.REQ.SERVER.<id>.LDM: lame duck mode's INFO (sendLDMToClients'), for the router to send.
+                    var cid: u64 = 0;
+                    for (b in request.body.view()) {
+                        cid = cid * 10 + (b - 48u8) as u64;
+                    }
+                    let settings = settingsOf(shared.get());
+                    let parts = match (infoParts(shared.get(), settings.get(), true)) {
+                        Ok(p) => p,
+                        Err(_) => { continue; }
+                    };
+                    let wsSettings = clientSettings(shared.get(), true);
+                    let wsParts: InfoParts? = if (shared.get().wsPort != 0) match (infoParts(
+                        shared.get(),
+                        wsSettings.get(),
+                        true,
+                    )) {
+                        Ok(p) => Some(p),
+                        Err(_) => { continue; }
+                    } else null;
+                    let _ = await tell(commands, Cmd.LdmClient(cid, parts, wsParts, request.reply));
+                    continue;
+                }
                 if (latest.isNull()) {
                     // The options as they were read at start, to change: read again from the same arguments.
                     let parsed: Result<ServerOptions, CliError> = await Async.blocking(() => {
@@ -5154,13 +5198,9 @@ async fn reload(
     commands: borrow Channel<Batch>,
     args: borrow Vector<String>,
     current: borrow ServerOptions,
-) -> ServerOptions? {
+) -> Result<ServerOptions, String> {
     if (current.configFile.view().length() == 0) {
-        await log(
-            borrow shared.logger,
-            "[ERR] Failed to reload server configuration: can only reload config when a file is provided using -c or --config\n",
-        );
-        return null;
+        return Err(copyText("can only reload config when a file is provided using -c or --config"));
     }
     let parsed: Result<ServerOptions, CliError> = await Async.blocking(() => {
         var warnings = Vector<String>.create();
@@ -5169,28 +5209,16 @@ async fn reload(
     var next = match (parsed) {
         Ok(o) => o,
         Err(e) => {
-            var line = String.create();
-            let _ = line.append("[ERR] Failed to reload server configuration: ");
-            match (e) {
-                CliError.Failed(message) => { let _ = line.append(message.view()); }
-                CliError.NeedsRestart(message) => { let _ = line.append(message.view()); }
-                CliError.Usage => { let _ = line.append("bad arguments"); }
-            }
-            let _ = line.append("\n");
-            await log(borrow shared.logger, line.view());
-            return null;
+            return Err(match (e) {
+                CliError.Failed(message) => message,
+                CliError.NeedsRestart(message) => message,
+                CliError.Usage => copyText("bad arguments"),
+            });
         }
     };
     keepSysOnlyUser(current, mut next);
     match (reloadRefusal(current, borrow next)) {
-        Some(reason) => {
-            var line = String.create();
-            let _ = line.append("[ERR] Failed to reload server configuration: ");
-            let _ = line.append(reason.view());
-            let _ = line.append("\n");
-            await log(borrow shared.logger, line.view());
-            return null;
-        }
+        Some(reason) => { return Err(reason); }
         null => {}
     }
     var tlsConfig: TlsConfig? = null;
@@ -5198,22 +5226,16 @@ async fn reload(
         let tlsOptions = borrow next.tls;
         tlsConfig = match (await Async.blocking(() => serverTlsConfig(tlsOptions))) {
             Ok(c) => c,
-            Err(_) => {
-                await log(
-                    borrow shared.logger,
-                    "[ERR] Failed to reload server configuration: the TLS files could not be read\n",
-                );
-                return null;
-            }
+            Err(_) => { return Err(copyText("the TLS files could not be read")); }
         };
     }
     let settings = match (settingsFrom(borrow next, tlsConfig)) {
         Ok(s) => s,
-        Err(_) => { return null; }
+        Err(_) => { return Err(String.create()); }
     };
     let arc = match (Arc<Settings>.create(settings)) {
         Ok(a) => a,
-        Err(_) => { return null; }
+        Err(_) => { return Err(String.create()); }
     };
     // The logging levels (diffOptions' trace, debug, trace_verbose, logtime, logtime_utc, in that order), each
     // change noted, then the logger switched (ConfigureLogger).
@@ -5224,8 +5246,46 @@ async fn reload(
     await noteReloaded(shared, "trace_verbose", was.traceVerbose, now.traceVerbose);
     await noteReloaded(shared, "logtime", was.time, now.time);
     await noteReloaded(shared, "logtime_utc", was.utc, now.utc);
-    // diffOptions always finds the users and accounts changed (they are compared as pointers): both noted each time.
-    await log(borrow shared.logger, "[INF] Reloaded: authorization users\n[INF] Reloaded: accounts\n");
+    // Then the other options that changed, in Options' field order (diffOptions walks the struct): max_connections;
+    // the users and accounts, which diffOptions always finds changed (they are compared as pointers); the single
+    // user, password and token; the ping settings, the auth timeout, the control line and payload limits; the TLS
+    // timeout and configuration.
+    var lines = String.create();
+    if (current.maxConnections != next.maxConnections) {
+        reloadedLine(mut lines, "max_connections = ", numberText(next.maxConnections).view());
+    }
+    let _ = lines.append("[INF] Reloaded: authorization users\n[INF] Reloaded: accounts\n");
+    if (current.auth.user.view() != next.auth.user.view()) {
+        let _ = lines.append("[INF] Reloaded: authorization username\n");
+    }
+    if (current.auth.pass.view() != next.auth.pass.view()) {
+        let _ = lines.append("[INF] Reloaded: authorization password\n");
+    }
+    if (current.auth.token.view() != next.auth.token.view()) {
+        let _ = lines.append("[INF] Reloaded: authorization token\n");
+    }
+    if (current.pingIntervalMs != next.pingIntervalMs) {
+        reloadedLine(mut lines, "ping_interval = ", goDurationText(truncate<i64>(next.pingIntervalMs)).view());
+    }
+    if (current.maxPingsOut != next.maxPingsOut) {
+        reloadedLine(mut lines, "ping_max = ", numberText(truncate<i64>(next.maxPingsOut)).view());
+    }
+    if (effectiveAuthTimeoutMs(current) != effectiveAuthTimeoutMs(borrow next)) {
+        reloadedLine(mut lines, "authorization timeout = ", secondsText(effectiveAuthTimeoutMs(borrow next)).view());
+    }
+    if (current.maxControlLine != next.maxControlLine) {
+        reloadedLine(mut lines, "max_control_line = ", numberText(truncate<i64>(next.maxControlLine)).view());
+    }
+    if (current.maxPayload != next.maxPayload) {
+        reloadedLine(mut lines, "max_payload = ", numberText(next.maxPayload).view());
+    }
+    if (current.tls.timeoutMs != next.tls.timeoutMs) {
+        reloadedLine(mut lines, "tls timeout = ", secondsText(next.tls.timeoutMs).view());
+    }
+    if (current.tls.enabled != next.tls.enabled) {
+        reloadedLine(mut lines, "tls = ", if (next.tls.enabled) "enabled" else "disabled");
+    }
+    await log(borrow shared.logger, lines.view());
     // Then the client TLS fields that changed: handshake first and its fallback delay (tlsHandshakeFirst*).
     if (current.tls.handshakeFirst != next.tls.handshakeFirst) {
         await log(
@@ -5246,11 +5306,19 @@ async fn reload(
     var cmds = Vector<Cmd>.create();
     match (cmds.push(Cmd.Reload(arc))) {
         Ok() => {}
-        Err(_) => { return null; }
+        Err(_) => { return Err(String.create()); }
     }
     let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
-    await log(borrow shared.logger, "[INF] Reloaded server configuration\n");
-    return next;
+    // "Reloaded server configuration (<digest>)".
+    var done = copyText("[INF] Reloaded server configuration ");
+    if (next.configDigest.view().length() > 0) {
+        let _ = done.append("(");
+        let _ = done.append(next.configDigest.view());
+        let _ = done.append(")");
+    }
+    let _ = done.append("\n");
+    await log(borrow shared.logger, done.view());
+    return Ok(next);
 }
 
 /// The system account's clock: the router keeps its timers (the statsz heartbeat, the accounts' conns updates) and
@@ -5317,3 +5385,54 @@ public fn certNotAfters(options: borrow ServerOptions) -> [u64; 6] => [
     certNotAfter(borrow options.mqtt.tls),
     certNotAfter(borrow options.websocket.tls),
 ];
+
+/// A reload that failed, from a signal: logged.
+async fn reloadFailed(logger: borrow Logger, error: StringView) {
+    if (error.length() == 0) {
+        return;
+    }
+    var line = copyText("[ERR] Failed to reload server configuration: ");
+    let _ = line.append(error);
+    let _ = line.append("\n");
+    await log(logger, line.view());
+}
+
+/// One of reload's notices: "[INF] Reloaded: <key><value>".
+fn reloadedLine(out: borrow mut String, key: StringView, value: StringView) {
+    let _ = out.append("[INF] Reloaded: ");
+    let _ = out.append(key);
+    let _ = out.append(value);
+    let _ = out.append("\n");
+}
+
+/// Seconds as Go's %v writes a float64 of them: 2, 0.5, 1.25.
+fn secondsText(ms: u64) -> String {
+    var s = String.create();
+    let _ = s.appendNumber(ms / 1000);
+    var frac = ms % 1000;
+    if (frac > 0) {
+        var digits: u32 = 3;
+        while (frac % 10 == 0) {
+            frac = frac / 10;
+            digits -= 1;
+        }
+        let _ = s.append(".");
+        var pad = digits;
+        var f = frac;
+        while (f >= 10) {
+            f = f / 10;
+            pad -= 1;
+        }
+        while (pad > 1) {
+            let _ = s.append("0");
+            pad -= 1;
+        }
+        let _ = s.appendNumber(frac);
+    }
+    return s;
+}
+
+/// The client authorization timeout in force: the configured one, else with TLS its timeout and a second more
+/// (getDefaultAuthTimeout).
+fn effectiveAuthTimeoutMs(options: borrow ServerOptions) -> u64 =>
+    if (options.tls.enabled && !options.authTimeoutSet) options.tls.timeoutMs + 1000 else options.authTimeoutMs;

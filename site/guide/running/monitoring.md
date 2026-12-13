@@ -138,6 +138,19 @@ Each server answers these on `$SYS.REQ.SERVER.PING.<kind>` (every server replies
 The request body is JSON options, as for nats-server. `PING` requests can be narrowed to some servers with
 `server_name`, `host` or `tags`.
 
+Three requests act on one server, so they are answered on `$SYS.REQ.SERVER.<server id>.<kind>` only. They reply
+`{"server":{…}}` when they worked and add `"error":{"code":500,"description":"…"}` when they did not:
+
+| Kind | What it does |
+|---|---|
+| `KICK` | closes the client or leaf node connection `{"cid":N}`; `/connz?state=closed` gives the reason `Kicked` |
+| `LDM` | sends the client `{"cid":N}` the lame duck mode INFO, so it moves to another server |
+| `RELOAD` | reloads the configuration file, as `SIGHUP` does; the error is the reason a reload failed |
+
+```sh
+nats --context sys request '$SYS.REQ.SERVER.NDJ...WXYZ.KICK' '{"cid":7}'
+```
+
 ### Account requests
 
 On `$SYS.REQ.ACCOUNT.<account>.<kind>`, for `CONNZ`, `SUBSZ`, `LEAFZ`, `JSZ`, `INFO` and `STATZ`, a system user can
@@ -164,8 +177,7 @@ With a full directory resolver in operator mode, the server also answers the cla
 ### What is not answered
 
 These requests from nats-server have no responder in nats-ceesafe, so a client gets "no responders":
-`PROFILEZ`, `EXPVARZ`, `IPQUEUESZ`, `KICK`, `LDM` and `RELOAD`. Use signals for reload and lame duck mode
-instead; see [Signals, reload and lame duck mode](/guide/running/signals).
+`PROFILEZ`, `EXPVARZ` and `IPQUEUESZ`.
 
 ### Events
 

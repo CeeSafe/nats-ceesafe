@@ -5076,6 +5076,31 @@ and JetStream.
   same, but for the refused one.
 - The unit test `jetStreamClusterOverALeafIsRefused`. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 46: `$SYS.REQ.SERVER.<id>.KICK`, `.LDM` and `.RELOAD`.** The three requests that act on one server, answered
+as zReq answers: `{"server":{...}}`, or with `"error":{"code":500,"description":...}`.
+- KICK (DisconnectClientByID) closes a client or leaf node with the new reason `Kicked` (`/connz` closed, the
+  `Client connection closed: Kicked` line); `no such client or leafnode id` otherwise. LDM (LDMClientByID) sends one
+  client lame duck mode's INFO, made by the control task as for SIGUSR2's and sent by the router
+  (`Cmd.LdmClient`), with the `[DBG] ... - Sending Lame Duck Mode info to client` line, from the client's own
+  ConnLog, which the router now holds; `no such client id`, or the protocol-0 refusal, otherwise. A KICK or LDM body
+  that does not decode is not answered: `[ERR] SYSTEM - Error unmarshalling kick client request: ...`.
+- RELOAD runs SIGHUP's reload in the control task and answers with its error rather than logging it: `reload` now
+  returns why it failed. The router hands it, LDM's INFO and the lines it cannot log (`SYS_LOG`) to the control task
+  through the claims queue.
+- A reload's notices are now all of nats-server's for what it can reload, in Options' order: `max_connections`,
+  the users and accounts, the single user's name, password and token, `ping_interval`, `ping_max`, the auth timeout
+  (as in force: a TLS timeout and a second when not set), `max_control_line`, `max_payload`, `tls timeout`, `tls`.
+  The last line names the config digest, as does "Using configuration file" at start, which lacked it.
+
+**Checked:**
+- The probe `release/sysreqctl.py` against nats-server 2.16: KICK and LDM of a client, of an unknown cid, with no
+  body and a truncated one, with another server's name, of a protocol-0 client; RELOAD that works, is refused and
+  cannot parse; the replies, the clients' view, `/connz`'s closed reasons and the log lines: 18 of 18 the same.
+- `release/reloadlines.py`: twelve SIGHUP reloads, each changing something (limits, pings, a single user, a token,
+  TLS on, unchanged, its timeout, off): the `Reloaded:` lines, 12 of 12 the same.
+- The unit tests `reloadSecondsAsGoWritesThem` and `kickRequestCid`. `varzreload.py`, `httpreqstats.py`,
+  `varzcert.py`: same. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
