@@ -182,10 +182,12 @@ for them:
 A route that ends is dialled again about a second later, with a small random delay so that two servers dialling
 each other do not keep colliding.
 
-### Refused
+### Write deadline
 
-`write_deadline` and `write_timeout` in the `cluster` block are refused: `cluster "write_deadline" is not supported
-yet`.
+A link whose peer stops reading is caught by the write deadline as a client is (see
+[Messages](/guide/concepts/messaging)): the block's `write_deadline`, else the top-level one (default 10 s), and the
+block's `write_timeout`, whose default for links is `retry`: the link is kept while the write moves, and closed
+(`Slow Consumer (Write Deadline)`) when nothing was written within a deadline.
 
 ## Command-line flags
 

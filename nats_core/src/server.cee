@@ -1013,6 +1013,8 @@ fn copyCluster(c: borrow ClusterOptions) -> ClusterOptions {
         authTimeoutMs: c.authTimeoutMs,
         pingIntervalMs: c.pingIntervalMs,
         maxPingsOut: c.maxPingsOut,
+        writeDeadlineMs: c.writeDeadlineMs,
+        writeTimeout: c.writeTimeout,
         tls: c.tls.copy(),
         permissions: match (borrow c.permissions) {
             Some(p) => Some(copyPermissions(p)),
@@ -2252,6 +2254,29 @@ impl WriteGuard {
         endReason: borrow Arc<AtomicU64>,
         pending: borrow Arc<AtomicU64>,
     ) -> Result<WriteGuard, ServeError> {
+        return WriteGuard.withDeadline(
+            settings.writeDeadlineMs,
+            settings.writeRetry,
+            id,
+            shared,
+            clog,
+            commands,
+            endReason,
+            pending,
+        );
+    }
+
+    /// A guard with its own deadline and policy: a route's, gateway's or leaf's.
+    fn withDeadline(
+        ms: u64,
+        retry: bool,
+        id: u64,
+        shared: borrow Arc<Shared>,
+        clog: borrow Arc<ConnLog>,
+        commands: borrow Channel<Batch>,
+        endReason: borrow Arc<AtomicU64>,
+        pending: borrow Arc<AtomicU64>,
+    ) -> Result<WriteGuard, ServeError> {
         let sent = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
             Ok(a) => a,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -2261,8 +2286,8 @@ impl WriteGuard {
             Err(_) => { return Err(ServeError.NoMemory); }
         };
         return Ok(WriteGuard {
-            ms: settings.writeDeadlineMs,
-            retry: settings.writeRetry,
+            ms: ms,
+            retry: retry,
             id: id,
             shared: shared.clone(),
             clog: clog.clone(),
@@ -2289,12 +2314,17 @@ impl WriteGuard {
     }
 
     /// Waits out the deadline while a write is under way, as handleWriteTimeout each time it passes: the notice, the
-    /// router's counts, and the end of the connection (Ok(false)) unless the policy is retry and the write moved.
-    async fn overdue(borrow this) -> Result<bool, ServeError> {
+    /// router's counts, and the end of the connection (Ok(false)) unless the policy is retry and the write moved. Over
+    /// TLS a write that timed out leaves Go's tls.Conn unusable: the next flush fails at once, so a kept connection
+    /// is then closed with a second notice.
+    async fn overdue(borrow this, tls: bool) -> Result<bool, ServeError> {
+        var broken = false;
         loop {
-            match (await Timer.sleep(this.ms)) {
-                Ok() => {}
-                Err(_) => { return Err(ServeError.Closed); }
+            if (!broken) {
+                match (await Timer.sleep(this.ms)) {
+                    Ok() => {}
+                    Err(_) => { return Err(ServeError.Closed); }
+                }
             }
             let first = this.slow.get().load() == 0;
             var how = copyText("WriteDeadline of ");
@@ -2310,7 +2340,7 @@ impl WriteGuard {
                 Ok() => { let _ = await this.commands.sendAsync(Batch { from: this.id, cmds: cmds }); }
                 Err(_) => {}
             }
-            if (!this.retry || this.sent.get().load() == 0) {
+            if (!this.retry || this.sent.get().load() == 0 || broken) {
                 if (this.endReason.get().load() == CLOSED_CLIENT as u64) {
                     this.endReason.get().store(CLOSED_SLOW_CONSUMER_WRITE as u64);
                 }
@@ -2318,6 +2348,7 @@ impl WriteGuard {
             }
             this.slow.get().store(1);
             this.sent.get().store(0);
+            broken = tls;
         }
     }
 
@@ -2397,7 +2428,7 @@ async fn guardedTcpWrite(
             let attempted = g.pending.get().load();
             let raced: Raced<bool> = await Async.race(
                 async () => await piecesTcp(stream, bytes, borrow g.sent),
-                async () => await g.overdue(),
+                async () => await g.overdue(false),
             )?;
             if (raced.winner == 1) {
                 return Err(ServeError.Closed);
@@ -2424,7 +2455,7 @@ async fn guardedTlsWrite(
             let attempted = g.pending.get().load();
             let raced: Raced<bool> = await Async.race(
                 async () => await piecesTls(mut session, bytes, borrow g.sent),
-                async () => await g.overdue(),
+                async () => await g.overdue(true),
             )?;
             if (raced.winner == 1) {
                 return Err(ServeError.Closed);

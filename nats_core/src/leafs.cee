@@ -103,6 +103,9 @@ public struct LeafOptions {
     /// ping_interval (ms) and ping_max for its connections (0: the server's).
     public pingIntervalMs: u64;
     public maxPingsOut: u64;
+    /// write_deadline (ms; 0: the server's) and write_timeout (default: retry) for its connections.
+    public writeDeadlineMs: u64;
+    public writeTimeout: u8;
 }
 
 /// A remote's URLs to dial (leafNodeCfg's urls and curURL): the configured ones, shuffled unless no_randomize, with
@@ -357,6 +360,8 @@ public fn noLeafnodes() -> LeafOptions => LeafOptions {
     authTimeoutMs: 0,
     pingIntervalMs: 0,
     maxPingsOut: 0,
+    writeDeadlineMs: 0,
+    writeTimeout: 0,
 };
 
 public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
@@ -394,6 +399,8 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
         authTimeoutMs: o.authTimeoutMs,
         pingIntervalMs: o.pingIntervalMs,
         maxPingsOut: o.maxPingsOut,
+        writeDeadlineMs: o.writeDeadlineMs,
+        writeTimeout: o.writeTimeout,
     };
 }
 
@@ -1436,13 +1443,17 @@ async fn leafRun(
     match (socket) {
         Some(w) => {
             var ws = w;
+            let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
             let stale = await leafWsTasks(
                 mut ws,
                 mut parser,
                 mut input,
                 id,
                 peerName.view(),
-                shared.get(),
+                shared,
                 borrow commands,
                 borrow answer,
                 borrow out,
@@ -1460,13 +1471,21 @@ async fn leafRun(
                 LinkKind.Leaf(spoke),
                 borrow address,
                 tag,
+                borrow linkEnd,
             );
             if (match (stale) { Ok(b) => b, Err(_) => false }) {
                 end.reason = copyText("Stale Connection");
                 shared.get().counters.get().staleOne(3);
             }
+            if (linkEnd.get().load() == CLOSED_SLOW_CONSUMER_WRITE as u64) {
+                end.reason = copyText("Slow Consumer (Write Deadline)");
+            }
         }
         null => {
+            let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
             let stale = await routeTasks(
                 borrow plain,
                 mut session,
@@ -1474,7 +1493,7 @@ async fn leafRun(
                 mut input,
                 id,
                 peerName.view(),
-                shared.get(),
+                shared,
                 borrow commands,
                 borrow answer,
                 borrow out,
@@ -1492,10 +1511,14 @@ async fn leafRun(
                 LinkKind.Leaf(spoke),
                 borrow address,
                 tag,
+                borrow linkEnd,
             );
             if (match (stale) { Ok(b) => b, Err(_) => false }) {
                 end.reason = copyText("Stale Connection");
                 shared.get().counters.get().staleOne(3);
+            }
+            if (linkEnd.get().load() == CLOSED_SLOW_CONSUMER_WRITE as u64) {
+                end.reason = copyText("Slow Consumer (Write Deadline)");
             }
         }
     }
@@ -1520,7 +1543,7 @@ async fn leafWsTasks(
     input: borrow mut RouteIn,
     id: u64,
     peerId: StringView,
-    shared: borrow Shared,
+    shared: borrow Arc<Shared>,
     commands: borrow Channel<Batch>,
     answer: borrow Channel<Arc<AtomicU64>?>,
     out: borrow Channel<Vector<u8>>,
@@ -1532,6 +1555,7 @@ async fn leafWsTasks(
     kind: LinkKind,
     address: borrow Result<SocketAddress, IoError>,
     tag: StringView,
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
     let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(nowNs()))) {
         Ok(a) => a,
@@ -1559,6 +1583,9 @@ async fn leafWsTasks(
         Ok(a) => a,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    // The deadline is on the pump's writes, of what the writer hands it (wirePending).
+    let guard: WriteGuard? = linkGuard(shared, kind, address, tag, id, commands, endReason, borrow wirePending)?;
+    let noGuard: WriteGuard? = null;
     let _ = await Async.scope(ServeError.NoMemory, (scope) => {
         scope.spawn(
             async () => await routeReader(
@@ -1568,7 +1595,7 @@ async fn leafWsTasks(
                 input,
                 id,
                 peerId,
-                shared,
+                shared.get(),
                 commands,
                 answer,
                 out,
@@ -1578,10 +1605,20 @@ async fn leafWsTasks(
                 borrow auto,
             ),
         );
-        scope.spawn(async () => await routeWriter(borrow none, borrow toPump, out, pending, borrow unpacked));
+        scope.spawn(
+            async () => await routeWriter(
+                borrow none,
+                borrow toPump,
+                borrow wirePending,
+                out,
+                pending,
+                borrow unpacked,
+                borrow noGuard,
+            ),
+        );
         scope.spawn(
             async () => await linkPinger(
-                shared,
+                shared.get(),
                 kind,
                 address,
                 tag,
@@ -1594,7 +1631,16 @@ async fn leafWsTasks(
                 borrow stale,
             ),
         );
-        scope.spawn(async () => await wsLeafPump(wire, borrow toPump, borrow wirePending, borrow inbound, writing));
+        scope.spawn(
+            async () => await wsLeafPump(
+                wire,
+                borrow toPump,
+                borrow wirePending,
+                borrow inbound,
+                writing,
+                borrow guard,
+            ),
+        );
     });
     return Ok(stale.get().load() != 0);
 }

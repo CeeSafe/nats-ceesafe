@@ -5268,6 +5268,28 @@ system_account "$SYS", an account named $SYS, no_system_account or system_accoun
 JetStream, after the banner in both. logging.md describes the redaction. Check, fmt, the unit tests, plain and under
 the alloc sweep.
 
+**Step 56: write deadlines on links.** `cluster`, `gateway` and `leafnodes` read `write_deadline` and
+`write_timeout` (no longer refused in cluster, nor ignored in gateway and leafnodes). As client.go's initClient does,
+a link's deadline is its block's, else the top-level one; its policy is its block's, where the default is retry
+(linkWriteDeadline). routeTasks (routes, gateways, plain and TLS leaf nodes) and leafWsTasks (WebSocket leaf nodes)
+build step 53's WriteGuard with the link's prefix (linkGuard). Its writes go through guardedTcpWrite, or, over TLS
+and WebSocket, the pump's writes do, counting what the writer hands the pump. A deadline missed is handleWriteTimeout
+as for clients: the notices, `slow_consumer_stats` (a route once per episode), and the closing line's `Slow Consumer
+(Write Deadline)`. In Go, a gateway has no account, so its slow consumer is not counted on one: the router now
+follows that. Also from crypto/tls: a write that timed out leaves the tls.Conn unusable, so with retry the next flush
+fails at once. Over TLS (clients and links), a connection kept after a missed deadline is therefore closed at once,
+with a "State" notice. A reload that changes these keys is refused with the rest of their blocks, as before.
+
+**Checked:** the probe `release/linkdeadline.py` against nats-server 2.16. Server A (the one tested) links to B (always
+nats-server); B is stopped while a client on A publishes to B's subscriber. Twelve cases, comparing A's slow
+consumer and closing lines and /varz's slow_consumer_stats: a route stuck with the top-level deadline, with the
+cluster's, and with `write_timeout: close`; a route slow for 1.5 s (Detected, Recovered); a gateway stuck, and with
+close; a leaf node stuck and slow; a route over TLS stuck and slow (closed, as in Go); a WebSocket leaf stuck and
+slow. 12 of 12 the same, twice. `release/writedeadline.py` gained a TLS client with retry and a slow reader (State,
+closed): 11 of 11 the same, twice. Conformance core 36/0, links 13/0, tls 8/0, tlsfirst 4/0; varzcounts 52/52.
+Unit test `linkWriteDeadlinesParse`. Docs: routes, gateways, leaf nodes, messages, configuration and not-supported
+(three rows gone). Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

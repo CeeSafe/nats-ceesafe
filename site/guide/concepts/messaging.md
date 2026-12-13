@@ -136,7 +136,10 @@ that takes longer makes it a slow consumer too, and by default (`write_timeout: 
 ```
 
 With `write_timeout: retry` the connection is kept while the write moves, and logs
-`Slow Consumer Recovered: ...` once it completes. It is closed when nothing was written within a deadline.
+`Slow Consumer Recovered: ...` once it completes. It is closed when nothing was written within a deadline. Over TLS,
+as in nats-server, a connection whose write missed the deadline is closed even with `retry`, with a second
+`Slow Consumer State: ...` notice. Routes, gateways and leaf nodes have their own `write_deadline` and
+`write_timeout`, with `retry` as their default.
 
 The count is in `/varz` as `slow_consumers`. The cures are on the client side: process messages faster, spread
 them over a queue group, or subscribe to less.

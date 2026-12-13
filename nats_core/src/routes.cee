@@ -343,11 +343,13 @@ fn startS2(
 async fn routeWriter(
     stream: borrow (AsyncTcpStream?),
     pump: (borrow Channel<Vector<u8>>)?,
+    pumped: borrow Arc<AtomicU64>,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     level: borrow Arc<AtomicU64>,
+    guard: borrow (WriteGuard?),
 ) -> Result<void, ServeError> {
-    let ended = await routeWrites(stream, pump, out, pending, level);
+    let ended = await routeWrites(stream, pump, pumped, out, pending, level, guard);
     match (pump) {
         Some(p) => { p.close(); }
         null => {}
@@ -355,14 +357,18 @@ async fn routeWriter(
     return ended;
 }
 
-/// Bytes to the peer: on the socket, or to the TLS task.
+/// Bytes to the peer: on the socket, under the link's write deadline, or to the TLS task, counted in `pumped` until
+/// it has written them.
 async fn routeOut(
     stream: borrow (AsyncTcpStream?),
     pump: (borrow Channel<Vector<u8>>)?,
+    pumped: borrow Arc<AtomicU64>,
     bytes: Vector<u8>,
+    guard: borrow (WriteGuard?),
 ) -> Result<void, ServeError> {
     match (pump) {
         Some(p) => {
+            let _ = pumped.get().fetchAdd(bytes.length as u64);
             match (await p.sendAsync(bytes)) {
                 Ok() => { return Ok(); }
                 Err(_) => { return Err(ServeError.Closed); }
@@ -371,10 +377,7 @@ async fn routeOut(
         null => {}
     }
     match (stream) {
-        Some(s) => {
-            await s.write(bytes.view())?;
-            return Ok();
-        }
+        Some(s) => { return await guardedTcpWrite(s, bytes.view(), guard); }
         null => { return Err(ServeError.Closed); }
     }
 }
@@ -382,9 +385,11 @@ async fn routeOut(
 async fn routeWrites(
     stream: borrow (AsyncTcpStream?),
     pump: (borrow Channel<Vector<u8>>)?,
+    pumped: borrow Arc<AtomicU64>,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     level: borrow Arc<AtomicU64>,
+    guard: borrow (WriteGuard?),
 ) -> Result<void, ServeError> {
     loop {
         match (await out.recvAsync()?) {
@@ -392,7 +397,7 @@ async fn routeWrites(
                 let lv = level.get().load();
                 if (lv == 0) {
                     let size = first.length as u64;
-                    await routeOut(stream, pump, first)?;
+                    await routeOut(stream, pump, pumped, first, guard)?;
                     let _ = pending.get().fetchSub(size);
                     continue;
                 }
@@ -415,7 +420,7 @@ async fn routeWrites(
                     Ok() => {}
                     Err(_) => { return Err(ServeError.NoMemory); }
                 }
-                await routeOut(stream, pump, packed)?;
+                await routeOut(stream, pump, pumped, packed, guard)?;
                 let _ = pending.get().fetchSub(batch.length as u64);
             }
             null => { return Err(ServeError.Closed); }
@@ -440,6 +445,51 @@ fn linkEnd(host: StringView) -> LinkEnd => LinkEnd {
     remote: String.create(),
     host: copyText(host),
 };
+
+/// The write deadline a link's connections get (c.out.wdl, c.out.wtp): its block's write_deadline, else the server's;
+/// its block's write_timeout, where the default is retry.
+fn linkWriteDeadline(shared: borrow Shared, kind: LinkKind) -> (u64, bool) {
+    let mine = match (kind) {
+        LinkKind.Route => shared.cluster.writeDeadlineMs,
+        LinkKind.Gateway => shared.gateway.writeDeadlineMs,
+        LinkKind.Leaf(_) => shared.leafnodes.writeDeadlineMs,
+    };
+    let policy = match (kind) {
+        LinkKind.Route => shared.cluster.writeTimeout,
+        LinkKind.Gateway => shared.gateway.writeTimeout,
+        LinkKind.Leaf(_) => shared.leafnodes.writeTimeout,
+    };
+    let ms = if (mine > 0) mine else clientSettings(shared, false).get().writeDeadlineMs;
+    return (ms, policy != WRITE_TIMEOUT_CLOSE);
+}
+
+/// A link's write guard: its deadline, and its lines with the link's prefix (`<ip>:<port> - rid:<id>`).
+fn linkGuard(
+    shared: borrow Arc<Shared>,
+    kind: LinkKind,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    commands: borrow Channel<Batch>,
+    endReason: borrow Arc<AtomicU64>,
+    pending: borrow Arc<AtomicU64>,
+) -> Result<WriteGuard, ServeError> {
+    var ip = Vector<u8>.create();
+    var port: u16 = 0;
+    match (address) {
+        Ok(a) => {
+            let _ = appendIp(mut ip, *a);
+            port = match (*a) {
+                SocketAddress.V4(_, p) => p,
+                SocketAddress.V6(_, p, _) => p,
+            };
+        }
+        Err(_) => {}
+    }
+    let clog = connLog(borrow shared.get().logger, StringView.fromUtf8(ip.view()) ?? "", port, tag, id, false)?;
+    let (ms, retry) = linkWriteDeadline(shared.get(), kind);
+    return WriteGuard.withDeadline(ms, retry, id, shared, borrow clog, commands, endReason, pending);
+}
 
 /// A link's line as nats-server's client logger writes it: "[INF] <ip:port> - rid:<id> - <text>".
 async fn linkLine(
@@ -1602,6 +1652,10 @@ async fn routeConnectionBody(
         RouteWire.Tls(s) => { session = s; }
         RouteWire.Ws(_) => { return Ok(RouteEnd.Closed(String.create())); }
     }
+    let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     let stale = await routeTasks(
         borrow plain,
         mut session,
@@ -1609,7 +1663,7 @@ async fn routeConnectionBody(
         mut input,
         id,
         peerId.view(),
-        shared.get(),
+        shared,
         borrow commands,
         borrow answer,
         borrow out,
@@ -1623,10 +1677,14 @@ async fn routeConnectionBody(
         LinkKind.Route,
         borrow address,
         "rid",
+        borrow linkEnd,
     );
     if (match (stale) { Ok(b) => b, Err(_) => false }) {
         end.reason = copyText("Stale Connection");
         shared.get().counters.get().staleOne(1);
+    }
+    if (linkEnd.get().load() == CLOSED_SLOW_CONSUMER_WRITE as u64) {
+        end.reason = copyText("Slow Consumer (Write Deadline)");
     }
     // The URL it was dialed at, or took on from a solicited duplicate, for its closing line.
     let adopted = routeHostOf(shared.get(), key.view());
@@ -2364,7 +2422,7 @@ async fn routeTasks(
     input: borrow mut RouteIn,
     id: u64,
     peerId: StringView,
-    shared: borrow Shared,
+    shared: borrow Arc<Shared>,
     commands: borrow Channel<Batch>,
     answer: borrow Channel<Arc<AtomicU64>?>,
     out: borrow Channel<Vector<u8>>,
@@ -2376,6 +2434,7 @@ async fn routeTasks(
     kind: LinkKind,
     address: borrow Result<SocketAddress, IoError>,
     tag: StringView,
+    endReason: borrow Arc<AtomicU64>,
 ) -> Result<bool, ServeError> {
     let lastIn = match (Arc<AtomicU64>.create(AtomicU64.create(nowNs()))) {
         Ok(a) => a,
@@ -2400,7 +2459,18 @@ async fn routeTasks(
                 Ok(a) => a,
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
-            // Links have no write deadline yet (PLAN.md, step 53).
+            // The deadline is on the TLS task's writes, of what the writer hands it (wirePending).
+            let guard: WriteGuard? = linkGuard(
+                shared,
+                kind,
+                address,
+                tag,
+                id,
+                commands,
+                endReason,
+                borrow wirePending,
+            )?;
+            // The writer's own writes go to the TLS task, not the socket.
             let noGuard: WriteGuard? = null;
             let _ = await Async.scope(ServeError.NoMemory, (scope) => {
                 scope.spawn(
@@ -2411,7 +2481,7 @@ async fn routeTasks(
                         input,
                         id,
                         peerId,
-                        shared,
+                        shared.get(),
                         commands,
                         answer,
                         out,
@@ -2421,10 +2491,20 @@ async fn routeTasks(
                         borrow auto,
                     ),
                 );
-                scope.spawn(async () => await routeWriter(plain, borrow toPump, out, pending, writing));
+                scope.spawn(
+                    async () => await routeWriter(
+                        plain,
+                        borrow toPump,
+                        borrow wirePending,
+                        out,
+                        pending,
+                        writing,
+                        borrow noGuard,
+                    ),
+                );
                 scope.spawn(
                     async () => await linkPinger(
-                        shared,
+                        shared.get(),
                         kind,
                         address,
                         tag,
@@ -2443,12 +2523,17 @@ async fn routeTasks(
                         borrow toPump,
                         borrow wirePending,
                         borrow inbound,
-                        borrow noGuard,
+                        borrow guard,
                     ),
                 );
             });
         }
         null => {
+            let guard: WriteGuard? = linkGuard(shared, kind, address, tag, id, commands, endReason, pending)?;
+            let unused = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
             let _ = await Async.scope(ServeError.NoMemory, (scope) => {
                 scope.spawn(
                     async () => await routeReader(
@@ -2458,7 +2543,7 @@ async fn routeTasks(
                         input,
                         id,
                         peerId,
-                        shared,
+                        shared.get(),
                         commands,
                         answer,
                         out,
@@ -2468,10 +2553,12 @@ async fn routeTasks(
                         borrow auto,
                     ),
                 );
-                scope.spawn(async () => await routeWriter(plain, null, out, pending, writing));
+                scope.spawn(
+                    async () => await routeWriter(plain, null, borrow unused, out, pending, writing, borrow guard),
+                );
                 scope.spawn(
                     async () => await linkPinger(
-                        shared,
+                        shared.get(),
                         kind,
                         address,
                         tag,

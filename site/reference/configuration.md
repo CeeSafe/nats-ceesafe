@@ -46,8 +46,8 @@ This page lists every key the server reads from a configuration file, block by b
 | `server_tags` | string or list | none | Tags for JetStream placement. Each tag is trimmed and lower-cased, and repeats are dropped. |
 | `max_payload` | size | `1MB` (1,048,576) | The largest message payload a client may publish. It may not exceed `max_pending`, and values above 64 MiB are refused as not supported yet. |
 | `max_pending` | size | `64MB` (67,108,864) | The most bytes the server buffers for one client before it treats it as a slow consumer. |
-| `write_deadline` | duration | `10s` | How long a write to a client may take. A client that misses it is a slow consumer. An integer is seconds, with nats-server's warning to use a duration. A reload changes it for new connections. |
-| `write_timeout` | string | `default` | What a missed write deadline does to a client: `close` (the default for clients) closes it; `retry` keeps it while the write moves, and closes it when nothing was written. Not reloadable. |
+| `write_deadline` | duration | `10s` | How long a write to a client may take, and to a route, gateway or leaf node whose block sets none. A connection that misses it is a slow consumer. An integer is seconds, with nats-server's warning to use a duration. A reload changes it for new connections. |
+| `write_timeout` | string | `default` | What a missed write deadline does to a client: `close` (the default for clients) closes it; `retry` keeps it while the write moves, and closes it when nothing was written; over TLS a missed deadline closes it either way, as in nats-server. Links have their own, in their blocks. Not reloadable. |
 | `max_control_line` | size | `4096` | The longest protocol line (such as a `PUB` or `SUB` line) a client may send. Values above 2,147,483,647 are refused. |
 | `max_connections` / `max_conn` | integer | `65536` | The most client connections at once. `0` means the default; a negative value refuses every client. |
 | `max_subscriptions` / `max_subs` | integer | `0` (no limit) | The most subscriptions one connection may hold. |
@@ -361,7 +361,7 @@ cluster {
 | `ping_interval` | duration | the server's | How often a route is pinged. At most 30 s: a longer interval is taken as 30 s, with a warning. |
 | `ping_max` | integer | the server's | How many pings to a route may go unanswered before it is closed as a stale connection. |
 | `connect_retries`, `connect_backoff` | | | **Ignored.** Routes keep nats-server's defaults. |
-| `write_deadline` / `write_timeout` | | | **Refused.** |
+| `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error. See [Clusters (routes)](/guide/clustering/routes).
 
@@ -413,7 +413,8 @@ gateway {
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
 | `ping_interval` | duration | the server's | How often a gateway connection is pinged. At most 15 s: a longer interval is taken as 15 s, with a warning. |
 | `ping_max` | integer | the server's | How many pings to a gateway may go unanswered before its connection is closed as a stale connection. |
-| `connect_retries`, `connect_backoff`, `write_deadline` / `write_timeout` | | | **Ignored.** |
+| `connect_retries`, `connect_backoff` | | | **Ignored.** |
+| `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error. See [Gateways](/guide/clustering/gateways).
 
@@ -447,7 +448,8 @@ leafnodes {
 | `advertise` / `leafnode_advertise` | string | none | The `host:port` (or host, with the leafnode port) leaf nodes are told to reconnect to. |
 | `ping_interval` | duration | the server's | How often a leaf node connection is pinged. |
 | `ping_max` | integer | the server's | How many pings to a leaf node may go unanswered before its connection is closed as a stale connection. |
-| `dial_timeout`, `write_deadline`, `write_timeout` | | | **Ignored.** |
+| `dial_timeout` | | | **Ignored.** |
+| `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error.
 

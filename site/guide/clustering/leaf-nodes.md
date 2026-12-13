@@ -129,8 +129,14 @@ checked only with `verify`. See [TLS](/guide/security/tls).
 
 ### Accepted but not acted on
 
-`dial_timeout`, `write_deadline`, `write_timeout`, `ping_interval` and `ping_max` are accepted; leaf connections keep
-nats-server's defaults.
+`dial_timeout` is accepted; leaf connections keep nats-server's default.
+
+### Write deadline
+
+A link whose peer stops reading is caught by the write deadline as a client is (see
+[Messages](/guide/concepts/messaging)): the block's `write_deadline`, else the top-level one (default 10 s), and the
+block's `write_timeout`, whose default for links is `retry`: the link is kept while the write moves, and closed
+(`Slow Consumer (Write Deadline)`) when nothing was written within a deadline.
 
 ### Refused
 

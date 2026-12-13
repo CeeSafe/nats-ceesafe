@@ -126,7 +126,13 @@ keys.
 These keys are accepted, and nats-server's defaults kept:
 
 - `connect_retries` (shown in `/varz`), `connect_backoff`
-- `write_deadline`, `write_timeout`
+
+### Write deadline
+
+A link whose peer stops reading is caught by the write deadline as a client is (see
+[Messages](/guide/concepts/messaging)): the block's `write_deadline`, else the top-level one (default 10 s), and the
+block's `write_timeout`, whose default for links is `retry`: the link is kept while the write moves, and closed
+(`Slow Consumer (Write Deadline)`) when nothing was written within a deadline.
 
 ## How messages cross
 
