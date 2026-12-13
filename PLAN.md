@@ -5328,6 +5328,59 @@ configuration, signals (the reload refusals, with the earlier steps' missing row
 the refusal examples, which now name `tls 'cipher_suites'`. Check, fmt, the unit tests, plain and under the alloc
 sweep.
 
+**Step 58: `trusted` / `trusted_keys`, and operator mode's start and reload lines.** The keys are read (no longer
+refused) as opts.go reads them: a string or a list, each a public operator nkey. Its errors are `trust key "<k>"
+required to be a valid public operator nkey` and `error parsing trusted: unsupported type [in array] <T>`. Without
+an operator JWT, setUpTrustedKeys makes the same OperatorTrust an operator gives: the first key and the others as
+signing keys, not strict. So accounts are trusted when any key issued them, and every client needs a user JWT. As in
+nats-server, no validateTrustedOperators runs: users in the config are allowed but never checked (and give no
+plaintext warning), and no system account is required. With an operator, they are refused (`conflicting options for
+'TrustedKeys' and 'TrustedOperators'`).
+
+What the probe found about operator mode, fixed here for both:
+- **No system account unless one is named.** SetDefaultSystemAccount registers $SYS, but setSystemAccount refuses it
+  (no trusted issuer) and the error is dropped. So $SYS is an ordinary account and /varz has no system_account.
+  Before this step we made $SYS the system account.
+- **Start lines:**
+  - The operator's `Trusted Operators` block (audience, name, issued, expires) after the config file's line, and
+    `[WRN] Trusted Operators should utilize a System Account` without one. Times are time.Time.String in the local
+    zone. The zone's name is written as tzdata writes zones without a lettered name (`+03`), until lib/std gives
+    the name: Clock.localZoneName was asked of the CeeSafe session on 2026-12-14 (kept difference meanwhile).
+  - `Managing all jwt in exclusive directory <abs>` for a directory resolver (DirAccResolver.Start), with the path
+    as filepath.Abs gives it.
+  - A directory resolver with trusted_keys only: `[FTL] Could not start resolver: no operator key found`.
+- **Untrusted preloads.** A MEMORY preload that the keys did not sign is kept as a placeholder, as nats-server's
+  resolver stores it unchecked: its users are refused. As the system account it stops the start with `error
+  resolving system account: account validation failed`. Before, any untrusted preload stopped the start.
+- **Reload:**
+  - TrustedKeys is refused as reload.go's default case refuses it, the lists sorted (imposeOrder): a new order is
+    no change. It is skipped when an operator is configured (skipTKeys).
+  - With a resolver, `Reloaded: accounts` comes a second time, after max_traced_msg_len (accountsOption for
+    AccountResolver, which DeepEqual never finds equal).
+  - With a MEMORY resolver and no system account, the first reload deletes $SYS: `[WRN] Account fetch failed: will
+    only fetch valid account keys` and `Reloaded: deleting account [removed]: "$SYS"` (reloadAuthorization).
+- **A refused JWT login** logs plain `authentication error`: getRawAuthUser gives c.pubKey, which is set only once
+  the JWT is accepted. The JWT user's name was shown since step 1.
+
+Also found: nats-server's lexer refuses an integer just before `]` (`[5]`) for any key; we read it (differences.md).
+
+**Checked:** the probe `release/trusted.py` against nats-server 2.16, 25 cases, 25 the same. Each compares the
+first INFO (auth_required, nonce), what a creds user, a user/password and no credentials get, /varz's auth_required
+and system_account, and the lines:
+- A list, a string, the second key as signer, without system_account, users in the config, no resolver, an
+  untrusted account, a directory resolver.
+- Each start error: the system account missing or untrusted, a bad key, an account key, with an operator, a bool,
+  a map, an operator with an untrusted system account.
+- An operator with untrusted preloads.
+- Reloads: adding, reordering and dropping keys; twice without a system account; operator reloads with and without
+  a system account, and with a directory resolver.
+
+Conformance operator 14/0, links 13/0 (MEMORY and directory), scoped 12/0, accounts 8/0. jwtmappings (full and
+mem), jwtimports and leaflimit the same. Unit tests `trustedKeysParse`, `trustedKeysPinnedForReload`,
+`trustedKeysWithoutSystemAccount`, `absolutePathsCleanedAsGo` and `refusedJwtNamesNoOne`. Docs: operator mode
+("Trusted keys", the start lines, no system account), configuration, monitoring, authentication, not-supported,
+differences. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

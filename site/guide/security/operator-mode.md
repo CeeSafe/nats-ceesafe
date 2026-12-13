@@ -129,8 +129,21 @@ operator: eyJ0eXAiOiJKV1Qi...           # or the JWT itself
 (`only one operator is supported yet`). The JWT must be a self-signed operator JWT.
 
 With an operator, the configuration may not define users (`operators do not allow users to be configured
-directly`), tokens, or accounts (`operators do not allow Accounts to be configured directly`). `trusted` and
-`trusted_keys` are refused as not supported yet.
+directly`), tokens, or accounts (`operators do not allow Accounts to be configured directly`), nor `trusted_keys`
+(`conflicting options for 'TrustedKeys' and 'TrustedOperators'`).
+
+At startup the server logs the operator, as nats-server does:
+
+```text
+[INF] Trusted Operators
+[INF]   System  : ""
+[INF]   Operator: "O"
+[INF]   Issued  : 2026-12-14 00:05:06 +0300 +03
+[INF]   Expires : Never
+[WRN] Trusted Operators should utilize a System Account
+```
+
+The warning comes when no system account is named.
 
 The operator JWT's settings that the server honours:
 
@@ -147,6 +160,10 @@ The public key of the system account. A directory resolver requires one, from th
 JWT: its claims requests are answered in the system account. See
 [Monitoring and the system account](/guide/running/monitoring).
 
+Without one, there is no system account: as in nats-server, a `$SYS` account exists, but it is an ordinary account
+that no one can join, and `/varz` shows no `system_account`. With a MEMORY resolver, the first reload deletes it
+(`Reloaded: deleting account [removed]: "$SYS"`).
+
 ### The MEMORY resolver
 
 ```text
@@ -160,8 +177,10 @@ resolver_preload: {
 ```
 
 The accounts are the ones in `resolver_preload`, each keyed by its public key. They are fixed for the life of the
-server: claims requests are not answered with a MEMORY resolver. An account JWT that does not decode, is not signed
-by the operator, or uses a feature this server does not have stops the server at startup.
+server: claims requests are not answered with a MEMORY resolver. An account JWT that does not decode, or uses a
+feature this server does not have, stops the server at startup. One that the operator did not sign is kept, as
+nats-server keeps it, but its users cannot log in; as the system account it stops the server
+(`error resolving system account: account validation failed`).
 
 `resolver: MEM` works too; any value containing `mem`, in any case, selects this resolver.
 
@@ -193,9 +212,34 @@ resolver {
 At startup, each `resolver_preload` JWT is written into the directory unless the file there is newer, then every
 `.jwt` file in the directory is loaded. A file that does not decode, is not trusted, or uses a feature this server
 does not have, gives an account that no one can log in to; the server still starts.
+The start then logs `Managing all jwt in exclusive directory <path>`, with the directory's absolute path.
 
 An account the directory does not hold is not fetched from other servers. A user of such an account is refused
 after the resolver's `timeout`.
+
+## Trusted keys
+
+`trusted_keys` (or `trusted`) names operator public keys, one or a list, instead of an operator JWT:
+
+```text
+trusted_keys: ["OBD5B3R6G3RD2TMWVKGNALPPGCJFXH7HDY7BSSZX2HCM2UGEPBBNWGPZ"]
+system_account: AD2BMC65Y6GSRFP635T74WZUYDLUGY4VIV2V3Z4PDIBV5J56DIQG52LD
+resolver: MEMORY
+resolver_preload: { ... }
+```
+
+The server then runs as with an operator, and the same way as nats-server:
+
+- **Accounts** signed by any of the keys are trusted. A key that is not a public operator key stops the server
+  (`trust key "..." required to be a valid public operator nkey`).
+- **Every client needs a user JWT.** Users, passwords and tokens in the configuration are not checked against
+  operator rules, but no one can log in with them.
+- **There is no operator JWT,** so there are no `Trusted Operators` lines, no system account unless
+  `system_account` names one, and no server version check.
+- **The resolver** is MEMORY, or none (then no account can be found). A directory resolver cannot start without an
+  operator: `[FTL] Could not start resolver: no operator key found`.
+- **A reload** cannot change the keys (`config reload not supported for TrustedKeys: old=[...], new=[...]`); the
+  same keys in another order are no change.
 
 ## Claims requests at runtime
 
@@ -319,7 +363,6 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
 | more than one operator | refused at startup: `only one operator is supported yet` |
-| `trusted`, `trusted_keys` | refused at startup |
 | account JWTs with auth callout, tracing, export latency, account scoped functions in imports | refused at startup (MEMORY), or the account is unusable (directory) |
 | users with `src` or `times` | refused at login |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |

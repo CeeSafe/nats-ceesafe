@@ -208,7 +208,6 @@ These are refused at startup, with an error that names them:
 | a user's `allowed_connection_types`, `connection_types`, `clients` | `user 'allowed_connection_types' is not supported yet` |
 | a user's `proxy_required` | `user 'proxy_required' is not supported yet` |
 | `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |
-| `trusted` and `trusted_keys` | `'trusted' is not supported yet` |
 | an account's `nkey` | `account 'nkey' is not supported yet` |
 
 For the complete list, see [Not supported yet](/reference/not-supported).

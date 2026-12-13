@@ -101,7 +101,7 @@ when and why each closed, for `state=closed` and `state=any`. `/jsz` reads its o
 
 ## The system account
 
-Every server has a system account. Without configuration it is called `$SYS` and has no users, so nobody can use
+Every server outside operator mode has a system account. Without configuration it is called `$SYS` and has no users, so nobody can use
 it. To use it, give it users and name it:
 
 ```text
@@ -112,8 +112,9 @@ accounts {
 system_account: SYS
 ```
 
-In operator mode the system account comes from the operator JWT instead; see
-[Operator mode and JWTs](/guide/security/operator-mode). `no_system_account: true` turns the system account off.
+In operator mode the system account comes from the operator JWT or `system_account`, and there is none when neither
+names one (with `trusted_keys` too); see [Operator mode and JWTs](/guide/security/operator-mode).
+`no_system_account: true` turns the system account off.
 
 A client connected as a system user can ask servers for reports with requests on `$SYS.REQ.…` subjects. The `nats`
 CLI's `server` commands use them:

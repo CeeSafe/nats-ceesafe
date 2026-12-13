@@ -98,6 +98,12 @@ public struct ServerOptions {
     public systemAccountCreated: bool;
     /// Operator mode: the operator's JWT (or the file holding it), resolver: MEMORY, and resolver_preload.
     public operatorJwt: String;
+    /// Start's lines about the operator (setUpOperator), printed after the configuration file's.
+    public operatorBanner: String;
+    /// The resolver's directory as its start line names it (filepath.Abs), found when the config is read.
+    public resolverDirShown: String;
+    /// trusted / trusted_keys: operator public keys whose accounts are trusted, without an operator JWT.
+    public trustedKeys: Vector<String>;
     public resolverMemory: bool;
     /// resolver { type: full, dir }: the directory, allow_delete and hard_delete, and limit (0: none).
     public resolverDir: String;
@@ -166,6 +172,9 @@ public struct ServerOptions {
         noSystemAccount: false,
         systemAccountCreated: false,
         operatorJwt: String.create(),
+        operatorBanner: String.create(),
+        resolverDirShown: String.create(),
+        trustedKeys: Vector<String>.create(),
         resolverMemory: false,
         resolverDir: String.create(),
         allowDelete: false,
@@ -1431,8 +1440,7 @@ fn authErrorLine(nkey: Slice<u8>, user: Slice<u8>, jwt: Slice<u8>, token: Slice<
         let _ = t.extend(" - User ".bytes());
         goQuoteFull(mut t, user);
     } else if (jwt.length > 0) {
-        let _ = t.extend(" - JWT User ".bytes());
-        goQuoteFull(mut t, decodeUnverified(jwt).subject.view().bytes());
+        // c.pubKey, which is set only once the JWT is accepted: a refused one names no one, and no token either.
     } else if (token.length > 0) {
         let _ = t.extend(" - Token \"[REDACTED]\"".bytes());
     }
@@ -4353,6 +4361,18 @@ public struct Server {
             }
             null => {}
         }
+        // DirAccResolver.Start takes its keys from the operator only: trusted_keys alone give it none.
+        if (options.resolverDir.view().length() > 0 && options.operatorJwt.view().length() == 0 &&
+            options.trustedKeys.length > 0) {
+            await log(borrow shared.get().logger, "[FTL] Could not start resolver: no operator key found\n");
+            Process.exit(1);
+        }
+        if (options.resolverDir.view().length() > 0) {
+            var line = copyText("[INF] Managing all jwt in exclusive directory ");
+            let _ = line.append(options.resolverDirShown.view());
+            let _ = line.append("\n");
+            await log(borrow shared.get().logger, line.view());
+        }
         var accountNames = Vector<String>.create();
         for (i in 0..options.auth.accounts.length) {
             match (accountNames.push(copyText(options.auth.accounts[i].view()))) {
@@ -4791,6 +4811,10 @@ fn plaintextPasswords(a: borrow AuthConfig) -> bool {
     if (a.pass.view().length() > 0 && !isBcrypt(a.pass.bytes())) {
         return true;
     }
+    // trusted_keys: users are never built (configureAuthorization), so none is checked.
+    if (a.operator.isSome()) {
+        return false;
+    }
     for (i in 0..a.users.length) {
         // Not the user made up for the global account (sysAccOnlyNoAuthUser).
         let madeUp = a.sysOnlyUser.view().length() > 0 && a.users[i].user.view() == a.sysOnlyUser.view();
@@ -4827,7 +4851,8 @@ fn startBanner(
             b.append(options.configFile.view()).isOk() && b.append(" ").isOk() &&
             (options.configDigest.view().length() == 0 ||
                 (b.append("(").isOk() && b.append(options.configDigest.view()).isOk() && b.append(")").isOk())) &&
-            b.append("\n").isOk()));
+            b.append("\n").isOk())) &&
+        b.append(options.operatorBanner.view()).isOk();
     if (!made) {
         return Err(ServeError.NoMemory);
     }
@@ -5471,6 +5496,28 @@ fn accountIndexes(options: borrow ServerOptions, keys: borrow Vector<String>) ->
     return out;
 }
 
+/// A list of keys as Go's %v prints a sorted []string: `[a b]`.
+fn sortedKeysText(keys: borrow Vector<String>) -> String {
+    var order = Vector<usize>.create();
+    for (i in 0..keys.length) {
+        var at = order.length;
+        while (at > 0 && keys[order[at - 1]].view().compare(keys[i].view()) > 0) {
+            at -= 1;
+        }
+        let _ = order.insert(at, i);
+    }
+    var s = String.create();
+    let _ = s.append("[");
+    for (k in 0..order.length) {
+        if (k > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(keys[order[k]].view());
+    }
+    let _ = s.append("]");
+    return s;
+}
+
 fn refusal(field: StringView, old: StringView, new: StringView) -> String {
     var s = String.create();
     let _ = s.append("config reload not supported for ");
@@ -5625,6 +5672,14 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
         Some(r) => { return r; }
         null => {}
     }
+    // TrustedKeys, sorted by imposeOrder; not compared when an operator filled them in (skipTKeys).
+    if (old.operatorJwt.view().length() == 0) {
+        let oldKeys = sortedKeysText(borrow old.trustedKeys);
+        let newKeys = sortedKeysText(borrow new.trustedKeys);
+        if (oldKeys.view() != newKeys.view()) {
+            return refusal("TrustedKeys", oldKeys.view(), newKeys.view());
+        }
+    }
     match (pinnedChange(borrow old.pinned, borrow new.pinned)) {
         Some(key) => {
             var s = String.create();
@@ -5680,6 +5735,28 @@ fn storeSettings(shared: borrow Shared, settings: Arc<Settings>) {
 /// now in force, or null when the reload failed (the old ones stay).
 /// configureAccounts on a reload: the user made up for the global account keeps its name (sysAccOnlyNoAuthUser), so
 /// the clients that became it stay.
+/// Takes out of `next` the $SYS that trusted keys without a system account register, when a MEMORY resolver's reload
+/// deletes it; whether it was there before, for its lines.
+fn dropUnfetchableSys(current: borrow ServerOptions, next: borrow mut ServerOptions, first: bool) -> bool {
+    var was = false;
+    for (i in 0..current.auth.accounts.length) {
+        was = was || current.auth.accounts[i].view() == SYSTEM_ACCOUNT;
+    }
+    if (was != first) {
+        return false;
+    }
+    if (!next.resolverMemory || next.auth.system != NO_SYSTEM || next.noSystemAccount ||
+        (next.operatorJwt.view().length() == 0 && next.trustedKeys.length == 0)) {
+        return false;
+    }
+    let last = next.auth.accounts.length;
+    if (last == 0 || next.auth.accounts[last - 1].view() != SYSTEM_ACCOUNT) {
+        return false;
+    }
+    let _ = next.auth.accounts.pop();
+    return was;
+}
+
 fn keepSysOnlyUser(current: borrow ServerOptions, next: borrow mut ServerOptions) {
     let old = current.auth.sysOnlyUser.view();
     let fresh = copyText(next.auth.sysOnlyUser.view());
@@ -5721,10 +5798,15 @@ async fn reload(
     };
     next.logging.maxTracedMsgLen = next.maxTracedInFile;
     keepSysOnlyUser(current, mut next);
+    // reloadAuthorization with a MEMORY resolver fetches every registered account again and deletes the ones it
+    // cannot fetch: the $SYS registered for no system account (setUpSystemAccount), once.
+    // Before the accounts are compared when it went at an earlier reload, after them (with its lines) when it goes now.
+    let _ = dropUnfetchableSys(current, mut next, false);
     match (reloadRefusal(current, borrow next)) {
         Some(reason) => { return Err(reason); }
         null => {}
     }
+    let sysDropped = dropUnfetchableSys(current, mut next, true);
     var tlsConfig: TlsConfig? = null;
     if (next.tls.enabled) {
         let tlsOptions = borrow next.tls;
@@ -5818,6 +5900,10 @@ async fn reload(
         let _ = line.append("\n");
         await log(borrow shared.logger, line.view());
     }
+    // The resolver (accountsOption): DeepEqual never finds two resolvers equal.
+    if (next.resolverMemory || next.resolverDir.view().length() > 0) {
+        await log(borrow shared.logger, "[INF] Reloaded: accounts\n");
+    }
     // connectErrorReports and reconnectErrorReports: the values after setBaselineOptions.
     let oldReports = if (current.connectErrorReports == 0) 3600 else current.connectErrorReports;
     let newReports = if (next.connectErrorReports == 0) 3600 else next.connectErrorReports;
@@ -5832,6 +5918,12 @@ async fn reload(
     }
     if (reports.view().length() > 0) {
         await log(borrow shared.logger, reports.view());
+    }
+    if (sysDropped) {
+        await log(
+            borrow shared.logger,
+            "[WRN] Account fetch failed: will only fetch valid account keys\n[INF] Reloaded: deleting account [removed]: \"$SYS\"\n",
+        );
     }
     shared.logger.setLevels(now);
     storeSettings(shared, arc.clone());

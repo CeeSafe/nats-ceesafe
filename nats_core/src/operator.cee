@@ -160,10 +160,11 @@ fn operatorToken(text: StringView) -> Result<Vector<u8>, ConfError> {
     }
 }
 
-/// configureResolver and the preloads: the operator, then each account. Nothing without an operator.
+/// configureResolver and the preloads: the operator, then each account. Without an operator, trusted_keys alone
+/// (processTrustedKeys) trust accounts the same way; nothing without either.
 public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfError> {
     if (options.operatorJwt.view().length() == 0) {
-        return Ok();
+        return setUpTrustedKeys(mut options);
     }
     let token = operatorToken(options.operatorJwt.view())?;
     let op = match (decodeJwt(token.view())) {
@@ -186,6 +187,9 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     let directory = options.resolverDir.view().length() > 0;
     if (!options.resolverMemory && !directory) {
         return Err(opError("operators require an account resolver to be configured", ""));
+    }
+    if (options.trustedKeys.length > 0) {
+        return Err(opError("conflicting options for 'TrustedKeys' and 'TrustedOperators'", ""));
     }
     // validateTrustedOperators: the system account, from the config or else the operator's JWT, the same in both
     // when both name one; and one there must be for a directory resolver, whose requests are the system account's.
@@ -242,12 +246,150 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     }
     if (directory) {
         storeDirectory(mut options)?;
+        options.resolverDirShown = goAbsPath(options.resolverDir.view());
     }
     trust.strict = strict;
     let none = Vector<String>.create();
     buildJwtAccounts(mut options, borrow trust, directory, borrow none)?;
     options.auth.operator = trust;
+    options.operatorBanner = operatorBanner(borrow op, options.systemAccount.view().length() == 0)?;
     return Ok();
+}
+
+/// Start's lines about the operator: "Trusted Operators", its audience, name, issue and expiry times, and the
+/// warning when no system account is named.
+fn operatorBanner(op: borrow Jwt, noSystem: bool) -> Result<String, ConfError> {
+    let audience = match (op.claims.get("aud")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    var b = String.create();
+    var q = Vector<u8>.create();
+    goQuoteFull(mut q, audience.bytes());
+    pushed(b.append("[INF] Trusted Operators\n[INF]   System  : "))?;
+    pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
+    q.clear();
+    goQuoteFull(mut q, op.name.view().bytes());
+    pushed(b.append("\n[INF]   Operator: "))?;
+    pushed(b.append(StringView.fromUtf8(q.view()) ?? ""))?;
+    pushed(b.append("\n[INF]   Issued  : "))?;
+    pushed(b.append(goLocalTime(op.issuedAt).view()))?;
+    pushed(b.append("\n[INF]   Expires : "))?;
+    if (op.expires == 0) {
+        pushed(b.append("Never"))?;
+    } else {
+        pushed(b.append(goLocalTime(op.expires).view()))?;
+    }
+    pushed(b.append("\n"))?;
+    if (noSystem) {
+        pushed(b.append("[WRN] Trusted Operators should utilize a System Account\n"))?;
+    }
+    return Ok(b);
+}
+
+/// time.Unix(seconds, 0).String(): `2006-01-02 15:04:05 -0700 MST`, in the local zone. The zone's name is written
+/// as tzdata writes a zone without a lettered name (`+03`, `-0430`, `UTC`), until lib/std gives the name itself.
+public fn goLocalTime(seconds: i64) -> String {
+    let offset = Clock.localOffset(UnixTime { seconds: seconds, nanoseconds: 0 }) as i64;
+    let local = seconds + offset;
+    let days = (if (local >= 0) local else local - 86399) / 86400;
+    let rest = local - days * 86400;
+    let date = civil(days);
+    var s = String.create();
+    let _ = s.appendNumber(date.y);
+    let _ = s.append("-");
+    pad(mut s, date.m as u64, 2);
+    let _ = s.append("-");
+    pad(mut s, date.d as u64, 2);
+    let _ = s.append(" ");
+    pad(mut s, truncate<u64>(rest / 3600), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>(rest / 60 % 60), 2);
+    let _ = s.append(":");
+    pad(mut s, truncate<u64>(rest % 60), 2);
+    let sign = if (offset < 0) "-" else "+";
+    let abs = if (offset < 0) -offset else offset;
+    let _ = s.append(" ");
+    let _ = s.append(sign);
+    pad(mut s, truncate<u64>(abs / 3600), 2);
+    pad(mut s, truncate<u64>(abs / 60 % 60), 2);
+    let _ = s.append(" ");
+    if (offset == 0) {
+        let _ = s.append("UTC");
+    } else {
+        let _ = s.append(sign);
+        pad(mut s, truncate<u64>(abs / 3600), 2);
+        if (abs / 60 % 60 != 0) {
+            pad(mut s, truncate<u64>(abs / 60 % 60), 2);
+        }
+    }
+    return s;
+}
+
+/// trusted / trusted_keys without an operator: accounts are trusted when one of the keys issued them, and clients need
+/// a user JWT, as with an operator. nats-server runs no validateTrustedOperators here: there is no operator JWT to
+/// name a system account, nor are users and accounts in the config refused. Its users are ignored (only JWTs
+/// authenticate); accounts in the config beside the resolver's are not supported yet.
+fn setUpTrustedKeys(options: borrow mut ServerOptions) -> Result<void, ConfError> {
+    if (options.trustedKeys.length == 0) {
+        return Ok();
+    }
+    if (options.auth.accounts.length > 1) {
+        return Err(opError("trusted_keys with accounts in the configuration is not supported yet", ""));
+    }
+    var trust = OperatorTrust {
+        key: ownText(options.trustedKeys[0].view()),
+        signingKeys: Vector<String>.create(),
+        strict: false,
+    };
+    for (k in 1..options.trustedKeys.length) {
+        pushed(trust.signingKeys.push(ownText(options.trustedKeys[k].view())))?;
+    }
+    let directory = options.resolverDir.view().length() > 0;
+    if (directory) {
+        storeDirectory(mut options)?;
+        options.resolverDirShown = goAbsPath(options.resolverDir.view());
+    }
+    let none = Vector<String>.create();
+    buildJwtAccounts(mut options, borrow trust, directory, borrow none)?;
+    options.auth.operator = trust;
+    return Ok();
+}
+
+/// filepath.Abs: the path joined to the working directory when relative, then cleaned (filepath.Clean: no empty,
+/// `.` or `..` parts, no trailing slash).
+public fn goAbsPath(path: StringView) -> String {
+    var full = String.create();
+    if (!path.startsWith("/")) {
+        match (Directory.current()) {
+            Ok(d) => {
+                let _ = full.append(d.view());
+                let _ = full.append("/");
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = full.append(path);
+    var parts = Vector<String>.create();
+    for (part in full.view().split("/")) {
+        if (part.length() == 0 || part == ".") {
+            continue;
+        }
+        if (part == "..") {
+            let _ = parts.pop();
+            continue;
+        }
+        let _ = parts.push(ownText(part));
+    }
+    var out = String.create();
+    for (i in 0..parts.length) {
+        let _ = out.append("/");
+        let _ = out.append(parts[i].view());
+    }
+    if (parts.length == 0) {
+        let _ = out.append("/");
+    }
+    return out;
 }
 
 /// isDeleted: a tombstone (unsigned, read unverified) issued at or after `issuedAt`.
@@ -446,12 +588,10 @@ fn buildJwtAccounts(
             trusted = trusted || j.issuer.view() == trust.signingKeys[k].view();
         }
         if (j.kind.view() != "account" || !trusted) {
-            if (directory) {
-                placeholder(mut options, mut claims, key)?;
-                placeholder(mut options, mut claims, key)?;
-                continue;
-            }
-            return Err(opError("invalid account JWT", ""));
+            // A MEMORY resolver stores a preload it can decode without checking who signed it, as the directory's
+            // files: the account fails when it is looked up.
+            placeholder(mut options, mut claims, key)?;
+            continue;
         }
         let nats = match (j.claims.get("nats")) {
             Some(n) => n,

@@ -74,6 +74,11 @@ characters, but it is random rather than an nkey.
 - **The system account's own messages** (its events and replies, which nats-server traces as `ACCOUNT - <<- [PUB
   $SYS...]`) are not traced.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
+- **The operator's issue and expiry times** end with the local zone's offset as a name (`+03`, `-05`, `UTC`), as
+  tzdata names zones without a lettered abbreviation; nats-server writes the lettered ones (`EST`, `CET`) where the
+  zone has them.
+- **An integer just before `]` in a list** (`[5]`, `[1, 2]`) is read; nats-server's lexer stops there with
+  `Expected an array value terminator "," or an array terminator "]"`. A space before the `]` is read by both.
 - **A PROXY header cut short.** With `proxy_protocol`, a connection that sends part of a header's first six bytes and
   then closes is closed when the header's time is up (10 s), with an `i/o timeout` warning; nats-server notices the
   end at once and says `unexpected EOF`.
