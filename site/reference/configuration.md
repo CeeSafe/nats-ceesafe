@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `'write_deadline' is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `'proxy_protocol' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -46,6 +46,8 @@ This page lists every key the server reads from a configuration file, block by b
 | `server_tags` | string or list | none | Tags for JetStream placement. Each tag is trimmed and lower-cased, and repeats are dropped. |
 | `max_payload` | size | `1MB` (1,048,576) | The largest message payload a client may publish. It may not exceed `max_pending`, and values above 64 MiB are refused as not supported yet. |
 | `max_pending` | size | `64MB` (67,108,864) | The most bytes the server buffers for one client before it treats it as a slow consumer. |
+| `write_deadline` | duration | `10s` | How long a write to a client may take. A client that misses it is a slow consumer. An integer is seconds, with nats-server's warning to use a duration. A reload changes it for new connections. |
+| `write_timeout` | string | `default` | What a missed write deadline does to a client: `close` (the default for clients) closes it; `retry` keeps it while the write moves, and closes it when nothing was written. Not reloadable. |
 | `max_control_line` | size | `4096` | The longest protocol line (such as a `PUB` or `SUB` line) a client may send. Values above 2,147,483,647 are refused. |
 | `max_connections` / `max_conn` | integer | `65536` | The most client connections at once. `0` means the default; a negative value refuses every client. |
 | `max_subscriptions` / `max_subs` | integer | `0` (no limit) | The most subscriptions one connection may hold. |
@@ -130,7 +132,6 @@ These keys are recognised and stop the server with `'<key>' is not supported yet
 
 | Key | Note |
 | --- | --- |
-| `write_deadline` | |
 | `proxy_protocol` | |
 | `trusted`, `trusted_keys` | See [Security](#security). |
 

@@ -32,6 +32,10 @@ characters, but it is random rather than an nkey.
   names it.
 - **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
   Go picks ChaCha20-Poly1305 for some clients. The `TLS version ..., cipher suite ...` debug line shows the suite.
+- **A missed write deadline's notice** (`Slow Consumer Detected: WriteDeadline of 10s exceeded with N chunks of M
+  total bytes.`) counts the bytes queued for the connection when the deadline passed and their 64 KiB chunks.
+  nats-server counts the buffers of the flush under way, so the two numbers can differ. A write's progress is
+  measured over everything sent since the queue was last empty, as nats-server's flush takes all that is pending.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
   `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...` (and a blank
   line after the errors). Errors in a file's syntax, its variables and its reading are nats-server's, with the same

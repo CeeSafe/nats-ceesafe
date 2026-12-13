@@ -29,7 +29,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `syslog: true`, `-s`, `--syslog` | Refused |
 | `remote_syslog`, `-r`, `--remote_syslog` | Refused |
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
-| `write_deadline` | Refused |
+| `write_deadline` and `write_timeout` on routes, gateways and leaf nodes: links have no write deadline yet (the top-level values apply to clients only) | Not applied |
 | `proxy_protocol` | Refused |
 | `trusted`, `trusted_keys` | Refused |
 | more than one `operator` | Refused: `only one operator is supported yet` |

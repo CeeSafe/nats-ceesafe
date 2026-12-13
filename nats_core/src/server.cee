@@ -54,6 +54,10 @@ public struct ServerOptions {
     /// max_connections: 0 means nats-server's default, 65,536; a negative value refuses every client.
     public maxConnections: i64;
     /// connect_error_reports, reconnect_error_reports (0: nats-server's defaults, 3600 and 1).
+    /// write_deadline (ms; 0: nats-server's default, 10 s) and write_timeout (WRITE_TIMEOUT_*): how long a client's
+    /// write may take, and what a late one does.
+    public writeDeadlineMs: u64;
+    public writeTimeout: u8;
     public connectErrorReports: i64;
     public reconnectErrorReports: i64;
     /// max_traced_msg_len as the file gives it, before --max_traced_msg_len: what a reload takes (MergeOptions with
@@ -135,6 +139,8 @@ public struct ServerOptions {
         tls: TlsOptions.none(),
         authTimeoutSet: false,
         maxConnections: 65536,
+        writeDeadlineMs: 0,
+        writeTimeout: WRITE_TIMEOUT_DEFAULT,
         connectErrorReports: 0,
         reconnectErrorReports: 0,
         maxTracedInFile: 0,
@@ -668,6 +674,10 @@ public struct Settings {
     /// first attempt and each multiple of these (else a debug line); 0 in the options means the default.
     connectErrorReports: i64;
     reconnectErrorReports: i64;
+    /// flushOutbound's write deadline for clients (c.out.wdl, ms) and whether a late write is waited for (retry)
+    /// rather than closing the connection.
+    writeDeadlineMs: u64;
+    writeRetry: bool;
     /// The settings websocket clients get, when there is a websocket port: the block's authorization (when it has
     /// one), auth timeout and ping interval in place of the server's.
     ws: Arc<Settings>?;
@@ -742,6 +752,8 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
             (options.auth.noAuthUser.view().length() == 0 || options.auth.sysOnlyUser.view().length() > 0),
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
+        writeDeadlineMs: effectiveWriteDeadlineMs(options),
+        writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
         reconnectErrorReports: if (options.reconnectErrorReports == 0) 1 else options.reconnectErrorReports,
         ws: if (options.websocket.port != 0) match (Arc<Settings>.create(wsSettingsFrom(options, authTimeoutMs)?)) {
             Ok(a) => a,
@@ -792,6 +804,8 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
+        writeDeadlineMs: effectiveWriteDeadlineMs(options),
+        writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
         reconnectErrorReports: if (options.reconnectErrorReports == 0) 1 else options.reconnectErrorReports,
         ws: null,
         isWs: false,
@@ -849,6 +863,8 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
+        writeDeadlineMs: effectiveWriteDeadlineMs(options),
+        writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
         reconnectErrorReports: if (options.reconnectErrorReports == 0) 1 else options.reconnectErrorReports,
         ws: null,
         isWs: true,
@@ -2202,15 +2218,236 @@ async fn reader(
 
 /// Writes what is queued; when the queue closes (the reader ended, or the router cut a slow consumer off), the
 /// connection ends, the reader with it.
+/// flushOutbound's write deadline on one connection (c.out.wdl, c.out.wtp), and what handleWriteTimeout needs when a
+/// write misses it: the notices, the router's counts and the close reason.
+struct WriteGuard {
+    ms: u64;
+    retry: bool;
+    id: u64;
+    shared: Arc<Shared>;
+    clog: Arc<ConnLog>;
+    commands: Channel<Batch>;
+    endReason: Arc<AtomicU64>;
+    pending: Arc<AtomicU64>;
+    /// What has been sent since the queue was last empty or the deadline last passed: handleWriteTimeout's `written`,
+    /// nats-server's flush taking all that is pending at once.
+    sent: Arc<AtomicU64>;
+    /// isSlowConsumer: a write missed the deadline and the connection was kept (retry).
+    slow: Arc<AtomicU64>;
+}
+
+/// How much of a write goes to the socket at a time, so that the deadline can tell a stuck peer from a slow one.
+const GUARDED_PIECE: usize = 65536;
+
+impl WriteGuard {
+    fn create(
+        settings: borrow Settings,
+        id: u64,
+        shared: borrow Arc<Shared>,
+        clog: borrow Arc<ConnLog>,
+        commands: borrow Channel<Batch>,
+        endReason: borrow Arc<AtomicU64>,
+        pending: borrow Arc<AtomicU64>,
+    ) -> Result<WriteGuard, ServeError> {
+        let sent = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        let slow = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+            Ok(a) => a,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        };
+        return Ok(WriteGuard {
+            ms: settings.writeDeadlineMs,
+            retry: settings.writeRetry,
+            id: id,
+            shared: shared.clone(),
+            clog: clog.clone(),
+            commands: commands.clone(),
+            endReason: endReason.clone(),
+            pending: pending.clone(),
+            sent: sent,
+            slow: slow,
+        });
+    }
+
+    /// The notice flushOutbound and handleWriteTimeout log: "<what>: <how> with N chunks of M total bytes." The chunks
+    /// are nats-server's buffers of up to 64 KiB.
+    async fn notice(borrow this, what: StringView, how: StringView, attempted: u64) {
+        var t = Vector<u8>.create();
+        let _ = t.extend(what.bytes());
+        let _ = t.extend(how.bytes());
+        let _ = t.extend(" with ".bytes());
+        let _ = appendDecimal(mut t, (attempted + 65535) / 65536);
+        let _ = t.extend(" chunks of ".bytes());
+        let _ = appendDecimal(mut t, attempted);
+        let _ = t.extend(" total bytes.".bytes());
+        await connLine(borrow this.shared.get().logger, this.clog.get(), "[INF] ", t.view());
+    }
+
+    /// Waits out the deadline while a write is under way, as handleWriteTimeout each time it passes: the notice, the
+    /// router's counts, and the end of the connection (Ok(false)) unless the policy is retry and the write moved.
+    async fn overdue(borrow this) -> Result<bool, ServeError> {
+        loop {
+            match (await Timer.sleep(this.ms)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.Closed); }
+            }
+            let first = this.slow.get().load() == 0;
+            var how = copyText("WriteDeadline of ");
+            let _ = how.append(goDuration(this.ms * 1000000).view());
+            let _ = how.append(" exceeded");
+            await this.notice(
+                if (first) "Slow Consumer Detected: " else "Slow Consumer State: ",
+                how.view(),
+                this.pending.get().load(),
+            );
+            var cmds = Vector<Cmd>.create();
+            match (cmds.push(Cmd.SlowWrite(this.id, first))) {
+                Ok() => { let _ = await this.commands.sendAsync(Batch { from: this.id, cmds: cmds }); }
+                Err(_) => {}
+            }
+            if (!this.retry || this.sent.get().load() == 0) {
+                if (this.endReason.get().load() == CLOSED_CLIENT as u64) {
+                    this.endReason.get().store(CLOSED_SLOW_CONSUMER_WRITE as u64);
+                }
+                return Ok(false);
+            }
+            this.slow.get().store(1);
+            this.sent.get().store(0);
+        }
+    }
+
+    /// After a write that made it: a connection that was a slow consumer has recovered.
+    async fn finished(borrow this, startNs: u64, attempted: u64, size: u64) {
+        // Once the queue is empty, the next write starts a new flush.
+        if (this.pending.get().load() <= size) {
+            this.sent.get().store(0);
+        }
+        if (this.slow.get().load() == 0) {
+            return;
+        }
+        this.slow.get().store(0);
+        let tookNs = Clock.monotonicNanos() - startNs;
+        var how = copyText("Flush took ");
+        // %.3fs
+        let ms = (tookNs + 500000) / 1000000;
+        let _ = how.appendNumber(ms / 1000);
+        let _ = how.append(".");
+        let frac = ms % 1000;
+        if (frac < 100) {
+            let _ = how.append("0");
+        }
+        if (frac < 10) {
+            let _ = how.append("0");
+        }
+        let _ = how.appendNumber(frac);
+        let _ = how.append("s");
+        await this.notice("Slow Consumer Recovered: ", how.view(), attempted);
+    }
+}
+
+/// A write that counts what the socket takes as it takes it (writev's partial writes).
+async fn piecesTcp(
+    stream: borrow AsyncTcpStream,
+    bytes: Slice<u8>,
+    sent: borrow Arc<AtomicU64>,
+) -> Result<bool, ServeError> {
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let parts = IoParts.of(bytes[at..bytes.length]);
+        let n = await stream.writeVectored(borrow parts)?;
+        let _ = sent.get().fetchAdd(n as u64);
+        at += n;
+    }
+    return Ok(true);
+}
+
+async fn piecesTls(
+    session: borrow mut TlsStream,
+    bytes: Slice<u8>,
+    sent: borrow Arc<AtomicU64>,
+) -> Result<bool, ServeError> {
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let end = if (bytes.length - at > GUARDED_PIECE) at + GUARDED_PIECE else bytes.length;
+        match (await session.write(bytes[at..end])) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.Closed); }
+        }
+        let _ = sent.get().fetchAdd((end - at) as u64);
+        at = end;
+    }
+    return Ok(true);
+}
+
+/// A write to the socket under the connection's write deadline, when it has one: Err when the write failed or the
+/// deadline closed the connection.
+async fn guardedTcpWrite(
+    stream: borrow AsyncTcpStream,
+    bytes: Slice<u8>,
+    guard: borrow (WriteGuard?),
+) -> Result<void, ServeError> {
+    match (guard) {
+        Some(g) => {
+            let start = Clock.monotonicNanos();
+            let attempted = g.pending.get().load();
+            let raced: Raced<bool> = await Async.race(
+                async () => await piecesTcp(stream, bytes, borrow g.sent),
+                async () => await g.overdue(),
+            )?;
+            if (raced.winner == 1) {
+                return Err(ServeError.Closed);
+            }
+            await g.finished(start, attempted, bytes.length as u64);
+            return Ok();
+        }
+        null => {
+            await stream.write(bytes)?;
+            return Ok();
+        }
+    }
+}
+
+/// As guardedTcpWrite, over TLS.
+async fn guardedTlsWrite(
+    session: borrow mut TlsStream,
+    bytes: Slice<u8>,
+    guard: borrow (WriteGuard?),
+) -> Result<void, ServeError> {
+    match (guard) {
+        Some(g) => {
+            let start = Clock.monotonicNanos();
+            let attempted = g.pending.get().load();
+            let raced: Raced<bool> = await Async.race(
+                async () => await piecesTls(mut session, bytes, borrow g.sent),
+                async () => await g.overdue(),
+            )?;
+            if (raced.winner == 1) {
+                return Err(ServeError.Closed);
+            }
+            await g.finished(start, attempted, bytes.length as u64);
+            return Ok();
+        }
+        null => {
+            return match (await session.write(bytes)) {
+                Ok() => Ok(),
+                Err(_) => Err(ServeError.Closed),
+            };
+        }
+    }
+}
+
 async fn writer(
     stream: borrow AsyncTcpStream,
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
+    guard: borrow (WriteGuard?),
 ) -> Result<void, ServeError> {
     loop {
         match (await out.recvAsync()?) {
             Some(bytes) => {
-                await stream.write(bytes.view())?;
+                await guardedTcpWrite(stream, bytes.view(), guard)?;
                 let _ = pending.get().fetchSub(bytes.length as u64);
             }
             null => { return Err(ServeError.Closed); }
@@ -2247,6 +2484,7 @@ async fn tlsPump(
     out: borrow Channel<Vector<u8>>,
     pending: borrow Arc<AtomicU64>,
     inbound: borrow Channel<Vector<u8>>,
+    guard: borrow (WriteGuard?),
 ) -> Result<void, ServeError> {
     var buffer = Vector<u8>.create();
     match (buffer.resize(16384, 0u8)) {
@@ -2285,7 +2523,7 @@ async fn tlsPump(
                 inbound.close();
             }
             TlsEvent.Out(bytes) => {
-                let written = await session.write(bytes.view());
+                let written = await guardedTlsWrite(mut session, bytes.view(), guard);
                 let _ = pending.get().fetchSub(bytes.length as u64);
                 if (!written.isOk()) {
                     inbound.close();
@@ -2528,6 +2766,7 @@ async fn readAndWrite(
     endReason: borrow Arc<AtomicU64>,
     wire: borrow Channel<Vector<u8>>,
     clog: borrow ConnLog,
+    guard: borrow (WriteGuard?),
 ) -> Result<bool, ServeError> {
     match (ws) {
         Some(conn) => {
@@ -2571,6 +2810,7 @@ async fn readAndWrite(
                                 conn,
                                 endReason,
                                 clientSettings(shared, true).get().maxPayload,
+                                guard,
                             ),
                         );
                     });
@@ -2624,6 +2864,7 @@ async fn readAndWrite(
                                         borrow control,
                                         conn,
                                         endReason,
+                                        guard,
                                     ),
                                 );
                             });
@@ -2666,7 +2907,7 @@ async fn readAndWrite(
                         clog,
                     ),
                 );
-                scope.spawn(async () => await tlsPump(mut tlsSession, wire, pending, borrow inbound));
+                scope.spawn(async () => await tlsPump(mut tlsSession, wire, pending, borrow inbound, guard));
             });
         }
         null => {
@@ -2696,7 +2937,7 @@ async fn readAndWrite(
                                 clog,
                             ),
                         );
-                        scope.spawn(async () => await writer(plain, wire, pending));
+                        scope.spawn(async () => await writer(plain, wire, pending, guard));
                     });
                 }
                 null => {}
@@ -3121,6 +3362,15 @@ async fn connectionBody(
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
     } else out.clone();
+    let guard: WriteGuard? = WriteGuard.create(
+        clientSettings(s, isWs).get(),
+        id,
+        borrow shared,
+        borrow clog,
+        borrow commands,
+        borrow endReason,
+        borrow pending,
+    )?;
     // The connection ends with its reader and writer; the race then cancels the pinger. A closed socket or a
     // cut-off writer is the normal end of a connection, not a server error.
     let _ = await Async.race(
@@ -3144,6 +3394,7 @@ async fn connectionBody(
             borrow endReason,
             borrow wire,
             clog.get(),
+            borrow guard,
         ),
         async () => await pinger(
             s,
@@ -3192,18 +3443,19 @@ async fn tracedReadAndWrite(
     endReason: borrow Arc<AtomicU64>,
     wire: borrow Channel<Vector<u8>>,
     clog: borrow ConnLog,
+    guard: borrow (WriteGuard?),
 ) -> Result<bool, ServeError> {
     if (!clog.trace) {
         return await readAndWrite(
             stream, session, shared, id, clientIp, nonce, commands, answer, out, pending, pingsOut, rttStart,
-            permits, lastIn, connected, ws, endReason, wire, clog,
+            permits, lastIn, connected, ws, endReason, wire, clog, guard,
         );
     }
     let _ = await Async.scope(ServeError.NoMemory, (scope) => {
         scope.spawn(async () => {
             let _ = await readAndWrite(
                 stream, session, shared, id, clientIp, nonce, commands, answer, out, pending, pingsOut, rttStart,
-                permits, lastIn, connected, ws, endReason, wire, clog,
+                permits, lastIn, connected, ws, endReason, wire, clog, guard,
             );
             out.close();
             wire.close();
@@ -4009,6 +4261,8 @@ public struct Server {
             maxConnections: maxConnections,
             maxSubscriptions: options.maxSubscriptions,
             tlsTimeoutMs: tlsTimeoutMs,
+            writeDeadlineMs: effectiveWriteDeadlineMs(options),
+            writeTimeout: options.writeTimeout,
             startNs: startedNs,
             configLoadNs: startedNs,
             configDigest: copyText(options.configDigest.view()),
@@ -5189,6 +5443,9 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
     if (old.httpPort != new.httpPort) {
         return refusal("HTTPPort", numberText(old.httpPort as i64).view(), numberText(new.httpPort as i64).view());
     }
+    if (old.writeTimeout != new.writeTimeout) {
+        return refusal("WriteTimeout", writeTimeoutText(old.writeTimeout), writeTimeoutText(new.writeTimeout));
+    }
     if (old.httpsPort != new.httpsPort) {
         return refusal("HTTPSPort", numberText(old.httpsPort as i64).view(), numberText(new.httpsPort as i64).view());
     }
@@ -5408,6 +5665,13 @@ async fn reload(
         let _ = line.append("\n");
         await log(borrow shared.logger, line.view());
     }
+    // writeDeadlineOption (Options order: after the TLS fields).
+    if (effectiveWriteDeadlineMs(current) != effectiveWriteDeadlineMs(borrow next)) {
+        var line = copyText("[INF] Reloaded: write_deadline = ");
+        let _ = line.append(goDurationText(truncate<i64>(effectiveWriteDeadlineMs(borrow next))).view());
+        let _ = line.append("\n");
+        await log(borrow shared.logger, line.view());
+    }
     // maxTracedMsgLenOption, before the error report values (the Options fields' order).
     if (current.logging.maxTracedMsgLen != next.logging.maxTracedMsgLen) {
         var line = copyText("[INF] Reloaded: max_traced_msg_len = ");
@@ -5497,6 +5761,7 @@ fn refreshMonitorInfo(shared: borrow Shared, settings: borrow Settings, digest: 
     fresh.tlsVerify = settings.tlsVerify;
     fresh.maxConnections = settings.maxConnections;
     fresh.tlsTimeoutMs = settings.tlsTimeoutMs;
+    fresh.writeDeadlineMs = settings.writeDeadlineMs;
     fresh.configLoadNs = nowNs();
     fresh.configDigest = copyText(digest);
     fresh.certNotAfter = notAfter;
@@ -5515,6 +5780,20 @@ public fn certNotAfters(options: borrow ServerOptions) -> [u64; 6] => [
     certNotAfter(borrow options.mqtt.tls),
     certNotAfter(borrow options.websocket.tls),
 ];
+
+/// write_timeout: WriteTimeoutPolicy's values.
+public const WRITE_TIMEOUT_DEFAULT: u8 = 0;
+public const WRITE_TIMEOUT_CLOSE: u8 = 1;
+public const WRITE_TIMEOUT_RETRY: u8 = 2;
+
+/// WriteTimeoutPolicy's String: "" for the default.
+public fn writeTimeoutText(policy: u8) -> StringView => if (policy == WRITE_TIMEOUT_CLOSE) "close"
+    else if (policy == WRITE_TIMEOUT_RETRY) "retry"
+    else "";
+
+/// setBaselineOptions: no write_deadline is DEFAULT_FLUSH_DEADLINE, 10 s.
+public fn effectiveWriteDeadlineMs(options: borrow ServerOptions) -> u64 =>
+    if (options.writeDeadlineMs == 0) 10000 else options.writeDeadlineMs;
 
 /// A reload that failed, from a signal: logged.
 async fn reloadFailed(logger: borrow Logger, error: StringView) {

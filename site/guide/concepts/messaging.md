@@ -128,6 +128,16 @@ server's memory.
 [INF] 127.0.0.1:53891 - cid:1 - Slow Consumer Detected: MaxPending of 1048576 Exceeded
 ```
 
+A client that stops reading is also caught by the write deadline, `write_deadline` (default 10 s). A write
+that takes longer makes it a slow consumer too, and by default (`write_timeout: close`) closes it:
+
+```text
+[INF] 127.0.0.1:53891 - cid:1 - Slow Consumer Detected: WriteDeadline of 10s exceeded with 3 chunks of 196608 total bytes.
+```
+
+With `write_timeout: retry` the connection is kept while the write moves, and logs
+`Slow Consumer Recovered: ...` once it completes. It is closed when nothing was written within a deadline.
+
 The count is in `/varz` as `slow_consumers`. The cures are on the client side: process messages faster, spread
 them over a queue group, or subscribe to less.
 

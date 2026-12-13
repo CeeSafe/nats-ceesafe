@@ -14,7 +14,7 @@ nats-ceesafe -t -c /etc/nats/nats.conf
 ```
 
 ```text
-nats-ceesafe: /etc/nats/nats.conf: 'write_deadline' is not supported yet
+nats-ceesafe: /etc/nats/nats.conf: 'proxy_protocol' is not supported yet
 ```
 
 A file that passes prints `configuration file /etc/nats/nats.conf is valid (sha256:...)`, with the digest nats-server

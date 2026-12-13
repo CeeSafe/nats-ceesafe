@@ -5203,6 +5203,27 @@ handshake's reason is the TLS library's own (differences.md). basepath 108/108, 
 Unit test `httpsMonitoringParsesAndPinsReload`. Check, fmt, the unit tests, plain and under the
 alloc sweep.
 
+**Step 53: `write_deadline` and `write_timeout` on client connections.** Read, and no longer refused (the top-level
+write_timeout was an unknown field). Every client write (plain, TLS, WebSocket and MQTT, through writer, tlsPump,
+wsWritePlain and wsTlsPump) runs under a WriteGuard, raced against the deadline: 10 s by default, as
+setBaselineOptions sets it, where before a write waited forever. When the deadline passes, handleWriteTimeout's
+notice is logged ("Slow Consumer Detected: WriteDeadline of 1s exceeded with N chunks of M total bytes.", then
+"State"), and the router counts the slow consumer (Cmd.SlowWrite: the total, by kind, by account). With close (the
+clients' default) the connection ends as "Slow Consumer (Write Deadline)" (CLOSED_SLOW_CONSUMER_WRITE). With retry
+it is kept while bytes move, and closed when nothing was written. Progress is counted with writeVectored over
+everything sent since the queue was last empty, as nats-server's flush takes all that is pending. Its recovery logs
+"Slow Consumer Recovered: Flush took 1.523s with ...". /varz reports write_deadline and, when set, write_timeout.
+A reload changes the deadline for new connections, with "Reloaded: write_deadline = 2.5s", and refuses a change of
+WriteTimeout ("old=, new=retry"). Links (routes, gateways, leaf nodes) get no deadline yet: step 54.
+
+**Checked:** the probe `release/writedeadline.py` against nats-server 2.16. A subscriber with a 4 KiB receive buffer
+stops reading under a 16 MB flood, with write_deadline "1s": closed by default, with close, and over TLS. With
+retry it is closed after Detected and State, and a reader that stalls 1.5 s then drains gets Detected then
+Recovered. It also covers /varz's fields and counts, /connz's closed reason, an integer value (the warning), a
+reload of each option, and a bad policy: 10 of 10 the same, twice (chunk and byte counts masked:
+differences.md). Unit test `writeDeadlineParsesAndReloads`. Check, fmt, the unit tests, plain and under the alloc
+sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
