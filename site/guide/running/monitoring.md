@@ -151,6 +151,18 @@ Three requests act on one server, so they are answered on `$SYS.REQ.SERVER.<serv
 nats --context sys request '$SYS.REQ.SERVER.NDJ...WXYZ.KICK' '{"cid":7}'
 ```
 
+### Counting subscribers
+
+A system user can ask how many subscribers a subject has on `$SYS.DEBUG.SUBSCRIBERS`. The body is the subject,
+optionally followed by a space and a queue group; the answer is the number. A wildcard subject counts the
+subscriptions it covers. Without a header the count is for the system account; a `Nats-Request-Info` header with
+`{"acc":"<account>"}` names another account. In a cluster the servers with connections to the account add their
+counts (`$SYS.REQ.ACCOUNT.NSUBS`), within half a second.
+
+```sh
+nats --context sys request '$SYS.DEBUG.SUBSCRIBERS' 'orders.new workers' -H 'Nats-Request-Info:{"acc":"APP"}'
+```
+
 ### Account requests
 
 On `$SYS.REQ.ACCOUNT.<account>.<kind>`, for `CONNZ`, `SUBSZ`, `LEAFZ`, `JSZ`, `INFO` and `STATZ`, a system user can

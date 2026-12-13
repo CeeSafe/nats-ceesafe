@@ -16,6 +16,7 @@
 // - **Slow consumers.** A connection whose pending bytes pass max_pending is cut off.
 // - **Stalls.** A publisher that fed a connection past STALL_PENDING is told to wait.
 
+import encoding.Base64;
 import json.Json;
 import json.JsonValue;
 import json.JsonWriter;
@@ -328,6 +329,23 @@ public const SERVER_LDM: u8 = 35;
 public const SERVER_RELOAD: u8 = 36;
 /// A line for the control task to log, which the router has no logger for.
 public const SYS_LOG: u8 = 37;
+/// $SYS.DEBUG.SUBSCRIBERS (debugSubscribers, internal: not told to routes), $SYS.REQ.ACCOUNT.NSUBS (nsubsRequest:
+/// another server's question), and the answers to this server's own, on $SYS._INBOX_.<id>.NSUBS.<n>.
+const DEBUG_SUBS: u8 = 38;
+const NSUBS_REQUEST: u8 = 39;
+const NSUBS_REPLY: u8 = 40;
+/// How long a subscriber count waits for the other servers' (500 ms).
+const NSUBS_WAIT_NS: u64 = 500000000;
+
+/// A subscriber count waiting for the other servers': the requester's reply, the count so far, and how many answers
+/// are still expected.
+struct NsubsAsk {
+    seq: u64;
+    reply: Vector<u8>;
+    total: i64;
+    expected: u64;
+    deadline: u64;
+}
 
 /// A reply given to a client without its _GR_ prefix: what it saw, the routed subject, and until when.
 struct GwReply {
@@ -1203,6 +1221,9 @@ public struct Router {
     claimsServed: bool;
     /// Claims requests waiting to be passed on.
     claimRequests: Vector<ClaimRequest>;
+    /// Subscriber counts waiting for other servers (debugSubscribers), and the last one's number.
+    nsubsAsks: Vector<NsubsAsk>;
+    nsubsSeq: u64;
     /// Per account: the local interest the routes are told of (updateRouteSubscriptionMap), by subject, or subject
     /// and queue, with its count; the routes; and while a routed message is delivered, the queue groups it names.
     interest: Vector<HashMap<Vector<u8>, i64>>;
@@ -1424,6 +1445,8 @@ public struct Router {
             storedJwts: Vector<String>.create(),
             claimsServed: false,
             claimRequests: Vector<ClaimRequest>.create(),
+            nsubsAsks: Vector<NsubsAsk>.create(),
+            nsubsSeq: 0,
             interest: interest,
             routes: Vector<u64>.create(),
             routePool: -1,
@@ -1585,12 +1608,21 @@ public struct Router {
         }
         // Other servers' events, and the answers to this server's own requests for an account's counts.
         var inbox = String.create();
+        var nsubsInbox = String.create();
         let remote = inbox.append("$SYS._INBOX_.").isOk() && inbox.append(serverId.view()).isOk() &&
+            nsubsInbox.append(inbox.view()).isOk() &&
             subjects.push(copyText("$SYS.SERVER.ACCOUNT.*.CONNS")).isOk() && kinds.push(REMOTE_CONNS).isOk() &&
             subjects.push(inbox).isOk() && kinds.push(REMOTE_CONNS).isOk() &&
             subjects.push(copyText("$SYS.SERVER.*.STATSZ")).isOk() && kinds.push(REMOTE_STATSZ).isOk() &&
             subjects.push(copyText("$SYS.SERVER.*.SHUTDOWN")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk() &&
-            subjects.push(copyText("$SYS.SERVER.*.LAMEDUCK")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk();
+            subjects.push(copyText("$SYS.SERVER.*.LAMEDUCK")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk() &&
+            subjects.push(copyText("$SYS.REQ.ACCOUNT.NSUBS")).isOk() && kinds.push(NSUBS_REQUEST).isOk() &&
+            subjects.push(copyText("$SYS.DEBUG.SUBSCRIBERS")).isOk() && kinds.push(DEBUG_SUBS).isOk();
+        let nsubsMade = nsubsInbox.append(".NSUBS.*").isOk() && subjects.push(nsubsInbox).isOk() &&
+            kinds.push(NSUBS_REPLY).isOk();
+        if (!nsubsMade) {
+            return Err(RouterError.NoMemory);
+        }
         if (!remote) {
             return Err(RouterError.NoMemory);
         }
@@ -1651,7 +1683,9 @@ public struct Router {
                 Ok() => { this.spaceStats[system as usize].inserts += 1; }
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
-            this.noteInterest(system, subjects[i].view().bytes(), null, 1);
+            if (kinds[i] != DEBUG_SUBS) {
+                this.noteInterest(system, subjects[i].view().bytes(), null, 1);
+            }
             var subject = Vector<u8>.create();
             var sid = Vector<u8>.create();
             var sidText = String.create();
@@ -4526,7 +4560,19 @@ public struct Router {
                     this.mqttAnswered(req.subject.view(), body);
                     continue;
                 }
+                if (req.kind == NSUBS_REPLY) {
+                    this.nsubsAnswered(req)?;
+                    continue;
+                }
                 if (req.reply.length == 0) {
+                    continue;
+                }
+                if (req.kind == DEBUG_SUBS) {
+                    this.debugSubscribers(req)?;
+                    continue;
+                }
+                if (req.kind == NSUBS_REQUEST) {
+                    this.nsubsRequest(req)?;
                     continue;
                 }
                 if (req.kind == CLAIMS_PACK) {
@@ -4551,6 +4597,253 @@ public struct Router {
             }
         }
         return Ok();
+    }
+
+    /// debugSubscribers: how many of an account's subscribers a subject has, `<subject>[ <queue>]`, asked by a client
+    /// (of the system account; a Nats-Request-Info header names another). The account's subscribers here, then the
+    /// other servers' with connections to it, for up to half a second.
+    fn debugSubscribers(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        let fromClient = match (this.conns.get(borrow req.from)) {
+            Some(c) => req.from != SYSTEM_CONN && isClientConn(c),
+            null => false,
+        };
+        if (!fromClient) {
+            return Ok();
+        }
+        var account = req.account;
+        match (sliceHeader("Nats-Request-Info".bytes(), req.hdr.view())) {
+            Some(info) => {
+                if (!Json.parse(info).isOk()) {
+                    return Ok();
+                }
+                let named = match (requestAccount(info)) {
+                    Ok(n) => n,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                if (named.length > 0) {
+                    account = match (this.accountNamed(named.view())) {
+                        Some(a) => a,
+                        null => { return Ok(); }
+                    };
+                }
+            }
+            null => {}
+        }
+        // strings.Split(TrimSpace(msg), " "): the subject, and a queue group when there is a second part.
+        let text = (StringView.fromUtf8(req.body.view()) ?? "").trim().bytes();
+        var cut: usize = 0;
+        while (cut < text.length && text[cut] != 32u8) {
+            cut += 1;
+        }
+        let subject = text[0..cut];
+        var queueEnd = cut + 1;
+        while (queueEnd < text.length && text[queueEnd] != 32u8) {
+            queueEnd += 1;
+        }
+        let hasQueue = cut < text.length;
+        let queue = if (hasQueue) text[cut + 1..queueEnd] else text[0..0];
+        let local = this.countSubscribers(account, subject, queue, hasQueue);
+        // expectedRemoteResponses: the other servers with connections to the account.
+        let name = copyText(this.names[account as usize].view());
+        var expected: u64 = 0;
+        for (i in 0..this.remoteConns.length()) {
+            let key = this.remoteConns.keyAt(i).view();
+            let n = name.view().bytes();
+            if (key.length > n.length && key[0..n.length] == n && key[n.length] == 32u8 && *this.remoteConns.valueAt(
+                i,
+            ) > 0) {
+                expected += 1;
+            }
+        }
+        let id = match (borrow this.sysInfo) {
+            Some(info) => copyText(info.id.view()),
+            null => String.create(),
+        };
+        if (expected == 0 || id.view().length() == 0) {
+            return this.sendCount(req.reply.view(), local);
+        }
+        // accNumSubsReq to the others: {"acc","subject","queue" (base64, when one)}.
+        this.nsubsSeq += 1;
+        var reply = Vector<u8>.create();
+        var seq = String.create();
+        var body = Vector<u8>.create();
+        let ok = reply.extend("$SYS._INBOX_.".bytes()).isOk() && reply.extend(id.view().bytes()).isOk() &&
+            reply.extend(".NSUBS.".bytes()).isOk() && seq.appendNumber(this.nsubsSeq).isOk() &&
+            reply.extend(seq.view().bytes()).isOk() && body.extend("{\"acc\":".bytes()).isOk() &&
+            jsonText(mut body, name.view().bytes()).isOk() && body.extend(",\"subject\":".bytes()).isOk() &&
+            jsonText(mut body, subject).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (queue.length > 0) {
+            var b64 = Vector<u8>.create();
+            let encoded = Base64.encode(queue, mut b64).isOk() && body.extend(",\"queue\":".bytes()).isOk() &&
+                jsonText(mut body, b64.view()).isOk();
+            if (!encoded) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!body.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var answerTo = Vector<u8>.create();
+        if (!answerTo.extend(req.reply.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let ask = NsubsAsk {
+            seq: this.nsubsSeq,
+            reply: answerTo,
+            total: local,
+            expected: expected,
+            deadline: Clock.monotonicNanos() + NSUBS_WAIT_NS,
+        };
+        if (!this.nsubsAsks.push(ask).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.publish(SYSTEM_CONN, "$SYS.REQ.ACCOUNT.NSUBS".bytes(), reply, -1, body.view())?;
+        return Ok();
+    }
+
+    /// nsubsRequest: another server asks for this server's count of an account's subscribers, which it gives only
+    /// with local or leaf node connections to the account.
+    fn nsubsRequest(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        if (req.from == SYSTEM_CONN) {
+            return Ok(); // this server's own question
+        }
+        if (req.body.length == 0) {
+            let logged = this.logLater(copyText("[ERR] SYSTEM - request requires a body\n"));
+            return if (logged.isOk()) Ok() else Err(RouterError.NoMemory);
+        }
+        let doc = match (Json.parse(req.body.view())) {
+            Ok(d) => d,
+            Err(_) => {
+                let logged = this.logLater(copyText(
+                    "[ERR] SYSTEM - Error unmarshalling account nsubs request message: invalid JSON\n",
+                ));
+                return if (logged.isOk()) Ok() else Err(RouterError.NoMemory);
+            }
+        };
+        let accName = match (doc.get("acc")) {
+            Some(v) => copyText(v.asStr() ?? ""),
+            null => String.create(),
+        };
+        let subject = match (doc.get("subject")) {
+            Some(v) => copyText(v.asStr() ?? ""),
+            null => String.create(),
+        };
+        var queue = Vector<u8>.create();
+        var hasQueue = false;
+        match (doc.get("queue")) {
+            Some(v) => {
+                match (v.asStr()) {
+                    Some(q) => {
+                        hasQueue = true;
+                        if (!Base64.decode(q.bytes(), mut queue).isOk()) {
+                            return Ok();
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        let account = match (this.accountNamed(accName.view().bytes())) {
+            Some(a) => a,
+            null => { return Ok(); }
+        };
+        var here = false;
+        for (i in 0..this.conns.length()) {
+            let c = this.conns.valueAt(i);
+            if (this.conns.keyAt(
+                i,
+            ) != SYSTEM_CONN && c.account == account && c.live && !c.route && !c.gwIn && !c.gwOut) {
+                here = true;
+            }
+        }
+        if (!here) {
+            return Ok();
+        }
+        let n = this.countSubscribers(account, subject.view().bytes(), queue.view(), hasQueue);
+        return this.sendCount(req.reply.view(), n);
+    }
+
+    /// Another server's count, for one of this server's questions: added in; sent once all have answered.
+    fn nsubsAnswered(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        let tok = Router.token(req.subject.view(), 4); // $SYS._INBOX_.<id>.NSUBS.<n>
+        var seq: u64 = 0;
+        for (b in tok) {
+            if (b < 48u8 || b > 57u8) {
+                return Ok();
+            }
+            seq = seq * 10 + (b - 48u8) as u64;
+        }
+        let text = (StringView.fromUtf8(req.body.view()) ?? "").trim();
+        for (k in 0..this.nsubsAsks.length) {
+            if (this.nsubsAsks[k].seq == seq) {
+                match (Json.parse(text.bytes())) {
+                    Ok(v) => { this.nsubsAsks[k].total += v.asI64() ?? 0; }
+                    Err(_) => {}
+                }
+                this.nsubsAsks[k].expected -= 1;
+                if (this.nsubsAsks[k].expected == 0) {
+                    let ask = this.nsubsAsks.remove(k);
+                    this.sendCount(ask.reply.view(), ask.total)?;
+                }
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    /// A count, as encoding/json writes an int32.
+    fn sendCount(borrow mut this, reply: Slice<u8>, n: i64) -> Result<void, RouterError> {
+        var text = String.create();
+        var body = Vector<u8>.create();
+        if (!text.appendNumber(n).isOk() || !body.extend(text.view().bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.systemPublish(reply, body);
+    }
+
+    /// An account's subscribers to a subject (totalSubs, or for a wildcard each subscription it covers): its
+    /// clients' and the leaf nodes' connected to it, not routes' or the server's own. With a queue, only that group's.
+    fn countSubscribers(borrow this, account: u32, subject: Slice<u8>, queue: Slice<u8>, hasQueue: bool) -> i64 {
+        let literal = !hasWildcard(subject);
+        var n: i64 = 0;
+        for (slot in 0..this.subs.length) {
+            let s = borrow this.subs[slot];
+            if (!s.used || s.account != account || s.conn == SYSTEM_CONN) {
+                continue;
+            }
+            let leaf = match (this.conns.get(borrow s.conn)) {
+                Some(c) => {
+                    if (c.route || c.gwIn || c.gwOut || (c.leaf && c.spoke)) {
+                        continue;
+                    }
+                    c.leaf
+                }
+                null => { continue; }
+            };
+            let q = if (s.hasQueue) s.queue.view() else "".bytes();
+            if (literal) {
+                if (subject.length == 0 || !isSubsetMatch(subject, s.subject.view())) {
+                    continue;
+                }
+                if (hasQueue && (!s.hasQueue || q != queue)) {
+                    continue;
+                }
+                n += if (leaf && s.hasQueue && s.weight > 1) s.weight else 1;
+            } else {
+                if (!isSubsetMatch(s.subject.view(), subject)) {
+                    continue;
+                }
+                if (hasQueue && q != queue) {
+                    continue;
+                }
+                n += 1;
+            }
+        }
+        return n;
     }
 
     /// The directory resolver's pack request (DirAccResolver.Start, DirJWTStore.PackWalk with one JWT a message): an
@@ -5340,6 +5633,16 @@ public struct Router {
             return Ok();
         }
         let now = Clock.monotonicNanos();
+        // Subscriber counts whose other servers did not all answer in time: what was gathered.
+        var k: usize = 0;
+        while (k < this.nsubsAsks.length) {
+            if (now >= this.nsubsAsks[k].deadline) {
+                let ask = this.nsubsAsks.remove(k);
+                this.sendCount(ask.reply.view(), ask.total)?;
+            } else {
+                k += 1;
+            }
+        }
         if (now >= this.statszNext) {
             this.statszEvery = if (this.statszEvery * 2 > STATSZ_MAX_NS) STATSZ_MAX_NS else this.statszEvery * 2;
             this.statszNext = now + this.statszEvery;
@@ -6876,7 +7179,7 @@ public struct Router {
             return Err(RouterError.NoMemory);
         }
         let split = hdr > 0 && truncate<usize>(hdr) <= message.length;
-        if (split && (req.kind == JS_API || req.kind == JS_STREAM)) {
+        if (split && (req.kind == JS_API || req.kind == JS_STREAM || req.kind == DEBUG_SUBS)) {
             if (!req.hdr.extend(message[0..truncate<usize>(hdr)]).isOk()) {
                 return Err(RouterError.NoMemory);
             }

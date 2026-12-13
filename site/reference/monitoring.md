@@ -89,6 +89,13 @@ Imported into every account automatically:
 | `$SYS.REQ.SERVER.PING.CONNZ` | the same |
 | `$SYS.REQ.ACCOUNT.PING.STATZ` | the caller's account's statistics |
 
+### Subscriber counts
+
+| Subject | Answer |
+|---|---|
+| `$SYS.DEBUG.SUBSCRIBERS` | the number of subscribers to `<subject>[ <queue>]` in the requester's account, or the account a `Nats-Request-Info` header names (`svc`, else `acc`): clients' and accepted leaf nodes' subscriptions; with a cluster, the other servers' added (up to 500 ms). Not answered for an unknown account or a header that is not JSON |
+| `$SYS.REQ.ACCOUNT.NSUBS` | between servers: `{"acc","subject","queue"}` (the queue in base64), answered with this server's count by a server with connections to the account |
+
 ### Claims requests
 
 Answered only with the full directory resolver in operator mode:

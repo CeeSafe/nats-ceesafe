@@ -174,7 +174,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `/stacksz`, `/ipqueuesz`, `/accstatz`, `/debug/vars`, and the `/` index page | Not served (404) |
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
-| `$SYS.REQ.ACCOUNT.<acc>.NSUBS` | Not served |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 
 ## Logging

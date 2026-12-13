@@ -5101,6 +5101,23 @@ as zReq answers: `{"server":{...}}`, or with `"error":{"code":500,"description":
 - The unit tests `reloadSecondsAsGoWritesThem` and `kickRequestCid`. `varzreload.py`, `httpreqstats.py`,
   `varzcert.py`: same. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 47: `$SYS.DEBUG.SUBSCRIBERS` and `$SYS.REQ.ACCOUNT.NSUBS`.** debugSubscribers and nsubsRequest: a subject's
+subscriber count, `<subject>[ <queue>]`, for the requester's account or the one a Nats-Request-Info header names
+(svc, else acc). Clients' and accepted leaf nodes' subscriptions are counted, a leaf's queue member by its weight:
+for a literal subject what matches it (with a queue, that group's members only), for a wildcard each subscription
+it covers. With other servers holding connections to the account (`remoteConns`, nats-server's strack), the
+router asks them on `$SYS.REQ.ACCOUNT.NSUBS`, replies to `$SYS._INBOX_.<id>.NSUBS.<n>`, adds their counts as they
+come, and answers when all have, or at the tick after half a second. `$SYS.DEBUG.SUBSCRIBERS` is subscribed but
+not told to routes, as sysSubscribeInternal's; it is not imported anywhere, as in nats-server, whose export comes
+too late for a config import. The not-supported row named `$SYS.REQ.ACCOUNT.<acc>.NSUBS`; the subject has no
+account token.
+
+**Checked:** the probe `release/nsubs.py` against nats-server 2.16: on one server, nine questions for an account
+(literal, queue groups, wildcards, nothing, an empty body, an unknown group), svc over acc, an unknown account, a
+header that is not JSON, the system account's own, from a non-system account; NSUBS asked directly; then a
+cluster of two, and the same cluster mixed each way (nats-ceesafe asking nats-server and the reverse): 45 of 45
+the same. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
