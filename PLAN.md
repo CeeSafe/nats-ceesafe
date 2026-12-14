@@ -5428,6 +5428,56 @@ trusted.py 25/25; conformance operator 14/0, links 13/0 (MEMORY and directory), 
 `claimsIndentedAsGo`. Docs: operator mode, configuration, not-supported, differences. Check, fmt, the unit tests,
 plain and under the alloc sweep.
 
+**Step 60: auth_callout.** The authorization block's `auth_callout` (or `auth_hook`), in config mode, as
+auth_callout.go does it:
+- The block is read as parseAuthCallout reads it: issuer, account (`acc`), auth_users (`users`), xkey (`key`),
+  allowed_accounts, with Go's errors. An allowed account that is not configured stops the server.
+- Users who are not auth users go to the callout, also those the configuration would accept. The account's internal
+  client publishes the request JWT on `$SYS.REQ.USER.AUTH`, with a `$SYS._INBOX.<hash>.<random>` reply. The request
+  is signed by the server's nkey, and its jti is the claims' SHA-512/256. The PUB, its payload and the reply's
+  DELSUB are traced as `ACCOUNT`.
+- The reply is checked as processReply checks it: Validate's issues, the user key, the audience, the issuer, the
+  service's error, the user JWT and its account, allowed_accounts, connection types. Go's messages are title-cased.
+  The user JWT's permissions, limits and name apply; the callout account's clients get the deny lists
+  (denyAuthCalloutSubjects).
+- The auth timer stops while the callout runs. Without a reply in the auth timeout the client is refused, with
+  the DBG line.
+- xkey: the server has a curve key, `xkey` in INFO. A callout with an xkey seals each request ("xkv1", nonce, box)
+  with a `Nats-Server-Xkey` header. A reply that is not a JWT is opened; an opened reply's signer is not checked.
+- A failed login with a system account publishes `$SYS.ACCOUNT.CLIENT.AUTH.ERR` in the client's account. This was
+  a gap without a callout too. The event is held until the connection's closing line is written (Cmd.Finished).
+- Reload: a changed `auth_callout` is refused (AuthCallout). The callout's clients are not checked against the
+  configuration, and are closed when calloutInputsChanged or their account is gone. Clients a reload closes now end
+  "Client Closed" (CLOSED_BY_SERVER) before "Reloaded server configuration", which the router logs once they are
+  gone. A reload logs configureAuthorization's "Authorization callout account/user ... not valid" errors.
+- Also: the server id is a real server nkey. SUB is traced with its raw argument, as nats-server traces it. A
+  connection's closing line comes before the router forgets it (MQTT too).
+- Fixed on the way: since step 57 the LDM INFO and the async INFO were built from an INFO without `client_ip`, so
+  their split failed and the line came out malformed. infoParts now uses a placeholder IP.
+
+Pins: ceetls 31d4955 (CryptoBox, PR #47; Sha512_256, PR #48), with the root `ceetls` package for SHA-512/256.
+
+Refused: an auth callout with trusted operators (`auth_callout with trusted operators is not supported yet`); a
+user JWT from the callout with `src` or `times`.
+
+**Checked:** the probe `release/callout.py` against nats-server 2.16 with a Go callout service (`release/callout`),
+24 cases. Each compares the clients' results, the requests the service saw (with Go's jti recomputed and compared)
+and the lines, at debug and trace:
+- The global account, a callout account, allowed_accounts, auth_hook, a single user, an account or auth user that is
+  not there, nine config errors.
+- xkey: sealed requests and replies, a plain reply, a bad box, a key the service does not hold.
+- Reloads: the same config, an xkey added (refused), a user added, the callout changed, an auth user removed, the
+  callout's user dropped.
+23 the same. "reload drops the callout user" differs by timing on nats-server's side: the order in which it closes
+the two clients is Go's map order, and its callout timeout line at shutdown depends on whether a reconnecting
+client's callout is in flight.
+
+sysreqctl 18/0 (with the LDM fix), reloadlines 12/0, redact 8/0, tracedlen 10/0, trusted 25/0, operators 24/0,
+nsubs 45/0, proxyproto 41/0, writedeadline 11/0. Every conformance suite CI runs, differing 0. Unit tests
+`callout_tests.cee` (calloutBlockParses, calloutTitleCase, calloutDenyLists, calloutClaimsHash,
+curveKeysSealAndOpen). Docs: authentication (an auth callout section), configuration, not-supported, differences,
+compatibility, security concepts. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

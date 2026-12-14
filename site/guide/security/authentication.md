@@ -165,6 +165,40 @@ authorization {
 
 The WebSocket and MQTT blocks take their own `no_auth_user`, checked the same way.
 
+## Auth callout
+
+An auth callout hands the login decision to a service of your own. The service subscribes to
+`$SYS.REQ.USER.AUTH`. For each client that connects, the server sends it a request JWT, signed with the server's
+nkey, that carries the client's `CONNECT` and connection details. The service answers with an authorization
+response JWT, signed by the callout's issuer account key. The response holds either a user JWT, whose audience
+names the account the client goes into and whose permissions and limits apply, or an error.
+
+```text
+authorization {
+  users: [ { user: auth, password: "pw-auth" } ]
+  auth_callout {
+    issuer: ADDG64Y6HYTNGW4BQ72GSXAVJ53TJFD6FPJE6E5ZSKF5URDMRFJCBAJV
+    auth_users: [ auth ]
+    # account: AUTH              # the account the service is in (default $G)
+    # allowed_accounts: [ A, B ] # the accounts the service may place users in
+    # xkey: X...                 # the service's curve key: requests and answers are encrypted
+  }
+}
+```
+
+- `issuer` (an account public key) and `auth_users` are required. `auth_hook` is another name for `auth_callout`,
+  `acc` for `account` and `users` for `auth_users`.
+- The users named in `auth_users` log in with their own credentials and never go to the callout: they are the
+  service's own connections. Every other client goes to the callout, even one that the configuration would accept.
+- The service has the authorization timeout (`authorization { timeout }`, 2 seconds by default) to answer. Without
+  an answer, the client is refused.
+- With `xkey`, the server seals each request for that key with its own curve key, the `xkey` in its `INFO`, and
+  names its key in the request's `Nats-Server-Xkey` header. The service may seal its answer the same way.
+- The user JWT's `src` and `times` restrictions are not supported yet: a client given one is refused.
+- An auth callout cannot be combined with `trusted`, `trusted_keys` or an `operator` yet.
+- A reload cannot change `auth_callout`. A reload that changes the users, the single user, the token,
+  `no_auth_user` or the server's tags closes the clients the callout authorized, so that they log in again.
+
 ## Authorization timeout
 
 A client must finish its `CONNECT` within the authorization timeout, or it gets `-ERR 'Authentication Timeout'` and
@@ -203,7 +237,7 @@ These are refused at startup, with an error that names them:
 
 | Option | Error |
 |---|---|
-| `authorization { auth_callout { ... } }` | `authorization auth_callout is not supported yet` |
+| `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
 | `authorization { nkeys: [...] }` | `authorization nkeys is not supported yet` |
 | a user's `allowed_connection_types`, `connection_types`, `clients` | `user 'allowed_connection_types' is not supported yet` |
 | a user's `proxy_required` | `user 'proxy_required' is not supported yet` |

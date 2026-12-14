@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `authorization auth_callout is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `authorization nkeys is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -158,7 +158,7 @@ authorization {
 | `users` | list | none | Users, each a map described in [users](#users). |
 | `default_permissions` / `default_permission` / `permissions` | map | none | [Permissions](#permissions) for users that have none of their own. |
 | `nkeys` | | | **Refused.** Put nkey users in `users` with an `nkey` key. |
-| `auth_callout` | | | **Refused.** |
+| `auth_callout` / `auth_hook` | map | none | An [auth callout](/guide/security/authentication#auth-callout): a service that decides who logs in. Refused with `trusted`, `trusted_keys` or an `operator`. |
 
 See [Authentication](/guide/security/authentication) and [Authorization](/guide/security/authorization).
 

@@ -17,8 +17,8 @@ off by the version the server reports, so the protocol version is what they see:
 | `nats-ceesafe --version` | `nats-ceesafe: v1.0.0 (NATS server 2.16.0)` |
 | the startup log | `Starting nats-ceesafe`, then `Version:  1.0.0 (NATS server 2.16.0)`, and no `Git` line |
 
-`INFO` also has no `go`, `api_lvl` or `xkey` field. The server id has nats-server's form, `N` and 55 base32
-characters, but it is random rather than an nkey.
+`INFO` also has no `go` or `api_lvl` field. The server id is a server nkey, `N` and 55 base32 characters, made
+afresh at each start, and `xkey` the server's curve key, as on nats-server.
 
 ## Error wording
 

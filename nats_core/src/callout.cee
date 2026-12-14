@@ -1,0 +1,838 @@
+// auth_callout (PLAN.md, after 1.0, step 60): nats-server's auth_callout.go for a callout the configuration names.
+//
+// A client that is not one of the callout's auth users is authorized by a service. The server publishes a request,
+// a JWT it signs with its own key (the server ID is its public key), on $SYS.REQ.USER.AUTH in the callout account,
+// with a reply subject of its own. The service answers with a response JWT for the user key the request named,
+// signed by the callout's issuer, which holds a user JWT (or an error). The user JWT says the account the client is
+// placed in (its audience), and its permissions and limits. No answer within the auth timeout refuses the client.
+//
+// This file holds the configuration (parseAuthCallout), the request's claims (processClientOrLeafCallout and
+// jwt.AuthorizationRequestClaims) and the checks of the response (decodeResponse and processReply). server.cee sends
+// the request and applies the result.
+
+import encoding.Base64;
+import ceetls.Sha512_256;
+import json.JsonValue;
+
+/// authorization { auth_callout { ... } } (AuthCallout).
+public struct CalloutConfig {
+    /// The public account key that signs the responses and their user JWTs.
+    public issuer: String;
+    /// The account the requests are published in ($G when none is named).
+    public account: String;
+    /// The users the callout does not authorize: its service's own.
+    public authUsers: Vector<String>;
+    /// The service's public curve key, when requests are encrypted.
+    public xkey: String;
+    /// The accounts whose users are delegated; every account when empty.
+    public allowedAccounts: Vector<String>;
+}
+
+public fn copyCallout(c: borrow CalloutConfig?) -> CalloutConfig? => match (c) {
+    Some(x) => CalloutConfig {
+        issuer: copyText(x.issuer.view()),
+        account: copyText(x.account.view()),
+        authUsers: copyAllTexts(borrow x.authUsers),
+        xkey: copyText(x.xkey.view()),
+        allowedAccounts: copyAllTexts(borrow x.allowedAccounts),
+    },
+    null => null,
+};
+
+fn copyAllTexts(list: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        let _ = out.push(copyText(list[i].view()));
+    }
+    return out;
+}
+
+/// Go's panic text for a type assertion to string (mv.(string)), which convertPanicToErrorList reports.
+fn notStringPanic(v: borrow ConfValue) -> ConfError =>
+    configError("interface conversion: interface {} is ", goType(v), ", not string");
+
+fn calloutText(v: borrow ConfValue) -> Result<String, ConfError> => match (v) {
+    ConfValue.Str(s) => Ok(copyText(s.view())),
+    _ => Err(notStringPanic(v)),
+};
+
+/// %+v of a config value, for the error about a callout that is not a map.
+fn goPlainValue(v: borrow ConfValue) -> String {
+    var s = String.create();
+    match (v) {
+        ConfValue.Str(t) => { let _ = s.append(t.view()); }
+        ConfValue.Int(n) => { let _ = s.appendNumber(n); }
+        ConfValue.Bool(b) => { let _ = s.append(if (b) "true" else "false"); }
+        _ => { let _ = s.append(goType(v)); }
+    }
+    return s;
+}
+
+/// parseAuthCallout.
+fn calloutBlock(v: borrow ConfValue) -> Result<CalloutConfig, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => {
+            let shown = goPlainValue(v);
+            return Err(configError("Expected authorization callout to be a map/struct, got ", shown.view(), ""));
+        }
+    };
+    var c = CalloutConfig {
+        issuer: String.create(),
+        account: String.create(),
+        authUsers: Vector<String>.create(),
+        xkey: String.create(),
+        allowedAccounts: Vector<String>.create(),
+    };
+    var unknown: ConfError? = null;
+    for (i in 0..m.length()) {
+        let key = lowerKey(m.keyAt(i));
+        let k = key.view();
+        let value = m.valueAt(i);
+        if (k == "issuer") {
+            c.issuer = calloutText(value)?;
+            if (publicKeyBytes(c.issuer.view().bytes(), PREFIX_ACCOUNT).isNull()) {
+                var quoted = Vector<u8>.create();
+                goQuoteFull(mut quoted, c.issuer.view().bytes());
+                return Err(configError(
+                    "Expected callout user to be a valid public account nkey, got ",
+                    StringView.fromUtf8(quoted.view()) ?? "",
+                    "",
+                ));
+            }
+        } else if (k == "account" || k == "acc") {
+            c.account = calloutText(value)?;
+        } else if (k == "auth_users" || k == "users") {
+            c.authUsers = calloutList(value, "Expected auth_users field to be an array, got *conf.token")?;
+        } else if (k == "xkey" || k == "key") {
+            c.xkey = calloutText(value)?;
+            if (publicKeyBytes(c.xkey.view().bytes(), PREFIX_CURVE).isNull()) {
+                var quoted = Vector<u8>.create();
+                goQuoteFull(mut quoted, c.xkey.view().bytes());
+                return Err(configError(
+                    "Expected callout xkey to be a valid public xkey, got ",
+                    StringView.fromUtf8(quoted.view()) ?? "",
+                    "",
+                ));
+            }
+        } else if (k == "allowed_accounts") {
+            c.allowedAccounts = calloutList(
+                value,
+                "Expected allowed accounts field to be an array, got *conf.token",
+            )?;
+        } else if (!m.usedAt(i) && unknown.isNull()) {
+            unknown = configError("Unknown field \"", m.keyAt(i), "\" parsing authorization callout");
+        }
+    }
+    if (c.account.view().length() == 0) {
+        c.account = copyText("$G");
+    }
+    if (c.issuer.view().length() == 0) {
+        return Err(configError("Authorization callouts require an issuer to be specified", "", ""));
+    }
+    if (c.authUsers.length == 0) {
+        return Err(configError("Authorization callouts require authorized users to be specified", "", ""));
+    }
+    match (unknown) {
+        Some(e) => { return Err(e); }
+        null => {}
+    }
+    return Ok(c);
+}
+
+fn calloutList(v: borrow ConfValue, notArray: StringView) -> Result<Vector<String>, ConfError> {
+    var out = Vector<String>.create();
+    match (v) {
+        ConfValue.Array(list) => {
+            for (i in 0..list.length) {
+                if (!out.push(calloutText(borrow list[i])?).isOk()) {
+                    return Err(configError("out of memory", "", ""));
+                }
+            }
+        }
+        _ => { return Err(configError(notArray, "", "")); }
+    }
+    return Ok(out);
+}
+
+/// The configuration's check after every key (processConfigFile): each allowed account must be configured.
+fn checkCalloutAccounts(options: borrow ServerOptions) -> Result<void, ConfError> {
+    match (borrow options.auth.callout) {
+        Some(c) => {
+            for (i in 0..c.allowedAccounts.length) {
+                var found = false;
+                for (a in 1..options.auth.accounts.length) {
+                    found = found || options.auth.accounts[a].view() == c.allowedAccounts[i].view();
+                }
+                if (!found) {
+                    var quoted = Vector<u8>.create();
+                    goQuoteFull(mut quoted, c.allowedAccounts[i].view().bytes());
+                    return Err(configError(
+                        "auth_callout allowed account ",
+                        StringView.fromUtf8(quoted.view()) ?? "",
+                        " not found in configured accounts",
+                    ));
+                }
+            }
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// configureAuthorization's error lines for a callout account or auth user that is not there, which a reload logs
+/// (at start nats-server's logger is not set yet).
+public fn calloutStartErrors(auth: borrow AuthConfig, out: borrow mut Vector<String>) {
+    let c = match (borrow auth.callout) {
+        Some(c) => c,
+        null => { return; }
+    };
+    let found = authAccountIndex(auth, c.account.view()).isSome();
+    if (!found) {
+        var line = copyText("Authorization callout account ");
+        appendGoQuoted(mut line, c.account.view());
+        let _ = line.append(" not valid");
+        let _ = out.push(line);
+    }
+    for (i in 0..c.authUsers.length) {
+        let u = c.authUsers[i].view();
+        var known = u.length() > 0 && u == auth.user.view();
+        for (k in 0..auth.users.length) {
+            known = known || auth.users[k].user.view() == u || auth.users[k].nkey.view() == u;
+        }
+        if (!known) {
+            var line = copyText("Authorization callout user ");
+            appendGoQuoted(mut line, u);
+            let _ = line.append(if (found) " not valid: <nil>" else " not valid: account missing");
+            let _ = out.push(line);
+        }
+    }
+}
+
+fn appendGoQuoted(s: borrow mut String, text: StringView) {
+    var quoted = Vector<u8>.create();
+    goQuoteFull(mut quoted, text.bytes());
+    let _ = s.append(StringView.fromUtf8(quoted.view()) ?? "");
+}
+
+/// An account's index by name (LookupAccount among the configured ones).
+public fn authAccountIndex(auth: borrow AuthConfig, name: StringView) -> u32? {
+    for (a in 0..auth.accounts.length) {
+        if (auth.accounts[a].view() == name) {
+            return truncate<u32>(a);
+        }
+    }
+    return null;
+}
+
+/// Whether a client is authorized by the callout, given what the configuration decided (checkAuthentication's
+/// deferred function, without a user JWT): users of an account outside allowed_accounts keep that decision, and so
+/// do the auth users. `userId` is the user the configuration matched: its nkey or name, or the single user's name.
+public fn calloutApplies(c: borrow CalloutConfig, auth: borrow AuthConfig, account: u32, userId: StringView) -> bool {
+    if (account != 0 && c.allowedAccounts.length > 0) {
+        var delegated = false;
+        for (i in 0..c.allowedAccounts.length) {
+            delegated = delegated || c.allowedAccounts[i].view() == auth.accounts[account as usize].view();
+        }
+        if (!delegated) {
+            return false;
+        }
+    }
+    return !isAuthUser(c, userId);
+}
+
+public fn isAuthUser(c: borrow CalloutConfig, userId: StringView) -> bool {
+    if (userId.length() == 0) {
+        return false;
+    }
+    for (i in 0..c.authUsers.length) {
+        if (c.authUsers[i].view() == userId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What the request says about the server and the client (jwt.ServerID, ClientInformation and ConnectOptions).
+public struct CalloutAsk {
+    public serverName: String;
+    public serverHost: String;
+    public serverId: String;
+    public cluster: String;
+    public tags: Vector<String>;
+    public clientHost: String;
+    public clientId: u64;
+    /// getRawAuthUser: the nkey, else the user name, else "[REDACTED]" for a token.
+    public rawUser: String;
+    /// clientTypeString: "nats", "websocket" or "mqtt".
+    public clientType: String;
+    public mqttId: String;
+    /// The server's nonce, when the CONNECT has a signature.
+    public nonce: String;
+    public jwt: String;
+    public nkey: String;
+    public sig: String;
+    public token: String;
+    public user: String;
+    public pass: String;
+    public name: String;
+    public lang: String;
+    public version: String;
+    public protocol: i64;
+    /// The server's curve key, when the request is encrypted (server_id.xkey).
+    public xkey: String;
+}
+
+/// AuthorizationRequestClaims.Encode: the request JWT, signed with the server's seed, for the user key the response
+/// must name, expiring at `expires` (Unix seconds). Null when an allocation fails.
+public fn calloutRequest(
+    a: borrow CalloutAsk,
+    subject: StringView,
+    userKey: StringView,
+    seed: Slice<u8>,
+    now: i64,
+    expires: i64,
+) -> Vector<u8>? {
+    // ClaimsData first (its jti the hash of the claims without it), then the request as `nats`.
+    var head = Vector<u8>.create();
+    var w = Vector<u8>.create();
+    let made = head.extend("{\"aud\":\"nats-authorization-request\",\"exp\":".bytes()).isOk() &&
+        appendI64(mut head, expires) && head.extend(",".bytes()).isOk();
+    var tail = Vector<u8>.create();
+    let tailMade = tail.extend("\"iat\":".bytes()).isOk() && appendI64(mut tail, now) &&
+        tail.extend(",\"iss\":".bytes()).isOk() && goJsonString(mut tail, a.serverId.view().bytes()).isOk() &&
+        tail.extend(",\"sub\":".bytes()).isOk() && goJsonString(mut tail, subject.bytes()).isOk();
+    if (!made || !tailMade) {
+        return null;
+    }
+    // The hash's input: the same claims without jti, closed.
+    var hashed = Vector<u8>.create();
+    let hashedMade = hashed.extend(head.view()).isOk() && hashed.extend(tail.view()).isOk() &&
+        hashed.push(125u8).isOk();
+    let jti = claimsHash(hashed.view())?;
+    let ok = hashedMade && w.extend(head.view()).isOk() &&
+        (jti.length == 0 || (w.extend("\"jti\":\"".bytes()).isOk() && w.extend(jti.view()).isOk() &&
+            w.extend("\",".bytes()).isOk())) && w.extend(tail.view()).isOk() &&
+        w.extend(",\"nats\":{\"server_id\":{\"name\":".bytes()).isOk() && goJsonString(
+        mut w,
+        a.serverName.view().bytes(),
+    ).isOk() &&
+        w.extend(",\"host\":".bytes()).isOk() && goJsonString(mut w, a.serverHost.view().bytes()).isOk() &&
+        w.extend(",\"id\":".bytes()).isOk() && goJsonString(mut w, a.serverId.view().bytes()).isOk() &&
+        optionalField(mut w, "version", true, PROTOCOL_VERSION) &&
+        optionalField(mut w, "cluster", true, a.cluster.view()) && tagsField(mut w, borrow a.tags) &&
+        optionalField(mut w, "xkey", true, a.xkey.view()) &&
+        w.extend("},\"user_nkey\":".bytes()).isOk() && goJsonString(mut w, userKey.bytes()).isOk() &&
+        w.extend(",\"client_info\":{".bytes()).isOk() && clientInfo(mut w, a) &&
+        w.extend("},\"connect_opts\":{".bytes()).isOk() && connectOpts(mut w, a) &&
+        w.extend("},\"type\":\"authorization_request\",\"version\":2}}".bytes()).isOk();
+    if (!ok) {
+        return null;
+    }
+    return signedJwt(w.view(), seed);
+}
+
+/// A field of an object that already has one: `,"name":"value"`, left out when empty (omitempty).
+fn optionalField(w: borrow mut Vector<u8>, name: StringView, wanted: bool, value: StringView) -> bool {
+    if (!wanted || value.length() == 0) {
+        return true;
+    }
+    return w.push(44u8).isOk() && w.push(34u8).isOk() && w.extend(name.bytes()).isOk() &&
+        w.extend("\":".bytes()).isOk() && goJsonString(mut w, value.bytes()).isOk();
+}
+
+/// The first field of an object, or a later one: with a comma unless it is the first written.
+fn objectField(w: borrow mut Vector<u8>, first: borrow mut bool, name: StringView, value: StringView) -> bool {
+    if (value.length() == 0) {
+        return true;
+    }
+    let comma = !first;
+    first = false;
+    return (!comma || w.push(44u8).isOk()) && w.push(34u8).isOk() && w.extend(name.bytes()).isOk() &&
+        w.extend("\":".bytes()).isOk() && goJsonString(mut w, value.bytes()).isOk();
+}
+
+fn tagsField(w: borrow mut Vector<u8>, tags: borrow Vector<String>) -> bool {
+    if (tags.length == 0) {
+        return true;
+    }
+    var ok = w.extend(",\"tags\":[".bytes()).isOk();
+    for (i in 0..tags.length) {
+        ok = ok && (i == 0 || w.push(44u8).isOk()) && goJsonString(mut w, tags[i].view().bytes()).isOk();
+    }
+    return ok && w.push(93u8).isOk();
+}
+
+fn clientInfo(w: borrow mut Vector<u8>, a: borrow CalloutAsk) -> bool {
+    var first = true;
+    var ok = objectField(mut w, mut first, "host", a.clientHost.view());
+    if (a.clientId > 0) {
+        ok = ok && (first || w.push(44u8).isOk()) && w.extend("\"id\":".bytes()).isOk() &&
+            appendI64(mut w, truncate<i64>(a.clientId));
+        first = false;
+    }
+    return ok && objectField(
+        mut w,
+        mut first,
+        "user",
+        a.rawUser.view(),
+    ) && objectField(mut w, mut first, "name", a.name.view()) &&
+        objectField(mut w, mut first, "kind", "Client") && objectField(mut w, mut first, "type", a.clientType.view()) &&
+        objectField(
+            mut w,
+            mut first,
+            "mqtt_id",
+            a.mqttId.view(),
+        ) && objectField(mut w, mut first, "nonce", a.nonce.view());
+}
+
+fn connectOpts(w: borrow mut Vector<u8>, a: borrow CalloutAsk) -> bool {
+    var first = true;
+    let ok = objectField(
+        mut w,
+        mut first,
+        "jwt",
+        a.jwt.view(),
+    ) && objectField(mut w, mut first, "nkey", a.nkey.view()) &&
+        objectField(
+            mut w,
+            mut first,
+            "sig",
+            a.sig.view(),
+        ) && objectField(mut w, mut first, "auth_token", a.token.view()) &&
+        objectField(mut w, mut first, "user", a.user.view()) && objectField(mut w, mut first, "pass", a.pass.view()) &&
+        objectField(mut w, mut first, "name", a.name.view()) && objectField(mut w, mut first, "lang", a.lang.view()) &&
+        objectField(mut w, mut first, "version", a.version.view());
+    return ok && (first || w.push(44u8).isOk()) && w.extend("\"protocol\":".bytes()).isOk() &&
+        appendI64(mut w, a.protocol);
+}
+
+fn appendI64(w: borrow mut Vector<u8>, n: i64) -> bool {
+    var s = String.create();
+    return s.appendNumber(n).isOk() && w.extend(s.view().bytes()).isOk();
+}
+
+/// ClaimsData.hash: SHA-512/256 of the claims, base32 without padding (the jti).
+fn claimsHash(claims: Slice<u8>) -> Vector<u8>? {
+    let digest = Sha512_256.of(claims);
+    var out = Vector<u8>.create();
+    if (!base32Encode(digest[..], mut out).isOk()) {
+        return null;
+    }
+    return out;
+}
+
+/// A JWT of `claims` signed with an Ed25519 seed: the nkey header, the claims, the signature, each base64url.
+fn signedJwt(claims: Slice<u8>, seed: Slice<u8>) -> Vector<u8>? {
+    let key = rawSeedKey(seed)?;
+    var token = Vector<u8>.create();
+    let made = Base64.encodeUrl("{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}".bytes(), mut token).isOk() &&
+        token.push(46u8).isOk() && Base64.encodeUrl(claims, mut token).isOk();
+    var sig = Vector<u8>.create();
+    if (!made || !key.sign(token.view(), mut sig).isOk()) {
+        return null;
+    }
+    if (!token.push(46u8).isOk() || !Base64.encodeUrl(sig.view(), mut token).isOk()) {
+        return null;
+    }
+    return token;
+}
+
+/// A user key for the request (nkeys.CreateUser's public key): the response must be for it.
+public fn calloutUserKey() -> String? {
+    var seed = [0u8; 32];
+    if (!Random.fill(mut seed[..]).isOk()) {
+        return null;
+    }
+    let key = rawSeedKey(seed[..])?;
+    var raw = Vector<u8>.create();
+    var text = Vector<u8>.create();
+    if (!key.publicKey(mut raw).isOk() || !encodePublicKey(PREFIX_USER, raw.view(), mut text).isOk()) {
+        return null;
+    }
+    return ownText(StringView.fromUtf8(text.view()) ?? "");
+}
+
+/// What the callout decided for a client: where it goes, and as whom.
+public struct CalloutGrant {
+    public account: u32;
+    public permissions: Permissions?;
+    public maxSubs: i64;
+    public maxPayload: i64;
+    /// The user JWT's name, which replaces the client's user name when it has one.
+    public name: String;
+    /// The user JWT's expiry (Unix seconds, 0: none).
+    public expires: i64;
+}
+
+/// decodeResponse and processReply: the response's checks, as nats-server makes them, and their errors as it logs
+/// them (titleCase). `account` is the callout account's name, `userKey` the key the request named.
+public fn calloutAnswer(
+    auth: borrow AuthConfig,
+    c: borrow CalloutConfig,
+    message: Slice<u8>,
+    account: StringView,
+    userKey: StringView,
+    serverId: StringView,
+    clientType: StringView,
+    now: i64,
+    encrypted: bool,
+) -> Result<CalloutGrant, String> {
+    if (message.length == 0) {
+        var e = copyText("Auth callout violation: \"no reason supplied\" on account ");
+        appendGoQuoted(mut e, account);
+        return Err(e);
+    }
+    let r = match (decodeAuthResponse(message)) {
+        Ok(j) => j,
+        Err(e) => { return Err(titleCase(e.view())); }
+    };
+    match (responseIssue(borrow r, now)) {
+        Some(issue) => {
+            var e = copyText("Authorization response had validation errors: ");
+            let _ = e.append(issue);
+            return Err(e);
+        }
+        null => {}
+    }
+    if (r.subject.view() != userKey) {
+        return Err(copyText("Auth callout violation: auth callout response is not for expected user"));
+    }
+    let aud = match (r.claims.get("aud")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    if (aud != serverId) {
+        return Err(copyText("Auth callout violation: auth callout response is not for server"));
+    }
+    // An encrypted response is trusted for its key; its signer is not checked.
+    if (!encrypted && r.issuer.view() != c.issuer.view()) {
+        return Err(copyText("Auth callout signing key is unknown"));
+    }
+    let nats = r.claims.get("nats");
+    let failure = match (nats) {
+        Some(n) => match (n.get("error")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        },
+        null => "",
+    };
+    if (failure.length() > 0) {
+        var e = copyText("Auth callout service returned an error: ");
+        let _ = e.append(failure);
+        return Err(e);
+    }
+    let userJwt = match (nats) {
+        Some(n) => match (n.get("jwt")) {
+            Some(v) => v.asStr() ?? "",
+            null => "",
+        },
+        null => "",
+    };
+    let u = match (decodeJwt(userJwt.bytes())) {
+        Ok(j) => j,
+        Err(e) => { return Err(titleCase(e.view())); }
+    };
+    if (u.kind.view() != "user") {
+        return Err(copyText("Not a user claim"));
+    }
+    if (!jwtTimesValid(borrow u, now)) {
+        let issue = if (u.expires > 0 && now > u.expires) "claim is expired" else "claim is not yet valid";
+        var e = copyText("Error validating user JWT: ");
+        let _ = e.append(issue);
+        return Err(e);
+    }
+    if (u.subject.view() != userKey) {
+        var e = copyText("Expected authorized user of ");
+        appendGoQuoted(mut e, userKey);
+        let _ = e.append(" but got ");
+        appendGoQuoted(mut e, u.subject.view());
+        let _ = e.append(" on account ");
+        appendGoQuoted(mut e, account);
+        return Err(e);
+    }
+    let un = match (u.claims.get("nats")) {
+        Some(n) => n,
+        null => { return Err(copyText("Not a user claim")); }
+    };
+    // getIssuerAccount: no issuer_account without an operator, and the user signed by the callout's issuer.
+    let issuerAccount = match (un.get("issuer_account")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    if (issuerAccount.length() > 0) {
+        var e = copyText("Error non operator mode account ");
+        appendGoQuoted(mut e, account);
+        let _ = e.append(": attempted to use issuer_account");
+        return Err(e);
+    }
+    if (u.issuer.view() != c.issuer.view()) {
+        var e = copyText("Wrong issuer for auth callout response on account ");
+        appendGoQuoted(mut e, account);
+        let _ = e.append(", expected ");
+        appendGoQuoted(mut e, c.issuer.view());
+        let _ = e.append(" got ");
+        appendGoQuoted(mut e, u.issuer.view());
+        return Err(e);
+    }
+    // The placement: the user JWT's audience names the account.
+    let placement = match (u.claims.get("aud")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let target = match (authAccountIndex(auth, placement)) {
+        Some(i) => i,
+        null => {
+            var e = copyText("No valid account ");
+            appendGoQuoted(mut e, placement);
+            let _ = e.append(" for auth callout response on account ");
+            appendGoQuoted(mut e, account);
+            let _ = e.append(": account missing");
+            return Err(e);
+        }
+    };
+    // getExpirationAndAllowedConnections: src and times are not checked yet, so they refuse rather than pass.
+    if (nonEmpty(un.get("src")) || nonEmpty(un.get("times"))) {
+        var e = copyText("Authorized user on account ");
+        appendGoQuoted(mut e, account);
+        let _ = e.append(" uses src or times, which are not supported yet");
+        return Err(e);
+    }
+    let types = match (strings(un.get("allowed_connection_types"))) {
+        Ok(list) => list,
+        Err(_) => { return Err(copyText("out of memory")); }
+    };
+    match (connectionTypeRefusal(borrow types, clientType, account)) {
+        Some(e) => { return Err(e); }
+        null => {}
+    }
+    let proxyRequired = match (un.get("proxy_required")) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+    if (proxyRequired) {
+        return Err(copyText("Proxy connection required"));
+    }
+    let permissions = match (jwtPermissions(un)) {
+        Ok(p) => p,
+        Err(_) => { return Err(copyText("out of memory")); }
+    };
+    return Ok(CalloutGrant {
+        account: target,
+        permissions: permissions,
+        maxSubs: numberOr(un.get("subs"), -1),
+        maxPayload: numberOr(un.get("payload"), -1),
+        name: copyText(u.name.view()),
+        expires: u.expires,
+    });
+}
+
+/// convertAllowedConnectionTypes and connectionTypeAllowed: the types a user JWT allows, of those this server
+/// knows, must include the client's (STANDARD, WEBSOCKET or MQTT).
+fn connectionTypeRefusal(types: borrow Vector<String>, clientType: StringView, account: StringView) -> String? {
+    if (types.length == 0) {
+        return null;
+    }
+    let known = ["STANDARD", "WEBSOCKET", "LEAFNODE", "LEAFNODE_WS", "MQTT", "MQTT_WS", "IN_PROCESS"];
+    let mine = if (clientType == "websocket") "WEBSOCKET" else if (clientType == "mqtt") "MQTT" else "STANDARD";
+    var valid = 0;
+    var allowed = false;
+    for (i in 0..types.length) {
+        let t = upperText(types[i].view());
+        var isKnown = false;
+        for (k in 0..known.length) {
+            isKnown = isKnown || t.view() == known[k];
+        }
+        if (isKnown) {
+            valid += 1;
+            allowed = allowed || t.view() == mine;
+        }
+    }
+    if (valid == 0) {
+        var e = copyText("Authorized user on account ");
+        appendGoQuoted(mut e, account);
+        let _ = e.append(" using invalid connection type");
+        return e;
+    }
+    if (!allowed) {
+        var e = copyText("Authorized user on account ");
+        appendGoQuoted(mut e, account);
+        let _ = e.append(" not allowed to use connection type");
+        return e;
+    }
+    return null;
+}
+
+fn upperText(text: StringView) -> String {
+    var out = Vector<u8>.create();
+    let b = text.bytes();
+    for (i in 0..b.length) {
+        let _ = out.push(if (b[i] >= 97u8 && b[i] <= 122u8) b[i] - 32u8 else b[i]);
+    }
+    return ownText(StringView.fromUtf8(out.view()) ?? "");
+}
+
+/// titleCase: the first letter upper case.
+fn titleCase(text: StringView) -> String {
+    let b = text.bytes();
+    if (b.length == 0 || b[0] < 97u8 || b[0] > 122u8) {
+        return copyText(text);
+    }
+    var out = Vector<u8>.create();
+    let _ = out.push(b[0] - 32u8);
+    let _ = out.extend(b[1..b.length]);
+    return ownText(StringView.fromUtf8(out.view()) ?? "");
+}
+
+/// The deny lists a client of the callout account gets (denyAuthCalloutSubjects): an auth user may not publish
+/// requests; a user the callout authorized may neither send nor see requests and replies.
+public fn denyCalloutSubjects(p: Permissions?, authUser: bool) -> Permissions {
+    var out = match (p) {
+        Some(x) => x,
+        null => Permissions.none(),
+    };
+    addDeny(mut out.publish, "$SYS.REQ.USER.AUTH");
+    if (!authUser) {
+        addDeny(mut out.publish, "$SYS._INBOX.>");
+        addDeny(mut out.subscribe, "$SYS.REQ.USER.AUTH");
+        addDeny(mut out.subscribe, "$SYS._INBOX.>");
+    }
+    return out;
+}
+
+fn addDeny(side: borrow mut SubjectPermission, subject: StringView) {
+    match (borrow mut side.deny) {
+        Some(list) => {
+            for (i in 0..list.length) {
+                if (list[i].view() == subject) {
+                    return;
+                }
+            }
+            let _ = list.push(copyText(subject));
+        }
+        null => {
+            var list = Vector<String>.create();
+            let _ = list.push(copyText(subject));
+            side.deny = list;
+        }
+    }
+}
+
+/// AuthorizationResponseClaims.Validate's first issue.
+fn responseIssue(r: borrow Jwt, now: i64) -> StringView? {
+    if (publicKeyBytes(r.subject.view().bytes(), PREFIX_USER).isNull()) {
+        return "Subject must be a user public key";
+    }
+    let aud = match (r.claims.get("aud")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    if (publicKeyBytes(aud.bytes(), PREFIX_SERVER).isNull()) {
+        return "Audience must be a server public key";
+    }
+    let nats = r.claims.get("nats");
+    let error = match (nats) {
+        Some(n) => responseText(n.get("error")),
+        null => "",
+    };
+    let token = match (nats) {
+        Some(n) => responseText(n.get("jwt")),
+        null => "",
+    };
+    let issuerAccount = match (nats) {
+        Some(n) => responseText(n.get("issuer_account")),
+        null => "",
+    };
+    if (error.length() == 0 && token.length() == 0) {
+        return "Error or Jwt is required";
+    }
+    if (error.length() > 0 && token.length() > 0) {
+        return "Only Error or Jwt can be set";
+    }
+    if (issuerAccount.length() > 0 && publicKeyBytes(issuerAccount.bytes(), PREFIX_ACCOUNT).isNull()) {
+        return "issuer_account is not an account public key";
+    }
+    if (r.expires > 0 && now > r.expires) {
+        return "claim is expired";
+    }
+    if (r.notBefore > 0 && r.notBefore > now) {
+        return "claim is not yet valid";
+    }
+    return null;
+}
+
+fn responseText(v: (borrow JsonValue)?) -> StringView => match (v) {
+    Some(x) => x.asStr() ?? "",
+    null => "",
+};
+
+/// %v of the *AuthCallout a reload's refusal shows: `&{<issuer> <account> [<users>] <xkey> [<accounts>]}`, or
+/// `<nil>`.
+public fn calloutShown(c: borrow CalloutConfig?) -> String {
+    let x = match (c) {
+        Some(x) => x,
+        null => { return copyText("<nil>"); }
+    };
+    var s = copyText("&{");
+    let _ = s.append(x.issuer.view());
+    let _ = s.append(" ");
+    let _ = s.append(x.account.view());
+    let _ = s.append(" [");
+    for (i in 0..x.authUsers.length) {
+        if (i > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(x.authUsers[i].view());
+    }
+    let _ = s.append("] ");
+    let _ = s.append(x.xkey.view());
+    let _ = s.append(" [");
+    for (i in 0..x.allowedAccounts.length) {
+        if (i > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(x.allowedAccounts[i].view());
+    }
+    let _ = s.append("]}");
+    return s;
+}
+
+/// calloutInputsChanged: with a callout, a reload that changes who goes to it (server tags, the single user, the
+/// token, no_auth_user, TLS verify and map, or the users) closes the clients it authorized.
+public fn calloutInputsChanged(old: borrow ServerOptions, new: borrow ServerOptions) -> bool {
+    if (new.auth.callout.isNull()) {
+        return false;
+    }
+    if (old.serverTags.length != new.serverTags.length) {
+        return true;
+    }
+    for (i in 0..old.serverTags.length) {
+        if (old.serverTags[i].view() != new.serverTags[i].view()) {
+            return true;
+        }
+    }
+    let a = borrow old.auth;
+    let b = borrow new.auth;
+    if (a.user.view() != b.user.view() || a.pass.view() != b.pass.view() || a.token.view() != b.token.view() ||
+        a.noAuthUser.view() != b.noAuthUser.view() || old.tls.verify != new.tls.verify) {
+        return true;
+    }
+    if (a.users.length != b.users.length) {
+        return true;
+    }
+    for (i in 0..a.users.length) {
+        let u = borrow a.users[i];
+        var found = false;
+        for (k in 0..b.users.length) {
+            let v = borrow b.users[k];
+            if (u.user.view() == v.user.view() && u.nkey.view() == v.nkey.view() && u.pass.view() == v.pass.view() &&
+                a.accounts[u.account as usize].view() == b.accounts[v.account as usize].view()) {
+                found = true;
+            }
+        }
+        if (!found) {
+            return true;
+        }
+    }
+    return false;
+}

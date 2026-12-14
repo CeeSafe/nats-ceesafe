@@ -36,7 +36,8 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| `authorization { auth_callout { ... } }` | Refused |
+| `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | Refused: `auth_callout with trusted operators is not supported yet` |
+| a user JWT from the auth callout with `src` or `times` | The client is refused, with a warning that names its account |
 | `authorization { nkeys: [...] }` (list nkey users in `users` instead) | Refused |
 | a user's `allowed_connection_types`, `connection_types`, `clients` | Refused |
 | a user's `proxy_required` | Refused |

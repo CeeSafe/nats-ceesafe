@@ -11,11 +11,14 @@ import encoding.Base64;
 import ceetls_pkey.PrivateKey;
 import ceetls_pkey.Signatures;
 import ceetls_pkey.isGood;
+import ceetls_pkey.CryptoBox;
 
 /// nkeys' prefix bytes: PrefixByteUser ("U"), PrefixByteAccount ("A"), PrefixByteOperator ("O").
 public const PREFIX_USER: u8 = 160;
 public const PREFIX_ACCOUNT: u8 = 0;
 public const PREFIX_OPERATOR: u8 = 112;
+public const PREFIX_SERVER: u8 = 104;
+public const PREFIX_CURVE: u8 = 184;
 
 const BASE32: StringView = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -112,9 +115,13 @@ public fn publicKeyBytes(text: Slice<u8>, prefix: u8) -> Vector<u8>? {
 public fn isValidPublicUserKey(text: Slice<u8>) -> bool => userKeyBytes(text).isSome();
 
 /// The public user key text of a 32-byte Ed25519 key.
-public fn encodeUserKey(key: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+public fn encodeUserKey(key: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> =>
+    encodePublicKey(PREFIX_USER, key, out);
+
+/// The public key text of a 32-byte Ed25519 key with the prefix of its kind (Encode).
+public fn encodePublicKey(prefix: u8, key: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
     var raw = Vector<u8>.create();
-    raw.push(PREFIX_USER)?;
+    raw.push(prefix)?;
     raw.extend(key)?;
     let crc = crc16(raw.view());
     raw.push(truncate<u8>(crc))?;
@@ -181,9 +188,14 @@ public fn seedKey(seed: Slice<u8>) -> PrivateKey? {
     if (crc16(raw.view()[0..34]) != crc) {
         return null;
     }
+    return rawSeedKey(raw.view()[2..34]);
+}
+
+/// The Ed25519 private key of a raw 32-byte seed: the PKCS #8 DER of Ed25519 is a fixed prefix and the seed.
+public fn rawSeedKey(seed: Slice<u8>) -> PrivateKey? {
     var der = Vector<u8>.create();
     let prefix = [0x30u8, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-    if (!der.extend(prefix[..]).isOk() || !der.extend(raw.view()[2..34]).isOk()) {
+    if (!der.extend(prefix[..]).isOk() || !der.extend(seed).isOk()) {
         return null;
     }
     return match (PrivateKey.fromDer(der.view())) {
@@ -218,4 +230,54 @@ public fn seedUserKey(seed: Slice<u8>) -> Vector<u8>? {
         return null;
     }
     return out;
+}
+
+/// A new curve ("X") key pair, as nats-server makes the server's xkey (nkeys.CreateCurveKeys): its public key text,
+/// and its 32-byte private key.
+public fn newCurveKey() -> (Vector<u8>, Vector<u8>)? {
+    let secret = CryptoBox.generatePrivateKey().ok() ?? { return null; };
+    let shown = CryptoBox.publicKey(secret[..]) ?? { return null; };
+    var text = Vector<u8>.create();
+    var kept = Vector<u8>.create();
+    if (!encodePublicKey(PREFIX_CURVE, shown[..], mut text).isOk() || !kept.extend(secret[..]).isOk()) {
+        return null;
+    }
+    return Some((text, kept));
+}
+
+/// xkeys' version prefix: a sealed message is "xkv1", the 24-byte nonce, then the box.
+const XKEY_VERSION: StringView = "xkv1";
+
+/// ckp.Seal: `message` sealed for the curve key `recipient` (text) with private key `mine`; null when the key is
+/// not a curve key.
+public fn xkeySeal(message: Slice<u8>, recipient: Slice<u8>, mine: Slice<u8>) -> Vector<u8>? {
+    let peer = publicKeyBytes(recipient, PREFIX_CURVE) ?? { return null; };
+    var nonce = [0u8; 24];
+    if (Random.fill(mut nonce[..]).isErr()) {
+        return null;
+    }
+    var out = Vector<u8>.create();
+    if (!out.extend(XKEY_VERSION.bytes()).isOk() || !out.extend(nonce[..]).isOk()) {
+        return null;
+    }
+    if (CryptoBox.seal(message, nonce[..], peer.view(), mine, mut out).isErr()) {
+        return null;
+    }
+    return out;
+}
+
+/// ckp.Open: what `sender` (a curve key's text) sealed for private key `mine`, or nkeys' error text.
+public fn xkeyOpen(input: Slice<u8>, sender: Slice<u8>, mine: Slice<u8>) -> Result<Vector<u8>, StringView<static>> {
+    if (input.length <= 28) {
+        return Err("nkeys: encrypted input is not valid");
+    }
+    if (input[0..4] != XKEY_VERSION.bytes()) {
+        return Err("nkeys: encrypted input wrong version");
+    }
+    let peer = publicKeyBytes(sender, PREFIX_CURVE) ?? { return Err("nkeys: not a valid sender public curve key"); };
+    var out = Vector<u8>.create();
+    if (CryptoBox.open(input[28..], input[4..28], peer.view(), mine, mut out).isErr()) {
+        return Err("nkeys: could not decrypt input");
+    }
+    return Ok(out);
 }

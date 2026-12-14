@@ -213,6 +213,13 @@ struct Shared {
     /// no_header_support: every INFO and CONNECT says headers false, and clients get none.
     noHeaders: bool;
     serverId: Vector<u8>;
+    /// The raw seed of the server's key, whose public key is serverId: it signs auth callout requests.
+    serverSeed: Vector<u8>;
+    /// The server's curve key (INFO's xkey), and its private key: auth callout requests are sealed with it.
+    xkey: Vector<u8>;
+    xkeyPrivate: Vector<u8>;
+    /// The auth callout's reply subscriptions so far (the account internal client's sids).
+    calloutSids: AtomicU64;
     serverName: Vector<u8>;
     host: Vector<u8>;
     port: u16;
@@ -674,6 +681,10 @@ fn hasRoute(shared: borrow Shared, id: StringView) -> bool {
 /// settings). The router reauthorizes existing connections itself (Cmd.Reload).
 public struct Settings {
     maxPayload: i64;
+    /// A reload's: clients the auth callout authorized are closed, to go to it again (calloutInputsChanged).
+    public closeCallouts: bool;
+    /// server_tags, for the auth callout's requests (claim.Server.Tags).
+    serverTags: Vector<String>;
     maxControlLine: usize;
     pingIntervalMs: u64;
     maxPingsOut: u64;
@@ -760,6 +771,8 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
     let authTimeoutMs = effectiveAuthTimeoutMs(options);
     return Ok(Settings {
         maxPayload: options.maxPayload,
+        serverTags: copyTexts(borrow options.serverTags)?,
+        closeCallouts: false,
         maxControlLine: options.maxControlLine,
         pingIntervalMs: options.pingIntervalMs,
         maxPingsOut: options.maxPingsOut,
@@ -814,6 +827,8 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
     let required = options.auth.required() || override;
     return Ok(Settings {
         maxPayload: options.maxPayload,
+        serverTags: copyTexts(borrow options.serverTags)?,
+        closeCallouts: false,
         maxControlLine: options.maxControlLine,
         pingIntervalMs: options.pingIntervalMs,
         maxPingsOut: options.maxPingsOut,
@@ -874,6 +889,8 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
     let required = options.auth.required() || override;
     return Ok(Settings {
         maxPayload: options.maxPayload,
+        serverTags: copyTexts(borrow options.serverTags)?,
+        closeCallouts: false,
         maxControlLine: options.maxControlLine,
         pingIntervalMs: if (ws.pingIntervalMs > 0) ws.pingIntervalMs else options.pingIntervalMs,
         maxPingsOut: options.maxPingsOut,
@@ -908,6 +925,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
 
 fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     var c = AuthConfig.none();
+    c.callout = copyCallout(borrow a.callout);
     let ok = c.user.append(
         a.user.view(),
     ).isOk() && c.pass.append(a.pass.view()).isOk() && c.token.append(a.token.view()).isOk();
@@ -1107,22 +1125,24 @@ fn bytesOf(s: StringView) -> Result<Vector<u8>, ServeError> {
     }
 }
 
-/// A server ID shaped as nats-server's: "N" and 55 characters of base32.
-fn newServerId() -> Result<Vector<u8>, ServeError> {
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".bytes();
-    var random = [0u8; 55];
-    match (Random.fill(mut random[..])) {
+/// The server's identity, as nats-server makes it (nkeys.CreateServer): an Ed25519 key whose public key text ("N"
+/// and 55 characters) is the server ID; its raw 32-byte seed signs the auth callout's requests.
+fn newServerKey() -> Result<(Vector<u8>, Vector<u8>), ServeError> {
+    var seed = [0u8; 32];
+    match (Random.fill(mut seed[..])) {
         Ok() => {}
         Err(_) => { return Err(ServeError.NoMemory); }
     }
-    var id = bytesOf("N")?;
-    for (i in 0..55) {
-        match (id.push(alphabet[(random[i] % 32u8) as usize])) {
-            Ok() => {}
-            Err(_) => { return Err(ServeError.NoMemory); }
-        }
+    let key = rawSeedKey(seed[..]) ?? { return Err(ServeError.NoMemory); };
+    var raw = Vector<u8>.create();
+    var id = Vector<u8>.create();
+    var kept = Vector<u8>.create();
+    let ok = key.publicKey(mut raw).isOk() && encodePublicKey(PREFIX_SERVER, raw.view(), mut id).isOk() &&
+        kept.extend(seed[..]).isOk();
+    if (!ok) {
+        return Err(ServeError.NoMemory);
     }
-    return Ok(id);
+    return Ok((id, kept));
 }
 
 fn appendIp(v: borrow mut Vector<u8>, address: SocketAddress) -> Result<void, AllocError> {
@@ -1315,6 +1335,8 @@ fn infoLineWith(
         w.extend(",\"connect_info\":true,\"remote_account\":".bytes())?;
         jsonString(mut w, account.bytes())?;
     }
+    w.extend(",\"xkey\":".bytes())?;
+    jsonString(mut w, shared.xkey.view())?;
     w.extend("} \r\n".bytes())?;
     return Ok(w);
 }
@@ -1339,9 +1361,10 @@ fn asyncInfoParts(shared: borrow Shared, cfg: borrow Settings) -> Result<InfoPar
     infoParts(shared, cfg, false);
 
 fn infoParts(shared: borrow Shared, cfg: borrow Settings, ldm: bool) -> Result<InfoParts, AllocError> {
-    var whole = infoLineWith(shared, cfg, 0, "".bytes(), false, "$G", "".bytes(), ldm)?;
+    // A placeholder client_ip, which INFO leaves out when empty, marks where each client's go.
+    var whole = infoLineWith(shared, cfg, 0, "0".bytes(), false, "$G", "".bytes(), ldm)?;
     let text = whole.view();
-    let marker = ",\"client_id\":0,\"client_ip\":\"\"".bytes();
+    let marker = ",\"client_id\":0,\"client_ip\":\"0\"".bytes();
     var at: usize = 0;
     while (at + marker.length <= text.length && text[at..at + marker.length] != marker) {
         at += 1;
@@ -1423,6 +1446,8 @@ struct Session {
     cookies: WsCookies?;
     /// An MQTT client's (its consumers' delivery subjects skip the allow list).
     mqtt: bool;
+    /// The auth callout authorized it.
+    byCallout: bool;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -1580,6 +1605,8 @@ async fn handle(
                 }
                 null => {}
             }
+            // The name an auth callout's user JWT gives replaces the CONNECT's user (and its nkey and token).
+            var calloutName = String.create();
             if (cfg.authRequired && !session.connected) {
                 // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
                 var needsBcrypt = isBcrypt(
@@ -1595,10 +1622,60 @@ async fn handle(
                 let nkey = o.nkey.view().bytes();
                 let sig = o.sig.view().bytes();
                 let jwt = o.jwt.view().bytes();
-                let who = if (needsBcrypt) await Async.blocking(
+                let configured = if (needsBcrypt) await Async.blocking(
                     () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
                 )
                     else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
+                // auth_callout (callout.cee): the service decides in place of the configuration, unless the user is
+                // one of its own, or of an account it does not cover.
+                var outcome = CalloutOutcome.Skipped;
+                var authUser = false;
+                var calloutAccount: u32? = null;
+                match (borrow auth.callout) {
+                    Some(c) => {
+                        calloutAccount = authAccountIndex(auth, c.account.view());
+                        let account = configuredAccount(auth, borrow configured);
+                        let userId = configuredUserId(auth, borrow configured, user, nkey, token);
+                        authUser = isAuthUser(c, userId.view());
+                        if (calloutApplies(c, auth, account, userId.view())) {
+                            let _ = connected.trySend(AUTH_TIMER_OFF);
+                            outcome = await runCallout(c, shared, cfg, session, borrow o, clientIp, nonce, commands)?;
+                        }
+                    }
+                    null => {}
+                }
+                var grant: CalloutGrant? = null;
+                var afterRefusal = String.create();
+                var afterDelsub = String.create();
+                // Where the auth error event goes: the client's account ($G, where it starts), or the callout's
+                // (none when that account is not there).
+                var eventAccount: u32 = 0;
+                var who = configured;
+                match (outcome) {
+                    CalloutOutcome.Skipped => {}
+                    CalloutOutcome.Granted(g) => {
+                        who = Identity.Unrestricted;
+                        grant = g;
+                    }
+                    CalloutOutcome.Refused(text, delsub) => {
+                        who = Identity.Denied;
+                        eventAccount = calloutAccount ?? NO_SYSTEM;
+                        // A refused reply is logged after the client's closing line, then the reply subscription's
+                        // end; an error before the request goes out, before the client's error line.
+                        if (delsub.view().length() > 0) {
+                            afterRefusal = text;
+                            afterDelsub = delsub;
+                        } else {
+                            await serverLine(borrow shared.logger, "[WRN] ", text.view());
+                        }
+                    }
+                    CalloutOutcome.TimedOut(text, delsub) => {
+                        who = Identity.Denied;
+                        eventAccount = calloutAccount ?? NO_SYSTEM;
+                        await serverLine(borrow shared.logger, "[DBG] ", text.view());
+                        await logIfAny(borrow shared.logger, delsub.view());
+                    }
+                }
                 match (who) {
                     Identity.Denied => {
                         if (fetchedInVain(auth, jwt)) {
@@ -1621,7 +1698,7 @@ async fn handle(
                                         nameIsNkey: false,
                                         jwt: ownBytes(o.jwt.view().bytes())?,
                                     },
-                                    account: 0,
+                                    account: eventAccount,
                                     echo: o.echo,
                                     headers: o.headers,
                                     noResponders: o.noResponders,
@@ -1637,6 +1714,7 @@ async fn handle(
                                     maxSubscriptions: -1,
                                     accountConnections: -1,
                                     protocol: o.protocol,
+                                    byCallout: false,
                                 },
                             ),
                         )?;
@@ -1644,6 +1722,15 @@ async fn handle(
                         let failed = authErrorLine(nkey, user, jwt, token);
                         await connLine(borrow shared.logger, clog, "[ERR] ", failed.view());
                         violation(out, pending);
+                        if (afterRefusal.view().length() > 0) {
+                            var late = copyText("[WRN] ");
+                            let _ = late.append(afterRefusal.view());
+                            let _ = late.append("\n");
+                            if (afterDelsub.view() != " ") {
+                                let _ = late.append(afterDelsub.view());
+                            }
+                            clog.setLate(late.view());
+                        }
                         session.closeReason = CLOSED_AUTH_VIOLATION;
                         let _ = session.refusedUser.extend(
                             if (o.nkey.view().length() > 0) o.nkey.view().bytes() else o.user.view().bytes(),
@@ -1699,6 +1786,31 @@ async fn handle(
                         }
                     }
                 }
+                let granted = grant.isSome();
+                match (borrow grant) {
+                    Some(g) => { calloutName = copyText(g.name.view()); }
+                    null => {}
+                }
+                match (grant) {
+                    Some(g) => { applyCalloutGrant(mut session, parser, cfg, g)?; }
+                    null => {}
+                }
+                // denyAuthCalloutSubjects: in the callout account, its own users may not send requests, and those
+                // it authorized neither send nor see requests and replies.
+                let decidedByCallout = authUser || granted;
+                if (decidedByCallout && calloutAccount == Some(session.account)) {
+                    let p = denyCalloutSubjects(replace(mut session.userPermissions, null), authUser && !granted);
+                    match (ConnPermissions.create(borrow p)) {
+                        Ok(cp) => { session.permissions = cp; }
+                        Err(_) => { return Err(ServeError.NoMemory); }
+                    }
+                    session.userPermissions = p;
+                }
+            }
+            if (calloutName.view().length() > 0) {
+                o.user = calloutName;
+                o.nkey = String.create();
+                o.authToken = String.create();
             }
             if (!session.connected) {
                 // processConnect clears the auth timer and sets the first ping timer.
@@ -1761,6 +1873,7 @@ async fn handle(
                 maxSubscriptions: session.maxSubs,
                 accountConnections: session.accountConnLimit,
                 protocol: o.protocol,
+                byCallout: session.byCallout,
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (session.accountConnLimit >= 0) {
@@ -1827,7 +1940,7 @@ async fn handle(
                 }
             }
         }
-        Op.Sub(subject, queue, sid) => {
+        Op.Sub(subject, queue, sid, _) => {
             // processSubEx checks permissions before the subject.
             var permitted = true;
             var needsFilter = false;
@@ -2024,6 +2137,7 @@ async fn reader(
             null => null,
         },
         mqtt: mqtt,
+        byCallout: false,
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -2128,7 +2242,7 @@ async fn reader(
                 // readLoop's activity for the ping timer: messages, interest changes, and processPing.
                 let active = match (borrow op) {
                     Op.Pub(_, _, _, _) => true,
-                    Op.Sub(_, _, _) => true,
+                    Op.Sub(_, _, _, _) => true,
                     Op.Unsub(_, _) => true,
                     Op.Ping => true,
                     _ => false,
@@ -2616,6 +2730,9 @@ enum Wake {
 
 /// The bit of an expiry signal that says it is the account's JWT that expires, not the user's.
 const ACCOUNT_EXPIRY: u64 = 0x8000000000000000;
+/// What the reader sends the pinger when CONNECT came in but its check goes on (an auth callout): processConnect
+/// clears the auth timer first, and the client is not connected yet.
+const AUTH_TIMER_OFF: u64 = 0x7FFFFFFFFFFFFFFF;
 
 /// setExpiration: the earlier of the user's and the account's JWT expiry, in Unix seconds, marked when it is the
 /// account's; 0 for none.
@@ -2709,6 +2826,10 @@ async fn pinger(
         let at = Clock.monotonicNanos();
         match (wake) {
             Wake.Connected(expiry) => {
+                if (expiry == AUTH_TIMER_OFF) {
+                    authAt = null;
+                    continue;
+                }
                 isConnected = true;
                 authAt = null;
                 if (expiry != 0) {
@@ -3554,12 +3675,13 @@ async fn connectionBody(
     );
     // However the connection ended (the client, an error, or the router cutting it off), the router forgets it. When
     // the reader ended first it has done so already, and a second Gone changes nothing.
-    var gone = Vector<Cmd>.create();
-    match (gone.push(Cmd.Gone(id, truncate<u8>(endReason.get().load()), Vector<u8>.create()))) {
-        Ok() => { let _ = await commands.sendAsync(Batch { from: id, cmds: gone }); }
-        Err(_) => {}
-    }
+    // closeConnection's line comes before the client is removed and its events are sent.
     await connClosed(borrow s.logger, clog.get(), truncate<u8>(endReason.get().load()), s.maxPending);
+    var gone = Vector<Cmd>.create();
+    if (gone.push(Cmd.Gone(id, truncate<u8>(endReason.get().load()), Vector<u8>.create())).isOk() &&
+        gone.push(Cmd.Finished(id)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: id, cmds: gone });
+    }
     return Ok();
 }
 
@@ -3681,7 +3803,8 @@ public struct Server {
             Err(_) => options.port,
         };
         var name = Vector<u8>.create();
-        let serverId = newServerId()?;
+        let (serverId, serverSeed) = newServerKey()?;
+        let (xkey, xkeyPrivate) = newCurveKey() ?? { return Err(ServeError.NoMemory); };
         if (options.serverName.view().length() == 0) {
             match (name.extend(serverId.view())) {
                 Ok() => {}
@@ -4030,6 +4153,10 @@ public struct Server {
             logger: logger,
             noHeaders: options.noHeaderSupport,
             serverId: serverId,
+            serverSeed: serverSeed,
+            xkey: xkey,
+            xkeyPrivate: xkeyPrivate,
+            calloutSids: AtomicU64.create(0),
             serverName: name,
             host: host,
             port: port,
@@ -5073,6 +5200,26 @@ async fn controlLoop(
                     await log(borrow shared.get().logger, StringView.fromUtf8(request.body.view()) ?? "");
                     continue;
                 }
+                if (request.kind == SYS_TRACE_PUB) {
+                    let logger = borrow shared.get().logger;
+                    if (logger.traceOn()) {
+                        var line = copyText("[TRC] ACCOUNT - <<- [PUB ");
+                        let _ = line.append(StringView.fromUtf8(request.reply.view()) ?? "");
+                        let _ = line.append("  ");
+                        let _ = line.appendNumber(request.body.length as u64);
+                        let _ = line.append("]\n");
+                        match (payloadLine("<<-", request.body.view(), logger.maxTraced())) {
+                            Some(t) => {
+                                let _ = line.append("[TRC] ACCOUNT - ");
+                                let _ = line.append(StringView.fromUtf8(t.view()) ?? "");
+                                let _ = line.append("\n");
+                            }
+                            null => {}
+                        }
+                        await log(logger, line.view());
+                    }
+                    continue;
+                }
                 if (request.kind == SERVER_RELOAD) {
                     // $SYS.REQ.SERVER.<id>.RELOAD: Reload, answered with its error instead of logging it.
                     let reloaded = match (latest) {
@@ -5715,6 +5862,11 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
             if (new.noHeaderSupport) "true" else "false",
         );
     }
+    let oldCallout = calloutShown(borrow old.auth.callout);
+    let newCallout = calloutShown(borrow new.auth.callout);
+    if (oldCallout.view() != newCallout.view()) {
+        return refusal("AuthCallout", oldCallout.view(), newCallout.view());
+    }
     if (old.lameDuckDurationMs != new.lameDuckDurationMs) {
         let o = goDurationText(truncate<i64>(old.lameDuckDurationMs));
         let n = goDurationText(truncate<i64>(new.lameDuckDurationMs));
@@ -5934,10 +6086,11 @@ async fn reload(
             Err(_) => { return Err(copyText("the TLS files could not be read")); }
         };
     }
-    let settings = match (settingsFrom(borrow next, tlsConfig)) {
+    var settings = match (settingsFrom(borrow next, tlsConfig)) {
         Ok(s) => s,
         Err(_) => { return Err(String.create()); }
     };
+    settings.closeCallouts = calloutInputsChanged(current, borrow next);
     let arc = match (Arc<Settings>.create(settings)) {
         Ok(a) => a,
         Err(_) => { return Err(String.create()); }
@@ -6047,13 +6200,8 @@ async fn reload(
     shared.logger.setLevels(now);
     storeSettings(shared, arc.clone());
     refreshMonitorInfo(shared, arc.get(), next.configDigest.view(), next.certNotAfter);
-    var cmds = Vector<Cmd>.create();
-    match (cmds.push(Cmd.Reload(arc))) {
-        Ok() => {}
-        Err(_) => { return Err(String.create()); }
-    }
-    let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
-    // "Reloaded server configuration (<digest>)".
+    // "Reloaded server configuration (<digest>)", which the router logs after the clients it closed
+    // (reloadAuthorization closes them before the reload ends).
     var done = copyText("[INF] Reloaded server configuration ");
     if (next.configDigest.view().length() > 0) {
         let _ = done.append("(");
@@ -6061,7 +6209,22 @@ async fn reload(
         let _ = done.append(")");
     }
     let _ = done.append("\n");
-    await log(borrow shared.logger, done.view());
+    // reloadAuthorization's configureAuthorization: a callout account or auth user that is not there. (At start
+    // the same lines come before nats-server's logger is set, and are not seen.)
+    var calloutErrors = Vector<String>.create();
+    calloutStartErrors(borrow next.auth, mut calloutErrors);
+    for (i in 0..calloutErrors.length) {
+        var line = copyText("[ERR] ");
+        let _ = line.append(calloutErrors[i].view());
+        let _ = line.append("\n");
+        await log(borrow shared.logger, line.view());
+    }
+    var cmds = Vector<Cmd>.create();
+    match (cmds.push(Cmd.Reload(arc, done))) {
+        Ok() => {}
+        Err(_) => { return Err(String.create()); }
+    }
+    let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
     return Ok(next);
 }
 
@@ -6195,3 +6358,284 @@ fn secondsText(ms: u64) -> String {
 /// (getDefaultAuthTimeout).
 fn effectiveAuthTimeoutMs(options: borrow ServerOptions) -> u64 =>
     if (options.tls.enabled && !options.authTimeoutSet) options.tls.timeoutMs + 1000 else options.authTimeoutMs;
+
+/// What the auth callout decided (callout.cee): it was not asked, it placed the client, it refused it (with the
+/// reason), or no reply came in time (the debug line).
+enum CalloutOutcome {
+    Skipped,
+    Granted(CalloutGrant),
+    /// The reason, and when the reply refused the client, the reply subscription's DELSUB trace line (else "").
+    Refused(String, String),
+    /// The debug line, and the DELSUB trace line that follows it.
+    TimedOut(String, String),
+}
+
+/// The account the configuration placed a client in: its user's, else $G, where every client starts.
+fn configuredAccount(auth: borrow AuthConfig, who: borrow Identity) -> u32 => match (who) {
+    Identity.ListedUser(i) => auth.users[i].account,
+    Identity.JwtUser(g) => g.account,
+    _ => 0,
+};
+
+/// The user the configuration matched (checkAuthentication's userID): a listed user's nkey or name, or the single
+/// user's name. A refused client keeps the user its name found, as isClientAuthorized leaves it.
+fn configuredUserId(
+    auth: borrow AuthConfig,
+    who: borrow Identity,
+    user: Slice<u8>,
+    nkey: Slice<u8>,
+    token: Slice<u8>,
+) -> String {
+    match (who) {
+        Identity.ListedUser(i) => {
+            let u = borrow auth.users[i];
+            return copyText(if (u.nkey.view().length() > 0) u.nkey.view() else u.user.view());
+        }
+        Identity.JwtUser(_) => { return String.create(); }
+        _ => {}
+    }
+    let _ = nkey;
+    let name = StringView.fromUtf8(user) ?? "";
+    if (name.length() == 0 || token.length > 0) {
+        return String.create();
+    }
+    if (auth.user.view() == name) {
+        return copyText(name);
+    }
+    for (i in 0..auth.users.length) {
+        if (auth.users[i].nkey.view().length() == 0 && auth.users[i].user.view() == name) {
+            return copyText(name);
+        }
+    }
+    return String.create();
+}
+
+/// processClientOrLeafCallout: the request, signed with the server's key, published on $SYS.REQ.USER.AUTH in the
+/// callout account with a reply subject of the system's ($SYS._INBOX.<hash>.<random>), and its answer, waited for
+/// as long as the auth timeout.
+async fn runCallout(
+    c: borrow CalloutConfig,
+    shared: borrow Shared,
+    cfg: borrow Settings,
+    session: borrow Session,
+    o: borrow ConnectOptions,
+    clientIp: Slice<u8>,
+    nonce: Slice<u8>,
+    commands: borrow Channel<Batch>,
+) -> Result<CalloutOutcome, ServeError> {
+    let accountName = c.account.view();
+    let account = match (authAccountIndex(borrow cfg.auth, accountName)) {
+        Some(a) => a,
+        null => {
+            var e = copyText("No valid account ");
+            appendGoQuoted(mut e, accountName);
+            let _ = e.append(" for auth callout request: account missing");
+            return Ok(CalloutOutcome.Refused(e, String.create()));
+        }
+    };
+    let userKey = calloutUserKey() ?? { return Err(ServeError.NoMemory); };
+    let nowMs = Clock.now().seconds * 1000 + truncate<i64>(Clock.now().nanoseconds / 1000000);
+    let now = nowMs / 1000;
+    let expires = (nowMs + truncate<i64>(cfg.authTimeoutMs)) / 1000;
+    let rawUser = if (o.nkey.view().length() > 0) o.nkey.view() else if (o.user.view().length() > 0) o.user.view()
+        else if (o.jwt.view().length() > 0) "" else if (o.authToken.view().length() > 0) "[REDACTED]" else "";
+    let clientType = if (session.mqtt) "mqtt" else if (session.cookies.isSome()) "websocket" else "nats";
+    let ask = CalloutAsk {
+        serverName: copyText(StringView.fromUtf8(shared.serverName.view()) ?? ""),
+        serverHost: copyText(StringView.fromUtf8(shared.host.view()) ?? ""),
+        serverId: copyText(StringView.fromUtf8(shared.serverId.view()) ?? ""),
+        cluster: if (shared.cluster.port != 0) clusterName(shared) else String.create(),
+        tags: copyTexts(borrow cfg.serverTags)?,
+        clientHost: copyText(StringView.fromUtf8(clientIp) ?? ""),
+        clientId: session.id,
+        rawUser: copyText(rawUser),
+        clientType: copyText(clientType),
+        mqttId: String.create(),
+        nonce: if (o.sig.view().length() > 0) copyText(StringView.fromUtf8(nonce) ?? "") else String.create(),
+        jwt: copyText(o.jwt.view()),
+        nkey: copyText(o.nkey.view()),
+        sig: copyText(o.sig.view()),
+        token: copyText(o.authToken.view()),
+        user: copyText(o.user.view()),
+        pass: copyText(o.pass.view()),
+        name: copyText(o.name.view()),
+        lang: copyText(o.lang.view()),
+        version: copyText(o.version.view()),
+        protocol: o.protocol,
+        xkey: if (c.xkey.view().length() > 0) copyText(
+            StringView.fromUtf8(shared.xkey.view()) ?? "",
+        ) else String.create(),
+    };
+    let claims = calloutRequest(
+        borrow ask,
+        c.issuer.view(),
+        userKey.view(),
+        shared.serverSeed.view(),
+        now,
+        expires,
+    ) ?? { return Err(ServeError.NoMemory); };
+    // With an xkey the request is sealed for it, and its header names the server's key (AuthRequestXKeyHeader).
+    let encrypt = c.xkey.view().length() > 0;
+    var request = Vector<u8>.create();
+    var hdrLen: i64 = -1;
+    if (encrypt) {
+        let sealed = xkeySeal(claims.view(), c.xkey.view().bytes(), shared.xkeyPrivate.view()) ?? {
+            return Err(ServeError.NoMemory);
+        };
+        let headed = request.extend("NATS/1.0\r\nNats-Server-Xkey: ".bytes()).isOk() &&
+            request.extend(shared.xkey.view()).isOk() && request.extend("\r\n\r\n".bytes()).isOk();
+        hdrLen = truncate<i64>(request.length);
+        if (!headed || !request.extend(sealed.view()).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    } else {
+        request = claims;
+    }
+    var reply = bytesOf("$SYS._INBOX.")?;
+    let made = reply.extend(hashSize(shared.serverName.view(), 8).view()).isOk() && reply.push(46u8).isOk() &&
+        plRandom(mut reply, 8).isOk();
+    var replyCopy = Vector<u8>.create();
+    if (!made || !replyCopy.extend(reply.view()).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    let answer = match (Channel<Vector<u8>>.create(1)) {
+        Ok(ch) => ch,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    // The account's internal client subscribes to the reply (its sids follow the system imports' four), and
+    // publishes the request: both traced as an ACCOUNT connection.
+    let sid = (if (cfg.auth.system != NO_SYSTEM) 4u64 else 0u64) + shared.calloutSids.fetchAdd(1) + 1;
+    var delsub = String.create();
+    if (shared.logger.traceOn()) {
+        // A sealed request's header is traced with it, under PUB and the whole length.
+        var pubLine = copyText("[TRC] ACCOUNT - <<- [PUB $SYS.REQ.USER.AUTH ");
+        let _ = pubLine.append(StringView.fromUtf8(reply.view()) ?? "");
+        let _ = pubLine.append(" ");
+        let _ = pubLine.appendNumber(request.length as u64);
+        let _ = pubLine.append("]\n");
+        match (payloadLine("<<-", request.view(), shared.logger.maxTraced())) {
+            Some(t) => {
+                let _ = pubLine.append("[TRC] ACCOUNT - ");
+                let _ = pubLine.append(StringView.fromUtf8(t.view()) ?? "");
+                let _ = pubLine.append("\n");
+            }
+            null => {}
+        }
+        await log(borrow shared.logger, pubLine.view());
+        delsub = copyText("[TRC] ACCOUNT - <-> [DELSUB ");
+        let _ = delsub.appendNumber(sid);
+        let _ = delsub.append("]\n");
+    }
+    var cmds = Vector<Cmd>.create();
+    let subject = bytesOf("$SYS.REQ.USER.AUTH")?;
+    if (!cmds.push(Cmd.MqttRequest(account, subject, reply, hdrLen, request, answer.clone())).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    if (!(await commands.sendAsync(Batch { from: session.id, cmds: cmds })).isOk()) {
+        return Err(ServeError.Closed);
+    }
+    match (await mqttRecvWithin(borrow answer, cfg.authTimeoutMs)?) {
+        MqttRead.Data(got) => {
+            let serverId = StringView.fromUtf8(shared.serverId.view()) ?? "";
+            // A reply to a sealed request may be sealed too: anything but a JWT ("eyJ") is opened.
+            var v = got;
+            var opened = false;
+            if (encrypt && v.length > 0 && !v.view().startsWith("eyJ".bytes())) {
+                match (xkeyOpen(v.view(), c.xkey.view().bytes(), shared.xkeyPrivate.view())) {
+                    Ok(m) => {
+                        v = m;
+                        opened = true;
+                    }
+                    Err(e) => {
+                        var text = copyText("Error decrypting auth callout response on account ");
+                        appendGoQuoted(mut text, accountName);
+                        let _ = text.append(": ");
+                        let _ = text.append(e);
+                        return Ok(
+                            CalloutOutcome.Refused(text, if (delsub.view().length() > 0) delsub else copyText(" ")),
+                        );
+                    }
+                }
+            }
+            let decided = calloutAnswer(
+                borrow cfg.auth,
+                c,
+                v.view(),
+                accountName,
+                userKey.view(),
+                serverId,
+                clientType,
+                Clock.now().seconds,
+                opened,
+            );
+            match (decided) {
+                Ok(g) => {
+                    await logIfAny(borrow shared.logger, delsub.view());
+                    return Ok(CalloutOutcome.Granted(g));
+                }
+                Err(e) => {
+                    // Without tracing the reply's refusal still goes after the closing line.
+                    return Ok(CalloutOutcome.Refused(e, if (delsub.view().length() > 0) delsub else copyText(" ")));
+                }
+            }
+        }
+        _ => {}
+    }
+    var cancel = Vector<Cmd>.create();
+    if (cancel.push(Cmd.MqttCancel(replyCopy)).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: session.id, cmds: cancel });
+    }
+    var line = copyText("Authorization callout response not received in time on account ");
+    appendGoQuoted(mut line, accountName);
+    return Ok(CalloutOutcome.TimedOut(line, delsub));
+}
+
+/// The client as the callout placed it: its account, permissions (else none), limits, name and expiry.
+fn applyCalloutGrant(
+    session: borrow mut Session,
+    parser: borrow mut Parser,
+    cfg: borrow Settings,
+    g: CalloutGrant,
+) -> Result<void, ServeError> {
+    session.account = g.account;
+    session.byCallout = true;
+    if (g.name.view().length() > 0) {
+        session.name.clear();
+        session.nameIsNkey = false;
+        if (!session.name.extend(g.name.view().bytes()).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
+    session.expiry = expirySignal(g.expires, 0);
+    session.maxSubs = g.maxSubs;
+    if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
+        parser.setMaxPayload(g.maxPayload);
+    }
+    session.permissions = null;
+    session.userPermissions = null;
+    match (g.permissions) {
+        Some(p) => {
+            match (ConnPermissions.create(borrow p)) {
+                Ok(cp) => { session.permissions = cp; }
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+            session.userPermissions = p;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// A server line (no connection in it), as `<label><text>`.
+async fn serverLine(logger: borrow Logger, label: StringView, text: StringView) {
+    var line = copyText(label);
+    let _ = line.append(text);
+    let _ = line.append("\n");
+    await log(logger, line.view());
+}
+
+async fn logIfAny(logger: borrow Logger, text: StringView) {
+    if (text.length() > 0) {
+        await log(logger, text);
+    }
+}

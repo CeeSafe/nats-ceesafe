@@ -178,6 +178,8 @@ public const CLOSED_TLS_HANDSHAKE: u8 = 18;
 public const CLOSED_KICKED: u8 = 19;
 /// SlowConsumerWriteDeadline: a write that missed the write deadline (handleWriteTimeout).
 public const CLOSED_SLOW_CONSUMER_WRITE: u8 = 20;
+/// ClientClosed, when the server closed it (a reload): the reader's read error that follows is not why it ended.
+public const CLOSED_BY_SERVER: u8 = 21;
 
 /// The router's reason for closing a connection, left where its tasks keep theirs, unless they have one already.
 fn noteEnd(endReason: borrow (Arc<AtomicU64>?), reason: u8) {
@@ -265,6 +267,16 @@ struct AccountCounters {
 struct DeferredEvent {
     subject: Vector<u8>;
     body: Vector<u8>;
+    /// An account's event (sendInternalAccountSysMsg), published in it; null for the system account's.
+    account: u32?;
+}
+
+/// An account event waiting for its connection's last Gone (releaseHeld).
+struct HeldEvent {
+    conn: u64;
+    subject: Vector<u8>;
+    body: Vector<u8>;
+    account: u32;
 }
 
 struct InternalRequest {
@@ -337,6 +349,9 @@ public const SYS_LOG: u8 = 37;
 const DEBUG_SUBS: u8 = 38;
 const NSUBS_REQUEST: u8 = 39;
 const NSUBS_REPLY: u8 = 40;
+/// An internal publish in an account for the control task to trace (`ACCOUNT - <<- [PUB <subject>  <len>]` and its
+/// payload): the subject is the request's reply, the message its body.
+public const SYS_TRACE_PUB: u8 = 41;
 /// How long a subscriber count waits for the other servers' (500 ms).
 const NSUBS_WAIT_NS: u64 = 500000000;
 
@@ -427,6 +442,8 @@ public struct ConnOptions {
     /// The account's connection limit (an account JWT's conn), -1 for none.
     accountConnections: i64;
     protocol: i64;
+    /// The auth callout authorized it (the authCallout flag): a reload keeps it without checking it again.
+    byCallout: bool;
 }
 
 /// One connection, as /connz reports it.
@@ -727,6 +744,9 @@ public enum Cmd {
     ResponsePub(u64, Vector<u8>, Vector<u8>?, i64, Vector<u8>, bool, Vector<u8>),
     /// conn, why it ended (CLOSED_...), and the user its CONNECT named, if it never got as far as Options
     Gone(u64, u8, Vector<u8>),
+    /// The connection's tasks are done and its closing line written: its held events go, and a reload waiting
+    /// for it is told.
+    Finished(u64),
     /// A CONNECT refused: its name, lang, version and RTT, which the disconnect event reports
     Refused(u64, ConnOptions),
     /// A connection that ended before it registered (its TLS handshake failed): its record for /connz's closed
@@ -758,7 +778,8 @@ public enum Cmd {
     /// conn, the size of a message it published that its permissions refused: counted as received, then dropped
     Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
-    Reload(Arc<Settings>),
+    /// The new settings, and the reload's last line, logged once the connections it closed are gone.
+    Reload(Arc<Settings>, String),
     /// Lame duck mode begins (enterLameDuckMode): $SYS.SERVER.<id>.LAMEDUCK for the other servers, and JetStream's
     /// leaders hand over (transferRaftLeaders); answered once JetStream has been told, with whether it runs.
     LameDuckEvent(Channel<bool>),
@@ -833,6 +854,9 @@ struct Conn {
     maxSubs: i64;
     /// The JWT a refused CONNECT offered, for its disconnect event.
     refusedJwt: Vector<u8>;
+    byCallout: bool;
+    /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's.
+    eventAccount: u32;
     /// A route to another server of the cluster (its sids are the remote interest it sent), and that server.
     route: bool;
     peer: RoutePeer?;
@@ -1334,6 +1358,9 @@ public struct Router {
     nodes: Vector<NodeName>;
     serving: bool;
     deferred: Vector<DeferredEvent>;
+    heldEvents: Vector<HeldEvent>;
+    reloadClosing: Vector<u64>;
+    reloadDone: String?;
     counters: Vector<AccountCounters>;
     /// Per account: the first tokens of its service imports' subjects, so a publish skips the imports at once when
     /// its subject cannot be one of them; and whether any import begins with a wildcard.
@@ -1521,6 +1548,9 @@ public struct Router {
             mqttNode: Vector<u8>.create(),
             serving: false,
             deferred: Vector<DeferredEvent>.create(),
+            heldEvents: Vector<HeldEvent>.create(),
+            reloadClosing: Vector<u64>.create(),
+            reloadDone: null,
             counters: counters,
             importHeads: heads,
             importWild: wild,
@@ -1881,13 +1911,15 @@ public struct Router {
             var account: u32 = 0;
             var moved = false;
             var who = Identity.Unrestricted;
+            var byCallout = false;
             match (this.conns.get(borrow id)) {
                 Some(c) => {
                     account = c.account;
+                    byCallout = c.byCallout;
                     match (borrow c.credentials) {
                         Some(cr) => {
-                            moved = movedAway(auth, cr, account);
-                            if (!moved && cfg.authRequired) {
+                            moved = if (byCallout) false else movedAway(auth, cr, account);
+                            if (!moved && cfg.authRequired && !byCallout) {
                                 let user = cr.user.view();
                                 let pass = cr.pass.view();
                                 let token = cr.token.view();
@@ -1906,7 +1938,16 @@ public struct Router {
                 null => { continue; }
             }
             if (moved) {
-                this.closeAfterFlush(id)?;
+                this.reloadClose(id)?;
+                continue;
+            }
+            // A client the auth callout authorized is not checked against the configuration: it keeps what the
+            // callout gave it, unless what decides who goes to the callout changed (closeCallouts), or its account
+            // is gone.
+            if (byCallout) {
+                if (cfg.closeCallouts || (account as usize) >= auth.accounts.length) {
+                    this.reloadClose(id)?;
+                }
                 continue;
             }
             let permissions: Permissions? = match (who) {
@@ -4186,7 +4227,7 @@ public struct Router {
         if (!s.extend(subject).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        match (this.deferred.push(DeferredEvent { subject: s, body: body })) {
+        match (this.deferred.push(DeferredEvent { subject: s, body: body, account: null })) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(RouterError.NoMemory); }
         }
@@ -4203,7 +4244,13 @@ public struct Router {
                 if (!body.extend(events[i].body.view()).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
-                this.systemSend(events[i].subject.view(), body, true)?;
+                match (events[i].account) {
+                    Some(a) => {
+                        let reply: Vector<u8>? = Vector<u8>.create();
+                        this.publishIn(SYSTEM_CONN, a, events[i].subject.view(), reply, -1, body.view())?;
+                    }
+                    null => { this.systemSend(events[i].subject.view(), body, true)?; }
+                }
             }
         }
         return Ok();
@@ -4549,6 +4596,94 @@ public struct Router {
             return Err(RouterError.NoMemory);
         }
         return this.systemPublish(subject.view(), body);
+    }
+
+    /// sendAccountAuthErrorEvent: $SYS.ACCOUNT.CLIENT.AUTH.ERR in the client's account (an auth callout's account
+    /// when the callout refused it), traced as the account's internal client.
+    fn accountAuthErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>) -> Result<void, RouterError> {
+        let target = c.eventAccount;
+        if ((target as usize) >= this.names.length) {
+            return Ok();
+        }
+        var info = Vector<u8>.create();
+        let known = Router.userOf(c);
+        let name = if (known.length > 0) known.view() else user;
+        var body = Vector<u8>.create();
+        var acc = Vector<u8>.create();
+        let ok = this.clientInfo(mut info, id, c, name, nowNs()).isOk() && acc.extend("\"acc\":".bytes()).isOk() &&
+            jsonText(mut acc, this.names[target as usize].view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        // The event's account is the one it is sent in, which a callout's refusal changes.
+        let shown = replaceFirstField(info.view(), "\"acc\":".bytes(), acc.view());
+        let made = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect").isOk() &&
+            body.extend(",\"client\":".bytes()).isOk() && body.extend(shown.view()).isOk() &&
+            body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
+            body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
+            body.extend(",\"reason\":".bytes()).isOk() &&
+            jsonText(mut body, closedText(CLOSED_AUTH_VIOLATION).bytes()).isOk() && body.push(125u8).isOk();
+        var subject = Vector<u8>.create();
+        if (!made || !subject.extend("$SYS.ACCOUNT.CLIENT.AUTH.ERR".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        // Held until the connection's closing line is written (nats-server's events leave from a queue).
+        match (this.heldEvents.push(HeldEvent { conn: id, subject: subject, body: body, account: target })) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// A connection a reload closed is gone (0: none, the reload's own call): when none is left, the reload's last
+    /// line is logged.
+    fn reloadGone(borrow mut this, id: u64) -> Result<void, RouterError> {
+        var i: usize = 0;
+        while (i < this.reloadClosing.length) {
+            if (this.reloadClosing[i] == id) {
+                let _ = this.reloadClosing.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if (this.reloadClosing.length == 0) {
+            match (replace(mut this.reloadDone, null)) {
+                Some(line) => {
+                    if (!this.logLater(line).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// A reload closes a client (ClientClosed); the reload waits until it is gone.
+    fn reloadClose(borrow mut this, id: u64) -> Result<void, RouterError> {
+        if (!this.reloadClosing.push(id).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.endClient(id, "", CLOSED_BY_SERVER);
+    }
+
+    /// A gone connection's held events: traced, then published in their account.
+    fn releaseHeld(borrow mut this, id: u64) -> Result<void, RouterError> {
+        var i: usize = 0;
+        while (i < this.heldEvents.length) {
+            if (this.heldEvents[i].conn != id) {
+                i += 1;
+                continue;
+            }
+            let e = this.heldEvents.remove(i);
+            if (!this.controlLater(SYS_TRACE_PUB, e.subject.view(), e.body.view()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            match (this.deferred.push(DeferredEvent { subject: e.subject, body: e.body, account: e.account })) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return Ok();
     }
 
     /// The requests the system client's subscriptions took, answered in order (zReq, sendInternalResponse).
@@ -5990,7 +6125,11 @@ public struct Router {
                         this.publish(conn, subject.view(), reply, hdr, message.view())?;
                         fedSomeone = true;
                     }
-                    Cmd.Reload(settings) => { await this.reload(settings)?; }
+                    Cmd.Reload(settings, line) => {
+                        await this.reload(settings)?;
+                        this.reloadDone = Some(line);
+                        this.reloadGone(0)?;
+                    }
                     Cmd.Accounts(update) => { await this.adoptAccounts(update)?; }
                     Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
                         if (this.responseAllowed(conn, subject.view())) {
@@ -6053,6 +6192,8 @@ public struct Router {
                     userName: String.create(),
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
+                    byCallout: false,
+                    eventAccount: 0,
                     route: false,
                     peer: null,
                     poolIdx: 0,
@@ -6149,6 +6290,7 @@ public struct Router {
                         c.userName = o.userName;
                         c.maxSubs = o.maxSubscriptions;
                         c.protocol = o.protocol;
+                        c.byCallout = o.byCallout;
                     }
                     null => {}
                 }
@@ -6193,6 +6335,10 @@ public struct Router {
             }
             Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
             Cmd.Gone(id, reason, user) => { this.forget(id, reason, user)?; }
+            Cmd.Finished(id) => {
+                this.reloadGone(id)?;
+                this.releaseHeld(id)?;
+            }
             Cmd.Unregistered(info) => { this.keepClosedRecord(info); }
             Cmd.Refused(id, o) => {
                 match (this.conns.getMut(borrow id)) {
@@ -6202,6 +6348,7 @@ public struct Router {
                         c.version = o.version;
                         c.rttNs = o.rttNs;
                         c.refusedJwt = o.credentials.jwt;
+                        c.eventAccount = o.account;
                     }
                     null => {}
                 }
@@ -6229,7 +6376,7 @@ public struct Router {
             }
             Cmd.Pub(_, _, _, _, _) => {}
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
-            Cmd.Reload(_) => {}
+            Cmd.Reload(_, _) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
             Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain, headers) => {
@@ -7020,6 +7167,7 @@ public struct Router {
                     }
                     if (why == CLOSED_AUTH_VIOLATION) {
                         this.authErrorEvent(id, borrow c, user.view())?;
+                        this.accountAuthErrorEvent(id, borrow c, user.view())?;
                     }
                     this.disconnectEvent(id, borrow c, why, user.view())?;
                 }
@@ -8325,4 +8473,36 @@ fn requestCid(body: Slice<u8>) -> Result<Result<u64, String>, AllocError> {
         },
         null => Ok(0),
     });
+}
+
+/// `json` with the value of its first `key` (written `"key":`) replaced by `field` (key and value).
+fn replaceFirstField(json: Slice<u8>, key: Slice<u8>, field: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    var at: usize? = null;
+    if (json.length >= key.length) {
+        for (i in 0..json.length - key.length + 1) {
+            if (at.isNull() && json[i..i + key.length] == key) {
+                at = i;
+            }
+        }
+    }
+    match (at) {
+        Some(i) => {
+            // The value is a JSON string: up to its closing quote.
+            var end = i + key.length + 1;
+            while (end < json.length && json[end] != 34u8) {
+                if (json[end] == 92u8) {
+                    end += 1;
+                }
+                end += 1;
+            }
+            let _ = out.extend(json[0..i]);
+            let _ = out.extend(field);
+            if (end < json.length) {
+                let _ = out.extend(json[end + 1..json.length]);
+            }
+        }
+        null => { let _ = out.extend(json); }
+    }
+    return out;
 }

@@ -11,6 +11,9 @@ public struct ConnLog {
     /// Whether any line is wanted: the logger's debug or trace was on when the connection began.
     public debug: bool;
     public trace: bool;
+    /// A server line written after the closing line (an auth callout's refusal, which nats-server logs once the
+    /// reply's handler has closed the client).
+    late: Mutex<String>;
 }
 
 /// `<ip>:<port> - <kind>:<id>`, the address as net.JoinHostPort writes it.
@@ -38,8 +41,18 @@ public fn connLog(
         Ok(m) => m,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    let late = match (Mutex<String>.create(String.create())) {
+        Ok(m) => m,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     return match (Arc<ConnLog>.create(
-        ConnLog { label: lock, sids: sids, debug: logger.debugOn(), trace: traceable && logger.traceOn() },
+        ConnLog {
+            label: lock,
+            sids: sids,
+            debug: logger.debugOn(),
+            trace: traceable && logger.traceOn(),
+            late: late,
+        },
     )) {
         Ok(a) => Ok(a),
         Err(_) => Err(ServeError.NoMemory),
@@ -47,6 +60,35 @@ public fn connLog(
 }
 
 impl ConnLog {
+    /// Keeps a whole line (with its label and newline) for after the closing line.
+    public fn setLate(borrow this, line: StringView) {
+        loop {
+            match (this.late.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    guard.data().clear();
+                    let _ = guard.data().append(line);
+                    return;
+                }
+                null => {}
+            }
+        }
+    }
+
+    fn takeLate(borrow this) -> String {
+        loop {
+            match (this.late.tryLock()) {
+                Some(g) => {
+                    var guard = g;
+                    let text = copyText(guard.data().view());
+                    guard.data().clear();
+                    return text;
+                }
+                null => {}
+            }
+        }
+    }
+
     /// The prefix as it stands (`<ip>:<port> - cid:<id>`, then the client's details once it connected).
     public fn prefix(borrow this) -> String => this.labelCopy();
 
@@ -396,18 +438,9 @@ public async fn traceIn(logger: borrow Logger, conn: borrow ConnLog, op: borrow 
             let _ = t.extend("-ERR ".bytes());
             let _ = t.extend(m.view());
         }
-        Op.Sub(subject, queue, sid) => {
+        Op.Sub(_, _, _, raw) => {
             let _ = t.extend("SUB ".bytes());
-            let _ = t.extend(subject.view());
-            match (queue) {
-                Some(q) => {
-                    let _ = t.extend(" ".bytes());
-                    let _ = t.extend(q.view());
-                }
-                null => {}
-            }
-            let _ = t.extend(" ".bytes());
-            let _ = t.extend(sid.view());
+            let _ = t.extend(raw.view());
         }
         Op.Unsub(sid, max) => {
             let _ = t.extend("UNSUB ".bytes());
@@ -660,13 +693,17 @@ public async fn connClosed(logger: borrow Logger, conn: borrow ConnLog, reason: 
             await delsub(logger, conn, left[i].view());
         }
     }
+    let late = conn.takeLate();
+    if (late.view().length() > 0) {
+        await logTo(logger, late.view());
+    }
 }
 
 /// unsubscribe's `<-> [DELSUB sid]`: for an UNSUB without a pending maximum, of a subscription the client has.
 public async fn traceSids(logger: borrow Logger, conn: borrow ConnLog, op: borrow Op) {
     var removed = false;
     match (op) {
-        Op.Sub(_, _, sid) => {
+        Op.Sub(_, _, sid, _) => {
             loop {
                 match (conn.sids.tryLock()) {
                     Some(g) => {
