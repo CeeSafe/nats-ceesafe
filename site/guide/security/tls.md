@@ -40,8 +40,10 @@ message up to the colon; the reason after it is ceetls's.
 With TLS on and no `authorization { timeout }`, the authorization timeout is the TLS timeout plus one second; see
 [Authentication](/guide/security/authentication#authorization-timeout).
 
-A client certificate is not mapped to a user: `verify_and_map` is refused. A client that presents a valid
-certificate still has to authenticate with a token, password, nkey or JWT if authentication is configured.
+With `verify_and_map: true` in the client `tls` block, a client's certificate names its user (and `verify` is on):
+see [Certificate users](/guide/security/authentication#certificate-users-verify-and-map). Without it, a client that
+presents a valid certificate still has to authenticate with a token, password, nkey or JWT if authentication is
+configured.
 
 ## Command-line flags
 
@@ -195,7 +197,8 @@ The server then logs `Listening for MQTT clients on tls://0.0.0.0:8883`. See [MQ
 
 These keys are refused in every `tls` block, with `tls '<key>' is not supported yet`:
 
-- `verify_and_map` (users from certificates), and `verify: optional`
+- `verify: optional`
+- `verify_and_map` outside the client `tls` block (leaf nodes, routes, gateways, WebSocket and MQTT)
 - `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites`
 - `pinned_certs`, `verify_cert_and_check_known_urls`
 - `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` (the Windows certificate store)

@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `tls 'verify_and_map' is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `tls 'cipher_suites' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -319,6 +319,7 @@ tls {
 | `key_file` | string | | Its private key (PEM). |
 | `ca_file` | string | | The roots used to check the other side's certificate. |
 | `verify` | boolean | `false` | Require and check a client certificate. `verify: optional` is **refused**. |
+| `verify_and_map` | boolean | `false` | Only in the client `tls` block: `verify`, and the client's certificate names its user (its email, DNS and URI names, then its subject). See [Certificate users](/guide/security/authentication#certificate-users-verify-and-map). **Refused** in other `tls` blocks. |
 | `timeout` | number or duration | `2` seconds | The TLS handshake timeout: seconds as a number, or a duration string. |
 | `handshake_first` (`first`, `immediate`) | boolean, `"auto"` or duration | `false` | Clients (and, in the `leafnodes` block, leaf nodes) start TLS before the server's `INFO`. `"auto"` or a duration (default 50 ms with `"auto"`) lets one that sends nothing by then get the plain `INFO` first. In a leaf remote's `tls`, the remote starts TLS before reading the hub's `INFO`. No effect in cluster, gateway, websocket and MQTT blocks, as in nats-server. |
 | `min_version` | string | `"1.2"` | The lowest TLS version taken, as a server and as a client: `"1.2"` or `"1.3"`. `"1.0"` and `"1.1"` are refused, as in nats-server. |
@@ -326,7 +327,7 @@ tls {
 
 The certificate files are read when the configuration is loaded, so a bad file stops the server at startup.
 
-These keys are **refused**: `verify_and_map`, `verify_cert_and_check_known_urls`, `allow_insecure_cipher_suites`,
+These keys are **refused**: `verify_cert_and_check_known_urls`, `allow_insecure_cipher_suites`,
 `cipher_suites`, `curve_preferences`, `connection_rate_limit`, `pinned_certs`, `cert_store`, `cert_match_by`,
 `cert_match`, `ca_certs_match`, `cert_match_skip_invalid`, `ocsp_peer`,
 `certs` / `certificates`. Any other key is an error. See [TLS](/guide/security/tls).

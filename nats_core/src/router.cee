@@ -148,6 +148,8 @@ public struct Credentials {
     public jwt: Vector<u8>;
     /// A trusted proxy's signature of the nonce (proxy_sig): a reload checks it again.
     public proxySig: Vector<u8>;
+    /// The client certificate's names, which verify_and_map maps again on a reload.
+    public peer: PeerNames;
 }
 
 /// The system account's own client (nats-server's internal system client): its messages are the events and the
@@ -1936,6 +1938,8 @@ public struct Router {
             var byCallout = false;
             var kind = "STANDARD";
             var refusal = CLOSED_AUTH_VIOLATION;
+            var mapLines = Vector<String>.create();
+            var mapWarning = String.create();
             match (this.conns.get(borrow id)) {
                 Some(c) => {
                     account = c.account;
@@ -1962,6 +1966,24 @@ public struct Router {
                                 let sig = cr.sig.view();
                                 let nonce = cr.nonce.view();
                                 let jwt = cr.jwt.view();
+                                // verify_and_map: the certificate is mapped again with the users as they are now.
+                                let bare = user.length == 0 && pass.length == 0 && token.length == 0;
+                                let cert = certLookup(auth, borrow cr.peer, kind, nkey, bare, mut mapLines);
+                                match (cert) {
+                                    CertUser.Found(_) => {
+                                        // The CONNECT's user is the certificate's since it logged in.
+                                        if (user.length > 0) {
+                                            mapWarning = copyText("[WRN] User ");
+                                            var q = Vector<u8>.create();
+                                            goQuoteFull(mut q, user);
+                                            let _ = mapWarning.append(StringView.fromUtf8(q.view()) ?? "");
+                                            let _ = mapWarning.append(
+                                                " found in connect proto, but user required from cert\n",
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 let found = if (needsBcrypt) await Async.blocking(
                                     () => identifyThrough(
                                         auth,
@@ -1974,8 +1996,11 @@ public struct Router {
                                         jwt,
                                         trusted,
                                         kind,
+                                        cert,
                                     ),
-                                ) else identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind);
+                                ) else identifyThrough(
+                                    auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind, cert,
+                                );
                                 who = allowedOn(auth, found, kind);
                             }
                         }
@@ -1997,15 +2022,21 @@ public struct Router {
                 }
                 continue;
             }
+            var certNeeded = String.create();
             match (who) {
                 Identity.NeedsProxy => {
                     refusal = CLOSED_PROXY_REQUIRED;
+                    who = Identity.Denied;
+                }
+                Identity.NeedsCertificate(i) => {
+                    certNeeded = certNeededLine(auth, i);
                     who = Identity.Denied;
                 }
                 _ => {}
             }
             let permissions: Permissions? = match (who) {
                 Identity.NeedsProxy => null,
+                Identity.NeedsCertificate(_) => null,
                 Identity.Denied => {
                     // reloadAuthorization's authViolation: its error line (before what the writer sends next), the
                     // -ERR, and the close; the reload's last line waits for it (reloadClosing). A user that needs
@@ -2019,8 +2050,23 @@ public struct Router {
                                         cr.token.view().bytes(),
                                     );
                                     var early = String.create();
+                                    if (l.get().debug) {
+                                        for (m in 0..mapLines.length) {
+                                            let _ = early.append(
+                                                l.get().line("[DBG] ", mapLines[m].view().bytes()).view(),
+                                            );
+                                        }
+                                        let _ = early.append(mapWarning.view());
+                                        if (certNeeded.view().length() > 0) {
+                                            let _ = early.append(
+                                                l.get().line("[DBG] ", certNeeded.view().bytes()).view(),
+                                            );
+                                        }
+                                    }
                                     if (refusal == CLOSED_PROXY_REQUIRED && l.get().debug) {
-                                        early = l.get().line("[DBG] ", "proxy connection required".bytes());
+                                        let _ = early.append(
+                                            l.get().line("[DBG] ", "proxy connection required".bytes()).view(),
+                                        );
                                     }
                                     let _ = early.append(l.get().line("[ERR] ", text.view()).view());
                                     l.get().setEarly(early.view());
@@ -2040,6 +2086,27 @@ public struct Router {
                 Identity.ListedUser(index) => permissionsOf(auth, index),
                 Identity.JwtUser(g) => g.permissions,
             };
+            // A client still mapped logs the lookup again (checkClientTLSCertSubject's debug lines, then the warning).
+            var again = String.create();
+            match (this.conns.get(borrow id)) {
+                Some(c) => {
+                    match (borrow c.log) {
+                        Some(l) => {
+                            if (l.get().debug) {
+                                for (m in 0..mapLines.length) {
+                                    let _ = again.append(l.get().line("[DBG] ", mapLines[m].view().bytes()).view());
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            let _ = again.append(mapWarning.view());
+            if (again.view().length() > 0 && !this.logLater(again).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
             this.applyPermissions(id, permissions)?;
         }
         return Ok();
@@ -4044,6 +4111,7 @@ public struct Router {
                                     cr.jwt.view(),
                                     trusted,
                                     "",
+                                    CertUser.Off,
                                 );
                             }
                             null => {}

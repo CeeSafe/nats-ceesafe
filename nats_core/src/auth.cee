@@ -45,6 +45,8 @@ public struct AuthConfig {
     /// proxies { trusted: [...] }: the trusted proxies' public keys, and whether a proxies block was given.
     public proxies: Vector<String>;
     public proxiesSet: bool;
+    /// The client tls block's verify_and_map (TLSMap): clients are their certificate's user.
+    public tlsMap: bool;
 
     public fn none() -> AuthConfig => AuthConfig {
         user: String.create(),
@@ -69,6 +71,7 @@ public struct AuthConfig {
         proxyRequired: false,
         proxies: Vector<String>.create(),
         proxiesSet: false,
+        tlsMap: false,
     };
 
     /// nats-server asks for auth when it has a token, a user or a users list (auth_required in INFO).
@@ -323,6 +326,9 @@ public enum Identity {
     Denied,
     /// ErrAuthProxyRequired: the user logs in only through a trusted proxy, and this connection is not from one.
     NeedsProxy,
+    /// A user without a password that verify_and_map could find by a certificate: refused without one ("User %q
+    /// requires a client certificate").
+    NeedsCertificate(usize),
     Unrestricted,
     ListedUser(usize),
     JwtUser(JwtGrant),
@@ -398,7 +404,7 @@ public fn identify(
     sig: Slice<u8>,
     nonce: Slice<u8>,
     jwt: Slice<u8>,
-) -> Identity => identifyThrough(config, user, pass, token, nkey, sig, nonce, jwt, false, "");
+) -> Identity => identifyThrough(config, user, pass, token, nkey, sig, nonce, jwt, false, "", CertUser.Off);
 
 /// processClientOrLeafAuthentication: with nkey users, a CONNECT that names an nkey must be one of them and sign
 /// the nonce; otherwise a listed user by name, then its password; else the single user or token. A user is looked
@@ -415,6 +421,7 @@ public fn identifyThrough(
     jwt: Slice<u8>,
     trustedProxy: bool,
     kind: StringView,
+    cert: CertUser,
 ) -> Identity {
     // Operator mode: only users with a JWT (trustedKeys).
     if (config.operator.isSome()) {
@@ -426,7 +433,7 @@ public fn identifyThrough(
         // no_auth_user as an nkey: that user, without a signature.
         for (i in 0..config.users.length) {
             if (config.users[i].nkey.view().bytes() == noAuth) {
-                return listedUser(config, i, kind, trustedProxy, true);
+                return listedUser(config, i, kind, trustedProxy, true, false);
             }
         }
     }
@@ -438,12 +445,23 @@ public fn identifyThrough(
                 hasNkeys = true;
                 if (key == nkey) {
                     let ok = sig.length > 0 && verifyNonce(key, nonce, sig);
-                    return listedUser(config, i, kind, trustedProxy, ok);
+                    return listedUser(config, i, kind, trustedProxy, ok, false);
                 }
             }
         }
         if (hasNkeys) {
             return Identity.Denied;
+        }
+    }
+    if (hasNamedUsers(config)) {
+        // verify_and_map: the certificate's user, whose password (none, usually) is still compared.
+        match (cert) {
+            CertUser.Found(i) => {
+                let ok = comparePasswords(config.users[i].pass.view().bytes(), pass);
+                return listedUser(config, i, kind, trustedProxy, ok, false);
+            }
+            CertUser.NotFound => { return Identity.Denied; }
+            CertUser.Off => {}
         }
     }
     if (config.users.length > 0) {
@@ -462,7 +480,10 @@ public fn identifyThrough(
         for (i in 0..config.users.length) {
             if (config.users[i].nkey.view().length() == 0 && config.users[i].user.view().bytes() == name) {
                 let ok = comparePasswords(config.users[i].pass.view().bytes(), password);
-                return listedUser(config, i, kind, trustedProxy, ok);
+                // Without mapping here, a user without a password that the client listener maps is a certificate's.
+                let needsCert = config.users[i].pass.view().length() == 0 &&
+                    config.users[i].user.view().bytes() != noAuth && canTlsMap(config, i);
+                return listedUser(config, i, kind, trustedProxy, ok, needsCert);
             }
         }
         return Identity.Denied;
@@ -476,13 +497,23 @@ public fn identifyThrough(
 
 /// A listed user found: refused when the connection is not of its types, then when it needs a trusted proxy, then
 /// when its secret (`ok`) did not match.
-fn listedUser(config: borrow AuthConfig, i: usize, kind: StringView, trustedProxy: bool, ok: bool) -> Identity {
+fn listedUser(
+    config: borrow AuthConfig,
+    i: usize,
+    kind: StringView,
+    trustedProxy: bool,
+    ok: bool,
+    needsCert: bool,
+) -> Identity {
     let u = borrow config.users[i];
     if (kind.length() > 0 && !connectionTypeAllowed(borrow u.connectionTypes, kind)) {
         return Identity.Denied;
     }
     if (u.proxyRequired && !trustedProxy) {
         return Identity.NeedsProxy;
+    }
+    if (needsCert) {
+        return Identity.NeedsCertificate(i);
     }
     return if (ok) Identity.ListedUser(i) else Identity.Denied;
 }
@@ -714,3 +745,25 @@ public struct ConnPermissions {
 
     public fn denySubjects(borrow this) -> borrow(this) Vector<String> => borrow this.denyList;
 }
+
+/// verify_and_map's lookup for identify: off (the connection's listener does not map), or the user the certificate
+/// named, or none.
+public enum CertUser {
+    Off,
+    Found(usize),
+    NotFound,
+}
+
+/// s.users is not empty: a user with a name (nkey users are apart).
+public fn hasNamedUsers(config: borrow AuthConfig) -> bool {
+    for (i in 0..config.users.length) {
+        if (config.users[i].nkey.view().length() == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// canTLSMap: a listener that maps could find this user (the client listener, when the user may be STANDARD).
+public fn canTlsMap(config: borrow AuthConfig, i: usize) -> bool =>
+    config.tlsMap && connectionTypeAllowed(borrow config.users[i].connectionTypes, "STANDARD");

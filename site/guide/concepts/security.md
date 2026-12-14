@@ -80,8 +80,8 @@ See [Operator mode and JWTs](/guide/security/operator-mode).
 
 TLS encrypts traffic and lets the server prove its identity to clients. With `verify`, clients must present a
 certificate too. TLS can be set separately for client connections, routes, gateways, leaf nodes, WebSocket and MQTT.
-TLS client certificates are not yet mapped to users (`verify_and_map` is refused), so a client with a certificate
-still authenticates by one of the methods above.
+With `verify_and_map`, a client's TLS certificate names its user; otherwise a client with a certificate still
+authenticates by one of the methods above.
 
 See [TLS](/guide/security/tls).
 

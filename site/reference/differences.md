@@ -49,6 +49,9 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 
 - **`tls { }` without a certificate** is refused at startup (`missing 'key_file' in TLS configuration`).
   nats-server starts with it and then fails every TLS handshake.
+- **Certificate users (`verify_and_map`).** A URI name is compared as the certificate writes it; nats-server compares
+  it as Go's URL parser writes it back, which can differ for a URI with escapes. A T61String value in a subject is read
+  as Latin-1, where Go keeps its bytes as they are.
 - **Integer arrays.** nats-server's configuration lexer rejects an integer straight after `[` (`a=[1, 2]`); this
   server accepts it.
 - **A size suffix that overflows** 64 bits is an error here; Go wraps around.

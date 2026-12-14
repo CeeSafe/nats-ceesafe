@@ -5552,6 +5552,34 @@ the known timing case different; `conntypes.py` (its two run-to-run cases matche
 Docs: authentication (Trusted proxies), configuration, operator mode, leaf nodes, not-supported. Check, fmt, the unit
 tests, plain and under the alloc sweep.
 
+**Step 64: verify_and_map.** `tls { verify_and_map: true }` in the client block makes the client's certificate its
+user, as nats-server's checkClientTLSCertSubject finds it (the key is still refused in the leafnodes, cluster,
+gateway, websocket and mqtt blocks).
+- ceetls (PR #49) gives the certificate's subject attributes and subjectAltNames, and TlsStream the peer certificate
+  and chain length. `src/certmap.cee` does Go's part: go-ldap's DN (ParseDN, Equal, RDNsMatch, FromRawCertSubject),
+  pkix's `Subject.ToRDNSequence().String()` (the parsed Name rebuilt in pkix's order, with its escaping), the
+  domain components, and the lookup order (emails, DNS names, URIs, the DN, the text with DCs, the text), with each
+  debug line.
+- The mapped user's password is still compared; a certificate that names no user is refused, with no fallback to the
+  CONNECT's user or no_auth_user. The CONNECT's user gives way to the mapped one (log prefix, /connz, error lines),
+  with the `found in connect proto, but user required from cert` warning. Mapping is skipped for nkey logins.
+- canTLSMap: a password-less user the client listener can map is refused elsewhere (`User "x" requires a client
+  certificate`) and is left out of the plaintext password warning.
+- A reload maps each client's certificate again (a kept client logs the lookup again, through the control task).
+
+Older differences the probe showed, fixed on the way:
+- A reload with client TLS and a `ca_file` logs `Reloaded: tls = enabled` every time, as nats-server's DeepEqual of
+  the two tls.Configs never passes with a CA pool (also when the files or verify change).
+
+**Checked:** `release/certmap.py` (new; certificates made with openssl, clients with python ssl) against nats-server,
+13 cases: email, DNS and URI names, DNs equal and reordered, the subject text (an emailAddress attribute, a
+multi-valued RDN, an escaped comma), DCs, CONNECT users and passwords, connection types and permissions, no_auth_user,
+verify_and_map off, nkey users beside, an account's user, a config error, two reloads. Unit tests (certmap_tests.cee,
+the expected values from `release/dncheck`, a Go program over a copy of nats-server's internal/ldap and Go's pkix).
+`proxies.py`, `conntypes.py` (their run-to-run cases matched on rerun), `reloadlines.py`, `conferr.py` 83/0. Every
+conformance suite CI runs, differing 0. Docs: authentication (Certificate users), TLS, security concepts,
+configuration, not-supported, differences. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

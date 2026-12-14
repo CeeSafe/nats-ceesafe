@@ -928,6 +928,7 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     c.callout = copyCallout(borrow a.callout);
     c.proxyRequired = a.proxyRequired;
     c.proxiesSet = a.proxiesSet;
+    c.tlsMap = a.tlsMap;
     c.proxies = copyTexts(borrow a.proxies)?;
     let ok = c.user.append(
         a.user.view(),
@@ -1455,6 +1456,8 @@ struct Session {
     byCallout: bool;
     /// The trusted proxy the client came through (proxyCheck), empty if none.
     proxyKey: String;
+    /// The client certificate's names, for verify_and_map.
+    peer: PeerNames;
     /// An MQTT client over WebSocket (its connection type is MQTT_WS).
     mqttWs: bool;
     /// The CONNECT being handled is no_auth_user's stand-in for one the client did not send: no +OK, and the
@@ -1640,6 +1643,34 @@ async fn handle(
                     needsBcrypt = needsBcrypt || isBcrypt(cfg.auth.users[u].pass.view().bytes());
                 }
                 let auth = borrow cfg.auth;
+                // verify_and_map: the certificate's user, found before the lookup (checkClientTLSCertSubject's
+                // debug lines); the CONNECT's user gives way to it, as nats-server writes it into c.opts.
+                var mapLines = Vector<String>.create();
+                let cert = if (untrusted) CertUser.Off else certLookup(
+                    auth,
+                    borrow session.peer,
+                    clientKind(session),
+                    o.nkey.view().bytes(),
+                    o.user.view().length() == 0 && o.pass.view().length() == 0 && o.authToken.view().length() == 0,
+                    mut mapLines,
+                );
+                for (m in 0..mapLines.length) {
+                    await connLine(borrow shared.logger, clog, "[DBG] ", mapLines[m].view().bytes());
+                }
+                match (cert) {
+                    CertUser.Found(i) => {
+                        if (o.user.view().length() > 0) {
+                            var w = copyText("User ");
+                            var q = Vector<u8>.create();
+                            goQuoteFull(mut q, o.user.view().bytes());
+                            let _ = w.append(StringView.fromUtf8(q.view()) ?? "");
+                            let _ = w.append(" found in connect proto, but user required from cert");
+                            await serverLine(borrow shared.logger, "[WRN] ", w.view());
+                        }
+                        o.user = copyText(auth.users[i].user.view());
+                    }
+                    _ => {}
+                }
                 let user = o.user.view().bytes();
                 let pass = o.pass.view().bytes();
                 let token = o.authToken.view().bytes();
@@ -1650,14 +1681,18 @@ async fn handle(
                 let kind = clientKind(session);
                 let found = if (untrusted) Identity.Denied
                     else if (needsBcrypt) await Async.blocking(
-                        () => identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind),
+                        () => identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind, cert),
                     )
-                    else identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind);
+                    else identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind, cert);
                 // A client that gave no credentials takes no_auth_user's name (or nkey), as nats-server copies it
                 // into the client's options: a refusal names it.
                 var shownUser = copyText(o.user.view());
                 var shownNkey = copyText(o.nkey.view());
-                if (user.length == 0 && nkey.length == 0 && jwt.length == 0 && token.length == 0 &&
+                let mapping = match (cert) {
+                    CertUser.Off => false,
+                    _ => true,
+                };
+                if (!mapping && user.length == 0 && nkey.length == 0 && jwt.length == 0 && token.length == 0 &&
                     pass.length == 0 && auth.noAuthUser.view().length() > 0) {
                     for (i in 0..auth.users.length) {
                         let u = borrow auth.users[i];
@@ -1675,6 +1710,12 @@ async fn handle(
                     _ => false,
                 };
                 var refusal = CLOSED_AUTH_VIOLATION;
+                match (configured) {
+                    Identity.NeedsCertificate(i) => {
+                        await connLine(borrow shared.logger, clog, "[DBG] ", certNeededLine(auth, i).view().bytes());
+                    }
+                    _ => {}
+                }
                 if (neededProxy) {
                     refusal = CLOSED_PROXY_REQUIRED;
                     await connLine(borrow shared.logger, clog, "[DBG] ", "proxy connection required".bytes());
@@ -1748,10 +1789,12 @@ async fn handle(
                 }
                 match (who) {
                     Identity.NeedsProxy => { who = Identity.Denied; }
+                    Identity.NeedsCertificate(_) => { who = Identity.Denied; }
                     _ => {}
                 }
                 match (who) {
                     Identity.NeedsProxy => {}
+                    Identity.NeedsCertificate(_) => {}
                     Identity.Denied => {
                         if (fetchedInVain(auth, jwt)) {
                             // The account's fetch from other servers times out first (DirAccResolver.Fetch).
@@ -1773,6 +1816,7 @@ async fn handle(
                                         nameIsNkey: false,
                                         jwt: ownBytes(o.jwt.view().bytes())?,
                                         proxySig: Vector<u8>.create(),
+                                        peer: noPeerNames(),
                                     },
                                     account: eventAccount,
                                     echo: o.echo,
@@ -1933,6 +1977,7 @@ async fn handle(
                     nameIsNkey: session.nameIsNkey,
                     jwt: ownBytes(o.jwt.view().bytes())?,
                     proxySig: ownBytes(o.proxySig.view().bytes())?,
+                    peer: copyPeerNames(borrow session.peer),
                 },
                 account: session.account,
                 echo: o.echo,
@@ -2197,6 +2242,7 @@ async fn reader(
     endReason: borrow Arc<AtomicU64>,
     mqttKind: u8,
     clog: borrow ConnLog,
+    names: borrow PeerNames,
 ) -> Result<void, ServeError> {
     let isWs = ws.isSome();
     let mqtt = mqttKind != NOT_MQTT;
@@ -2240,6 +2286,7 @@ async fn reader(
         implicitConnect: false,
         byCallout: false,
         proxyKey: String.create(),
+        peer: copyPeerNames(names),
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -3090,6 +3137,11 @@ async fn readAndWrite(
     clog: borrow ConnLog,
     guard: borrow (WriteGuard?),
 ) -> Result<bool, ServeError> {
+    // verify_and_map: the names of the certificate a TLS client sent.
+    let names = match (session) {
+        Some(t) => peerNamesOf(t),
+        null => noPeerNames(),
+    };
     match (ws) {
         Some(conn) => {
             // A websocket client: the reader takes what the frames carry.
@@ -3121,6 +3173,7 @@ async fn readAndWrite(
                                 endReason,
                                 NOT_MQTT,
                                 clog,
+                                borrow names,
                             ),
                         );
                         scope.spawn(
@@ -3166,6 +3219,7 @@ async fn readAndWrite(
                                         endReason,
                                         NOT_MQTT,
                                         clog,
+                                        borrow names,
                                     ),
                                 );
                                 scope.spawn(
@@ -3227,6 +3281,7 @@ async fn readAndWrite(
                         endReason,
                         NOT_MQTT,
                         clog,
+                        borrow names,
                     ),
                 );
                 scope.spawn(async () => await tlsPump(mut tlsSession, wire, pending, borrow inbound, guard));
@@ -3257,6 +3312,7 @@ async fn readAndWrite(
                                 endReason,
                                 NOT_MQTT,
                                 clog,
+                                borrow names,
                             ),
                         );
                         scope.spawn(async () => await writer(plain, wire, pending, guard));
@@ -5094,7 +5150,9 @@ fn plaintextPasswords(a: borrow AuthConfig) -> bool {
     for (i in 0..a.users.length) {
         // Not the user made up for the global account (sysAccOnlyNoAuthUser).
         let madeUp = a.sysOnlyUser.view().length() > 0 && a.users[i].user.view() == a.sysOnlyUser.view();
-        if (!madeUp && a.users[i].nkey.view().length() == 0 && !isBcrypt(a.users[i].pass.bytes())) {
+        // A user without a password that verify_and_map may find is a certificate's (canTLSMap).
+        let certificate = a.users[i].pass.view().length() == 0 && canTlsMap(a, i);
+        if (!madeUp && !certificate && a.users[i].nkey.view().length() == 0 && !isBcrypt(a.users[i].pass.bytes())) {
             return true;
         }
     }
@@ -6279,7 +6337,12 @@ async fn reload(
     if (current.tls.timeoutMs != next.tls.timeoutMs) {
         reloadedLine(mut lines, "tls timeout = ", secondsText(next.tls.timeoutMs).view());
     }
-    if (current.tls.enabled != next.tls.enabled) {
+    // tlsOption: DeepEqual of the two tls.Configs, which a CA pool (ca_file) never passes, nor other files or checks.
+    let tlsBoth = current.tls.enabled && next.tls.enabled;
+    let tlsChanged = current.tls.enabled != next.tls.enabled || (tlsBoth && (current.tls.caFile.view().length() > 0 ||
+        next.tls.caFile.view().length() > 0 || current.tls.certFile.view() != next.tls.certFile.view() ||
+        current.tls.keyFile.view() != next.tls.keyFile.view() || current.tls.verify != next.tls.verify));
+    if (tlsChanged) {
         reloadedLine(mut lines, "tls = ", if (next.tls.enabled) "enabled" else "disabled");
     }
     await log(borrow shared.logger, lines.view());

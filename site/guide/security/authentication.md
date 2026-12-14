@@ -234,6 +234,46 @@ authorization {
 - A reload cannot change `auth_callout`. A reload that changes the users, the single user, the token,
   `no_auth_user` or the server's tags closes the clients the callout authorized, so that they log in again.
 
+## Certificate users (verify_and_map)
+
+With `verify_and_map: true` in the client `tls` block, a client's TLS certificate names its user, and every client
+must present one (it implies `verify`):
+
+```text
+tls {
+  cert_file: "/etc/nats/server-cert.pem"
+  key_file:  "/etc/nats/server-key.pem"
+  ca_file:   "/etc/nats/ca.pem"
+  verify_and_map: true
+}
+authorization {
+  users: [
+    { user: "alice@example.com" }
+    { user: "app.example.com", permissions: { publish: "app.>" } }
+    { user: "CN=dnuser,OU=nats,O=Synadia,DC=example,DC=org" }
+  ]
+}
+```
+
+The server looks the user up as nats-server does, and takes the first that matches:
+
+1. the certificate's email names, then its DNS names, then its URIs (from `subjectAltName`), each as a user name;
+2. its subject as a distinguished name, equal to a user name read as one (attribute types in any case), then with the
+   same RDNs in another order (only CN, SERIALNUMBER, C, L, ST, STREET, O, OU, POSTALCODE and DC can be read);
+3. its subject written as Go writes it (`CN=plain,O=Acme,C=US`: the most specific first, CN, OU and O before C,
+   other attributes left out), followed by its domain components (`,DC=example,DC=org`);
+4. that text without them.
+
+The user's password, if it has one, must still be sent. A certificate that names no user is refused; the server
+does not fall back to the name in `CONNECT`, and `no_auth_user` does not apply. A user named in `CONNECT` gives way to
+the certificate's, with the warning `User "…" found in connect proto, but user required from cert`. Each step is
+logged at debug level (`Using SAN found in cert for auth ["app.example.com"]`, `User in cert ["…"], not found`).
+
+Users without a password that the client listener can map are certificate users: on other listeners (WebSocket,
+MQTT, a leaf node using the client users) they are refused (`User "…" requires a client certificate` at debug
+level), and they do not count for the plaintext password warning. Nkey users and JWTs log in as before. A reload maps
+each client's certificate again with the new users.
+
 ## Trusted proxies
 
 A proxy in front of the server can vouch for the clients it forwards. The server lists the proxies it trusts by
@@ -305,7 +345,7 @@ These are refused at startup, with an error that names them:
 | Option | Error |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
-| `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |
+| `verify_and_map` in a `tls` block other than the client one | `tls 'verify_and_map' is not supported yet` |
 | an account's `nkey` | `account 'nkey' is not supported yet` |
 
 For the complete list, see [Not supported yet](/reference/not-supported).
