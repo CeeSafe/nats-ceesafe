@@ -41,6 +41,13 @@ A subscriber to `my.trace` gets one event for the message:
 | `eg` | A subscription, route, gateway or leaf node got the message, or did not: `error` says why (no echo, the subscription denies the subject, the connection is closed, the remote server does not trace). `acc` is set when the subscriber's account is not the publisher's. A route's, gateway's or leaf node's has the `hop` it was sent as. |
 | `se` | A stream export took the message to another account. |
 | `si` | A service import took the message to another account. |
+| `js` | A stream took the message: its name, the subject it is stored under (after the stream's subject transform), `nointerest` when an interest stream has no consumer for it, or the `error` that refused it (a failed expected-sequence or expected-stream check, a duplicate, the stream's maximum message size). |
+
+A message a stream stores is stored with its `Nats-Trace-Dest` header set to `trace disabled`, so that consumers'
+deliveries of it are not traced. A trace-only message goes through the stream's checks but is not stored nor
+acknowledged (a failed check is still answered). The event is sent once the stream is done with the message; for a
+replicated stream, once its leader has proposed it (nats-server: applied it; see
+[Differences](/reference/differences)).
 
 Without `allow_trace` on the import, tracing stops at a stream export or a service import, as in nats-server: a
 trace-only message goes no further, and a delivered one goes on untraced, its `Nats-Trace-Dest` header set to
@@ -63,5 +70,5 @@ nats-server on either side. A server that announces less does not trace: a trace
 
 ## Not yet
 
-Tracing into JetStream streams (the `js` event), the accounts' `msg_trace` (a `traceparent` header alone, sampling)
-and `allow_trace` are not done yet: see [Not supported](/reference/not-supported).
+The accounts' `msg_trace` (a `traceparent` header alone, sampling) and `allow_trace` are not done yet: see
+[Not supported](/reference/not-supported).

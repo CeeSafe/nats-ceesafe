@@ -5739,6 +5739,28 @@ then leaf, hop `1.1`; leaf then route; trace-only); each with every server nats-
 nats-ceesafe among nats-servers. `release/msgtrace.py` gains gzip, snappy and s2, other encodings and their key's
 case, and an event of 150 egresses, compressed: 26 cases the same.
 
+**Step 71c: message tracing into JetStream streams.** A traced message a stream takes gets nats-server's `js`
+event (MsgTraceJetStream), and a trace-only one is checked but not stored.
+- The router, handing a traced message to a stream's subscription (processInboundJetStreamMsg), numbers the trace's
+  `js` event and its place among the events, and sets a delivered message's Nats-Trace-Dest to "trace disabled" in
+  place (the package's setHeader), so that consumers' deliveries are not traced. The trace event waits (sendEvent's
+  ready count) until JetStream's task answers with Cmd.TraceJs; the server object is made then.
+- JetStream fills the event: the stream (addJetStreamEvent), the subject after the stream's transform and no
+  interest at updateJetStreamEvent's place in processJetStreamMsg, or the error a check returns: ApiError's
+  "description (code)", or the Go error where nats-server returns one ("maximum payload exceeded", "expected stream
+  does not match", "message TTL disabled", "last sequence mismatch: N vs M", "last sequence by subject mismatch",
+  "msgid is duplicate", and the clustered size check's "JetStream message size exceeds limits for 'A > S'").
+- Trace-only: the checks run and their failures are answered, but the message is not stored nor acknowledged; a
+  replicated stream's leader checks it without proposing it. A follower gives no `js` event (only the leader
+  subscribes on nats-server). A replicated stream's event is sent once proposed (nats-server: applied): a kept
+  difference.
+
+**Checked:** `release/msgtrace.py` gains ten JetStream cases (stored and read back with its header, trace-only,
+without a reply and with a subscriber, a subject transform, interest retention, expected stream and sequences,
+duplicates, maximum size and TTL, sealed, compressed): 36 the same. `release/msgtrace_links.py` gains an R3 stream
+on three servers (delivered, trace-only, and each kind of failed check, from each server; compared by `js` events
+and acks, as the leader is elected): the same in five runs, and the same trace events as nats-server for a publish.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -307,6 +307,18 @@ struct InternalRequest {
     hdr: Vector<u8>;
     /// JetStream's: the subject of the subscription that took it (a consumer's delivery shows another).
     matched: Vector<u8>;
+    /// A traced message for a stream: the trace waiting for JetStream's event (0: none), and trace-only.
+    trace: u64;
+    traceOnly: bool;
+}
+
+/// A trace event waiting for its `js` event (sendEvent's ready count): the event before and after where it goes.
+struct PendingJsTrace {
+    before: Vector<u8>;
+    after: Vector<u8>;
+    dest: Vector<u8>;
+    account: u32;
+    encoding: u8;
 }
 
 /// JetStream's API ($JS.API.>, in every account) and a stream's subjects.
@@ -700,6 +712,10 @@ struct RouterTrace {
     hops: u64;
     /// How the event is sent (Accept-Encoding).
     encoding: u8;
+    /// A stream took it: the number its event waits under for JetStream's `js` event (0: none), and where in
+    /// `events` that goes.
+    js: u64;
+    jsAt: usize;
 }
 
 /// MsgTraceRequest: the header (omitempty) and the message's size (omitempty).
@@ -726,6 +742,9 @@ public enum Cmd {
     /// The connection's next publish is traced (initMsgTrace's ingress), or was refused with this ingress error.
     TraceNext(u64, TraceStart),
     TraceRefused(u64, Vector<u8>),
+    /// JetStream's part of a trace (sendEventFromJetStream): its `js` event, or null when it has none (the message
+    /// was not for a stream here).
+    TraceJs(u64, JsTraceResult?),
     /// Every subscription, when the flag is set, and each account's counters
     Subs(Channel<SubsReport>, bool),
     Register(u64, ConnHandle),
@@ -1201,6 +1220,28 @@ fn withHeader(
     return Ok(truncate<i64>(size));
 }
 
+/// The package's setHeader(key, value, hdr) where the key is there: its first value replaced in place (a space after
+/// the colon kept); null when the key is not there or its line has no end.
+fn headerValueSet(hdr: Slice<u8>, key: Slice<u8>, value: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    let start = headerKeyIndex(key, hdr) ?? { return Ok(null); };
+    var valStart = start + key.length + 1;
+    if (valStart < hdr.length && hdr[valStart] == 32u8) {
+        valStart += 1;
+    }
+    var valEnd = valStart;
+    while (valEnd < hdr.length && hdr[valEnd] != 13u8) {
+        valEnd += 1;
+    }
+    if (valEnd >= hdr.length) {
+        return Ok(null);
+    }
+    var out = Vector<u8>.create();
+    out.extend(hdr[0..valStart])?;
+    out.extend(value)?;
+    out.extend(hdr[valEnd..hdr.length])?;
+    return Ok(Some(out));
+}
+
 /// setHeader(ClientInfoHdr, ...): the message with a Nats-Request-Info header added; returns its header size.
 fn withRequestInfo(
     out: borrow mut Vector<u8>,
@@ -1400,6 +1441,9 @@ public struct Router {
     subLimitLogged: HashMap<u64, u64>;
     /// Traces handed over for each connection's next publish, and the one being delivered (c.pa.trace).
     pendingTraces: HashMap<u64, TraceStart>;
+    /// Trace events waiting for JetStream's `js` event, by their number, and the next number.
+    jsTraces: HashMap<u64, PendingJsTrace>;
+    jsTraceNext: u64;
     trace: RouterTrace?;
     /// The JWT accounts whose counts the other servers were asked for (registration, which nats-server does at an
     /// account's first use).
@@ -1611,6 +1655,8 @@ public struct Router {
             accountLimits: HashMap<u64, i64>.create(),
             subLimitLogged: HashMap<u64, u64>.create(),
             pendingTraces: HashMap<u64, TraceStart>.create(),
+            jsTraces: HashMap<u64, PendingJsTrace>.create(),
+            jsTraceNext: 0,
             trace: null,
             tracked: HashMap<u64, bool>.create(),
             lazy: HashMap<u64, bool>.create(),
@@ -4504,6 +4550,8 @@ public struct Router {
             hop: Vector<u8>.create(),
             hops: 0,
             encoding: start.encoding,
+            js: 0,
+            jsAt: 0,
         };
         match (borrow start.mapped) {
             Some(to) => {
@@ -4538,9 +4586,10 @@ public struct Router {
             Some(t) => t,
             null => { return Ok(); }
         };
+        // After the server: the request, the hops and the events (a stream's `js` event to come at jsAt).
         var body = Vector<u8>.create();
-        let made = body.extend("{\"server\":".bytes()).isOk() && this.serverInfo(mut body).isOk() &&
-            body.extend(",\"request\":{".bytes()).isOk() && traceRequest(mut body, borrow t).isOk() &&
+        let split = if (t.js != 0 && t.jsAt <= t.events.length) t.jsAt else t.events.length;
+        let made = body.extend(",\"request\":{".bytes()).isOk() && traceRequest(mut body, borrow t).isOk() &&
             body.push(125u8).isOk() && traceHops(mut body, t.hops).isOk() &&
             body.extend(",\"events\":[".bytes()).isOk() && ingressEvent(
             mut body,
@@ -4551,16 +4600,49 @@ public struct Router {
             t.accountName.view(),
             t.subject.view(),
             t.error.view(),
-        ).isOk() && body.extend(t.events.view()).isOk() && body.extend("]}".bytes()).isOk();
-        if (!made) {
+        ).isOk() && body.extend(t.events.view()[0..split]).isOk();
+        var after = Vector<u8>.create();
+        if (!made || !after.extend(
+            t.events.view()[split..t.events.length],
+        ).isOk() || !after.extend("]}".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let pending = PendingJsTrace {
+            before: body,
+            after: after,
+            dest: t.dest,
+            account: t.account,
+            encoding: t.encoding,
+        };
+        if (t.js != 0) {
+            // sendEvent's ready count: sent once JetStream's part is done too.
+            match (this.jsTraces.put(t.js, pending)) {
+                Ok(_) => { return Ok(); }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return this.traceSend(pending, null);
+    }
+
+    /// The trace event, with its server as of now (sendInternalAccountSysMsg), and JetStream's `js` event if any,
+    /// published to its destination once the batch is done.
+    fn traceSend(borrow mut this, p: PendingJsTrace, js: JsTraceResult?) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var ok = body.extend("{\"server\":".bytes()).isOk() && this.serverInfo(mut body).isOk() &&
+            body.extend(p.before.view()).isOk();
+        match (borrow js) {
+            Some(r) => { ok = ok && body.push(44u8).isOk() && jetStreamEvent(mut body, r).isOk(); }
+            null => {}
+        }
+        if (!ok || !body.extend(p.after.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
         var sent = Vector<u8>.create();
-        let hdr = match (traceEncoded(body.view(), t.encoding, mut sent)) {
+        let hdr = match (traceEncoded(body.view(), p.encoding, mut sent)) {
             Ok(n) => n,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        match (this.deferred.push(DeferredEvent { subject: t.dest, body: sent, account: Some(t.account), hdr: hdr })) {
+        match (this.deferred.push(DeferredEvent { subject: p.dest, body: sent, account: Some(p.account), hdr: hdr })) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(RouterError.NoMemory); }
         }
@@ -4714,6 +4796,8 @@ public struct Router {
             hop: headers.hop,
             hops: 0,
             encoding: headers.encoding,
+            js: 0,
+            jsAt: 0,
         });
         return Ok(true);
     }
@@ -6982,6 +7066,12 @@ public struct Router {
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
             Cmd.TraceNext(_, _) => {}
             Cmd.TraceRefused(_, _) => {}
+            Cmd.TraceJs(id, result) => {
+                match (this.jsTraces.remove(borrow id)) {
+                    Some(p) => { this.traceSend(p, result)?; }
+                    null => {}
+                }
+            }
             Cmd.Reload(_, _) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
@@ -8070,6 +8160,8 @@ public struct Router {
             account: account,
             hdr: Vector<u8>.create(),
             matched: Vector<u8>.create(),
+            trace: 0,
+            traceOnly: false,
         };
         if (req.kind == JS_STREAM && !req.matched.extend(this.subs[slot as usize].subject.view()).isOk()) {
             return Err(RouterError.NoMemory);
@@ -8078,6 +8170,34 @@ public struct Router {
         if (split && (req.kind == JS_API || req.kind == JS_STREAM || req.kind == DEBUG_SUBS)) {
             if (!req.hdr.extend(message[0..truncate<usize>(hdr)]).isOk()) {
                 return Err(RouterError.NoMemory);
+            }
+        }
+        // processInboundJetStreamMsg: a traced message's `js` event (one stream's), and a delivered one stored with
+        // its Nats-Trace-Dest set to "trace disabled", so that a consumer's delivery of it is not traced.
+        if (req.kind == JS_STREAM && req.hdr.length > 0) {
+            var only = false;
+            let next = this.jsTraceNext + 1;
+            match (borrow mut this.trace) {
+                Some(t) => {
+                    if (t.js == 0) {
+                        t.js = next;
+                        t.jsAt = t.events.length;
+                    }
+                    only = t.only;
+                    req.trace = t.js;
+                }
+                null => {}
+            }
+            if (req.trace == next) {
+                this.jsTraceNext = next;
+            }
+            req.traceOnly = only;
+            if (req.trace != 0 && !only) {
+                match (headerValueSet(req.hdr.view(), TRACE_DEST.bytes(), TRACE_DISABLED.bytes())) {
+                    Ok(Some(h)) => { req.hdr = h; }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
             }
         }
         let payload = if (split) message[truncate<usize>(hdr)..message.length] else message;

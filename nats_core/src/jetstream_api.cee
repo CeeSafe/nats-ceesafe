@@ -26,6 +26,9 @@ public struct JsWork {
     public path: u8;
     /// An account's JetStream settings (interest JS_SETTINGS; path 1 enabled, 0 not): its tiers.
     public tiers: Vector<JsTier>;
+    /// A traced message for a stream: the trace waiting for its `js` event (0: none), and whether trace-only.
+    public trace: u64;
+    public traceOnly: bool;
 }
 
 /// The router's answer to Cmd.JsRouting.
@@ -91,6 +94,8 @@ fn jsLameDuckWork() -> JsWork => JsWork {
     info: Vector<u8>.create(),
     path: 0,
     tiers: Vector<JsTier>.create(),
+    trace: 0,
+    traceOnly: false,
 };
 
 const VIA_ACCOUNT: u8 = 0;
@@ -354,6 +359,10 @@ public struct JetStream {
     out: Vector<Cmd>;
     /// How the last message processed went (OUT_*), for a mirror's or a source's sync.
     jsOutcome: u8;
+    /// The `js` event of the traced message being stored (null: none), and whether it is trace-only (checked, not
+    /// stored, not acknowledged).
+    jsTrace: JsTraceResult?;
+    jsTraceOnly: bool;
     /// Clustered JetStream (a cluster port and routes): the server's name, the routes configured (the meta group's
     /// expected size at its bootstrap), the system account, and the meta group's node once started.
     jsClustered: bool;
@@ -1152,6 +1161,8 @@ impl JetStream {
             diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
             jsOutcome: 0,
+            jsTrace: null,
+            jsTraceOnly: false,
             jsClustered: false,
             jsNoRoutes: false,
             jsNoExtend: false,
@@ -2670,6 +2681,18 @@ impl JetStream {
         if (this.jsOutcome == OUT_STORED) {
             this.jsOutcome = OUT_FAILED;
         }
+        if (this.jsTrace.isSome()) {
+            // ApiError.Error(): the description and its code.
+            var s = String.create();
+            let ok = s.append(
+                e.description.view(),
+            ).isOk() && s.append(" (").isOk() && s.appendNumber(e.errCode).isOk() &&
+                s.append(")").isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.jsTraceError(s.view().bytes())?;
+        }
         if (reply.length == 0 || this.streams[index].cfg.noAck) {
             return Ok();
         }
@@ -2712,7 +2735,60 @@ impl JetStream {
 
     /// A message published to a stream's subject (processJetStreamMsg): its checks in nats-server's order, then
     /// stored and acknowledged.
+    /// A message for a stream; a traced one's `js` event goes back to the router (sendEventFromJetStream), or null
+    /// when no stream here took it.
     fn jsIngest(borrow mut this, req: borrow JsWork) -> Result<void, RouterError> {
+        if (req.trace == 0) {
+            return this.jsIngestMsg(req);
+        }
+        this.jsTrace = Some(JsTraceResult {
+            stream: Vector<u8>.create(),
+            subject: Vector<u8>.create(),
+            noInterest: false,
+            error: Vector<u8>.create(),
+            ns: nowNs(),
+        });
+        this.jsTraceOnly = req.traceOnly;
+        let done = this.jsIngestMsg(req);
+        this.jsTraceOnly = false;
+        let result = match (replace(mut this.jsTrace, null)) {
+            Some(t) => if (t.stream.length > 0) Some(t) else null,
+            null => null,
+        };
+        if (!this.out.push(Cmd.TraceJs(req.trace, result)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return done;
+    }
+
+    /// The traced message's `js` event: its error (the first one set), when none was yet.
+    fn jsTraceError(borrow mut this, text: Slice<u8>) -> Result<void, RouterError> {
+        match (borrow mut this.jsTrace) {
+            Some(t) => {
+                if (t.error.length == 0 && !t.error.extend(text).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// fmt.Errorf("last sequence ... mismatch: %d vs %d") for the `js` event.
+    fn jsTraceMismatch(borrow mut this, what: StringView, want: u64, last: u64) -> Result<void, RouterError> {
+        if (this.jsTrace.isNull()) {
+            return Ok();
+        }
+        var s = String.create();
+        let ok = s.append(what).isOk() && s.appendNumber(want).isOk() && s.append(" vs ").isOk() &&
+            s.appendNumber(last).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsTraceError(s.view().bytes());
+    }
+
+    fn jsIngestMsg(borrow mut this, req: borrow JsWork) -> Result<void, RouterError> {
         let account = req.account;
         let published = req.subject.view();
         var found: usize? = null;
@@ -2741,14 +2817,17 @@ impl JetStream {
             null => req.hdr.view(),
         };
         // A replicated stream: its leader proposes the message, the others drop it (processClusteredInboundMsg).
+        // Only the leader subscribes on nats-server (subscribeToStream): a follower here gives no `js` event.
         match (this.jsReplicated(index)) {
             Some(k) => {
                 if (!this.jsGroups[k].leader) {
                     return Ok();
                 }
-                // Writes stay local while the stream scales from or to one replica.
-                if (!this.jsGroups[k].local) {
-                    return this.jsPropose(
+                this.jsTraceStream(index, published, false)?;
+                // Writes stay local while the stream scales from or to one replica; a trace-only message is
+                // checked here, not proposed.
+                if (!this.jsGroups[k].local && !this.jsTraceOnly) {
+                    let proposed = this.jsPropose(
                         k,
                         index,
                         published,
@@ -2757,9 +2836,18 @@ impl JetStream {
                         req.body.view(),
                         false,
                     );
+                    // Proposed: what applying it will store it under.
+                    let failed = match (borrow this.jsTrace) {
+                        Some(t) => t.error.length > 0,
+                        null => true,
+                    };
+                    if (!failed) {
+                        this.jsTraceStream(index, published, true)?;
+                    }
+                    return proposed;
                 }
             }
-            null => {}
+            null => { this.jsTraceStream(index, published, false)?; }
         }
         return this.jsProcess(
             index,
@@ -2773,6 +2861,46 @@ impl JetStream {
             false,
             true,
         );
+    }
+
+    /// addJetStreamEvent: the stream's name; and the subject it would be stored under (after its transform) and its
+    /// interest, which a replicated stream's leader learns when the message is applied.
+    fn jsTraceStream(borrow mut this, index: usize, published: Slice<u8>, full: bool) -> Result<void, RouterError> {
+        if (this.jsTrace.isNull()) {
+            return Ok();
+        }
+        var subject = Vector<u8>.create();
+        if (!subject.extend(published).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        match (borrow this.streams[index].itr) {
+            Some(tr) => {
+                match (tr.matchSubject(published)) {
+                    Ok(Some(m)) => { subject = m; }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        let interestOnly = match (this.streams[index].cfg.retention) {
+            Retention.Interest => true,
+            _ => false,
+        };
+        let noInterest = interestOnly && !this.jsConsumersWant(index, subject.view());
+        let name = copyBytesOf(this.streams[index].cfg.name.view().bytes());
+        match (borrow mut this.jsTrace) {
+            Some(t) => {
+                t.stream = name;
+                if (full) {
+                    t.subject = subject;
+                    t.noInterest = noInterest;
+                }
+                t.ns = nowNs();
+            }
+            null => {}
+        }
+        return Ok();
     }
 
     /// processJetStreamMsg for the stream at `index`: a mirror's message gives the sequence before it (`lseq`) and
@@ -2843,9 +2971,11 @@ impl JetStream {
         }
         let maxSize = this.streams[index].cfg.maxMsgSize;
         if (checks && maxSize >= 0 && truncate<i64>(hdr.length + msg.length) > maxSize) {
+            this.jsTraceError("maximum payload exceeded".bytes())?;
             return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
         }
         if (checks && hdr.length > 65535) {
+            this.jsTraceError("maximum payload exceeded".bytes())?;
             return this.jsPubFail(
                 account,
                 reply,
@@ -2863,9 +2993,11 @@ impl JetStream {
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (checks && expectedStream.length > 0 &&
                 expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
+                this.jsTraceError("expected stream does not match".bytes())?;
                 return this.jsPubFail(account, reply, index, jsError(400, 10060, "expected stream does not match"));
             }
             if (checks && !sourced && (messageTtl(hdr) ?? 0) != 0 && !this.streams[index].cfg.allowMsgTtl) {
+                this.jsTraceError("message TTL disabled".bytes())?;
                 return this.jsPubFail(account, reply, index, jsError(400, 10166, "per-message TTL is disabled"));
             }
             let perSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence")?;
@@ -2882,6 +3014,7 @@ impl JetStream {
                         Err(_) => { failed = true; }
                     }
                     if (failed || last != want) {
+                        this.jsTraceMismatch("last sequence by subject mismatch: ", want, last)?;
                         return this.jsPubFail(account, reply, index, jsWrongLastSequence(last)?);
                     }
                 }
@@ -2900,6 +3033,7 @@ impl JetStream {
                 Some(want) => {
                     let last = this.streams[index].store.lastSeqNow();
                     if (want != last) {
+                        this.jsTraceMismatch("last sequence mismatch: ", want, last)?;
                         return this.jsPubFail(account, reply, index, jsWrongLastSequence(last)?);
                     }
                 }
@@ -2930,6 +3064,7 @@ impl JetStream {
                 let dup = this.jsDuplicate(index, msgId.view(), window, now)?;
                 match (dup) {
                     Some(seq) => {
+                        this.jsTraceError("msgid is duplicate".bytes())?;
                         this.jsOutcome = OUT_DUPLICATE;
                         return this.jsPubAck(account, reply, index, seq, true);
                     }
@@ -2981,6 +3116,25 @@ impl JetStream {
             Retention.Interest => true,
             _ => false,
         };
+        // updateJetStreamEvent: the subject and the interest; a trace-only message goes no further.
+        if (this.jsTrace.isSome() && !this.jsApplying) {
+            let noInterest = interestOnly && !this.jsConsumersWant(index, subject);
+            var s = Vector<u8>.create();
+            if (!s.extend(subject).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            match (borrow mut this.jsTrace) {
+                Some(t) => {
+                    t.subject = s;
+                    t.noInterest = noInterest;
+                    t.ns = nowNs();
+                }
+                null => {}
+            }
+            if (this.jsTraceOnly) {
+                return Ok();
+            }
+        }
         if (interestOnly && !this.jsConsumersWant(index, subject)) {
             // Interest retention with no consumer for the subject: the sequence goes by, nothing is stored.
             let seq = match (this.streams[index].store.skipMsgNoInterest(now)) {
@@ -3776,6 +3930,8 @@ impl Router {
                 info: Vector<u8>.create(),
                 path: VIA_ACCOUNT,
                 tiers: Vector<JsTier>.create(),
+                trace: 0,
+                traceOnly: false,
             };
             match (borrow this.jsWork) {
                 Some(c) => { let _ = c.trySend(w); }
@@ -3834,6 +3990,8 @@ impl Router {
                 info: Vector<u8>.create(),
                 path: if (on) 1 else 0,
                 tiers: tiers,
+                trace: 0,
+                traceOnly: false,
             };
             match (borrow this.jsWork) {
                 Some(c) => { let _ = c.trySend(w); }
@@ -3934,6 +4092,8 @@ impl Router {
             info: Vector<u8>.create(),
             path: VIA_ACCOUNT,
             tiers: Vector<JsTier>.create(),
+            trace: 0,
+            traceOnly: false,
         };
         if (!w.subject.extend(req.subject.view()).isOk() || !w.body.extend(req.body.view()).isOk()) {
             return Err(RouterError.NoMemory);
@@ -3960,10 +4120,14 @@ impl Router {
             info: Vector<u8>.create(),
             path: VIA_ACCOUNT,
             tiers: Vector<JsTier>.create(),
+            trace: 0,
+            traceOnly: false,
         };
         let ok = w.via.extend(req.matched.view()).isOk() && w.subject.extend(req.subject.view()).isOk() &&
             w.reply.extend(req.reply.view()).isOk() &&
             w.hdr.extend(req.hdr.view()).isOk() && w.body.extend(req.body.view()).isOk();
+        w.trace = req.trace;
+        w.traceOnly = req.traceOnly;
         if (!ok) {
             return Err(RouterError.NoMemory);
         }

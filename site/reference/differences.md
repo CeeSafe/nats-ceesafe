@@ -130,6 +130,10 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **`LDM` and a client that has not sent `PING`.** nats-server sends the lame duck INFO to a client only after it
   answered the client's first `PING`; nats-ceesafe sends it once the client's `CONNECT` is processed. Clients send
   `PING` straight after `CONNECT`, so only a raw connection can tell.
+- **A trace event for a replicated stream.** When a traced message goes to a stream with replicas, nats-server sends
+  the trace event once the stream's leader has applied the message, nats-ceesafe once the leader has proposed it.
+  The event is the same, `js` event included; a store failure while applying, which nats-server would report in it,
+  is not.
 
 ## Accounts and JWTs
 
