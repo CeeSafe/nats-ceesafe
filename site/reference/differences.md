@@ -39,7 +39,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **Configuration errors** about an option carry the file name but no line and column numbers:
   `nats-ceesafe: server.conf: unknown field "foo"`, where nats-server writes `server.conf:3:1: ...` (and a blank
   line after the errors). Errors in a file's syntax, its variables and its reading are nats-server's, with the same
-  line numbers.
+  line numbers. Where an error quotes a value that is a map or a non-empty list (an account's `nkey: {a: 1}`),
+  nats-server writes the parser's internal tokens, as pointers; nats-ceesafe writes `map[...]` or `[...]`.
 - **Configuration warnings** (such as `Cluster 'ping_interval' will reset to 30s which is the max for routes`) have
   nats-server's text, but are logged as `[WRN]` lines naming the file, where nats-server prints them to standard
   error with the line and column before it starts logging. When the file also has an error, the warnings found before

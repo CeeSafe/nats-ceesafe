@@ -5667,6 +5667,20 @@ unknown fields). `linkauth.py` 15 of 15, `conferr.py`; every conformance suite C
 defaultPermissionsPerBlock. Docs: accounts, authorization, configuration, not-supported, differences. Check, fmt,
 the unit tests, plain and under the alloc sweep.
 
+**Step 70: account nkey.** An account's `nkey` is taken when it is a valid public account key
+(nkeys.IsValidPublicAccountKey), and nats-server uses it for nothing else, so neither does nats-ceesafe. Anything else
+is refused with nats-server's `Not a valid public nkey for an account: ` and fmt's `%q` of the value: a string quoted
+(strconv.Quote), an integer as a quoted rune (`'\x05'`, `'A'`, `'�'` for one that is not a rune), `%!q(float64=1)`,
+`%!q(bool=true)`, a time as its String, `[]`. A map or a non-empty list, written by nats-server as the parser's
+pointers, is `map[...]` or `[...]` (differences.md).
+- Fixed on the way: goQuoteFull took U+00A0 as printable; unicode.IsPrint does not.
+
+**Checked:** `release/accnkey.py` (new) against nats-server, 24 cases: valid keys (bare and quoted, a client of the
+account publishing to itself), a user key, a bad checksum, lower case, strings with escapes, integers (control,
+letters, quote, apostrophe, backslash, 128, 160, 300, -1, 70000), floats, a bool, a time, an empty list, a size.
+`conferr.py`; every conformance suite CI runs, differing 0. Unit test accountNkey. Docs: accounts, configuration,
+not-supported, differences. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

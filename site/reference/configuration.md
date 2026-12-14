@@ -229,7 +229,7 @@ accounts {
 | `mappings` / `maps` | map | The account's subject mappings. See [`mappings`](#mappings). |
 | `limits` | map | The account's `max_connections` (`max_conn`), `max_subscriptions` (`max_subs`), `max_payload` (`max_pay`) and `max_leafnodes` (`max_leafs`). See [Account limits](/guide/security/accounts#account-limits). |
 | `default_permissions` | map | Permissions for the account's users without their own (the top-level ones do not apply to account users). |
-| `nkey` | | **Refused.** |
+| `nkey` | string | The account's public nkey; it must be a valid account key (`Not a valid public nkey for an account`), and is not used otherwise, as in nats-server. |
 | `msg_trace` / `trace_dest` | | **Refused.** |
 
 A name may appear only once. See [Accounts](/guide/security/accounts).
