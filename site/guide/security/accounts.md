@@ -47,9 +47,34 @@ An account entry accepts these keys:
 | `imports` | subjects this account takes from others; see [Imports](#imports) |
 | `jetstream` | JetStream for the account: `enabled`, `disabled`, or a map of limits; see [Limits](/guide/jetstream/limits) |
 | `mappings` (or `maps`) | subject mappings for the account's publishes; see [`mappings`](/reference/configuration#mappings) |
+| `limits` | the account's connection, subscription, payload and leaf node limits; see [Account limits](#account-limits) |
 
-`limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
+`default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
 as not supported yet. Any other key is refused as unknown.
+
+### Account limits
+
+```text
+accounts {
+  APP {
+    users: [ { user: app, password: s3cret } ]
+    limits: { max_connections: 100, max_subscriptions: 1000, max_payload: 65536, max_leafnodes: 2 }
+  }
+}
+```
+
+| Key | Limit |
+|---|---|
+| `max_connections` (`max_conn`) | the account's client connections; one more gets `-ERR 'maximum account active connections exceeded'` and is closed |
+| `max_subscriptions` (`max_subs`) | each connection's subscriptions; one more gets `-ERR 'maximum subscriptions exceeded'` |
+| `max_payload` (`max_pay`) | each connection's message size; a larger one gets `-ERR 'Maximum Payload Violation'` and is closed |
+| `max_leafnodes` (`max_leafs`) | leaf node connections bound to the account |
+
+Each is an integer; a limit left out is none, and `0` allows none. The server's own `max_payload` and
+`max_subscriptions` still apply: when one is lower than the account's, it wins, and the client's debug lines say so
+(`Max Payload set to 1048576 from server overrides account or user config`). `maximum subscriptions exceeded` is
+logged at most every two seconds for an account. Another key is an error: `Unknown field "max_foo" parsing account
+limits`.
 
 ## Exports
 
@@ -204,7 +229,7 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- account `limits`, `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
+- account `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
 - export `latency`, `account_token_position` and `allow_trace`;
 - import `share: true` and `allow_trace`;
 - `{{account-hash()}}` and the other account scoped functions in import subjects.

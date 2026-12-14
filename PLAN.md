@@ -5628,6 +5628,26 @@ every zone, as ADR 0351 records: the interpreter has no time-zone data. Builds, 
 Issued lines compared (`-0500 EST`). Every package's check and fmt at v0.95.91, the history units' check and tests,
 the unit tests plain and under the alloc sweep, every conformance suite CI runs, differing 0.
 
+**Step 68: account limits.** An account's `limits { max_connections (max_conn), max_subscriptions (max_subs),
+max_payload (max_pay), max_leafnodes (max_leafs) }` (parseAccountLimits) are applied as nats-server's
+applyAccountLimits and registerWithAccount apply an account's: the connection limit through the router's account
+count (with the other servers' connections, as for JWT accounts), the subscription and payload limits under the
+user's (a JWT's or a callout's) and over the server's, the leaf limit beside a JWT's.
+- applyAccountLimits' notices: `Max Payload set to N from server overrides account or user config`, and `Max
+  Subscriptions set to N ...`, for every login kind.
+- Fixed on the way, for JWT accounts too: a connection over its account's limit logs `[ERR] ... - maximum account
+  active connections exceeded`, its closing line and the parse error's second `[ERR]`, without the client's
+  name, since processConnect names the client only once registerWithAccount took it; and `[ERR] ... - maximum
+  subscriptions exceeded` is logged, at most every 2 s an account (shouldLogMaxSubErr).
+- Errors: `Unknown field "x" parsing account limits`, `Expected account limits to be a map/struct, got 5`.
+
+**Checked:** `release/acclimits.py` (new) against nats-server, 14 cases: connections (2, 1 by its alias, 0, a
+no_auth_user's), subscriptions (2, 0, over and under the server's), payload (8, over the server's), all four, leaf
+nodes (two spokes, one allowed), the errors. Unit test accountLimitsParse. `operators.py`, `trusted.py`,
+`callout.py`, `certmap.py`, `proxies.py`, `conntypes.py`, `reloadlines.py`, `leafnkey.py`, `linkauth.py`;
+`conferr.py`; every conformance suite CI runs, differing 0. Docs: accounts (Account limits), configuration,
+not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

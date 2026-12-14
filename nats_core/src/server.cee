@@ -705,6 +705,8 @@ public struct Settings {
     /// INFO's auth_required: off when there is a no_auth_user, though CONNECT is still checked.
     infoAuthRequired: bool;
     maxConnections: i64;
+    /// max_subscriptions (0: none), for applyAccountLimits' notice when it overrides an account's or user's.
+    maxSubscriptions: i64;
     /// connect_error_reports and reconnect_error_reports: a failed route, leaf or gateway dial is an error at the
     /// first attempt and each multiple of these (else a debug line); 0 in the options means the default.
     connectErrorReports: i64;
@@ -789,6 +791,7 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         infoAuthRequired: options.auth.required() &&
             (options.auth.noAuthUser.view().length() == 0 || options.auth.sysOnlyUser.view().length() > 0),
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        maxSubscriptions: options.maxSubscriptions,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
         writeDeadlineMs: effectiveWriteDeadlineMs(options),
         writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
@@ -844,6 +847,7 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        maxSubscriptions: options.maxSubscriptions,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
         writeDeadlineMs: effectiveWriteDeadlineMs(options),
         writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
@@ -906,6 +910,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
         maxConnections: if (options.maxConnections == 0) 65536 else options.maxConnections,
+        maxSubscriptions: options.maxSubscriptions,
         connectErrorReports: if (options.connectErrorReports == 0) 3600 else options.connectErrorReports,
         writeDeadlineMs: effectiveWriteDeadlineMs(options),
         writeRetry: options.writeTimeout == WRITE_TIMEOUT_RETRY,
@@ -929,6 +934,19 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     c.proxyRequired = a.proxyRequired;
     c.proxiesSet = a.proxiesSet;
     c.tlsMap = a.tlsMap;
+    for (i in 0..a.accountLimits.length) {
+        let l = borrow a.accountLimits[i];
+        let copy = AccountLimit {
+            account: l.account,
+            conns: l.conns,
+            subs: l.subs,
+            payload: l.payload,
+            leafs: l.leafs,
+        };
+        if (!c.accountLimits.push(copy).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+    }
     c.proxies = copyTexts(borrow a.proxies)?;
     let ok = c.user.append(
         a.user.view(),
@@ -1792,6 +1810,7 @@ async fn handle(
                     Identity.NeedsCertificate(_) => { who = Identity.Denied; }
                     _ => {}
                 }
+                var limitNotes = Vector<String>.create();
                 match (who) {
                     Identity.NeedsProxy => {}
                     Identity.NeedsCertificate(_) => {}
@@ -1865,7 +1884,11 @@ async fn handle(
                         );
                         return Ok(Next.End);
                     }
-                    Identity.Unrestricted => {}
+                    Identity.Unrestricted => {
+                        let l = configLimit(auth, session.account);
+                        session.accountConnLimit = l.conns;
+                        accountLimitsApplied(mut session, parser, cfg, auth, -1, -1, mut limitNotes);
+                    }
                     Identity.JwtUser(g) => {
                         // A JWT user: its account, permissions and limits; its key is its name.
                         session.account = g.account;
@@ -1876,10 +1899,7 @@ async fn handle(
                         session.userName = copyText(g.userName.view());
                         session.expiry = expirySignal(g.expires, g.accountExpires);
                         session.accountConnLimit = g.maxConnections;
-                        session.maxSubs = g.maxSubs;
-                        if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
-                            parser.setMaxPayload(g.maxPayload);
-                        }
+                        accountLimitsApplied(mut session, parser, cfg, auth, g.maxSubs, g.maxPayload, mut limitNotes);
                         match (borrow g.permissions) {
                             Some(p) => {
                                 session.userPermissions = copyPermissions(p);
@@ -1893,6 +1913,8 @@ async fn handle(
                     }
                     Identity.ListedUser(index) => {
                         session.account = auth.users[index].account;
+                        session.accountConnLimit = configLimit(auth, session.account).conns;
+                        accountLimitsApplied(mut session, parser, cfg, auth, -1, -1, mut limitNotes);
                         // A no_auth_user stands in for the client's name, as nats-server writes it into c.opts.
                         if (user.length == 0 && pass.length == 0 && token.length == 0 && nkey.length == 0) {
                             let u = borrow auth.users[index];
@@ -1920,8 +1942,11 @@ async fn handle(
                     null => {}
                 }
                 match (grant) {
-                    Some(g) => { applyCalloutGrant(mut session, parser, cfg, g)?; }
+                    Some(g) => { applyCalloutGrant(mut session, parser, cfg, auth, g, mut limitNotes)?; }
                     null => {}
+                }
+                for (n in 0..limitNotes.length) {
+                    await connLine(borrow shared.logger, clog, "[DBG] ", limitNotes[n].view().bytes());
                 }
                 // denyAuthCalloutSubjects: in the callout account, its own users may not send requests, and those
                 // it authorized neither send nor see requests and replies.
@@ -1940,6 +1965,12 @@ async fn handle(
                 o.nkey = String.create();
                 o.authToken = String.create();
             }
+            // The connection's name in log lines, set once its account took it (registerWithAccount), as
+            // processConnect sets it after checkAuthentication.
+            var nameLater = false;
+            var labelAccount = String.create();
+            var labelJwtKey = String.create();
+            var labelAuthName = String.create();
             if (!session.connected) {
                 // processConnect clears the auth timer and sets the first ping timer.
                 let _ = connected.trySend(session.expiry);
@@ -1953,7 +1984,10 @@ async fn handle(
                 let bare = o.user.view().length() == 0 && o.nkey.view().length() == 0 && o.jwt.view().length() == 0;
                 let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
                 if (!session.implicitConnect) {
-                    clog.connected(borrow o, account, jwtKey, authName, session.nameIsNkey);
+                    nameLater = true;
+                    labelAccount = copyText(account);
+                    labelJwtKey = copyText(jwtKey);
+                    labelAuthName = copyText(authName);
                 }
             }
             session.verbose = o.verbose;
@@ -2013,10 +2047,29 @@ async fn handle(
                 // registerWithAccount: the router counts the account's connections and refuses one too many.
                 await flush(session, commands, answer)?;
                 if (permits.get().refused.load() != 0) {
+                    // maxAccountConnExceeded's sendErrAndErr, then readLoop's c.Error of the parse error (once the
+                    // connection is closed).
+                    await connLine(
+                        borrow shared.logger,
+                        clog,
+                        "[ERR] ",
+                        "maximum account active connections exceeded".bytes(),
+                    );
                     let _ = sendText(out, pending, "-ERR 'maximum account active connections exceeded'\r\n");
+                    let late = clog.line("[ERR] ", "maximum account active connections exceeded".bytes());
+                    clog.setLate(late.view());
                     session.closeReason = CLOSED_MAX_ACCOUNT_CONNECTIONS;
                     return Ok(Next.End);
                 }
+            }
+            if (nameLater) {
+                clog.connected(
+                    borrow o,
+                    labelAccount.view(),
+                    labelJwtKey.view(),
+                    labelAuthName.view(),
+                    session.nameIsNkey,
+                );
             }
             if (o.protocol < 0 || o.protocol > 1) {
                 await flush(session, commands, answer)?;
@@ -6801,12 +6854,60 @@ async fn runCallout(
     return Ok(CalloutOutcome.TimedOut(line, delsub));
 }
 
+/// minLimit: the lower of two limits, where -1 (jwt.NoLimit) is none.
+fn minLimit(value: i64, limit: i64) -> i64 {
+    if (value != -1) {
+        return if (limit != -1 && limit < value) limit else value;
+    }
+    return limit;
+}
+
+/// applyAccountLimits: the user's limits (-1: none) under its config account's, then the server's, with the notice
+/// nats-server logs when the server's overrides one the account or user set.
+fn accountLimitsApplied(
+    session: borrow mut Session,
+    parser: borrow mut Parser,
+    cfg: borrow Settings,
+    auth: borrow AuthConfig,
+    userSubs: i64,
+    userPayload: i64,
+    notes: borrow mut Vector<String>,
+) {
+    let l = configLimit(auth, session.account);
+    let payload = minLimit(userPayload, l.payload);
+    let subs = minLimit(userSubs, l.subs);
+    let serverPayload = if (cfg.maxPayload == 0) -1 else cfg.maxPayload;
+    let serverSubs = if (cfg.maxSubscriptions == 0) -1 else cfg.maxSubscriptions;
+    let finalPayload = minLimit(payload, serverPayload);
+    if (finalPayload != payload && payload != -1) {
+        var n = String.create();
+        let _ = n.append("Max Payload set to ");
+        let _ = n.appendNumber(cfg.maxPayload);
+        let _ = n.append(" from server overrides account or user config");
+        let _ = notes.push(n);
+    }
+    let finalSubs = minLimit(subs, serverSubs);
+    if (finalSubs != subs && subs != -1) {
+        var n = String.create();
+        let _ = n.append("Max Subscriptions set to ");
+        let _ = n.appendNumber(cfg.maxSubscriptions);
+        let _ = n.append(" from server overrides account or user config");
+        let _ = notes.push(n);
+    }
+    session.maxSubs = finalSubs;
+    if (finalPayload >= 0 && finalPayload < cfg.maxPayload) {
+        parser.setMaxPayload(finalPayload);
+    }
+}
+
 /// The client as the callout placed it: its account, permissions (else none), limits, name and expiry.
 fn applyCalloutGrant(
     session: borrow mut Session,
     parser: borrow mut Parser,
     cfg: borrow Settings,
+    auth: borrow AuthConfig,
     g: CalloutGrant,
+    notes: borrow mut Vector<String>,
 ) -> Result<void, ServeError> {
     session.account = g.account;
     session.byCallout = true;
@@ -6818,10 +6919,11 @@ fn applyCalloutGrant(
         }
     }
     session.expiry = expirySignal(g.expires, 0);
-    session.maxSubs = g.maxSubs;
-    if (g.maxPayload >= 0 && g.maxPayload < cfg.maxPayload) {
-        parser.setMaxPayload(g.maxPayload);
+    let limit = configLimit(auth, g.account);
+    if (limit.conns >= 0) {
+        session.accountConnLimit = limit.conns;
     }
+    accountLimitsApplied(session, parser, cfg, auth, g.maxSubs, g.maxPayload, notes);
     session.permissions = null;
     session.userPermissions = null;
     match (g.permissions) {

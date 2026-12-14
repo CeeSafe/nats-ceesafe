@@ -227,7 +227,7 @@ accounts {
 | `imports` | list | Streams and services the account takes from others. See [imports](#imports). |
 | `jetstream` | boolean, string or map | Turn on JetStream for the account, with optional [limits](#account-jetstream-limits). |
 | `mappings` / `maps` | map | The account's subject mappings. See [`mappings`](#mappings). |
-| `limits` | | **Refused.** |
+| `limits` | map | The account's `max_connections` (`max_conn`), `max_subscriptions` (`max_subs`), `max_payload` (`max_pay`) and `max_leafnodes` (`max_leafs`). See [Account limits](/guide/security/accounts#account-limits). |
 | `default_permissions` | | **Refused.** |
 | `nkey` | | **Refused.** |
 | `msg_trace` / `trace_dest` | | **Refused.** |
