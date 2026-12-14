@@ -460,11 +460,11 @@ The leaf node `authorization` block takes:
 | --- | --- | --- |
 | `user` / `username` | string | A single user. |
 | `pass` / `password` | string | Its password. |
-| `account` | string | The account the single user's connections are bound to. |
+| `account` | string | The account the single user's (or the nkey's) connections are bound to. It must exist, as in nats-server: `cannot find local account "X" specified in leafnode authorization`. |
 | `users` | list | Users, each `{ user, password, account, proxy_required }`; no other keys. |
 | `proxy_required` | boolean | Every leaf node logs in only through a trusted proxy. |
 | `timeout` | | **Ignored.** |
-| `nkey` | | **Refused.** |
+| `nkey` | string | A single public user nkey: a leaf node logs in by signing the hub's nonce with its seed (a remote's `nkey` or credentials). A `user` takes precedence; with `users` it is an error. |
 
 ### remotes
 

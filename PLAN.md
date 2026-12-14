@@ -5580,6 +5580,25 @@ the expected values from `release/dncheck`, a Go program over a copy of nats-ser
 conformance suite CI runs, differing 0. Docs: authentication (Certificate users), TLS, security concepts,
 configuration, not-supported, differences. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 65: leafnodes authorization nkey.** `leafnodes { authorization { nkey: U..., account: A } }` lets a leaf node log
+in with one user nkey, as isLeafNodeAuthorized's nkey branch does: a user in the block takes precedence; then
+proxy_required (an untrusted proxy is a plain refusal here), the CONNECT's nkey, and its signature of the nonce, with
+`Signature missing`, `Signature not valid base64` and `Signature not verified` at debug level; the leaf is bound to
+the block's account.
+- parseLeafAuthorization: `Not a valid public nkey for leafnode authorization`. validateLeafNodeAuthOptions, which
+  was missing: `can not have a single user/pass and a users array`, `can not have a single nkey and a users array`,
+  `duplicate user "x" detected in leafnode authorization`.
+- validateLeafNode's account check, which covered only remotes: the block's and its users' accounts too
+  (`cannot find local account "X" specified in leafnode authorization`), and `$SYS` is known unless the system
+  account is named otherwise or turned off (for remotes too).
+- A reload does not change the leafnode authorization, on both servers (a spoke with the new nkey is refused).
+
+**Checked:** `release/leafnkey.py` (new) against nats-server, 15 cases: the right seed, another, none, a user and
+password; an account, an unknown one, `$SYS` with and without the system account; timeout; user and nkey together;
+proxy_required; raw CONNECTs (no sig, bad base64, standard and raw URL base64 of junk, another nkey); config errors.
+Unit test leafAuthorizationNkey. `proxies.py`, `conferr.py`; every conformance suite CI runs, differing 0. Docs: leaf
+nodes, configuration, authentication, not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

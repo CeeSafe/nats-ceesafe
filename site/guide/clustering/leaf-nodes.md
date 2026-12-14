@@ -108,8 +108,26 @@ An entry in `users` accepts only `user`, `password`, `account` and `proxy_requir
 
 When `leafnodes.authorization` names a user or a list of users, only those are accepted on the leafnode port. `timeout` is
 accepted and does not change anything here. `proxy_required`, on a user or on the block, lets those leaf nodes log in
-only through a [trusted proxy](/guide/security/authentication#trusted-proxies). `nkey` is refused: `leafnode authorization's "nkey" is
-not supported yet`.
+only through a [trusted proxy](/guide/security/authentication#trusted-proxies).
+
+Instead of a user, the block can name one public user nkey, with the account it binds to. The leaf node signs the hub's
+nonce with the matching seed:
+
+```text
+# the hub
+leafnodes {
+  listen: 0.0.0.0:7422
+  authorization { nkey: UDDTCZGEJHOJTKEFYUJEHR7DAGBC5CBBTL2EUMHKWBNVXACEAEMAFWG2, account: APP }
+}
+
+# the leaf node
+leafnodes {
+  remotes: [ { url: "nats://hub.example.net:7422", nkey: "SUAD..." } ]
+}
+```
+
+A refused signature is logged at debug level (`Signature missing`, `Signature not valid base64`, `Signature not
+verified`), as nats-server logs it.
 
 ### TLS on the hub
 
