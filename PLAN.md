@@ -5713,6 +5713,32 @@ alone, the header map (order, repeats, empty values, HTML escapes), no responder
 payload, verbose. The feature_flags of the server object stay a known difference; a PONG's place against the event is
 timing (nats-server sends from its own queue). Docs: a message tracing page, not-supported.
 
+**Step 71b: message tracing across routes, gateways and leaf nodes, and compressed events.** A traced message
+that leaves by a route, gateway or leaf is traced on every server it reaches, as nats-server traces it.
+- Routes, gateways and leafs announce proto 3 (MsgTraceProto) in their INFO, and a leaf's CONNECT protocol 3; the
+  peer's (a route's or gateway's INFO proto, a leaf's CONNECT protocol or its hub's INFO proto) is kept as the
+  link's msgTraceSupport. A gateway keeps its remote's server name (c.gw.remoteName), for the events.
+- sendRouteTargets does setHopHeader for each route, gateway and leaf: the count in `hops`, `Nats-Trace-Hop` set to
+  it (after the hop the message came by and a dot), and an `eg` event with the link's kind, its server's name, the
+  hop and, for a leaf, its account when not the ingress's. A link without trace support gets no trace-only message
+  ("Not delivered because remote does not support message tracing") and others with the "Message delivered but..."
+  error. A trace-only message still goes over the links.
+- A routed message (Cmd.RoutedMsg) does initMsgTrace: the ingress has the link's kind and server name, the RMSG's
+  account and the hop from the header; a destination that is routed, $NRG. outside the system account, or (a leaf)
+  not allowed, skips the message; an invalid one, the origin account header and a traceparent alone trace nothing.
+  A leaf's mapping gives the `sm` event. The event is sent once the message is done, as a client's.
+- Accept-Encoding (getCompressionType): gzip, snappy or s2 compress the event, with Content-Encoding; anything
+  else sends it with "identity". gzip wraps deflateMessage; snappy is s2's writer in Snappy mode (sNaPpY stream,
+  64 KiB chunks, copies without repeat codes).
+- The server object of a leaf server without a cluster port has its cluster (leafNoCluster: server_name).
+
+**Checked:** `release/msgtrace_links.py` (new) against nats-server: clusters of two and three servers (a subscriber
+on the other server, on both, a queue subscriber, the destination on the other server, trace-only), gateways
+(delivered, trace-only), leafs (hub to leaf, leaf to hub, two leafs, trace-only), and a leaf behind a cluster (route
+then leaf, hop `1.1`; leaf then route; trace-only); each with every server nats-ceesafe and with each server
+nats-ceesafe among nats-servers. `release/msgtrace.py` gains gzip, snappy and s2, other encodings and their key's
+case, and an event of 150 egresses, compressed: 26 cases the same.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

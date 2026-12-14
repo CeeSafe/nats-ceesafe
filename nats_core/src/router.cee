@@ -283,6 +283,8 @@ struct DeferredEvent {
     body: Vector<u8>;
     /// An account's event (sendInternalAccountSysMsg), published in it; null for the system account's.
     account: u32?;
+    /// The header's size in the body (a compressed trace event's Content-Encoding), -1 for none.
+    hdr: i64;
 }
 
 /// An account event waiting for its connection's last Gone (releaseHeld).
@@ -691,6 +693,13 @@ struct RouterTrace {
     name: Vector<u8>;
     subject: Vector<u8>;
     error: Vector<u8>;
+    /// The ingress's kind (KIND_CLIENT, or the route, gateway or leaf it came by), the hop it came by
+    /// (Nats-Trace-Hop), and how many routes, gateways and leafs it went to (MsgTraceEvent.Hops).
+    kind: u64;
+    hop: Vector<u8>;
+    hops: u64;
+    /// How the event is sent (Accept-Encoding).
+    encoding: u8;
 }
 
 /// MsgTraceRequest: the header (omitempty) and the message's size (omitempty).
@@ -780,7 +789,7 @@ public enum Cmd {
     LeafCount(u32, Channel<u64>),
     JszDetail(u64, JszExtra),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
-    GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool, bool),
+    GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool, bool, GatewayTraceInfo),
     /// A line for each other server, on its first pool connection (forEachRemote: forwardNewGatewayToLocalCluster,
     /// sendLDMToRoutes).
     ToRoutes(Vector<u8>),
@@ -961,6 +970,10 @@ struct Conn {
     gwReplies: Vector<GwReply>;
     /// CONNECT's protocol (only clients of protocol 1 get the async INFO).
     protocol: i64;
+    /// A route, gateway or leaf whose proto is MsgTraceProto (3) or up (msgTraceSupport).
+    traceable: bool;
+    /// An outbound gateway's remote server name (c.gw.remoteName), for trace events.
+    gwServer: Vector<u8>;
 }
 
 struct ReplyGrant {
@@ -2679,8 +2692,32 @@ public struct Router {
                 Some(c) => !c.headers,
                 null => false,
             };
-            let hdr = if (strip) -1 else hdr0;
-            let message = if (strip) message0[truncate<usize>(hdr0)..message0.length] else message0;
+            let hdr1 = if (strip) -1 else hdr0;
+            let message1 = if (strip) message0[truncate<usize>(hdr0)..message0.length] else message0;
+            // A traced message: setHopHeader for each route, gateway and leaf. One that does not support tracing is
+            // not sent a trace-only message, which it would deliver (msgTraceSupport).
+            var hopped = Vector<u8>.create();
+            var nhop = Vector<u8>.create();
+            var hdr = hdr1;
+            var supported = true;
+            if (this.trace.isSome()) {
+                nhop = this.traceNextHop()?;
+                supported = match (this.conns.get(borrow t.conn)) {
+                    Some(c) => c.traceable,
+                    null => false,
+                };
+                if (!supported && this.traceOnly()) {
+                    this.traceLinkEgress(t.conn, nhop.view(), ONLY_NO_SUPPORT)?;
+                    continue;
+                }
+                if (hdr1 > 0) {
+                    hdr = match (withHeader(mut hopped, hdr1, message1, TRACE_HOP.bytes(), nhop.view())) {
+                        Ok(n) => n,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                }
+            }
+            let message = if (hopped.length > 0) hopped.view() else message1;
             let useReply: Slice<u8>? = if (mapReply && this.isGatewayOut(t.conn)) Some(mapped.view()) else reply;
             let named = !this.isAccountRoute(t.conn) && !this.isLeaf(t.conn);
             // A message straight from a leaf goes to a route that reads origins as LMSG with the leaf's cluster first,
@@ -2753,6 +2790,9 @@ public struct Router {
             this.outMsgs += 1;
             this.outBytes += message.length as u64;
             this.routeLine(t.conn, line.view())?;
+            if (this.trace.isSome()) {
+                this.traceLinkEgress(t.conn, nhop.view(), if (supported) "" else NO_SUPPORT)?;
+            }
         }
         return Ok(true);
     }
@@ -3002,6 +3042,7 @@ public struct Router {
             Some(c) => {
                 c.route = true;
                 c.headers = !this.noHeaders && peer.headers;
+                c.traceable = peer.proto >= 3;
                 c.lnoc = peer.lnoc;
                 c.noPool = !pooled;
                 c.poolIdx = peer.poolIdx;
@@ -4423,7 +4464,7 @@ public struct Router {
         if (!s.extend(subject).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        match (this.deferred.push(DeferredEvent { subject: s, body: body, account: null })) {
+        match (this.deferred.push(DeferredEvent { subject: s, body: body, account: null, hdr: -1 })) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(RouterError.NoMemory); }
         }
@@ -4459,6 +4500,10 @@ public struct Router {
             name: name,
             subject: start.subject,
             error: start.error,
+            kind: KIND_CLIENT,
+            hop: Vector<u8>.create(),
+            hops: 0,
+            encoding: start.encoding,
         };
         match (borrow start.mapped) {
             Some(to) => {
@@ -4496,10 +4541,11 @@ public struct Router {
         var body = Vector<u8>.create();
         let made = body.extend("{\"server\":".bytes()).isOk() && this.serverInfo(mut body).isOk() &&
             body.extend(",\"request\":{".bytes()).isOk() && traceRequest(mut body, borrow t).isOk() &&
-            body.extend("},\"events\":[".bytes()).isOk() && ingressEvent(
+            body.push(125u8).isOk() && traceHops(mut body, t.hops).isOk() &&
+            body.extend(",\"events\":[".bytes()).isOk() && ingressEvent(
             mut body,
             t.ingressNs,
-            KIND_CLIENT,
+            t.kind,
             t.cid,
             t.name.view(),
             t.accountName.view(),
@@ -4509,7 +4555,12 @@ public struct Router {
         if (!made) {
             return Err(RouterError.NoMemory);
         }
-        match (this.deferred.push(DeferredEvent { subject: t.dest, body: body, account: Some(t.account) })) {
+        var sent = Vector<u8>.create();
+        let hdr = match (traceEncoded(body.view(), t.encoding, mut sent)) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.deferred.push(DeferredEvent { subject: t.dest, body: sent, account: Some(t.account), hdr: hdr })) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(RouterError.NoMemory); }
         }
@@ -4526,6 +4577,145 @@ public struct Router {
             null => {}
         }
         return Ok();
+    }
+
+    /// setHopHeader: the hop id of the trace's next route, gateway or leaf (its hop, a dot, and the count), counted.
+    fn traceNextHop(borrow mut this) -> Result<Vector<u8>, RouterError> {
+        var out = Vector<u8>.create();
+        match (borrow mut this.trace) {
+            Some(t) => {
+                t.hops += 1;
+                var n = String.create();
+                let ok = n.appendNumber(t.hops).isOk() && (t.hop.length == 0 || (out.extend(t.hop.view()).isOk() &&
+                    out.push(46u8).isOk())) && out.extend(n.view().bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok(out);
+    }
+
+    /// A route's, gateway's or leaf's kind in a trace event.
+    fn linkKind(borrow this, conn: u64) -> u64 => match (this.conns.get(borrow conn)) {
+        Some(c) => if (c.leaf) KIND_LEAF else if (c.gwOut || c.gwIn) KIND_GATEWAY else if (c.route) KIND_ROUTER
+            else KIND_CLIENT,
+        null => KIND_CLIENT,
+    };
+
+    /// getConnName for a route (its server's name), a gateway (its server's name) or a leaf (its remote server).
+    fn linkName(borrow this, conn: u64) -> Vector<u8> {
+        return match (this.conns.get(borrow conn)) {
+            Some(c) => {
+                if (c.leaf) {
+                    match (borrow c.leafAbout) {
+                        Some(a) => Router.copyOf(a.name.view().bytes()),
+                        null => Vector<u8>.create(),
+                    }
+                } else if (c.gwOut || c.gwIn) {
+                    if (c.gwServer.length > 0) Router.copyOf(c.gwServer.view()) else Router.copyOf(c.gwPeer.view())
+                } else {
+                    match (borrow c.peer) {
+                        Some(p) => Router.copyOf(
+                            if (p.name.view().length() > 0) p.name.view().bytes() else p.id.view().bytes(),
+                        ),
+                        null => Vector<u8>.create(),
+                    }
+                }
+            }
+            null => Vector<u8>.create(),
+        };
+    }
+
+    /// addEgressEvent for a route, gateway or leaf: its hop, and a leaf's account when not the ingress's.
+    fn traceLinkEgress(borrow mut this, conn: u64, hop: Slice<u8>, error: StringView) -> Result<void, RouterError> {
+        let ingressAccount = match (borrow this.trace) {
+            Some(t) => Router.copyOf(t.accountName.view()),
+            null => { return Ok(); }
+        };
+        let kind = this.linkKind(conn);
+        let name = this.linkName(conn);
+        let account = match (this.conns.get(borrow conn)) {
+            Some(c) =>
+                if (kind == KIND_LEAF &&
+                    this.names[c.account as usize].view().bytes() != ingressAccount.view()) Router.copyOf(
+                    this.names[c.account as usize].view().bytes(),
+                ) else Vector<u8>.create(),
+            null => Vector<u8>.create(),
+        };
+        var e = Vector<u8>.create();
+        if (!egressEvent(mut e, nowNs(), kind, conn, name.view(), hop, account.view(), [], [], error.bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.traceEvent(borrow e);
+    }
+
+    /// initMsgTrace for a message from a route, gateway or leaf: its ingress, with the hop it came by. False when the
+    /// message is not to be processed (a trace-only message whose trace cannot be done, or a destination it may not
+    /// publish to).
+    fn traceRouted(
+        borrow mut this,
+        conn: u64,
+        account: u32,
+        subject: Slice<u8>,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        this.trace = null;
+        if (hdr <= 0 || truncate<usize>(hdr) > message.length) {
+            return Ok(true);
+        }
+        let headers = match (traceHeaders(message[0..truncate<usize>(hdr)])) {
+            Ok(Some(t)) => t,
+            Ok(null) => { return Ok(true); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (headers.external) {
+            return Ok(true);
+        }
+        if (headers.dest.length == 0 || headers.origin.length > 0) {
+            return Ok(!headers.only);
+        }
+        let dest = headers.dest.view();
+        if (!isValidLiteralSubject(dest)) {
+            return Ok(!headers.only);
+        }
+        var allowed = !traceDestRouted(dest) && (!traceDestRaft(dest) || account == this.system);
+        if (allowed && this.isLeaf(conn)) {
+            let spoke = match (this.conns.get(borrow conn)) {
+                Some(c) => c.spoke,
+                null => false,
+            };
+            allowed = this.leafAllows(conn, dest, !spoke);
+        }
+        if (!allowed) {
+            return Ok(false);
+        }
+        var s = Vector<u8>.create();
+        if (!s.extend(subject).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.trace = Some(RouterTrace {
+            account: account,
+            dest: headers.dest,
+            only: headers.only,
+            accountName: Router.copyOf(this.names[account as usize].view().bytes()),
+            headers: headers.json,
+            size: message.length as u64,
+            ingress: Vector<u8>.create(),
+            events: Vector<u8>.create(),
+            ingressNs: wallNs(),
+            cid: conn,
+            name: this.linkName(conn),
+            subject: s,
+            error: Vector<u8>.create(),
+            kind: this.linkKind(conn),
+            hop: headers.hop,
+            hops: 0,
+            encoding: headers.encoding,
+        });
+        return Ok(true);
     }
 
     /// addEgressEvent for a client's subscription: its account when not the publisher's, its subject and queue.
@@ -4617,7 +4807,7 @@ public struct Router {
                 match (events[i].account) {
                     Some(a) => {
                         let reply: Vector<u8>? = Vector<u8>.create();
-                        this.publishIn(SYSTEM_CONN, a, events[i].subject.view(), reply, -1, body.view())?;
+                        this.publishIn(SYSTEM_CONN, a, events[i].subject.view(), reply, events[i].hdr, body.view())?;
                     }
                     null => { this.systemSend(events[i].subject.view(), body, true)?; }
                 }
@@ -5059,7 +5249,12 @@ public struct Router {
             if (!this.controlLater(SYS_TRACE_PUB, e.subject.view(), e.body.view()).isOk()) {
                 return Err(RouterError.NoMemory);
             }
-            match (this.deferred.push(DeferredEvent { subject: e.subject, body: e.body, account: e.account })) {
+            match (this.deferred.push(DeferredEvent {
+                subject: e.subject,
+                body: e.body,
+                account: e.account,
+                hdr: -1,
+            })) {
                 Ok() => {}
                 Err(_) => { return Err(RouterError.NoMemory); }
             }
@@ -6620,6 +6815,8 @@ public struct Router {
                     gwConfigured: false,
                     gwReplies: Vector<GwReply>.create(),
                     protocol: 0,
+                    traceable: false,
+                    gwServer: Vector<u8>.create(),
                     buf: Vector<u8>.create(),
                     live: true,
                     dirty: false,
@@ -6926,11 +7123,13 @@ public struct Router {
             Cmd.MqttRelease(account, clientId, id, answer) => {
                 let _ = answer.trySend(this.mqttRelease(account, clientId.view(), id));
             }
-            Cmd.GatewayUp(id, outbound, name, peer, configured, headers) => {
+            Cmd.GatewayUp(id, outbound, name, peer, configured, headers, traceInfo) => {
                 let linkHeaders = !this.noHeaders && headers;
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
                         c.headers = linkHeaders;
+                        c.traceable = traceInfo.proto >= 3;
+                        c.gwServer = traceInfo.serverName;
                         c.gwRemote.clear();
                         c.gwPeer.clear();
                         if (!c.gwRemote.extend(name.view()).isOk() || !c.gwPeer.extend(peer.view()).isOk()) {
@@ -6960,7 +7159,10 @@ public struct Router {
             Cmd.RouteUp(id, peer) => { this.routeUp(id, peer)?; }
             Cmd.LeafAbout(id, about) => {
                 match (this.conns.getMut(borrow id)) {
-                    Some(c) => { c.leafAbout = about; }
+                    Some(c) => {
+                        c.traceable = about.proto >= 3;
+                        c.leafAbout = about;
+                    }
                     null => {}
                 }
             }
@@ -7113,8 +7315,13 @@ public struct Router {
                         let gw = this.isGateway(id);
                         let given = replace(mut this.pendingOrigin, Vector<u8>.create());
                         this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
+                        // initMsgTrace: a traced message's ingress here, or the message is skipped.
+                        if (!this.traceRouted(id, a, subject.view(), hdr, message.view())?) {
+                            return Ok();
+                        }
                         // leafMsgAllowed: what a leaf may not send here is dropped.
                         if (leaf && !this.leafAllows(id, subject.view(), false)) {
+                            this.trace = null;
                             return Ok();
                         }
                         this.fromRoute = !leaf && !gw;
@@ -7140,8 +7347,17 @@ public struct Router {
                             Some(m) => m.view(),
                             null => subject.view(),
                         };
+                        // addSubjectMappingEvent, for a leaf's message.
+                        if (mappedSubject.isSome() && this.trace.isSome()) {
+                            var e = Vector<u8>.create();
+                            if (!mappingEvent(mut e, nowNs(), s).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                            this.traceEvent(borrow e)?;
+                        }
                         // A mapping whose weights left no destination: lost.
                         if (s.length == 0) {
+                            this.trace = null;
                             return Ok();
                         }
                         let ours = isGatewayReply(s) && this.gwHash.length > 0 && s[5..11] == this.gwHash.view();
@@ -7202,6 +7418,7 @@ public struct Router {
                         this.msgOrigin.clear();
                         this.routedQueues.clear();
                         done?;
+                        this.traceEnd()?;
                     }
                     null => {}
                 }

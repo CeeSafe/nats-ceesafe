@@ -3,6 +3,14 @@
 public const TRACE_DEST: StringView = "Nats-Trace-Dest";
 public const TRACE_ONLY: StringView = "Nats-Trace-Only";
 public const TRACE_ORIGIN_ACCOUNT: StringView = "Nats-Trace-Origin-Account";
+public const TRACE_HOP: StringView = "Nats-Trace-Hop";
+public const ACCEPT_ENCODING: StringView = "Accept-Encoding";
+/// getCompressionType: how the event is sent (Accept-Encoding): as it is, snappy, gzip, or as it is with
+/// "Content-Encoding: identity" for an encoding the server does not have.
+public const ENCODING_NONE: u8 = 0;
+public const ENCODING_SNAPPY: u8 = 1;
+public const ENCODING_GZIP: u8 = 2;
+public const ENCODING_IDENTITY: u8 = 3;
 /// MsgTraceDestDisabled: not a valid subject, so a message carrying it is not traced again.
 public const TRACE_DISABLED: StringView = "trace disabled";
 
@@ -15,6 +23,9 @@ public const KIND_LEAF: u64 = 4;
 public const NO_ECHO: StringView = "Not delivered because of no echo";
 public const SUB_DENY: StringView = "Not delivered because subscription denies this subject";
 public const CLIENT_CLOSED: StringView = "Not delivered because client is closed";
+public const ONLY_NO_SUPPORT: StringView = "Not delivered because remote does not support message tracing";
+public const NO_SUPPORT: StringView =
+    "Message delivered but remote does not support message tracing so no trace event generated from there";
 
 /// What genHeaderMapIfTraceHeadersPresent and initMsgTrace read from a message's header.
 public struct TraceHeaders {
@@ -26,6 +37,10 @@ public struct TraceHeaders {
     public external: bool;
     /// Nats-Trace-Origin-Account's value, empty if none.
     public origin: Vector<u8>;
+    /// Nats-Trace-Hop's value (the hop a route, gateway or leaf message came by), empty if none.
+    public hop: Vector<u8>;
+    /// Accept-Encoding's, as getCompressionType reads it.
+    public encoding: u8;
     /// The header as the event's request.header: each key and its values, keys in order.
     public json: Vector<u8>;
 }
@@ -42,6 +57,8 @@ public struct TraceStart {
     /// The subject a mapping picked (the "sm" event), and when.
     public mapped: Vector<u8>?;
     public mappedNs: u64;
+    /// How the event is sent (ENCODING_...).
+    public encoding: u8;
     /// The ingress error (a publish permission violation), empty if none.
     public error: Vector<u8>;
 }
@@ -184,12 +201,16 @@ public fn traceHeaders(hdr: Slice<u8>) -> Result<TraceHeaders?, AllocError> {
         only: false,
         external: !destFound && parentFound,
         origin: Vector<u8>.create(),
+        hop: Vector<u8>.create(),
+        encoding: ENCODING_NONE,
         json: Vector<u8>.create(),
     };
     // getHdrVal: a key's first value, the key as written.
     var destSet = false;
     var onlySet = false;
     var originSet = false;
+    var hopSet = false;
+    var encodingSet = false;
     for (p in 0..pairs.length) {
         let key = pairs[p].key.view();
         let value = pairs[p].value.view();
@@ -202,6 +223,12 @@ public fn traceHeaders(hdr: Slice<u8>) -> Result<TraceHeaders?, AllocError> {
         } else if (!originSet && key == TRACE_ORIGIN_ACCOUNT.bytes()) {
             originSet = true;
             t.origin.extend(value)?;
+        } else if (!hopSet && key == TRACE_HOP.bytes()) {
+            hopSet = true;
+            t.hop.extend(value)?;
+        } else if (!encodingSet && key == ACCEPT_ENCODING.bytes()) {
+            encodingSet = true;
+            t.encoding = encodingOf(value);
         }
     }
     if (t.external) {
@@ -389,6 +416,95 @@ public fn egressEvent(
 
 /// IsValidPublishSubject, the prefixes allowedToPublishOnMsgTraceDest refuses whatever the permissions ($GR. and
 /// _GR_., and $NRG. outside the system account) left to the caller.
+fn containsLower(value: Slice<u8>, word: StringView) -> bool {
+    let w = word.bytes();
+    if (value.length < w.length) {
+        return false;
+    }
+    for (i in 0..value.length - w.length + 1) {
+        if (lowerEquals(value[i..i + w.length], word)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// getCompressionType.
+fn encodingOf(value: Slice<u8>) -> u8 {
+    if (containsLower(value, "snappy") || containsLower(value, "s2")) {
+        return ENCODING_SNAPPY;
+    }
+    if (containsLower(value, "gzip")) {
+        return ENCODING_GZIP;
+    }
+    return ENCODING_IDENTITY;
+}
+
+/// The CRC-32 (IEEE) a gzip member ends with.
+fn crc32Ieee(data: Slice<u8>) -> u32 {
+    var c: u32 = 0xFFFFFFFF;
+    for (i in 0..data.length) {
+        c = c ^ (data[i] as u32);
+        for (k in 0..8) {
+            let low = c & 1;
+            c = c >> 1;
+            if (low != 0) {
+                c = c ^ 0xEDB88320;
+            }
+        }
+    }
+    return ~c;
+}
+
+fn pushLe32(out: borrow mut Vector<u8>, v: u32) -> Result<void, AllocError> {
+    for (k in 0..4) {
+        out.push(truncate<u8>(v >> (8 * truncate<u32>(k))))?;
+    }
+    return Ok();
+}
+
+/// The event as sendInternalAccountSysMsg sends it (the send loop's optional compression): `out` gets the header,
+/// if any (Content-Encoding), then the body; the header's size is returned, -1 for none.
+public fn traceEncoded(body: Slice<u8>, encoding: u8, out: borrow mut Vector<u8>) -> Result<i64, AllocError> {
+    out.clear();
+    if (encoding == ENCODING_NONE || body.length == 0) {
+        out.extend(body)?;
+        return Ok(-1);
+    }
+    let name = if (encoding == ENCODING_SNAPPY) "snappy" else if (encoding == ENCODING_GZIP) "gzip" else "identity";
+    out.extend("NATS/1.0\r\nContent-Encoding: ".bytes())?;
+    out.extend(name.bytes())?;
+    out.extend("\r\n\r\n".bytes())?;
+    let size = out.length;
+    if (encoding == ENCODING_SNAPPY) {
+        if (!snappyStream(body, out).isOk()) {
+            return Err(AllocError.OutOfMemory);
+        }
+    } else if (encoding == ENCODING_GZIP) {
+        // gzip.NewWriter's header (no name, time 0, unknown system), a deflate stream, its CRC-32 and size.
+        out.extend([0x1Fu8, 0x8Bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8][..])?;
+        let packed = deflateMessage(body)?;
+        out.extend(packed.view())?;
+        out.extend(INFLATE_TAIL[..])?;
+        pushLe32(out, crc32Ieee(body))?;
+        pushLe32(out, truncate<u32>(body.length))?;
+    } else {
+        out.extend(body)?;
+    }
+    return Ok(truncate<i64>(size));
+}
+
+/// MsgTraceEvent's hops (omitempty), after the request.
+public fn traceHops(out: borrow mut Vector<u8>, hops: u64) -> Result<void, AllocError> {
+    if (hops > 0) {
+        out.extend(",\"hops\":".bytes())?;
+        var n = String.create();
+        n.appendNumber(hops)?;
+        out.extend(n.view().bytes())?;
+    }
+    return Ok();
+}
+
 public fn traceDestRouted(dest: Slice<u8>) -> bool {
     let a = "$GR.".bytes();
     let b = "_GR_.".bytes();

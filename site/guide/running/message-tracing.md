@@ -28,7 +28,9 @@ A subscriber to `my.trace` gets one event for the message:
 |---|---|
 | `Nats-Trace-Dest` | Where the event goes. It must be a valid subject without wildcards that the publisher may publish to; `trace disabled` turns tracing off. |
 | `Nats-Trace-Only` | `1`, `true` or `on` (any case): the message is traced but not delivered. Without `Nats-Trace-Dest`, such a message is dropped. |
-| `Nats-Trace-Origin-Account` | Set by servers on their links. A client that sends it gets no trace, and an `[ERR]` line is logged. |
+| `Accept-Encoding` | `gzip`, or `snappy` or `s2`: the event is sent compressed, with a `Content-Encoding` header. Any other value: sent as it is, with `Content-Encoding: identity`. |
+| `Nats-Trace-Hop` | Set by servers on their links: which route, gateway or leaf node the message came by. |
+| `Nats-Trace-Origin-Account` | Set by older servers on their links. A client that sends it gets no trace, and an `[ERR]` line is logged. |
 
 ## Events
 
@@ -36,7 +38,7 @@ A subscriber to `my.trace` gets one event for the message:
 |---|---|
 | `in` | The message came in: the connection, its account and the subject, with the error if it was refused (a publish permission violation, the maximum payload). |
 | `sm` | A [subject mapping](/reference/configuration) changed the subject. |
-| `eg` | A subscription got the message, or did not: `error` says why (no echo, the subscription denies the subject, the connection is closed). `acc` is set when the subscriber's account is not the publisher's. |
+| `eg` | A subscription, route, gateway or leaf node got the message, or did not: `error` says why (no echo, the subscription denies the subject, the connection is closed, the remote server does not trace). `acc` is set when the subscriber's account is not the publisher's. A route's, gateway's or leaf node's has the `hop` it was sent as. |
 | `se` | A stream export took the message to another account. |
 | `si` | A service import took the message to another account. |
 
@@ -47,8 +49,19 @@ trace-only message goes no further, and a delivered one goes on untraced, its `N
 The event's `ts` times are in the server's local time zone, and the server object is that of the server's other
 system messages.
 
+## Across servers
+
+A traced message that goes over a route, gateway or leaf node carries a `Nats-Trace-Hop` header: `1`, `2` and so on
+for each link it left a server by, and `1.1` for the first link the server at hop `1` sent it on. Each server it
+reaches sends an event of its own to the same subject, in the account it reached: its `in` event names the link it
+came by, and its request's header has the hop. The first server's event counts its links in `hops`. A trace-only
+message still goes over the links, and each server traces it without delivering it.
+
+nats-ceesafe announces protocol 3 on its routes, gateways and leaf nodes, as nats-server does, and traces with
+nats-server on either side. A server that announces less does not trace: a trace-only message is not sent to it (its
+`eg` event says so), and any other is sent with an `eg` error saying there will be no event from there.
+
 ## Not yet
 
-Message tracing works on one server. Through routes, gateways and leaf nodes (the `Nats-Trace-Hop` header and the
-remote servers' events), into JetStream streams (the `js` event), the accounts' `msg_trace` (a `traceparent` header
-alone, sampling) and `allow_trace` are not done yet: see [Not supported](/reference/not-supported).
+Tracing into JetStream streams (the `js` event), the accounts' `msg_trace` (a `traceparent` header alone, sampling)
+and `allow_trace` are not done yet: see [Not supported](/reference/not-supported).
