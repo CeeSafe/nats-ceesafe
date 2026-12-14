@@ -171,7 +171,7 @@ Each entry in a `users` list (in `authorization` or in an account) is a map.
 | `pass` / `password` | string | The password, in clear or as a bcrypt hash. |
 | `nkey` | string | A user public nkey (it starts with `U`). An nkey user takes no name or password. |
 | `permissions` / `permission` | map | The user's [permissions](#permissions). |
-| `allowed_connection_types` / `connection_types` / `clients` | | **Refused.** |
+| `allowed_connection_types` / `connection_types` / `clients` | string or list | The connections the user may log in on: `STANDARD`, `WEBSOCKET`, `MQTT`, `MQTT_WS`, `LEAFNODE`, `LEAFNODE_WS`, `IN_PROCESS`, in any case. Not given: any. See [Connection types](/guide/security/authentication#connection-types). |
 | `proxy_required` | | **Refused.** |
 
 Any other key is an error.

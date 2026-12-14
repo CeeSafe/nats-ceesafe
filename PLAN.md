@@ -5493,6 +5493,38 @@ authorization; unknown fields in an account, a user and gateway authorization). 
 gains the nkeys case. Every conformance suite CI runs, differing 0. Docs: authentication, configuration,
 not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 62: allowed_connection_types.** A user's `allowed_connection_types` (or `connection_types`, `clients`) is
+taken as nats-server takes it: one string or a list, upper-cased, `STANDARD`, `WEBSOCKET`, `MQTT`, `MQTT_WS`,
+`LEAFNODE`, `LEAFNODE_WS` and `IN_PROCESS`. A type it does not know is `invalid connection types ["FOO"]`, and a
+value that is not a string is `error parsing allowed connection types: unsupported type ...`.
+- The check (connectionTypeAllowed) follows identify, for a client (the reader knows NATS, WebSocket, MQTT and MQTT
+  over WebSocket apart), a leaf logging in as a configured user, and a reload. A refusal is an authorization
+  violation. Leaf users in `leafnodes { authorization }` are not checked, as in nats-server.
+- The reload compares the types when it decides whether the auth callout's inputs changed.
+- With `no_auth_user`, a client may start without a CONNECT (parser.go): its first operation logs it in as that user,
+  with the default options, when the user is a named one whose types allow the connection. It was refused before.
+  The implicit CONNECT sends no `+OK` and adds nothing to the log prefix.
+- A refusal by no_auth_user names that user in its error line and event (nats-server copies the name into the
+  client's options).
+
+Older differences the probe showed, fixed on the way:
+- A reload that refuses a connected client logs nats-server's `[ERR] ... authentication error - User "a"` before its
+  `-ERR`. The client closes as `Authentication Failure` (was `Read Error`), and the reload's last line follows the
+  close and its events. ConnLog gains an `early` line, logged before what is sent next or the closing line.
+- A WebSocket client refused at login logs `read error: authentication error` after its closing line
+  (wsReadAndParse's error in readLoop).
+- A client refused before any CONNECT gets no `$SYS.ACCOUNT.CLIENT.AUTH.ERR` event: nats-server sends that one only
+  from processClientOrLeafAuthentication. A connected client's event goes to its own account (was `$G`).
+
+**Checked:** `release/conntypes.py` (new) against nats-server, 16 cases: types over NATS, WebSocket, MQTT and leaf
+logins, the aliases, no_auth_user with and without a CONNECT, an account's user, the three config errors, three
+reloads. Two cases change from run to run on both servers (the order of an event's trace beside a closing or read
+error line); each matched on a rerun. MQTT's connection log lines are left out (not done, not-supported.md).
+`callout.py` 23/24 (the known map-order case), `reloadlines.py` 12/0, `conferr.py` 73/0. Unit tests
+`connectionTypesParse` and `connectionTypesDecideLogins`. Every conformance suite CI runs, differing 0. Docs:
+authentication (connection types, no_auth_user without CONNECT), configuration, not-supported. Check, fmt, the unit
+tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

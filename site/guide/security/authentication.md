@@ -73,9 +73,40 @@ authorization {
 }
 ```
 
-Each entry takes `user` (or `username`), `password` (or `pass`), `permissions` (or `permission`) and `nkey`. Any
-other key is refused at startup. In particular `allowed_connection_types` (and its aliases `connection_types` and
-`clients`) and `proxy_required` are refused as not supported yet.
+Each entry takes `user` (or `username`), `password` (or `pass`), `permissions` (or `permission`), `nkey` and
+`allowed_connection_types` (see below). `proxy_required` is refused as not supported yet; any other key is an
+unknown field.
+
+### Connection types
+
+`allowed_connection_types` (or its aliases `connection_types` and `clients`) limits the connections a user may log
+in on. It is one type or a list of them, in any case:
+
+| Type | The connection |
+|---|---|
+| `STANDARD` | a NATS client on the client port |
+| `WEBSOCKET` | a NATS client on the WebSocket port |
+| `MQTT` | an MQTT client on the MQTT port |
+| `MQTT_WS` | an MQTT client over WebSocket |
+| `LEAFNODE` | a leaf node that logs in as this user on the leaf node port |
+| `LEAFNODE_WS` | the same, over WebSocket |
+| `IN_PROCESS` | accepted, as nats-server does; this server has no in-process connections |
+
+```text
+authorization {
+  users: [
+    { user: browser, password: "pw", allowed_connection_types: [WEBSOCKET] }
+    { user: sensors, password: "pw", allowed_connection_types: [MQTT, MQTT_WS] }
+  ]
+}
+```
+
+- A user without the list may log in on any connection.
+- A login on another kind of connection is refused as an authorization violation (`authentication error - User
+  "browser"`), as a wrong password is. The same applies to the `no_auth_user` and on a reload, which closes the
+  clients whose user no longer allows their connection.
+- A type nats-server does not know stops the start: `invalid connection types ["FOO"]`.
+- The users of `leafnodes { authorization { users } }` are not checked against types, as in nats-server.
 
 User names must be unique across the whole configuration, including the users of every account
 (`Duplicate user "orders" detected`).
@@ -161,6 +192,9 @@ authorization {
 - With a `no_auth_user`, the first `INFO` leaves out `auth_required`, so that clients connect without asking for
   credentials. `CONNECT` is still checked.
 - The `no_auth_user` may be an nkey user. The anonymous client then gets that user without signing anything.
+- A client may then start without a `CONNECT`, as `telnet` does: its first `PING` or `PUB` logs it in as the
+  `no_auth_user`, with nats-server's default options (verbose and pedantic on). This needs a user name (not an nkey)
+  whose [connection types](#connection-types) allow the connection.
 - As in nats-server, a `no_auth_user` whose password is a bcrypt hash does not work: the server compares the stored
   hash with itself, which fails, and the client is refused. Give the anonymous user a plain password.
 
@@ -239,7 +273,6 @@ These are refused at startup, with an error that names them:
 | Option | Error |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
-| a user's `allowed_connection_types`, `connection_types`, `clients` | `user 'allowed_connection_types' is not supported yet` |
 | a user's `proxy_required` | `user 'proxy_required' is not supported yet` |
 | `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |
 | an account's `nkey` | `account 'nkey' is not supported yet` |

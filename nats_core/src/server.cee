@@ -945,6 +945,7 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
                 nkey: copyText(u.nkey.view()),
                 permissions: permissions,
                 account: u.account,
+                connectionTypes: copyTexts(borrow u.connectionTypes)?,
             },
         )) {
             Ok() => {}
@@ -1448,6 +1449,11 @@ struct Session {
     mqtt: bool;
     /// The auth callout authorized it.
     byCallout: bool;
+    /// An MQTT client over WebSocket (its connection type is MQTT_WS).
+    mqttWs: bool;
+    /// The CONNECT being handled is no_auth_user's stand-in for one the client did not send: no +OK, and the
+    /// client's details are not added to its log prefix.
+    implicitConnect: bool;
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -1622,10 +1628,24 @@ async fn handle(
                 let nkey = o.nkey.view().bytes();
                 let sig = o.sig.view().bytes();
                 let jwt = o.jwt.view().bytes();
-                let configured = if (needsBcrypt) await Async.blocking(
+                let found = if (needsBcrypt) await Async.blocking(
                     () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
                 )
                     else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
+                // A client that gave no credentials takes no_auth_user's name (or nkey), as nats-server copies it
+                // into the client's options: a refusal names it.
+                var shownUser = copyText(o.user.view());
+                var shownNkey = copyText(o.nkey.view());
+                if (user.length == 0 && nkey.length == 0 && jwt.length == 0 && token.length == 0) {
+                    match (borrow found) {
+                        Identity.ListedUser(i) => {
+                            shownUser = copyText(auth.users[*i].user.view());
+                            shownNkey = copyText(auth.users[*i].nkey.view());
+                        }
+                        _ => {}
+                    }
+                }
+                let configured = allowedOn(auth, found, clientKind(session));
                 // auth_callout (callout.cee): the service decides in place of the configuration, unless the user is
                 // one of its own, or of an account it does not cover.
                 var outcome = CalloutOutcome.Skipped;
@@ -1719,21 +1739,28 @@ async fn handle(
                             ),
                         )?;
                         await flush(session, commands, answer)?;
-                        let failed = authErrorLine(nkey, user, jwt, token);
+                        let failed = authErrorLine(shownNkey.view().bytes(), shownUser.view().bytes(), jwt, token);
                         await connLine(borrow shared.logger, clog, "[ERR] ", failed.view());
                         violation(out, pending);
+                        var late = String.create();
+                        if (session.cookies.isSome()) {
+                            // wsReadAndParse's error: readLoop logs it once the connection is closed.
+                            late = clog.line("[ERR] ", "read error: authentication error".bytes());
+                        }
                         if (afterRefusal.view().length() > 0) {
-                            var late = copyText("[WRN] ");
+                            let _ = late.append("[WRN] ");
                             let _ = late.append(afterRefusal.view());
                             let _ = late.append("\n");
                             if (afterDelsub.view() != " ") {
                                 let _ = late.append(afterDelsub.view());
                             }
+                        }
+                        if (late.view().length() > 0) {
                             clog.setLate(late.view());
                         }
                         session.closeReason = CLOSED_AUTH_VIOLATION;
                         let _ = session.refusedUser.extend(
-                            if (o.nkey.view().length() > 0) o.nkey.view().bytes() else o.user.view().bytes(),
+                            if (shownNkey.view().length() > 0) shownNkey.view().bytes() else shownUser.view().bytes(),
                         );
                         return Ok(Next.End);
                     }
@@ -1824,7 +1851,9 @@ async fn handle(
                 // c.opts' user when the CONNECT gave none: a no_auth_user's (or a certificate's) name.
                 let bare = o.user.view().length() == 0 && o.nkey.view().length() == 0 && o.jwt.view().length() == 0;
                 let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
-                clog.connected(borrow o, account, jwtKey, authName, session.nameIsNkey);
+                if (!session.implicitConnect) {
+                    clog.connected(borrow o, account, jwtKey, authName, session.nameIsNkey);
+                }
             }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
@@ -1897,7 +1926,7 @@ async fn handle(
                 session.closeReason = CLOSED_NO_RESPONDERS_HEADERS;
                 return Ok(Next.End);
             }
-            if (session.verbose) {
+            if (session.verbose && !session.implicitConnect) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "+OK\r\n");
             }
@@ -2079,6 +2108,16 @@ async fn handle(
     return Ok(Next.Go);
 }
 
+/// connectionTypeAllowed's type for a client: STANDARD, WEBSOCKET, MQTT or MQTT_WS.
+fn clientKind(session: borrow Session) -> StringView => if (session.mqtt) (if (session.mqttWs) "MQTT_WS" else "MQTT")
+    else if (session.cookies.isSome()) "WEBSOCKET"
+    else "STANDARD";
+
+/// The reader's client: a NATS one, an MQTT one, or an MQTT one over WebSocket.
+const NOT_MQTT: u8 = 0;
+const MQTT_PLAIN: u8 = 1;
+const MQTT_OVER_WS: u8 = 2;
+
 async fn reader(
     stream: (borrow AsyncTcpStream)?,
     inbound: (borrow Channel<Vector<u8>>)?,
@@ -2097,10 +2136,11 @@ async fn reader(
     connected: borrow Channel<u64>,
     ws: borrow (WsConn?),
     endReason: borrow Arc<AtomicU64>,
-    mqtt: bool,
+    mqttKind: u8,
     clog: borrow ConnLog,
 ) -> Result<void, ServeError> {
     let isWs = ws.isSome();
+    let mqtt = mqttKind != NOT_MQTT;
     var parser = Parser.create();
     // The settings in force; a reload moves the generation, and the reader then takes the new ones (max_payload
     // applies to existing clients, as nats-server's maxPayloadOption does).
@@ -2137,6 +2177,8 @@ async fn reader(
             null => null,
         },
         mqtt: mqtt,
+        mqttWs: mqttKind == MQTT_OVER_WS,
+        implicitConnect: false,
         byCallout: false,
     };
     var buf = Vector<u8>.create();
@@ -2201,6 +2243,42 @@ async fn reader(
         while (at < n && !ending) {
             // nats-server, at the start of each operation while it awaits auth: anything but CONNECT is a violation.
             let first = buf[at];
+            if (settings.get().authRequired && !session.connected && parser.atStart() && first != 67u8 &&
+                first != 99u8 && !mqtt && bareLogin(borrow settings.get().auth, clientKind(session))) {
+                // parser.go: when no_auth_user names a user who may connect this way, a first operation that is not
+                // CONNECT authenticates as a CONNECT with no options would (nothing traced).
+                var empty = Vector<u8>.create();
+                if (!empty.extend("{}".bytes()).isOk()) {
+                    return Err(ServeError.NoMemory);
+                }
+                session.implicitConnect = true;
+                let next = await handle(
+                    Op.Connect(empty),
+                    mut session,
+                    mut parser,
+                    shared,
+                    settings.get(),
+                    clientIp,
+                    nonce,
+                    commands,
+                    answer,
+                    out,
+                    pending,
+                    pingsOut,
+                    rttStart,
+                    connected,
+                    permits,
+                    clog,
+                )?;
+                session.implicitConnect = false;
+                match (next) {
+                    Next.Go => {}
+                    Next.End => {
+                        ending = true;
+                        break;
+                    }
+                }
+            }
             if (settings.get().authRequired && !session.connected &&
                 parser.atStart() && first != 67u8 && first != 99u8) {
                 await flush(mut session, commands, answer)?;
@@ -2981,7 +3059,7 @@ async fn readAndWrite(
                                 connected,
                                 ws,
                                 endReason,
-                                false,
+                                NOT_MQTT,
                                 clog,
                             ),
                         );
@@ -3026,7 +3104,7 @@ async fn readAndWrite(
                                         connected,
                                         ws,
                                         endReason,
-                                        false,
+                                        NOT_MQTT,
                                         clog,
                                     ),
                                 );
@@ -3087,7 +3165,7 @@ async fn readAndWrite(
                         connected,
                         ws,
                         endReason,
-                        false,
+                        NOT_MQTT,
                         clog,
                     ),
                 );
@@ -3117,7 +3195,7 @@ async fn readAndWrite(
                                 connected,
                                 ws,
                                 endReason,
-                                false,
+                                NOT_MQTT,
                                 clog,
                             ),
                         );

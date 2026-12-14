@@ -855,7 +855,8 @@ struct Conn {
     /// The JWT a refused CONNECT offered, for its disconnect event.
     refusedJwt: Vector<u8>;
     byCallout: bool;
-    /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's.
+    /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's (NO_SYSTEM: a
+    /// connected client's own account, else none).
     eventAccount: u32;
     /// A route to another server of the cluster (its sids are the remote interest it sent), and that server.
     route: bool;
@@ -1912,10 +1913,12 @@ public struct Router {
             var moved = false;
             var who = Identity.Unrestricted;
             var byCallout = false;
+            var kind = "STANDARD";
             match (this.conns.get(borrow id)) {
                 Some(c) => {
                     account = c.account;
                     byCallout = c.byCallout;
+                    kind = connectionTypeOf(c);
                     match (borrow c.credentials) {
                         Some(cr) => {
                             moved = if (byCallout) false else movedAway(auth, cr, account);
@@ -1927,9 +1930,10 @@ public struct Router {
                                 let sig = cr.sig.view();
                                 let nonce = cr.nonce.view();
                                 let jwt = cr.jwt.view();
-                                who = if (needsBcrypt) await Async.blocking(
+                                let found = if (needsBcrypt) await Async.blocking(
                                     () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
                                 ) else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
+                                who = allowedOn(auth, found, kind);
                             }
                         }
                         null => {}
@@ -1952,12 +1956,27 @@ public struct Router {
             }
             let permissions: Permissions? = match (who) {
                 Identity.Denied => {
-                    match (this.conns.getMut(borrow id)) {
-                        Some(c) => { c.closeReason = CLOSED_AUTH_VIOLATION; }
+                    // reloadAuthorization's authViolation: its error line (before what the writer sends next), the
+                    // -ERR, and the close; the reload's last line waits for it (reloadClosing).
+                    match (this.conns.get(borrow id)) {
+                        Some(c) => {
+                            match (borrow c.log, borrow c.credentials) {
+                                (Some(l), Some(cr)) => {
+                                    let text = authErrorLine(
+                                        cr.nkey.view().bytes(), cr.user.view().bytes(), cr.jwt.view().bytes(),
+                                        cr.token.view().bytes(),
+                                    );
+                                    l.get().setEarly(l.get().line("[ERR] ", text.view()).view());
+                                }
+                                _ => {}
+                            }
+                        }
                         null => {}
                     }
-                    this.sendLine(id, "-ERR 'Authorization Violation'\r\n".bytes())?;
-                    this.closeAfterFlush(id)?;
+                    if (!this.reloadClosing.push(id).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.endClient(id, "-ERR 'Authorization Violation'\r\n", CLOSED_AUTH_VIOLATION)?;
                     continue;
                 }
                 Identity.Unrestricted => null,
@@ -4601,7 +4620,8 @@ public struct Router {
     /// sendAccountAuthErrorEvent: $SYS.ACCOUNT.CLIENT.AUTH.ERR in the client's account (an auth callout's account
     /// when the callout refused it), traced as the account's internal client.
     fn accountAuthErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>) -> Result<void, RouterError> {
-        let target = c.eventAccount;
+        // processClientOrLeafAuthentication sends it, to c.acc: a client refused before any CONNECT gets none.
+        let target = if (c.eventAccount != NO_SYSTEM) c.eventAccount else if (c.connected) c.account else NO_SYSTEM;
         if ((target as usize) >= this.names.length) {
             return Ok();
         }
@@ -6193,7 +6213,7 @@ public struct Router {
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
                     byCallout: false,
-                    eventAccount: 0,
+                    eventAccount: NO_SYSTEM,
                     route: false,
                     peer: null,
                     poolIdx: 0,
@@ -6336,8 +6356,9 @@ public struct Router {
             Cmd.Unsub(id, sid, max) => { this.unsubscribe(id, sid.view(), max); }
             Cmd.Gone(id, reason, user) => { this.forget(id, reason, user)?; }
             Cmd.Finished(id) => {
-                this.reloadGone(id)?;
+                // Its held events leave before a reload's last line, as nats-server's queue sends them first.
                 this.releaseHeld(id)?;
+                this.reloadGone(id)?;
             }
             Cmd.Unregistered(info) => { this.keepClosedRecord(info); }
             Cmd.Refused(id, o) => {
@@ -8506,3 +8527,9 @@ fn replaceFirstField(json: Slice<u8>, key: Slice<u8>, field: Slice<u8>) -> Vecto
     }
     return out;
 }
+
+/// connectionTypeAllowed's type for a connection.
+fn connectionTypeOf(c: borrow Conn) -> StringView<static> => if (c.leaf) (if (c.ws) "LEAFNODE_WS" else "LEAFNODE")
+    else if (c.mqtt) (if (c.ws) "MQTT_WS" else "MQTT")
+    else if (c.ws) "WEBSOCKET"
+    else "STANDARD";
