@@ -780,6 +780,7 @@ fn clusterBlock(
         ConfValue.Map(m) => m,
         _ => { return Err(configError("Expected map to define cluster, got ", goTypeOf(v), "")); }
     };
+    var topPermissions = false;
     for (i in 0..m.length()) {
         let key = lowerKey(m.keyAt(i));
         let k = key.view();
@@ -800,30 +801,27 @@ fn clusterBlock(
         } else if (k == "host" || k == "net") {
             options.cluster.host = textValue(value, k)?;
         } else if (k == "authorization") {
-            let block = match (value) {
-                ConfValue.Map(b) => b,
-                _ => { return Err(configError("Expected map to define authorization", "", "")); }
-            };
-            for (a in 0..block.length()) {
-                let ak = lowerKey(block.keyAt(a));
-                if (ak.view() == "user" || ak.view() == "username") {
-                    options.cluster.user = textValue(block.valueAt(a), "user")?;
-                } else if (ak.view() == "password" || ak.view() == "pass") {
-                    options.cluster.pass = textValue(block.valueAt(a), "password")?;
-                } else if (ak.view() == "users") {
-                    return Err(configError("Cluster authorization does not allow multiple users", "", ""));
-                } else if (ak.view() == "token") {
-                    return Err(configError("Cluster authorization does not support tokens", "", ""));
-                } else if (ak.view() == "timeout") {
-                    // the route's auth timeout: routes here are not timed yet, but /varz reports it
-                    options.cluster.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "")?;
-                } else if (authorizationKey(ak.view())) {
-                    return Err(
-                        configError("cluster authorization's ", q(block.keyAt(a)).view(), " is not supported yet"),
+            let auth = linkAuthorization(value, "Cluster")?;
+            options.cluster.user = auth.user;
+            options.cluster.pass = auth.pass;
+            options.cluster.authTimeoutMs = auth.timeoutMs;
+            match (auth.permissions) {
+                Some(p) => {
+                    clusterPermSubjects(borrow p.publish.allow, "cluster import allow: ")?;
+                    clusterPermSubjects(borrow p.publish.deny, "cluster import deny: ")?;
+                    clusterPermSubjects(borrow p.subscribe.allow, "cluster export allow: ")?;
+                    clusterPermSubjects(borrow p.subscribe.deny, "cluster export deny: ")?;
+                    fieldWarning(
+                        mut warnings,
+                        m.keyAt(i),
+                        "setting \"permissions\" within cluster authorization block is deprecated",
                     );
-                } else {
-                    return Err(configError("unknown field ", q(block.keyAt(a)).view(), ""));
+                    // The cluster block's own permissions win, before or after this.
+                    if (!topPermissions) {
+                        options.cluster.permissions = p;
+                    }
                 }
+                null => {}
             }
         } else if (k == "routes") {
             match (value) {
@@ -903,6 +901,7 @@ fn clusterBlock(
             clusterPermSubjects(borrow p.subscribe.allow, "cluster export allow: ")?;
             clusterPermSubjects(borrow p.subscribe.deny, "cluster export deny: ")?;
             options.cluster.permissions = p;
+            topPermissions = true;
         } else if (k == "write_deadline") {
             options.cluster.writeDeadlineMs = durationMs(value, k, mut warnings)?;
         } else if (k == "write_timeout") {
@@ -915,6 +914,61 @@ fn clusterBlock(
 }
 
 /// checkClusterPermissionSubjects: each subject valid, without a queue, the error after `prefix`.
+/// A cluster's or gateway's authorization block, read as parseAuthorization reads any (its keys all known), then
+/// refused as parseCluster and parseGateway refuse it: users, then a token, then a callout.
+struct LinkAuth {
+    user: String;
+    pass: String;
+    timeoutMs: u64;
+    permissions: Permissions?;
+}
+
+fn linkAuthorization(v: borrow ConfValue, kind: StringView) -> Result<LinkAuth, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(b) => b,
+        _ => { return Err(configError("Expected map to define authorization", "", "")); }
+    };
+    var auth = LinkAuth { user: String.create(), pass: String.create(), timeoutMs: 0, permissions: null };
+    var users = false;
+    var token = false;
+    var callout = false;
+    for (a in 0..block.length()) {
+        let ak = lowerKey(block.keyAt(a));
+        let k = ak.view();
+        let value = block.valueAt(a);
+        if (k == "user" || k == "username") {
+            auth.user = textValue(value, "user")?;
+        } else if (k == "pass" || k == "password") {
+            auth.pass = textValue(value, "password")?;
+        } else if (k == "token") {
+            token = textValue(value, "token")?.view().length() > 0;
+        } else if (k == "timeout") {
+            auth.timeoutMs = authTimeoutMsOf(value, "")?;
+        } else if (k == "users") {
+            users = true;
+        } else if (k == "default_permission" || k == "default_permissions" || k == "permissions") {
+            auth.permissions = Some(userPermissions(value)?);
+        } else if (k == "auth_callout" || k == "auth_hook") {
+            let _ = calloutBlock(value)?;
+            callout = true;
+        } else if (k == "proxy_required") {
+            let _ = goBool(value)?;
+        } else if (!block.usedAt(a)) {
+            return Err(configError("unknown field ", q(block.keyAt(a)).view(), ""));
+        }
+    }
+    if (users) {
+        return Err(configError(kind, " authorization does not allow multiple users", ""));
+    }
+    if (token) {
+        return Err(configError(kind, " authorization does not support tokens", ""));
+    }
+    if (callout) {
+        return Err(configError(kind, " authorization does not support callouts", ""));
+    }
+    return Ok(auth);
+}
+
 fn clusterPermSubjects(list: borrow Vector<String>?, prefix: StringView) -> Result<void, ConfError> {
     match (list) {
         Some(items) => {
@@ -1685,6 +1739,16 @@ fn pinnedName(entry: StringView) -> String {
 /// processConfigFileLine for each top-level key, in the file's order.
 public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions) -> Result<ConfigReport, ConfError> {
     var report = ConfigReport { warnings: Vector<String>.create() };
+    applyConfigWarned(config, options, mut report)?;
+    return Ok(report);
+}
+
+/// applyConfig keeping the warnings found before an error: nats-server's processErr writes them before it.
+public fn applyConfigWarned(
+    config: borrow ConfMap,
+    options: borrow mut ServerOptions,
+    report: borrow mut ConfigReport,
+) -> Result<void, ConfError> {
     for (i in 0..config.length()) {
         let key = lowerKey(config.keyAt(i));
         let k = key.view();
@@ -1909,7 +1973,7 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
         }
         null => {}
     }
-    return Ok(report);
+    return Ok();
 }
 
 /// The largest max_payload this server takes (64 MiB).
@@ -2094,30 +2158,11 @@ fn gatewayBlock(
             let _ = routeTlsConfigs(borrow o)?;
             options.gateway.tls = o;
         } else if (k == "authorization") {
-            let block = match (value) {
-                ConfValue.Map(b) => b,
-                _ => { return Err(configError("Expected map to define authorization", "", "")); }
-            };
-            for (a in 0..block.length()) {
-                let ak = lowerKey(block.keyAt(a));
-                if (ak.view() == "user" || ak.view() == "username") {
-                    options.gateway.user = textValue(block.valueAt(a), "user")?;
-                } else if (ak.view() == "password" || ak.view() == "pass") {
-                    options.gateway.pass = textValue(block.valueAt(a), "password")?;
-                } else if (ak.view() == "users") {
-                    return Err(configError("Gateway authorization does not allow multiple users", "", ""));
-                } else if (ak.view() == "token") {
-                    return Err(configError("Gateway authorization does not support tokens", "", ""));
-                } else if (ak.view() == "timeout") {
-                    options.gateway.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "")?;
-                } else if (authorizationKey(ak.view())) {
-                    return Err(
-                        configError("gateway authorization's ", q(block.keyAt(a)).view(), " is not supported yet"),
-                    );
-                } else {
-                    return Err(configError("unknown field ", q(block.keyAt(a)).view(), ""));
-                }
-            }
+            // A gateway takes the user, password and timeout; permissions and proxy_required are parsed, not used.
+            let auth = linkAuthorization(value, "Gateway")?;
+            options.gateway.user = auth.user;
+            options.gateway.pass = auth.pass;
+            options.gateway.authTimeoutMs = auth.timeoutMs;
         } else if (k == "gateways") {
             let list = match (value) {
                 ConfValue.Array(l) => l,

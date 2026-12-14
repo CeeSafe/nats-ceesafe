@@ -5599,6 +5599,25 @@ proxy_required; raw CONNECTs (no sig, bad base64, standard and raw URL base64 of
 Unit test leafAuthorizationNkey. `proxies.py`, `conferr.py`; every conformance suite CI runs, differing 0. Docs: leaf
 nodes, configuration, authentication, not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 66: cluster and gateway authorization keys.** The `authorization` blocks of `cluster` and `gateway` are read as
+parseAuthorization reads any (every key it knows), then refused as parseCluster and parseGateway refuse them: users,
+then a token, then a callout (`... authorization does not support callouts`, after the callout block's own checks).
+- cluster: `permissions` / `default_permissions` set the route permissions (checkClusterPermissionSubjects; responses
+  ignored), with the warning `invalid use of field "authorization": setting "permissions" within cluster
+  authorization block is deprecated`; the cluster block's own `permissions` win, before or after it.
+- gateway: `permissions` and `proxy_required` are read and not used, as in nats-server; `proxy_required` has no
+  effect on routes either.
+- A configuration error now writes the warnings found before it first, as processErr does (`nats-ceesafe: x.conf:
+  <warning>` then `x.conf: <error>`).
+
+**Checked:** `release/linkauth.py` (new): two-server clusters of each kind, messages each way on foo, bar and baz
+under import/export, publish/subscribe deny, allow_responses, default_permissions, the block's own permissions after,
+proxy_required, the errors; gateway pairs with permissions, proxy_required and the errors. 14 of 15 the same; the
+other is a bad subject in the block's permissions, where nats-server writes the deprecation warning before the error
+(kept, in differences.md). Unit test linkAuthorizationKeys. `conferr.py`; every conformance suite CI runs, differing
+0. Docs: routes, gateways, configuration, authentication, not-supported, differences. Check, fmt, the unit tests,
+plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

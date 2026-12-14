@@ -98,7 +98,9 @@ gateway {
 
 A gateway accepts a single `user` (or `username`) and `password` (or `pass`). `timeout` is accepted and shown in `/varz`. A list of
 `users`, `nkeys` or a `token` is refused, as in nats-server: `Gateway authorization does not allow multiple users`
-and `Gateway authorization does not support tokens`. Other keys are refused as not supported yet.
+and `Gateway authorization does not support tokens`, and an `auth_callout` gives `Gateway authorization does not
+support callouts`. `permissions`, `default_permissions` and `proxy_required` are read and have no effect on gateways,
+as in nats-server.
 
 ### TLS
 

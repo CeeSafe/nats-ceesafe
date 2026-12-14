@@ -351,7 +351,7 @@ cluster {
 | `port` | integer | none | The route port. Without a port the server accepts no routes. |
 | `host` / `net` | string | `0.0.0.0` | The route listener's address or host name. |
 | `routes` | list | none | URLs of servers to connect to, such as `nats-route://user:pass@host:6222`. |
-| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users` and `token` are errors, `permissions`, `default_permissions` and `auth_callout` are **refused**, and any other key is unknown. |
+| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `token` and `auth_callout` are errors. `permissions` / `default_permissions` set the route permissions (deprecated, with nats-server's warning; the block's own `permissions` win). `proxy_required` has no effect. Any other key is unknown. |
 | `tls` | map | none | TLS for routes. See [`tls`](#tls); `insecure` is allowed here. |
 | `permissions` | map | none | What routes may exchange: `import` (or `publish`) and `export` (or `subscribe`), each a subject list or `{ allow, deny }`. Queue groups and `allow_responses` are not allowed. |
 | `no_advertise` | boolean | `false` | Do not tell clients about the other servers in the cluster. |
@@ -408,7 +408,7 @@ gateway {
 | `port` | integer | none | The gateway port. |
 | `host` / `net` | string | `0.0.0.0` | The gateway listener's address or host name. |
 | `tls` | map | none | TLS for gateway connections. See [`tls`](#tls). |
-| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users` and `token` are errors; `permissions`, `default_permissions` and `auth_callout` are **refused**, and any other key is unknown. |
+| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `token` and `auth_callout` are errors; `permissions`, `default_permissions` and `proxy_required` are read and have no effect, as in nats-server. Any other key is unknown. |
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
 | `reject_unknown` / `reject_unknown_cluster` | boolean | `false` | Refuse gateway connections from clusters not listed in `gateways`. |
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
