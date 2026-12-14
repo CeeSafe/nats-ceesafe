@@ -1438,6 +1438,8 @@ struct Session {
     counters: Arc<ConnCounters>;
     /// Milliseconds stalled since the last read (producer.in.tst): at most STALL_TOTAL_MS per read.
     stallMs: u64;
+    /// The publish being handled has a trace handed to the router (Cmd.TraceNext), for its ingress error.
+    traceArmed: bool;
     verbose: bool;
     pedantic: bool;
     protocol: i64;
@@ -2247,6 +2249,15 @@ async fn handle(
                     return Ok(Next.Go);
                 }
                 let _ = sendText(out, pending, text.view());
+                if (session.traceArmed) {
+                    // setIngressError: the trace is sent with the violation.
+                    var error = Vector<u8>.create();
+                    let t = text.view().bytes();
+                    if (!error.extend(t[6..t.length - 3]).isOk()) {
+                        return Err(ServeError.NoMemory);
+                    }
+                    queueCmd(session, Cmd.TraceRefused(session.id, error))?;
+                }
                 // pubPermissionViolation's log line.
                 var logged = Vector<u8>.create();
                 let _ = logged.extend("Publish Violation - Subject ".bytes());
@@ -2263,6 +2274,103 @@ async fn handle(
         }
     }
     return Ok(Next.Go);
+}
+
+/// What initMsgTrace decided for a publish: skip it (trace-only without tracing, or a refused destination), set
+/// its Nats-Trace-Dest to "trace disabled", or trace it.
+struct TraceCheck {
+    skip: bool;
+    disable: bool;
+    start: TraceStart?;
+
+    fn none() -> TraceCheck => TraceCheck { skip: false, disable: false, start: null };
+}
+
+fn wallNs() -> u64 {
+    let t = Clock.now();
+    return (checkedTruncate<u64>(t.seconds) ?? 0) * 1000000000 + t.nanoseconds as u64;
+}
+
+/// initMsgTrace for a client's publish: its trace headers, the Nats-Trace-Origin-Account refusal, the destination's
+/// validity and the client's permission to publish to it (pubPermissionViolation, and the message is dropped).
+async fn traceCheck(
+    session: borrow mut Session,
+    subject: Slice<u8>,
+    hdr: i64,
+    message: Slice<u8>,
+    shared: borrow Shared,
+    clog: borrow ConnLog,
+    commands: borrow Channel<Batch>,
+    answer: borrow Channel<Arc<AtomicU64>?>,
+    out: borrow Channel<Vector<u8>>,
+    pending: borrow Arc<AtomicU64>,
+) -> Result<TraceCheck, ServeError> {
+    session.traceArmed = false;
+    let h = if (truncate<usize>(hdr) <= message.length) message[0..truncate<usize>(hdr)] else message[0..0];
+    let headers = match (traceHeaders(h)) {
+        Ok(Some(t)) => t,
+        Ok(null) => { return Ok(TraceCheck.none()); }
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    if (headers.origin.length > 0) {
+        var line = Vector<u8>.create();
+        let _ = line.extend(
+            "Message tracing disabled because of header \"Nats-Trace-Origin-Account\" with value=".bytes(),
+        );
+        goQuoteFull(mut line, headers.origin.view());
+        await connLine(borrow shared.logger, clog, "[ERR] ", line.view());
+        return Ok(TraceCheck { skip: headers.only, disable: !headers.only, start: null });
+    }
+    if (headers.external) {
+        // A traceparent alone: the account's msg_trace would say where; there is none.
+        return Ok(TraceCheck.none());
+    }
+    let dest = headers.dest.view();
+    if (!isValidLiteralSubject(dest)) {
+        var line = Vector<u8>.create();
+        let _ = line.extend("Destination ".bytes());
+        goQuoteFull(mut line, dest);
+        let _ = line.extend(" is not valid, won't be able to trace events".bytes());
+        await connLine(borrow shared.logger, clog, "[ERR] ", line.view());
+        return Ok(TraceCheck { skip: headers.only, disable: false, start: null });
+    }
+    var allowed = !traceDestRouted(dest);
+    match (borrow mut session.permissions) {
+        Some(p) => { allowed = allowed && p.canPublish(dest); }
+        null => {}
+    }
+    if (!allowed) {
+        await flush(session, commands, answer)?;
+        var text = String.create();
+        let _ = text.append("-ERR 'Permissions Violation for Publish to ");
+        quoted(mut text, dest);
+        let _ = text.append("'\r\n");
+        let _ = sendText(out, pending, text.view());
+        var logged = Vector<u8>.create();
+        let _ = logged.extend("Publish Violation - Subject ".bytes());
+        goQuoteFull(mut logged, dest);
+        await connLine(borrow shared.logger, clog, "[ERR] ", logged.view());
+        return Ok(TraceCheck { skip: true, disable: false, start: null });
+    }
+    var s = Vector<u8>.create();
+    if (!s.extend(subject).isOk()) {
+        return Err(ServeError.NoMemory);
+    }
+    return Ok(TraceCheck {
+        skip: false,
+        disable: false,
+        start: Some(TraceStart {
+            dest: headers.dest,
+            only: headers.only,
+            headers: headers.json,
+            size: message.length as u64,
+            subject: s,
+            ingressNs: wallNs(),
+            mapped: null,
+            mappedNs: 0,
+            error: Vector<u8>.create(),
+        }),
+    });
 }
 
 /// connectionTypeAllowed's type for a client: STANDARD, WEBSOCKET, MQTT or MQTT_WS.
@@ -2310,6 +2418,7 @@ async fn reader(
         id: id,
         counters: shared.counters.clone(),
         stallMs: 0,
+        traceArmed: false,
         verbose: true,
         pedantic: true,
         protocol: 0,
@@ -2463,6 +2572,39 @@ async fn reader(
                     Some(o) => o,
                     null => { break; }
                 };
+                // initMsgTrace, before the mapping: a client's publish with a Nats-Trace-Dest header.
+                session.traceArmed = false;
+                let check = match (borrow op) {
+                    Op.Pub(subject, _, hdr, message) =>
+                        if (*hdr > 0 && session.connected && mqttKind == NOT_MQTT) await traceCheck(
+                            mut session,
+                            subject.view(),
+                            *hdr,
+                            message.view(),
+                            shared,
+                            clog,
+                            commands,
+                            answer,
+                            out,
+                            pending,
+                        )? else TraceCheck.none(),
+                    _ => TraceCheck.none(),
+                };
+                if (check.skip) {
+                    continue;
+                }
+                if (check.disable) {
+                    op = match (op) {
+                        Op.Pub(s, r, h, m) => {
+                            var d = Vector<u8>.create();
+                            match (withHeader(mut d, h, m.view(), TRACE_DEST.bytes(), TRACE_DISABLED.bytes())) {
+                                Ok(nh) => Op.Pub(s, r, nh, d),
+                                Err(_) => { return Err(ServeError.NoMemory); }
+                            }
+                        }
+                        other => other,
+                    };
+                }
                 // selectMappedSubject: a publish goes to the subject its account's mappings pick, before its
                 // permission is checked (traced as `<<- [MAPPING from -> to]`).
                 let mapped: Vector<u8>? = match (borrow op) {
@@ -2491,6 +2633,25 @@ async fn reader(
                 if (clog.trace) {
                     await traceIn(borrow shared.logger, clog, borrow op, borrow mapped);
                     await traceSids(borrow shared.logger, clog, borrow op);
+                }
+                match (check.start) {
+                    Some(start) => {
+                        var s = start;
+                        match (borrow mapped) {
+                            Some(to) => {
+                                var m = Vector<u8>.create();
+                                if (!m.extend(to.view()).isOk()) {
+                                    return Err(ServeError.NoMemory);
+                                }
+                                s.mapped = Some(m);
+                                s.mappedNs = wallNs();
+                            }
+                            null => {}
+                        }
+                        queueCmd(mut session, Cmd.TraceNext(session.id, s))?;
+                        session.traceArmed = true;
+                    }
+                    null => {}
                 }
                 match (mapped) {
                     Some(to) => {
@@ -2544,6 +2705,47 @@ async fn reader(
                                     let _ = t.extend(parser.badArguments());
                                     let _ = t.extend("]".bytes());
                                     await connLine(borrow shared.logger, clog, "[TRC] ", t.view());
+                                }
+                                null => {}
+                            }
+                        }
+                        // sendMsgTraceIngressErrEvent: a client's HPUB over the maximum payload, traced from the
+                        // header bytes this read has.
+                        let overMax = match (e) {
+                            ParseError.MaxPayload(_) => true,
+                            _ => false,
+                        };
+                        if (overMax && session.connected && parser.pubHeader() > 0 && at + parser.pubRestAt() <= n) {
+                            let rest = buf.view()[at + parser.pubRestAt()..n];
+                            let want = truncate<usize>(parser.pubHeader());
+                            let hlen = if (rest.length < want) rest.length else want;
+                            var subject = Vector<u8>.create();
+                            if (!subject.extend(parser.pubSubject()).isOk()) {
+                                return Err(ServeError.NoMemory);
+                            }
+                            let check = await traceCheck(
+                                mut session,
+                                subject.view(),
+                                truncate<i64>(hlen),
+                                rest[0..hlen],
+                                shared,
+                                clog,
+                                commands,
+                                answer,
+                                out,
+                                pending,
+                            )?;
+                            match (check.start) {
+                                Some(start) => {
+                                    var s = start;
+                                    s.size = checkedTruncate<u64>(parser.pubSize()) ?? 0;
+                                    var error = Vector<u8>.create();
+                                    if (!error.extend("maximum payload exceeded".bytes()).isOk()) {
+                                        return Err(ServeError.NoMemory);
+                                    }
+                                    queueCmd(mut session, Cmd.TraceNext(session.id, s))?;
+                                    queueCmd(mut session, Cmd.TraceRefused(session.id, error))?;
+                                    await flush(mut session, commands, answer)?;
                                 }
                                 null => {}
                             }

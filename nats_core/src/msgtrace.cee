@@ -1,0 +1,401 @@
+/// Message tracing (msgtrace.go): a message with a Nats-Trace-Dest header has what happened to it on this server
+/// published, as a MsgTraceEvent in JSON, to that subject in the publisher's account.
+public const TRACE_DEST: StringView = "Nats-Trace-Dest";
+public const TRACE_ONLY: StringView = "Nats-Trace-Only";
+public const TRACE_ORIGIN_ACCOUNT: StringView = "Nats-Trace-Origin-Account";
+/// MsgTraceDestDisabled: not a valid subject, so a message carrying it is not traced again.
+public const TRACE_DISABLED: StringView = "trace disabled";
+
+/// The kinds a connection has in an event (client.go's CLIENT, ROUTER, GATEWAY, SYSTEM, LEAF, JETSTREAM, ACCOUNT).
+public const KIND_CLIENT: u64 = 0;
+public const KIND_ROUTER: u64 = 1;
+public const KIND_GATEWAY: u64 = 2;
+public const KIND_LEAF: u64 = 4;
+
+public const NO_ECHO: StringView = "Not delivered because of no echo";
+public const SUB_DENY: StringView = "Not delivered because subscription denies this subject";
+public const CLIENT_CLOSED: StringView = "Not delivered because client is closed";
+
+/// What genHeaderMapIfTraceHeadersPresent and initMsgTrace read from a message's header.
+public struct TraceHeaders {
+    /// Nats-Trace-Dest (the first one), empty if the message is traced by its traceparent alone.
+    public dest: Vector<u8>;
+    /// Nats-Trace-Only is 1, true or on (any case).
+    public only: bool;
+    /// No Nats-Trace-Dest, but a traceparent with its sampled flag: the account's msg_trace decides.
+    public external: bool;
+    /// Nats-Trace-Origin-Account's value, empty if none.
+    public origin: Vector<u8>;
+    /// The header as the event's request.header: each key and its values, keys in order.
+    public json: Vector<u8>;
+}
+
+/// What a connection hands the router with a traced publish: the ingress, as initMsgTrace made it.
+public struct TraceStart {
+    public dest: Vector<u8>;
+    public only: bool;
+    public headers: Vector<u8>;
+    public size: u64;
+    /// The subject published, before a mapping, and when it came in.
+    public subject: Vector<u8>;
+    public ingressNs: u64;
+    /// The subject a mapping picked (the "sm" event), and when.
+    public mapped: Vector<u8>?;
+    public mappedNs: u64;
+    /// The ingress error (a publish permission violation), empty if none.
+    public error: Vector<u8>;
+}
+
+struct HeaderValue {
+    key: Vector<u8>;
+    value: Vector<u8>;
+}
+
+fn trimmed(b: Slice<u8>) -> Slice<u8> {
+    var start: usize = 0;
+    var end = b.length;
+    while (start < end && (b[start] == 32u8 || b[start] == 9u8)) {
+        start += 1;
+    }
+    while (end > start && (b[end - 1] == 32u8 || b[end - 1] == 9u8)) {
+        end -= 1;
+    }
+    return b[start..end];
+}
+
+fn lowerEquals(a: Slice<u8>, b: StringView) -> bool {
+    let bb = b.bytes();
+    if (a.length != bb.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        var c = a[i];
+        if (c >= 65u8 && c <= 90u8) {
+            c += 32u8;
+        }
+        if (c != bb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// traceparent's sampled flag: four parts split on '-', the last two characters that strconv.ParseInt(_, 16, 8)
+/// reads (a sign, and a value an int8 holds), odd.
+fn sampledParent(value: Slice<u8>) -> bool {
+    var parts: u32 = 1;
+    var last: usize = 0;
+    for (i in 0..value.length) {
+        if (value[i] == 45u8) {
+            parts += 1;
+            last = i + 1;
+        }
+    }
+    if (parts != 4 || value.length - last != 2) {
+        return false;
+    }
+    let flags = value[last..value.length];
+    var negative = false;
+    var digits = flags;
+    if (flags[0] == 43u8 || flags[0] == 45u8) {
+        negative = flags[0] == 45u8;
+        digits = flags[1..2];
+    }
+    var n: i64 = 0;
+    for (i in 0..digits.length) {
+        let c = digits[i];
+        let d: i64 = if (c >= 48u8 && c <= 57u8) (c - 48u8) as i64
+            else if (c >= 97u8 && c <= 102u8) (c - 87u8) as i64
+            else if (c >= 65u8 && c <= 70u8) (c - 55u8) as i64
+            else -1;
+        if (d < 0) {
+            return false;
+        }
+        n = n * 16 + d;
+    }
+    if (negative) {
+        n = 0 - n;
+    }
+    if (n > 127 || n < -128) {
+        return false;
+    }
+    return (n % 2) != 0;
+}
+
+/// genHeaderMapIfTraceHeadersPresent, then initMsgTrace's reading of the values: null when the message is not
+/// traced (no Nats-Trace-Dest nor a sampled traceparent, or a Nats-Trace-Dest of "trace disabled").
+public fn traceHeaders(hdr: Slice<u8>) -> Result<TraceHeaders?, AllocError> {
+    let line = "NATS/1.0\r\n".bytes();
+    if (hdr.length < line.length || hdr[0..line.length] != line) {
+        return Ok(null);
+    }
+    var pairs = Vector<HeaderValue>.create();
+    var destFound = false;
+    var parentFound = false;
+    var i = line.length;
+    while (i < hdr.length) {
+        var del: usize? = null;
+        for (k in i..hdr.length) {
+            if (hdr[k] == 58u8) {
+                del = k;
+                break;
+            }
+        }
+        let colon = del ?? { break; };
+        let key = hdr[i..colon];
+        var j = colon + 1;
+        while (j < hdr.length && (hdr[j] == 32u8 || hdr[j] == 9u8)) {
+            j += 1;
+        }
+        var nl: usize? = null;
+        var k = j;
+        while (k + 1 < hdr.length) {
+            if (hdr[k] == 13u8 && hdr[k + 1] == 10u8) {
+                nl = k;
+                break;
+            }
+            k += 1;
+        }
+        let end = nl ?? { break; };
+        let value = trimmed(hdr[j..end]);
+        if (key.length > 0 && value.length > 0) {
+            if (!parentFound && lowerEquals(key, "traceparent")) {
+                if (sampledParent(value)) {
+                    parentFound = true;
+                }
+            } else if (!destFound && key == TRACE_DEST.bytes()) {
+                if (value == TRACE_DISABLED.bytes()) {
+                    return Ok(null);
+                }
+                destFound = true;
+            }
+            var p = HeaderValue { key: Vector<u8>.create(), value: Vector<u8>.create() };
+            p.key.extend(key)?;
+            p.value.extend(value)?;
+            pairs.push(p)?;
+        }
+        i = end + 2;
+    }
+    if (!destFound && !parentFound) {
+        return Ok(null);
+    }
+    var t = TraceHeaders {
+        dest: Vector<u8>.create(),
+        only: false,
+        external: !destFound && parentFound,
+        origin: Vector<u8>.create(),
+        json: Vector<u8>.create(),
+    };
+    // getHdrVal: a key's first value, the key as written.
+    var destSet = false;
+    var onlySet = false;
+    var originSet = false;
+    for (p in 0..pairs.length) {
+        let key = pairs[p].key.view();
+        let value = pairs[p].value.view();
+        if (!destSet && key == TRACE_DEST.bytes()) {
+            destSet = true;
+            t.dest.extend(value)?;
+        } else if (!onlySet && key == TRACE_ONLY.bytes()) {
+            onlySet = true;
+            t.only = lowerEquals(value, "1") || lowerEquals(value, "true") || lowerEquals(value, "on");
+        } else if (!originSet && key == TRACE_ORIGIN_ACCOUNT.bytes()) {
+            originSet = true;
+            t.origin.extend(value)?;
+        }
+    }
+    if (t.external) {
+        t.only = false;
+    }
+    headerJson(mut t.json, borrow pairs)?;
+    return Ok(t);
+}
+
+/// A map[string][]string as encoding/json writes it: keys sorted, each with its values in order.
+fn headerJson(out: borrow mut Vector<u8>, pairs: borrow Vector<HeaderValue>) -> Result<void, AllocError> {
+    var order = Vector<usize>.create();
+    for (p in 0..pairs.length) {
+        var seen = false;
+        for (q in 0..order.length) {
+            if (pairs[order[q]].key.view() == pairs[p].key.view()) {
+                seen = true;
+            }
+        }
+        if (!seen) {
+            // Insertion into place, by the key's bytes.
+            var at = order.length;
+            for (q in 0..order.length) {
+                if (bytesLess(pairs[p].key.view(), pairs[order[q]].key.view())) {
+                    at = q;
+                    break;
+                }
+            }
+            order.insert(at, p)?;
+        }
+    }
+    out.push(123u8)?;
+    for (q in 0..order.length) {
+        if (q > 0) {
+            out.push(44u8)?;
+        }
+        let key = pairs[order[q]].key.view();
+        jsonText(mut out, key)?;
+        out.extend(":[".bytes())?;
+        var first = true;
+        for (p in 0..pairs.length) {
+            if (pairs[p].key.view() == key) {
+                if (!first) {
+                    out.push(44u8)?;
+                }
+                first = false;
+                jsonText(mut out, pairs[p].value.view())?;
+            }
+        }
+        out.push(93u8)?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// MsgTraceBase: the event's type and time, local, as time.Time marshals.
+public fn traceBase(out: borrow mut Vector<u8>, kind: StringView, ns: u64) -> Result<void, AllocError> {
+    out.extend("{\"type\":\"".bytes())?;
+    out.extend(kind.bytes())?;
+    out.extend("\",\"ts\":\"".bytes())?;
+    out.extend(formatLocalTime(ns).view().bytes())?;
+    out.push(34u8)?;
+    return Ok();
+}
+
+fn traceField(out: borrow mut Vector<u8>, key: StringView, value: Slice<u8>) -> Result<void, AllocError> {
+    out.extend(",\"".bytes())?;
+    out.extend(key.bytes())?;
+    out.extend("\":".bytes())?;
+    jsonText(mut out, value)?;
+    return Ok();
+}
+
+fn traceNumber(out: borrow mut Vector<u8>, key: StringView, value: u64) -> Result<void, AllocError> {
+    out.extend(",\"".bytes())?;
+    out.extend(key.bytes())?;
+    out.extend("\":".bytes())?;
+    var s = String.create();
+    s.appendNumber(value)?;
+    out.extend(s.view().bytes())?;
+    return Ok();
+}
+
+/// MsgTraceIngress.
+public fn ingressEvent(
+    out: borrow mut Vector<u8>,
+    ns: u64,
+    kind: u64,
+    cid: u64,
+    name: Slice<u8>,
+    account: Slice<u8>,
+    subject: Slice<u8>,
+    error: Slice<u8>,
+) -> Result<void, AllocError> {
+    traceBase(mut out, "in", ns)?;
+    traceNumber(mut out, "kind", kind)?;
+    traceNumber(mut out, "cid", cid)?;
+    if (name.length > 0) {
+        traceField(mut out, "name", name)?;
+    }
+    traceField(mut out, "acc", account)?;
+    traceField(mut out, "subj", subject)?;
+    if (error.length > 0) {
+        traceField(mut out, "error", error)?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// MsgTraceSubjectMapping.
+public fn mappingEvent(out: borrow mut Vector<u8>, ns: u64, to: Slice<u8>) -> Result<void, AllocError> {
+    traceBase(mut out, "sm", ns)?;
+    traceField(mut out, "to", to)?;
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// MsgTraceStreamExport.
+public fn streamExportEvent(
+    out: borrow mut Vector<u8>,
+    ns: u64,
+    account: Slice<u8>,
+    to: Slice<u8>,
+) -> Result<void, AllocError> {
+    traceBase(mut out, "se", ns)?;
+    traceField(mut out, "acc", account)?;
+    traceField(mut out, "to", to)?;
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// MsgTraceServiceImport.
+public fn serviceImportEvent(
+    out: borrow mut Vector<u8>,
+    ns: u64,
+    account: Slice<u8>,
+    from: Slice<u8>,
+    to: Slice<u8>,
+) -> Result<void, AllocError> {
+    traceBase(mut out, "si", ns)?;
+    traceField(mut out, "acc", account)?;
+    traceField(mut out, "from", from)?;
+    traceField(mut out, "to", to)?;
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// MsgTraceEgress: `account` and `subscription` are left out when empty, as are the name, the queue and the error.
+public fn egressEvent(
+    out: borrow mut Vector<u8>,
+    ns: u64,
+    kind: u64,
+    cid: u64,
+    name: Slice<u8>,
+    hop: Slice<u8>,
+    account: Slice<u8>,
+    subscription: Slice<u8>,
+    queue: Slice<u8>,
+    error: Slice<u8>,
+) -> Result<void, AllocError> {
+    traceBase(mut out, "eg", ns)?;
+    traceNumber(mut out, "kind", kind)?;
+    traceNumber(mut out, "cid", cid)?;
+    if (name.length > 0) {
+        traceField(mut out, "name", name)?;
+    }
+    if (hop.length > 0) {
+        traceField(mut out, "hop", hop)?;
+    }
+    if (account.length > 0) {
+        traceField(mut out, "acc", account)?;
+    }
+    if (subscription.length > 0) {
+        traceField(mut out, "sub", subscription)?;
+    }
+    if (queue.length > 0) {
+        traceField(mut out, "queue", queue)?;
+    }
+    if (error.length > 0) {
+        traceField(mut out, "error", error)?;
+    }
+    out.push(125u8)?;
+    return Ok();
+}
+
+/// IsValidPublishSubject, the prefixes allowedToPublishOnMsgTraceDest refuses whatever the permissions ($GR. and
+/// _GR_., and $NRG. outside the system account) left to the caller.
+public fn traceDestRouted(dest: Slice<u8>) -> bool {
+    let a = "$GR.".bytes();
+    let b = "_GR_.".bytes();
+    return (dest.length >= a.length && dest[0..a.length] == a) || (dest.length >= b.length && dest[0..b.length] == b);
+}
+
+public fn traceDestRaft(dest: Slice<u8>) -> bool {
+    let p = "$NRG.".bytes();
+    return dest.length >= p.length && dest[0..p.length] == p;
+}

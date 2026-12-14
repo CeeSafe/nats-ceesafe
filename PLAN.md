@@ -5681,6 +5681,38 @@ letters, quote, apostrophe, backslash, 128, 160, 300, -1, 70000), floats, a bool
 `conferr.py`; every conformance suite CI runs, differing 0. Unit test accountNkey. Docs: accounts, configuration,
 not-supported, differences. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Item 11, message tracing, in steps.** The account's `msg_trace` is the last piece of nats-server's message tracing
+(msgtrace.go), which nats-ceesafe did not have: a `Nats-Trace-Dest` header was carried, and nothing traced. The feature
+comes in steps: 71a on one server; 71b the hops through routes, gateways and leaf nodes; 71c JetStream's `js` event;
+71d the account's `msg_trace` (a sampled `traceparent`); the export and import `allow_trace` (item 14) with it.
+
+**Step 71a: message tracing on one server.** A client's message with `Nats-Trace-Dest` is traced as nats-server
+traces it, and the MsgTraceEvent published to that subject in the client's account, from the account's internal
+client after the batch (sendInternalAccountSysMsg's queue).
+- The connection reads the headers (genHeaderMapIfTraceHeadersPresent: the first Nats-Trace-Dest, "trace disabled",
+  a sampled traceparent, the header as a sorted map) and does initMsgTrace's checks: Nats-Trace-Only (1, true, on),
+  dropped without a destination; Nats-Trace-Origin-Account refused with its [ERR] line, the header set to "trace
+  disabled" when delivered; an invalid destination's [ERR] line; a destination the client may not publish to, or a
+  routed one ($GR., _GR_.), refused with pubPermissionViolation and the message dropped. It hands the router the
+  ingress (Cmd.TraceNext), with the mapping's `sm` event, and a refusal's ingress error (Cmd.TraceRefused): a publish
+  permission violation, also through allow_responses, and the maximum payload (sendMsgTraceIngressErrEvent, from the
+  header bytes the read has).
+- The router adds the events as it delivers (processMsgResults and deliverMsg): `eg` for each client subscription,
+  with its account when not the publisher's, its subject and queue, and the errors for no echo, a subscription that
+  denies the subject and a closed connection; trace-only delivers nothing and counts as delivered. `se` for a stream
+  export and `si` for a service import (JetStream's API import too); without allow_trace, trace-only stops there,
+  and a delivery goes on untraced with Nats-Trace-Dest set to "trace disabled" after the Nats-Request-Info header.
+  The server's own subscriptions get no event.
+- Event times are local (time.Time's JSON); formatLocalTime.
+
+**Checked:** `release/msgtrace.py` (new) against nats-server, 22 cases: subscribers with wildcards and the
+publisher's own, no echo, trace-only and its values, trace-only without a destination, a mapping, a stream export
+and a service import (delivered and trace-only), a queue group, a subscription that denies, a destination not allowed,
+a publish not allowed, invalid and routed destinations, the origin account header, "trace disabled", a traceparent
+alone, the header map (order, repeats, empty values, HTML escapes), no responders, allow_responses, the maximum
+payload, verbose. The feature_flags of the server object stay a known difference; a PONG's place against the event is
+timing (nats-server sends from its own queue). Docs: a message tracing page, not-supported.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

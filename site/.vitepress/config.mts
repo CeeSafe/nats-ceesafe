@@ -26,6 +26,7 @@ const guide = [
       { text: "Logging", link: "/guide/running/logging" },
       { text: "Signals, reload and lame duck mode", link: "/guide/running/signals" },
       { text: "Monitoring and the system account", link: "/guide/running/monitoring" },
+      { text: "Message tracing", link: "/guide/running/message-tracing" },
     ],
   },
   {

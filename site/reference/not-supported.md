@@ -154,6 +154,8 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
+| [message tracing](/guide/running/message-tracing) through routes, gateways and leaf nodes | Not done: a traced message goes over them as any other, and the remote servers send no events |
+| message tracing into JetStream streams (the `js` event) | Not done |
 
 ## Logging
 

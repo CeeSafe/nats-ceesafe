@@ -675,7 +675,48 @@ fn bytesText(b: Slice<u8>) -> String {
     return s;
 }
 
+/// A trace being delivered (msgTrace): where it goes, and the events so far after the ingress.
+struct RouterTrace {
+    account: u32;
+    dest: Vector<u8>;
+    only: bool;
+    accountName: Vector<u8>;
+    headers: Vector<u8>;
+    size: u64;
+    ingress: Vector<u8>;
+    /// The events after the ingress, each after a comma.
+    events: Vector<u8>;
+    ingressNs: u64;
+    cid: u64;
+    name: Vector<u8>;
+    subject: Vector<u8>;
+    error: Vector<u8>;
+}
+
+/// MsgTraceRequest: the header (omitempty) and the message's size (omitempty).
+fn traceRequest(out: borrow mut Vector<u8>, t: borrow RouterTrace) -> Result<void, AllocError> {
+    var first = true;
+    if (t.headers.length > 2) {
+        out.extend("\"header\":".bytes())?;
+        out.extend(t.headers.view())?;
+        first = false;
+    }
+    if (t.size > 0) {
+        if (!first) {
+            out.push(44u8)?;
+        }
+        out.extend("\"msgsize\":".bytes())?;
+        var n = String.create();
+        n.appendNumber(t.size)?;
+        out.extend(n.view().bytes())?;
+    }
+    return Ok();
+}
+
 public enum Cmd {
+    /// The connection's next publish is traced (initMsgTrace's ingress), or was refused with this ingress error.
+    TraceNext(u64, TraceStart),
+    TraceRefused(u64, Vector<u8>),
     /// Every subscription, when the flag is set, and each account's counters
     Subs(Channel<SubsReport>, bool),
     Register(u64, ConnHandle),
@@ -1344,6 +1385,9 @@ public struct Router {
     accountLimits: HashMap<u64, i64>;
     /// shouldLogMaxSubErr: when each account last logged a client's `maximum subscriptions exceeded` (ns).
     subLimitLogged: HashMap<u64, u64>;
+    /// Traces handed over for each connection's next publish, and the one being delivered (c.pa.trace).
+    pendingTraces: HashMap<u64, TraceStart>;
+    trace: RouterTrace?;
     /// The JWT accounts whose counts the other servers were asked for (registration, which nats-server does at an
     /// account's first use).
     tracked: HashMap<u64, bool>;
@@ -1553,6 +1597,8 @@ public struct Router {
             servers: HashMap<Vector<u8>, u64>.create(),
             accountLimits: HashMap<u64, i64>.create(),
             subLimitLogged: HashMap<u64, u64>.create(),
+            pendingTraces: HashMap<u64, TraceStart>.create(),
+            trace: null,
             tracked: HashMap<u64, bool>.create(),
             lazy: HashMap<u64, bool>.create(),
             eventSeq: 0,
@@ -4383,6 +4429,180 @@ public struct Router {
         }
     }
 
+    /// initMsgTrace's msgTrace for the connection's publish, if one was handed over: its ingress (and mapping) event.
+    fn traceBegin(borrow mut this, conn: u64) -> Result<void, RouterError> {
+        this.trace = null;
+        let start = match (this.pendingTraces.remove(borrow conn)) {
+            Some(s) => s,
+            null => { return Ok(); }
+        };
+        var account: u32 = 0;
+        var name = Vector<u8>.create();
+        match (this.conns.get(borrow conn)) {
+            Some(c) => {
+                account = c.account;
+                name = Router.copyOf(c.name.view().bytes());
+            }
+            null => { return Ok(); }
+        }
+        var t = RouterTrace {
+            account: account,
+            dest: start.dest,
+            only: start.only,
+            accountName: Router.copyOf(this.names[account as usize].view().bytes()),
+            headers: start.headers,
+            size: start.size,
+            ingress: Vector<u8>.create(),
+            events: Vector<u8>.create(),
+            ingressNs: start.ingressNs,
+            cid: conn,
+            name: name,
+            subject: start.subject,
+            error: start.error,
+        };
+        match (borrow start.mapped) {
+            Some(to) => {
+                if (!t.events.push(44u8).isOk() || !mappingEvent(mut t.events, start.mappedNs, to.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        this.trace = Some(t);
+        return Ok();
+    }
+
+    /// setIngressError.
+    fn traceIngressError(borrow mut this, error: Slice<u8>) -> Result<void, RouterError> {
+        match (borrow mut this.trace) {
+            Some(t) => {
+                t.error.clear();
+                if (!t.error.extend(error).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// sendEvent: the trace, published to its destination in its account once the batch is done
+    /// (sendInternalAccountSysMsg's queue).
+    fn traceEnd(borrow mut this) -> Result<void, RouterError> {
+        let t = match (replace(mut this.trace, null)) {
+            Some(t) => t,
+            null => { return Ok(); }
+        };
+        var body = Vector<u8>.create();
+        let made = body.extend("{\"server\":".bytes()).isOk() && this.serverInfo(mut body).isOk() &&
+            body.extend(",\"request\":{".bytes()).isOk() && traceRequest(mut body, borrow t).isOk() &&
+            body.extend("},\"events\":[".bytes()).isOk() && ingressEvent(
+            mut body,
+            t.ingressNs,
+            KIND_CLIENT,
+            t.cid,
+            t.name.view(),
+            t.accountName.view(),
+            t.subject.view(),
+            t.error.view(),
+        ).isOk() && body.extend(t.events.view()).isOk() && body.extend("]}".bytes()).isOk();
+        if (!made) {
+            return Err(RouterError.NoMemory);
+        }
+        match (this.deferred.push(DeferredEvent { subject: t.dest, body: body, account: Some(t.account) })) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// An event of the trace being delivered, after those before it.
+    fn traceEvent(borrow mut this, event: borrow Vector<u8>) -> Result<void, RouterError> {
+        match (borrow mut this.trace) {
+            Some(t) => {
+                if (!t.events.push(44u8).isOk() || !t.events.extend(event.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// addEgressEvent for a client's subscription: its account when not the publisher's, its subject and queue.
+    fn traceEgress(borrow mut this, slot: u32, error: StringView) -> Result<void, RouterError> {
+        let ingressAccount = match (borrow this.trace) {
+            Some(t) => t.account,
+            null => { return Ok(); }
+        };
+        let s = borrow this.subs[slot as usize];
+        var e = Vector<u8>.create();
+        let made = match (this.conns.get(borrow s.conn)) {
+            Some(c) => egressEvent(
+                mut e,
+                nowNs(),
+                KIND_CLIENT,
+                s.conn,
+                c.name.view().bytes(),
+                [],
+                if (c.account != ingressAccount) this.names[c.account as usize].view().bytes() else [],
+                s.subject.view(),
+                s.queue.view(),
+                error.bytes(),
+            ).isOk(),
+            null => true,
+        };
+        if (!made) {
+            return Err(RouterError.NoMemory);
+        }
+        if (e.length > 0) {
+            this.traceEvent(borrow e)?;
+        }
+        return Ok();
+    }
+
+    fn traceServiceImport(
+        borrow mut this,
+        account: Slice<u8>,
+        from: Slice<u8>,
+        to: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        var e = Vector<u8>.create();
+        if (!serviceImportEvent(mut e, nowNs(), account, from, to).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.traceEvent(borrow e);
+    }
+
+    /// addStreamExportEvent: the importing account, and the subject its subscription gets.
+    fn traceStreamExport(borrow mut this, slot: u32, to: Slice<u8>) -> Result<void, RouterError> {
+        let account = match (this.conns.get(borrow this.subs[slot as usize].conn)) {
+            Some(c) => Router.copyOf(this.names[c.account as usize].view().bytes()),
+            null => Vector<u8>.create(),
+        };
+        var e = Vector<u8>.create();
+        if (!streamExportEvent(mut e, nowNs(), account.view(), to).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.traceEvent(borrow e);
+    }
+
+    /// Why canDeliver said no, for the egress event: no echo, or the connection is closed; empty for neither.
+    fn undeliveredReason(borrow this, slot: u32, from: u64, fromEcho: bool) -> u8 {
+        let s = borrow this.subs[slot as usize];
+        if (!s.used) {
+            return 0;
+        }
+        if (s.conn == from && !fromEcho) {
+            return 1;
+        }
+        return 2;
+    }
+
+    fn traceOnly(borrow this) -> bool => match (borrow this.trace) {
+        Some(t) => t.only,
+        null => false,
+    };
+
     /// The events queued during a batch, sent once it is done.
     fn sendDeferred(borrow mut this) -> Result<void, RouterError> {
         var rounds: u32 = 0;
@@ -6283,8 +6503,21 @@ public struct Router {
                 };
                 match (cmd) {
                     Cmd.Pub(conn, subject, reply, hdr, message) => {
-                        this.publish(conn, subject.view(), reply, hdr, message.view())?;
+                        this.traceBegin(conn)?;
+                        let done = this.publish(conn, subject.view(), reply, hdr, message.view());
+                        this.traceEnd()?;
+                        done?;
                         fedSomeone = true;
+                    }
+                    Cmd.TraceNext(conn, start) => {
+                        if (!this.pendingTraces.put(conn, start).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    Cmd.TraceRefused(conn, error) => {
+                        this.traceBegin(conn)?;
+                        this.traceIngressError(error.view())?;
+                        this.traceEnd()?;
                     }
                     Cmd.Reload(settings, line) => {
                         await this.reload(settings)?;
@@ -6293,13 +6526,22 @@ public struct Router {
                     }
                     Cmd.Accounts(update) => { await this.adoptAccounts(update)?; }
                     Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
+                        this.traceBegin(conn)?;
                         if (this.responseAllowed(conn, subject.view())) {
                             if (verbose) {
                                 this.sendLine(conn, "+OK\r\n".bytes())?;
                             }
-                            this.publish(conn, subject.view(), reply, hdr, message.view())?;
+                            let done = this.publish(conn, subject.view(), reply, hdr, message.view());
+                            this.traceEnd()?;
+                            done?;
                             fedSomeone = true;
                         } else {
+                            // pubPermissionViolation's ingress error: the -ERR's text inside its quotes.
+                            let r = refusal.view();
+                            if (r.length > 9) {
+                                this.traceIngressError(r[6..r.length - 3])?;
+                            }
+                            this.traceEnd()?;
                             this.sendLine(conn, refusal.view())?;
                             // pubPermissionViolation's [ERR] line, which the connection's reader writes.
                             match (this.conns.get(borrow conn)) {
@@ -6541,6 +6783,8 @@ public struct Router {
             }
             Cmd.Pub(_, _, _, _, _) => {}
             Cmd.ResponsePub(_, _, _, _, _, _, _) => {}
+            Cmd.TraceNext(_, _) => {}
+            Cmd.TraceRefused(_, _) => {}
             Cmd.Reload(_, _) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
@@ -6974,6 +7218,7 @@ public struct Router {
                 }
             }
             Cmd.Dropped(id, size) => {
+                let _ = this.pendingTraces.remove(borrow id);
                 var account: u32 = 0;
                 var fromClient = false;
                 match (this.conns.getMut(borrow id)) {
@@ -7367,6 +7612,58 @@ public struct Router {
     }
 
     /// Whether a subscription can take a message from `from` now.
+    /// A client subscription's delivery while a message is traced (processMsgResults and deliverMsg): null when
+    /// the caller delivers as usual. A shadow's stream export is traced; without allow_trace, trace-only ends
+    /// there (delivered, for no responders' sake) and a delivery goes on untraced. Otherwise a denied subscription
+    /// and a trace-only delivery are egress events, and a delivery is followed by one.
+    fn traceDelivery(
+        borrow mut this,
+        slot: u32,
+        isShadow: bool,
+        target: Slice<u8>,
+        reply: Slice<u8>?,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<bool?, RouterError> {
+        if (this.trace.isNull()) {
+            return Ok(null);
+        }
+        if (isShadow) {
+            this.traceStreamExport(slot, target)?;
+            if (this.traceOnly()) {
+                return Ok(true);
+            }
+            let saved = replace(mut this.trace, null);
+            var sent = false;
+            var result: Result<void, RouterError> = Ok();
+            if (!this.deniedTo(slot, target)) {
+                let shown = replace(mut this.deliverAs, Vector<u8>.create());
+                result = if (shown.length > 0) this.deliver(slot, shown.view(), reply, hdr, message)
+                    else this.deliver(slot, target, reply, hdr, message);
+                this.deliverAs = shown;
+                sent = true;
+            }
+            this.trace = saved;
+            result?;
+            return Ok(sent);
+        }
+        if (this.deniedTo(slot, target)) {
+            this.traceEgress(slot, SUB_DENY)?;
+            return Ok(false);
+        }
+        if (this.traceOnly()) {
+            this.traceEgress(slot, "")?;
+            return Ok(true);
+        }
+        let shown = replace(mut this.deliverAs, Vector<u8>.create());
+        let sent = if (shown.length > 0) this.deliver(slot, shown.view(), reply, hdr, message)
+            else this.deliver(slot, target, reply, hdr, message);
+        this.deliverAs = shown;
+        sent?;
+        this.traceEgress(slot, "")?;
+        return Ok(true);
+    }
+
     fn canDeliver(borrow this, slot: u32, from: u64, fromEcho: bool) -> bool {
         let s = borrow this.subs[slot as usize];
         if (!s.used || (s.conn == from && !fromEcho)) {
@@ -7703,13 +8000,28 @@ public struct Router {
                 }
                 continue;
             }
-            if ((imported && this.subs[slot as usize].importOf != 0) || !this.shadowLive(slot) ||
-                !this.canDeliver(slot, from, fromEcho)) {
+            if ((imported && this.subs[slot as usize].importOf != 0) || !this.shadowLive(slot)) {
+                continue;
+            }
+            if (!this.canDeliver(slot, from, fromEcho)) {
+                if (this.trace.isSome()) {
+                    let why = this.undeliveredReason(slot, from, fromEcho);
+                    if (why > 0) {
+                        this.traceEgress(slot, if (why == 1) NO_ECHO else CLIENT_CLOSED)?;
+                    }
+                }
                 continue;
             }
             // A client's own subscription delivers on the published subject; only a shadow maps it.
             let isShadow = this.subs[slot as usize].importOf != 0 && this.shadowTarget(slot, subject, mut mapped)?;
             let target = if (isShadow) mapped.view() else subject;
+            match (this.traceDelivery(slot, isShadow, target, reply, hdr, message)?) {
+                Some(d) => {
+                    delivered = delivered || d;
+                    continue;
+                }
+                null => {}
+            }
             if (!this.deniedTo(slot, target)) {
                 let shown = replace(mut this.deliverAs, Vector<u8>.create());
                 let sent = if (shown.length > 0) this.deliver(slot, shown.view(), reply, hdr, message)
@@ -7797,8 +8109,16 @@ public struct Router {
                     groupDone = true;
                     break;
                 }
-                if ((imported && this.subs[m as usize].importOf != 0) || !this.shadowLive(m) ||
-                    !this.canDeliver(m, from, fromEcho)) {
+                if ((imported && this.subs[m as usize].importOf != 0) || !this.shadowLive(m)) {
+                    continue;
+                }
+                if (!this.canDeliver(m, from, fromEcho)) {
+                    if (this.trace.isSome() && this.subs[m as usize].handler == 0) {
+                        let why = this.undeliveredReason(m, from, fromEcho);
+                        if (why > 0) {
+                            this.traceEgress(m, if (why == 1) NO_ECHO else CLIENT_CLOSED)?;
+                        }
+                    }
                     continue;
                 }
                 if (this.subs[m as usize].handler != 0) {
@@ -7819,6 +8139,17 @@ public struct Router {
                 }
                 let isShadow = this.subs[m as usize].importOf != 0 && this.shadowTarget(m, subject, mut mapped)?;
                 let target = if (isShadow) mapped.view() else subject;
+                match (this.traceDelivery(m, isShadow, target, reply, hdr, message)?) {
+                    Some(d) => {
+                        if (d) {
+                            delivered = true;
+                            groupDone = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    null => {}
+                }
                 if (!this.deniedTo(m, target)) {
                     let shown = replace(mut this.deliverAs, Vector<u8>.create());
                     let sent = if (shown.length > 0) this.deliver(m, shown.view(), reply, hdr, message)
@@ -8028,6 +8359,16 @@ public struct Router {
         if (to.length == 0) {
             return Ok(false);
         }
+        // addServiceImportEvent; without allow_trace a trace-only message stops here, and a delivered one goes on
+        // untraced, its Nats-Trace-Dest "trace disabled".
+        let tracing = this.trace.isSome();
+        if (tracing) {
+            let name = Router.copyOf(this.names[dest as usize].view().bytes());
+            this.traceServiceImport(name.view(), subject, to.view())?;
+            if (this.traceOnly()) {
+                return Ok(false);
+            }
+        }
         let newReply: Vector<u8>? = match (reply) {
             Some(rp) => this.addResponse(dest, into, rp, responseType, thresholdMs)?,
             null => null,
@@ -8037,15 +8378,26 @@ public struct Router {
             null => 0,
         };
         var msg = Vector<u8>.create();
-        let newHdr = match (withRequestInfo(mut msg, hdr, message, this.names[into as usize].view().bytes(), rtt)) {
+        var newHdr = match (withRequestInfo(mut msg, hdr, message, this.names[into as usize].view().bytes(), rtt)) {
             Ok(h) => h,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
+        if (tracing) {
+            var disabled = Vector<u8>.create();
+            newHdr = match (withHeader(mut disabled, newHdr, msg.view(), TRACE_DEST.bytes(), TRACE_DISABLED.bytes())) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            msg = disabled;
+        }
         let nr: Slice<u8>? = match (borrow newReply) {
             Some(v) => v.view(),
             null => null,
         };
-        let delivered = this.deliverIn(dest, to.view(), nr, newHdr, msg.view(), from, true, true)?;
+        let saved = replace(mut this.trace, null);
+        let result = this.deliverIn(dest, to.view(), nr, newHdr, msg.view(), from, true, true);
+        this.trace = saved;
+        let delivered = result?;
         if (!delivered) {
             match (borrow newReply) {
                 Some(v) => { let _ = this.responses[dest as usize].remove(v); }
@@ -8067,6 +8419,14 @@ public struct Router {
         hdr: i64,
         message: Slice<u8>,
     ) -> Result<bool, RouterError> {
+        let tracing = this.trace.isSome();
+        if (tracing) {
+            let name = Router.copyOf(this.names[this.system as usize].view().bytes());
+            this.traceServiceImport(name.view(), subject, subject)?;
+            if (this.traceOnly()) {
+                return Ok(false);
+            }
+        }
         let hs = if (hdr > 0 && truncate<usize>(hdr) <= message.length) message[0..truncate<usize>(hdr)]
             else message[0..0];
         var info = Vector<u8>.create();
@@ -8091,15 +8451,26 @@ public struct Router {
             null => null,
         };
         var msg = Vector<u8>.create();
-        let newHdr = match (withHeader(mut msg, hdr, message, "Nats-Request-Info".bytes(), info.view())) {
+        var newHdr = match (withHeader(mut msg, hdr, message, "Nats-Request-Info".bytes(), info.view())) {
             Ok(h) => h,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
+        if (tracing) {
+            var disabled = Vector<u8>.create();
+            newHdr = match (withHeader(mut disabled, newHdr, msg.view(), TRACE_DEST.bytes(), TRACE_DISABLED.bytes())) {
+                Ok(h) => h,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            msg = disabled;
+        }
         let nr: Slice<u8>? = match (borrow newReply) {
             Some(v) => v.view(),
             null => null,
         };
-        let delivered = this.deliverIn(this.system, subject, nr, newHdr, msg.view(), from, true, true)?;
+        let saved = replace(mut this.trace, null);
+        let result = this.deliverIn(this.system, subject, nr, newHdr, msg.view(), from, true, true);
+        this.trace = saved;
+        let delivered = result?;
         if (!delivered && mappedReply) {
             match (borrow newReply) {
                 Some(v) => { let _ = this.responses[this.system as usize].remove(v); }
