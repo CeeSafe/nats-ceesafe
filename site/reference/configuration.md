@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `authorization nkeys is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `user 'proxy_required' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -157,7 +157,6 @@ authorization {
 | `timeout` | number | `2` seconds | Seconds a client has to send `CONNECT` once it is connected. May be a fraction, such as `0.5`. With client TLS and no `timeout`, the default is the TLS timeout plus one second. |
 | `users` | list | none | Users, each a map described in [users](#users). |
 | `default_permissions` / `default_permission` / `permissions` | map | none | [Permissions](#permissions) for users that have none of their own. |
-| `nkeys` | | | **Refused.** Put nkey users in `users` with an `nkey` key. |
 | `auth_callout` / `auth_hook` | map | none | An [auth callout](/guide/security/authentication#auth-callout): a service that decides who logs in. Refused with `trusted`, `trusted_keys` or an `operator`. |
 
 See [Authentication](/guide/security/authentication) and [Authorization](/guide/security/authorization).
@@ -349,7 +348,7 @@ cluster {
 | `port` | integer | none | The route port. Without a port the server accepts no routes. |
 | `host` / `net` | string | `0.0.0.0` | The route listener's address or host name. |
 | `routes` | list | none | URLs of servers to connect to, such as `nats-route://user:pass@host:6222`. |
-| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `nkeys` and `token` are errors, and any other key is **refused**. |
+| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users` and `token` are errors, `permissions`, `default_permissions` and `auth_callout` are **refused**, and any other key is unknown. |
 | `tls` | map | none | TLS for routes. See [`tls`](#tls); `insecure` is allowed here. |
 | `permissions` | map | none | What routes may exchange: `import` (or `publish`) and `export` (or `subscribe`), each a subject list or `{ allow, deny }`. Queue groups and `allow_responses` are not allowed. |
 | `no_advertise` | boolean | `false` | Do not tell clients about the other servers in the cluster. |
@@ -406,7 +405,7 @@ gateway {
 | `port` | integer | none | The gateway port. |
 | `host` / `net` | string | `0.0.0.0` | The gateway listener's address or host name. |
 | `tls` | map | none | TLS for gateway connections. See [`tls`](#tls). |
-| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `nkeys` and `token` are errors; any other key is **refused**. |
+| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users` and `token` are errors; `permissions`, `default_permissions` and `auth_callout` are **refused**, and any other key is unknown. |
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
 | `reject_unknown` / `reject_unknown_cluster` | boolean | `false` | Refuse gateway connections from clusters not listed in `gateways`. |
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |

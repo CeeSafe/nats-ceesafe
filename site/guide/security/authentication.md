@@ -138,7 +138,8 @@ Rules for nkey entries:
 - An nkey entry takes no `user` or `password` (`Nkey users do not take usernames or passwords`).
 - nkey users and password users can be mixed in one list. A client that sends an nkey must match one of the nkey
   users and sign the nonce; a client that sends no nkey is checked against the password users.
-- The separate `authorization { nkeys: [...] }` form is refused as not supported yet. List nkey users in `users`.
+- There is no separate `authorization { nkeys: [...] }` list, as in nats-server: the server stops with
+  `unknown field "nkeys"`. List nkey users in `users`.
 
 ## The anonymous user: no_auth_user
 
@@ -238,7 +239,6 @@ These are refused at startup, with an error that names them:
 | Option | Error |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
-| `authorization { nkeys: [...] }` | `authorization nkeys is not supported yet` |
 | a user's `allowed_connection_types`, `connection_types`, `clients` | `user 'allowed_connection_types' is not supported yet` |
 | a user's `proxy_required` | `user 'proxy_required' is not supported yet` |
 | `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |

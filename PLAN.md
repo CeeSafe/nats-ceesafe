@@ -5478,6 +5478,21 @@ nsubs 45/0, proxyproto 41/0, writedeadline 11/0. Every conformance suite CI runs
 curveKeysSealAndOpen). Docs: authentication (an auth callout section), configuration, not-supported, differences,
 compatibility, security concepts. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 61: no `nkeys` list.** nats-server has no `nkeys` key in `authorization`, in an account, or in cluster and
+gateway authorization: parseAuthorization and parseAccounts know only `users`, and anything else is an unknown field.
+`authorization { nkeys }` was refused as "not supported yet"; it is now `unknown field "nkeys"`, as on nats-server.
+On the way, the unknown-field messages now have nats-server's wording, `unknown field "x"`:
+- In `authorization` (was `... in authorization`), in an account (was `Unknown field "x" parsing accounts`) and in
+  a user entry (was `... parsing users`).
+- In cluster and gateway authorization, a key parseAuthorization does not know. `nkeys` is no longer taken as
+  `users`. The keys it knows and the link does not take yet (`permissions`, `default_permissions`, `auth_callout`)
+  stay refused: they are item 7 of the list.
+
+**Checked:** `release/conferr.py`, 73 cases, 0 differing (new: the nkeys list in authorization, an account, cluster
+authorization; unknown fields in an account, a user and gateway authorization). Unit test `usedVariablesAreNotFields`
+gains the nkeys case. Every conformance suite CI runs, differing 0. Docs: authentication, configuration,
+not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
