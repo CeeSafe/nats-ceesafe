@@ -146,6 +146,8 @@ public struct Credentials {
     public name: Vector<u8>;
     public nameIsNkey: bool;
     public jwt: Vector<u8>;
+    /// A trusted proxy's signature of the nonce (proxy_sig): a reload checks it again.
+    public proxySig: Vector<u8>;
 }
 
 /// The system account's own client (nats-server's internal system client): its messages are the events and the
@@ -180,6 +182,14 @@ public const CLOSED_KICKED: u8 = 19;
 public const CLOSED_SLOW_CONSUMER_WRITE: u8 = 20;
 /// ClientClosed, when the server closed it (a reload): the reader's read error that follows is not why it ended.
 public const CLOSED_BY_SERVER: u8 = 21;
+/// ProxyNotTrusted and ProxyRequired: refused for a proxy signature no trusted proxy made, or for a user that needs
+/// a trusted proxy (authViolation with ErrAuthProxyNotTrusted or ErrAuthProxyRequired).
+public const CLOSED_PROXY_NOT_TRUSTED: u8 = 22;
+public const CLOSED_PROXY_REQUIRED: u8 = 23;
+
+/// An authViolation's reasons: the ones that send the auth error events.
+public fn authRefusal(reason: u8) -> bool => reason == CLOSED_AUTH_VIOLATION ||
+    reason == CLOSED_PROXY_NOT_TRUSTED || reason == CLOSED_PROXY_REQUIRED;
 
 /// The router's reason for closing a connection, left where its tasks keep theirs, unless they have one already.
 fn noteEnd(endReason: borrow (Arc<AtomicU64>?), reason: u8) {
@@ -251,6 +261,8 @@ fn closedText(reason: u8) -> StringView => if (reason == CLOSED_AUTH_VIOLATION) 
     else if (reason == CLOSED_TLS_HANDSHAKE) "TLS Handshake Failure"
     else if (reason == CLOSED_KICKED) "Kicked"
     else if (reason == CLOSED_SLOW_CONSUMER_WRITE) "Slow Consumer (Write Deadline)"
+    else if (reason == CLOSED_PROXY_NOT_TRUSTED) "Proxy Not Trusted"
+    else if (reason == CLOSED_PROXY_REQUIRED) "Proxy Required"
     else "Client Closed";
 
 /// What an account's clients sent and received (the account's stats, for statz and the conns events).
@@ -444,6 +456,8 @@ public struct ConnOptions {
     protocol: i64;
     /// The auth callout authorized it (the authCallout flag): a reload keeps it without checking it again.
     byCallout: bool;
+    /// The trusted proxy it came through (c.proxyKey), empty if none.
+    proxyKey: String;
 }
 
 /// One connection, as /connz reports it.
@@ -467,6 +481,8 @@ public struct ConnInfo {
     public ws: bool;
     public mqtt: bool;
     public mqttClient: String;
+    /// The trusted proxy the client came through (connz's proxy), empty if none.
+    public proxyKey: String;
     /// The account (an index into the account names), the user it logged in as (getRawAuthUser), and a JWT user's
     /// issuer: /connz's auth and its acc and user filters.
     public account: u32;
@@ -510,6 +526,7 @@ public fn unregisteredInfo(
     ws: false,
     mqtt: mqtt,
     mqttClient: String.create(),
+    proxyKey: String.create(),
     account: 0,
     user: String.create(),
     issuerKey: String.create(),
@@ -559,6 +576,7 @@ fn copyConnInfo(c: borrow ConnInfo) -> ConnInfo {
         ws: c.ws,
         mqtt: c.mqtt,
         mqttClient: copyText(c.mqttClient.view()),
+        proxyKey: copyText(c.proxyKey.view()),
         account: c.account,
         user: copyText(c.user.view()),
         issuerKey: copyText(c.issuerKey.view()),
@@ -855,6 +873,8 @@ struct Conn {
     /// The JWT a refused CONNECT offered, for its disconnect event.
     refusedJwt: Vector<u8>;
     byCallout: bool;
+    /// The trusted proxy the client came through (createProxyInfo's key), empty if none.
+    proxyKey: String;
     /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's (NO_SYSTEM: a
     /// connected client's own account, else none).
     eventAccount: u32;
@@ -1858,6 +1878,7 @@ public struct Router {
                     ws: c.ws,
                     mqtt: c.mqtt,
                     mqttClient: copyText(StringView.fromUtf8(c.mqttClient.view()) ?? ""),
+                    proxyKey: copyText(c.proxyKey.view()),
                     account: c.account,
                     // A login refused keeps the user it tried (getRawAuthUser reads the CONNECT's).
                     user: if (c.credentials.isSome()) rawAuthUser(borrow c.credentials) else bytesText(refused),
@@ -1914,6 +1935,7 @@ public struct Router {
             var who = Identity.Unrestricted;
             var byCallout = false;
             var kind = "STANDARD";
+            var refusal = CLOSED_AUTH_VIOLATION;
             match (this.conns.get(borrow id)) {
                 Some(c) => {
                     account = c.account;
@@ -1921,8 +1943,18 @@ public struct Router {
                     kind = connectionTypeOf(c);
                     match (borrow c.credentials) {
                         Some(cr) => {
-                            moved = if (byCallout) false else movedAway(auth, cr, account);
-                            if (!moved && cfg.authRequired && !byCallout) {
+                            // proxyCheck with the trusted proxies as they are now: one that is gone closes the
+                            // connections it brought (proxiesReload), whatever else applies.
+                            let proxy = proxyCheck(auth, cr.proxySig.view(), cr.nonce.view());
+                            if (proxy.proxied && !proxy.good) {
+                                refusal = CLOSED_PROXY_NOT_TRUSTED;
+                                who = Identity.Denied;
+                                byCallout = false;
+                            }
+                            moved = if (byCallout || refusal != CLOSED_AUTH_VIOLATION) false
+                                else movedAway(auth, cr, account);
+                            if (refusal == CLOSED_AUTH_VIOLATION && !moved && cfg.authRequired && !byCallout) {
+                                let trusted = proxy.good;
                                 let user = cr.user.view();
                                 let pass = cr.pass.view();
                                 let token = cr.token.view();
@@ -1931,8 +1963,19 @@ public struct Router {
                                 let nonce = cr.nonce.view();
                                 let jwt = cr.jwt.view();
                                 let found = if (needsBcrypt) await Async.blocking(
-                                    () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
-                                ) else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
+                                    () => identifyThrough(
+                                        auth,
+                                        user,
+                                        pass,
+                                        token,
+                                        nkey,
+                                        sig,
+                                        nonce,
+                                        jwt,
+                                        trusted,
+                                        kind,
+                                    ),
+                                ) else identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind);
                                 who = allowedOn(auth, found, kind);
                             }
                         }
@@ -1954,10 +1997,19 @@ public struct Router {
                 }
                 continue;
             }
+            match (who) {
+                Identity.NeedsProxy => {
+                    refusal = CLOSED_PROXY_REQUIRED;
+                    who = Identity.Denied;
+                }
+                _ => {}
+            }
             let permissions: Permissions? = match (who) {
+                Identity.NeedsProxy => null,
                 Identity.Denied => {
                     // reloadAuthorization's authViolation: its error line (before what the writer sends next), the
-                    // -ERR, and the close; the reload's last line waits for it (reloadClosing).
+                    // -ERR, and the close; the reload's last line waits for it (reloadClosing). A user that needs
+                    // a proxy has setProxyAuthError's debug line first.
                     match (this.conns.get(borrow id)) {
                         Some(c) => {
                             match (borrow c.log, borrow c.credentials) {
@@ -1966,7 +2018,12 @@ public struct Router {
                                         cr.nkey.view().bytes(), cr.user.view().bytes(), cr.jwt.view().bytes(),
                                         cr.token.view().bytes(),
                                     );
-                                    l.get().setEarly(l.get().line("[ERR] ", text.view()).view());
+                                    var early = String.create();
+                                    if (refusal == CLOSED_PROXY_REQUIRED && l.get().debug) {
+                                        early = l.get().line("[DBG] ", "proxy connection required".bytes());
+                                    }
+                                    let _ = early.append(l.get().line("[ERR] ", text.view()).view());
+                                    l.get().setEarly(early.view());
                                 }
                                 _ => {}
                             }
@@ -1976,7 +2033,7 @@ public struct Router {
                     if (!this.reloadClosing.push(id).isOk()) {
                         return Err(RouterError.NoMemory);
                     }
-                    this.endClient(id, "-ERR 'Authorization Violation'\r\n", CLOSED_AUTH_VIOLATION)?;
+                    this.endClient(id, "-ERR 'Authorization Violation'\r\n", refusal)?;
                     continue;
                 }
                 Identity.Unrestricted => null,
@@ -3975,7 +4032,8 @@ public struct Router {
                     Some(c) => {
                         match (borrow c.credentials) {
                             Some(cr) => {
-                                who = identify(
+                                let trusted = c.proxyKey.view().length() > 0;
+                                who = identifyThrough(
                                     auth,
                                     cr.user.view(),
                                     cr.pass.view(),
@@ -3984,6 +4042,8 @@ public struct Router {
                                     cr.sig.view(),
                                     cr.nonce.view(),
                                     cr.jwt.view(),
+                                    trusted,
+                                    "",
                                 );
                             }
                             null => {}
@@ -4593,7 +4653,7 @@ public struct Router {
     }
 
     /// sendAuthErrorEvent: $SYS.SERVER.<id>.CLIENT.AUTH.ERR, a disconnect event for the server's own listeners.
-    fn authErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>) -> Result<void, RouterError> {
+    fn authErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>, why: u8) -> Result<void, RouterError> {
         var body = Vector<u8>.create();
         var subject = Vector<u8>.create();
         let known = Router.userOf(c);
@@ -4608,7 +4668,7 @@ public struct Router {
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
             body.extend(",\"reason\":".bytes()).isOk() &&
-            jsonText(mut body, closedText(CLOSED_AUTH_VIOLATION).bytes()).isOk() && body.push(125u8).isOk() &&
+            jsonText(mut body, closedText(why).bytes()).isOk() && body.push(125u8).isOk() &&
             subject.extend("$SYS.SERVER.".bytes()).isOk() && subject.extend(serverId.view().bytes()).isOk() &&
             subject.extend(".CLIENT.AUTH.ERR".bytes()).isOk();
         if (!ok) {
@@ -4619,8 +4679,18 @@ public struct Router {
 
     /// sendAccountAuthErrorEvent: $SYS.ACCOUNT.CLIENT.AUTH.ERR in the client's account (an auth callout's account
     /// when the callout refused it), traced as the account's internal client.
-    fn accountAuthErrorEvent(borrow mut this, id: u64, c: borrow Conn, user: Slice<u8>) -> Result<void, RouterError> {
-        // processClientOrLeafAuthentication sends it, to c.acc: a client refused before any CONNECT gets none.
+    fn accountAuthErrorEvent(
+        borrow mut this,
+        id: u64,
+        c: borrow Conn,
+        user: Slice<u8>,
+        why: u8,
+    ) -> Result<void, RouterError> {
+        // processClientOrLeafAuthentication sends it, to c.acc: a client refused before any CONNECT gets none, and
+        // so does one refused for its proxy's signature (proxyCheck fails first, or proxiesReload refuses it).
+        if (why == CLOSED_PROXY_NOT_TRUSTED) {
+            return Ok();
+        }
         let target = if (c.eventAccount != NO_SYSTEM) c.eventAccount else if (c.connected) c.account else NO_SYSTEM;
         if ((target as usize) >= this.names.length) {
             return Ok();
@@ -4642,7 +4712,7 @@ public struct Router {
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
             body.extend(",\"reason\":".bytes()).isOk() &&
-            jsonText(mut body, closedText(CLOSED_AUTH_VIOLATION).bytes()).isOk() && body.push(125u8).isOk();
+            jsonText(mut body, closedText(why).bytes()).isOk() && body.push(125u8).isOk();
         var subject = Vector<u8>.create();
         if (!made || !subject.extend("$SYS.ACCOUNT.CLIENT.AUTH.ERR".bytes()).isOk()) {
             return Err(RouterError.NoMemory);
@@ -6213,6 +6283,7 @@ public struct Router {
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
                     byCallout: false,
+                    proxyKey: String.create(),
                     eventAccount: NO_SYSTEM,
                     route: false,
                     peer: null,
@@ -6311,6 +6382,7 @@ public struct Router {
                         c.maxSubs = o.maxSubscriptions;
                         c.protocol = o.protocol;
                         c.byCallout = o.byCallout;
+                        c.proxyKey = o.proxyKey;
                     }
                     null => {}
                 }
@@ -6370,6 +6442,7 @@ public struct Router {
                         c.rttNs = o.rttNs;
                         c.refusedJwt = o.credentials.jwt;
                         c.eventAccount = o.account;
+                        c.proxyKey = o.proxyKey;
                     }
                     null => {}
                 }
@@ -7186,9 +7259,9 @@ public struct Router {
                     if (c.connected && c.account != 0) {
                         this.connsEvent(c.account)?;
                     }
-                    if (why == CLOSED_AUTH_VIOLATION) {
-                        this.authErrorEvent(id, borrow c, user.view())?;
-                        this.accountAuthErrorEvent(id, borrow c, user.view())?;
+                    if (authRefusal(why)) {
+                        this.authErrorEvent(id, borrow c, user.view(), why)?;
+                        this.accountAuthErrorEvent(id, borrow c, user.view(), why)?;
                     }
                     this.disconnectEvent(id, borrow c, why, user.view())?;
                 }
@@ -8264,6 +8337,7 @@ public struct Router {
                 ws: c.ws,
                 mqtt: c.mqtt,
                 mqttClient: copyText(StringView.fromUtf8(c.mqttClient.view()) ?? ""),
+                proxyKey: copyText(c.proxyKey.view()),
                 account: c.account,
                 user: rawAuthUser(borrow c.credentials),
                 issuerKey: copyText(c.issuerKey.view()),

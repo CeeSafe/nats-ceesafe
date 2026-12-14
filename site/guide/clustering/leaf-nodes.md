@@ -104,10 +104,11 @@ leafnodes {
 }
 ```
 
-An entry in `users` accepts only `user`, `password` and `account`. A user without an account is bound to `$G`.
+An entry in `users` accepts only `user`, `password`, `account` and `proxy_required`. A user without an account is bound to `$G`.
 
-When `leafnodes.authorization` names a user or a list of users, only those are accepted on the leafnode port. `timeout` and
-`proxy_required` are accepted and do not change anything here. `nkey` is refused: `leafnode authorization's "nkey" is
+When `leafnodes.authorization` names a user or a list of users, only those are accepted on the leafnode port. `timeout` is
+accepted and does not change anything here. `proxy_required`, on a user or on the block, lets those leaf nodes log in
+only through a [trusted proxy](/guide/security/authentication#trusted-proxies). `nkey` is refused: `leafnode authorization's "nkey" is
 not supported yet`.
 
 ### TLS on the hub

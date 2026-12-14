@@ -332,7 +332,8 @@ What the server reads from a user JWT:
   and leaves out `STANDARD` is refused.
 
 Users with `src` (source networks) or `times` (time-of-day windows) restrictions are refused, since the server does
-not check those restrictions yet. Users with `proxy_required` are refused too.
+not check those restrictions yet. A user JWT with `proxy_required` logs in only through a
+[trusted proxy](/guide/security/authentication#trusted-proxies).
 
 The account's `leaf` limit caps the leaf nodes that log in to the account. A leaf over it is refused with
 `-ERR 'maximum account active connections exceeded'`, and the server logs that line as an error, as nats-server does.

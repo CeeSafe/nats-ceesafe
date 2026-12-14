@@ -678,7 +678,12 @@ fn leafAuthorization(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Resul
                             ConfValue.Map(e) => e,
                             _ => { return Err(configError("Expected user entry to be a map/struct", "", "")); }
                         };
-                        var user = LeafUser { user: String.create(), pass: String.create(), account: String.create() };
+                        var user = LeafUser {
+                            user: String.create(),
+                            pass: String.create(),
+                            account: String.create(),
+                            proxyRequired: false,
+                        };
                         for (f in 0..entry.length()) {
                             let fk = lowerKey(entry.keyAt(f));
                             if (fk.view() == "user" || fk.view() == "username") {
@@ -687,6 +692,8 @@ fn leafAuthorization(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Resul
                                 user.pass = textValue(entry.valueAt(f), "password")?;
                             } else if (fk.view() == "account") {
                                 user.account = textValue(entry.valueAt(f), "account")?;
+                            } else if (fk.view() == "proxy_required") {
+                                user.proxyRequired = goBool(entry.valueAt(f))?;
                             } else {
                                 return Err(
                                     configError(
@@ -708,7 +715,7 @@ fn leafAuthorization(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Resul
             // the leaf's auth timeout here is the client one, but /varz reports this
             leaf.authTimeoutMs = authTimeoutMsOf(block.valueAt(a), "leafnode ")?;
         } else if (k == "proxy_required") {
-            // accepted
+            leaf.proxyRequired = goBool(block.valueAt(a))?;
         } else if (k == "nkey") {
             return Err(configError("leafnode authorization's \"nkey\" is not supported yet", "", ""));
         } else {
@@ -1054,6 +1061,7 @@ fn users(v: borrow ConfValue, options: borrow mut ServerOptions, account: u32) -
             permissions: null,
             account: account,
             connectionTypes: Vector<String>.create(),
+            proxyRequired: false,
         };
         for (k in 0..entry.length()) {
             let key = lowerKey(entry.keyAt(k));
@@ -1069,7 +1077,7 @@ fn users(v: borrow ConfValue, options: borrow mut ServerOptions, account: u32) -
             } else if (name == "allowed_connection_types" || name == "connection_types" || name == "clients") {
                 u.connectionTypes = allowedConnectionTypes(entry.valueAt(k))?;
             } else if (name == "proxy_required") {
-                return Err(configError("user '", name, "' is not supported yet"));
+                u.proxyRequired = goBool(entry.valueAt(k))?;
             } else {
                 return Err(configError("unknown field \"", entry.keyAt(k), "\""));
             }
@@ -1202,6 +1210,8 @@ fn authorization(v: borrow ConfValue, options: borrow mut ServerOptions) -> Resu
             options.auth.defaultPermissions = userPermissions(value)?;
         } else if (k == "auth_callout" || k == "auth_hook") {
             options.auth.callout = calloutBlock(value)?;
+        } else if (k == "proxy_required") {
+            options.auth.proxyRequired = goBool(value)?;
         } else if (!block.usedAt(i)) {
             // parseAuthorization has no nkeys key: nkey users go in users.
             return Err(configError("unknown field \"", block.keyAt(i), "\""));
@@ -1741,6 +1751,8 @@ public fn applyConfig(config: borrow ConfMap, options: borrow mut ServerOptions)
                 ConfValue.Bool(b) => b,
                 _ => { return Err(configError("'", k, "' needs true or false")); }
             };
+        } else if (k == "proxies") {
+            proxiesBlock(v, mut options.auth)?;
         } else if (k == "no_header_support") {
             options.noHeaderSupport = match (v) {
                 ConfValue.Bool(b) => b,
@@ -1885,6 +1897,12 @@ public fn validateLinks(options: borrow ServerOptions) -> Result<void, ConfError
         return Err(configError("max_payload above 64 MiB is not supported yet", "", ""));
     }
     validateLeafRemotes(options)?;
+    // validateProxies: a trusted proxy without a valid key (an entry without one).
+    for (p in 0..options.auth.proxies.length) {
+        if (!isValidPublicKey(options.auth.proxies[p].view().bytes())) {
+            return Err(configError("proxy trusted key ", q(options.auth.proxies[p].view()).view(), " is invalid"));
+        }
+    }
     validateGateway(options)?;
     validateJetStreamDomain(options)?;
     validateJetStreamCluster(options)?;
@@ -3222,6 +3240,7 @@ public fn setUpSystemAccount(options: borrow mut ServerOptions) -> Result<void, 
                 permissions: null,
                 account: 0,
                 connectionTypes: Vector<String>.create(),
+                proxyRequired: false,
             },
         );
         if (!made.isOk()) {
@@ -3323,4 +3342,67 @@ fn allowedConnectionTypes(v: borrow ConfValue) -> Result<Vector<String>, ConfErr
         return Err(configError("invalid connection types ", StringView.fromUtf8(unknown.view()) ?? "", ""));
     }
     return Ok(out);
+}
+
+/// A value the option takes as Go's `v.(bool)`: anything else is the type assertion's panic.
+fn goBool(v: borrow ConfValue) -> Result<bool, ConfError> => match (v) {
+    ConfValue.Bool(b) => Ok(b),
+    other => Err(configError("interface conversion: interface {} is ", goType(other), ", not bool")),
+};
+
+/// parseProxies: `trusted`, a list of `{ key }` (or `public_key`), each a public nkey.
+fn proxiesBlock(v: borrow ConfValue, auth: borrow mut AuthConfig) -> Result<void, ConfError> {
+    let block = match (v) {
+        ConfValue.Map(m) => m,
+        other => { return Err(configError("expected proxies to be a map/struct, got ", goType(other), "")); }
+    };
+    auth.proxiesSet = true;
+    for (i in 0..block.length()) {
+        let k = lowerKey(block.keyAt(i));
+        if (k.view() != "trusted") {
+            if (!block.usedAt(i)) {
+                return Err(configError("unknown field ", q(block.keyAt(i)).view(), ""));
+            }
+            continue;
+        }
+        let items = match (block.valueAt(i)) {
+            ConfValue.Array(a) => a,
+            other => {
+                return Err(configError("expected proxies' trusted field to be an array, got ", goType(other), ""));
+            }
+        };
+        for (t in 0..items.length) {
+            let entry = match (borrow items[t]) {
+                ConfValue.Map(m) => m,
+                other => {
+                    return Err(
+                        configError("expected proxies' trusted entry to be a map/struct, got ", goType(other), ""),
+                    );
+                }
+            };
+            var key = String.create();
+            for (f in 0..entry.length()) {
+                let fk = lowerKey(entry.keyAt(f));
+                if (fk.view() == "key" || fk.view() == "public_key") {
+                    key = match (entry.valueAt(f)) {
+                        ConfValue.Str(s) => copyText(s.view()),
+                        other => {
+                            return Err(
+                                configError("interface conversion: interface {} is ", goType(other), ", not string"),
+                            );
+                        }
+                    };
+                    if (!isValidPublicKey(key.view().bytes())) {
+                        return Err(configError("invalid proxy key ", q(key.view()).view(), ""));
+                    }
+                } else if (!entry.usedAt(f)) {
+                    return Err(configError("unknown field ", q(entry.keyAt(f)).view(), ""));
+                }
+            }
+            if (!auth.proxies.push(key).isOk()) {
+                return Err(configError("out of memory", "", ""));
+            }
+        }
+    }
+    return Ok();
 }

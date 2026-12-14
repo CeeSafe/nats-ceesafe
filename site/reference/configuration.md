@@ -12,7 +12,7 @@ This page lists every key the server reads from a configuration file, block by b
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
   does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
-  exits with a message such as `user 'proxy_required' is not supported yet`. A configuration is never applied in part.
+  exits with a message such as `tls 'verify_and_map' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
   unknown. This does not hold in the `websocket` and `mqtt` blocks, in user entries or in permissions, where every
   key must be a real key.
@@ -115,6 +115,7 @@ See [Logging](/guide/running/logging).
 | `resolver_preload` | map | none | Account public keys mapped to their JWTs, loaded at startup. |
 | `trusted` / `trusted_keys` | string or list | none | Operator public keys whose account JWTs are trusted, without an operator JWT. Not with `operator`, nor with a directory resolver. A reload cannot change them. See [Trusted keys](/guide/security/operator-mode#trusted-keys). |
 | `mappings` / `maps` | map | none | Subject mappings for the global account (`$G`). See [`mappings`](#mappings). |
+| `proxies` | map | none | Trusted proxies: `trusted`, a list of `{ key }` (or `{ public_key }`), each a public nkey. A client that comes through one sends `proxy_sig`, the proxy's signature of the nonce; a signature no trusted key made is refused. A reload can change the list: clients of a proxy that is no longer trusted are closed. See [Trusted proxies](/guide/security/authentication#trusted-proxies). |
 
 ### Other blocks
 
@@ -158,6 +159,7 @@ authorization {
 | `users` | list | none | Users, each a map described in [users](#users). |
 | `default_permissions` / `default_permission` / `permissions` | map | none | [Permissions](#permissions) for users that have none of their own. |
 | `auth_callout` / `auth_hook` | map | none | An [auth callout](/guide/security/authentication#auth-callout): a service that decides who logs in. Refused with `trusted`, `trusted_keys` or an `operator`. |
+| `proxy_required` | boolean | `false` | The single user, or the token, logs in only through a trusted proxy. |
 
 See [Authentication](/guide/security/authentication) and [Authorization](/guide/security/authorization).
 
@@ -172,7 +174,7 @@ Each entry in a `users` list (in `authorization` or in an account) is a map.
 | `nkey` | string | A user public nkey (it starts with `U`). An nkey user takes no name or password. |
 | `permissions` / `permission` | map | The user's [permissions](#permissions). |
 | `allowed_connection_types` / `connection_types` / `clients` | string or list | The connections the user may log in on: `STANDARD`, `WEBSOCKET`, `MQTT`, `MQTT_WS`, `LEAFNODE`, `LEAFNODE_WS`, `IN_PROCESS`, in any case. Not given: any. See [Connection types](/guide/security/authentication#connection-types). |
-| `proxy_required` | | **Refused.** |
+| `proxy_required` | boolean | The user logs in only through a trusted proxy (see `proxies` under [Security](#security)). |
 
 Any other key is an error.
 
@@ -458,8 +460,9 @@ The leaf node `authorization` block takes:
 | `user` / `username` | string | A single user. |
 | `pass` / `password` | string | Its password. |
 | `account` | string | The account the single user's connections are bound to. |
-| `users` | list | Users, each `{ user, password, account }`; no other keys. |
-| `timeout`, `proxy_required` | | **Ignored.** |
+| `users` | list | Users, each `{ user, password, account, proxy_required }`; no other keys. |
+| `proxy_required` | boolean | Every leaf node logs in only through a trusted proxy. |
+| `timeout` | | **Ignored.** |
 | `nkey` | | **Refused.** |
 
 ### remotes
@@ -623,6 +626,7 @@ Some settings are checked against each other once the file and flags are read. E
 | `max_payload` above 64 MiB | `max_payload above 64 MiB is not supported yet` |
 | `lame_duck_grace_period` not shorter than `lame_duck_duration` | `lame duck grace period (…) should be strictly lower than lame duck duration (…)` |
 | `no_auth_user` not among the users | `no_auth_user: "…" not present as user or nkey …` |
+| A trusted proxy without a valid key | `proxy trusted key "…" is invalid` |
 | A gateway without a name, or with a name unlike `cluster.name` | `gateway has no name`, `cluster name conflicts between cluster and gateway definitions` |
 | A leaf node remote's account not configured | `cannot find local account "…" specified in leafnode remote` |
 | JetStream with a cluster port but no names | ``jetstream cluster requires `server_name` to be set`` |

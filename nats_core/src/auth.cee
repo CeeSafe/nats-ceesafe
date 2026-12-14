@@ -40,6 +40,11 @@ public struct AuthConfig {
     public mappingErrors: Vector<String>;
     /// authorization { auth_callout }: the service that authorizes clients (callout.cee).
     public callout: CalloutConfig?;
+    /// authorization { proxy_required }: the single user or token logs in only through a trusted proxy.
+    public proxyRequired: bool;
+    /// proxies { trusted: [...] }: the trusted proxies' public keys, and whether a proxies block was given.
+    public proxies: Vector<String>;
+    public proxiesSet: bool;
 
     public fn none() -> AuthConfig => AuthConfig {
         user: String.create(),
@@ -61,12 +66,15 @@ public struct AuthConfig {
         mappings: Vector<MappingConfig>.create(),
         mappingErrors: Vector<String>.create(),
         callout: null,
+        proxyRequired: false,
+        proxies: Vector<String>.create(),
+        proxiesSet: false,
     };
 
     /// nats-server asks for auth when it has a token, a user or a users list (auth_required in INFO).
-    /// nonceRequired: whether there are nkey users.
+    /// nonceRequired: whether there are nkey users (or trusted keys, or trusted proxies).
     public fn hasNkeys(borrow this) -> bool {
-        if (this.operator.isSome()) {
+        if (this.operator.isSome() || this.proxies.length > 0) {
             return true; // trustedKeys: every client gets a nonce
         }
         for (i in 0..this.users.length) {
@@ -190,6 +198,8 @@ public struct User {
     public account: u32;
     /// allowed_connection_types, upper-cased: the connections it may log in on (empty: any).
     public connectionTypes: Vector<String>;
+    /// proxy_required: it logs in only through a trusted proxy.
+    public proxyRequired: bool;
 }
 
 /// connectionTypeAllowed: a user with allowed_connection_types logs in only on a connection of one of them.
@@ -215,7 +225,7 @@ public fn bareLogin(config: borrow AuthConfig, kind: StringView) -> bool {
     for (i in 0..config.users.length) {
         let u = borrow config.users[i];
         if (u.nkey.view().length() == 0 && u.user.view() == name) {
-            return connectionTypeAllowed(borrow u.connectionTypes, kind);
+            return !u.proxyRequired && connectionTypeAllowed(borrow u.connectionTypes, kind);
         }
     }
     return false;
@@ -228,6 +238,47 @@ public fn allowedOn(config: borrow AuthConfig, who: Identity, kind: StringView) 
         else Identity.Denied,
     _ => who,
 };
+
+/// proxyCheck: whether the CONNECT came through a trusted proxy (it carries `proxy_sig` and proxies are trusted),
+/// and if so whether one of them signed the nonce, and which (its key).
+public struct ProxyVerdict {
+    public proxied: bool;
+    public good: bool;
+    public key: String;
+    /// The signature is not base64 (RawURLEncoding): "Proxy signature not valid base64".
+    public badBase64: bool;
+}
+
+public fn proxyCheck(config: borrow AuthConfig, proxySig: Slice<u8>, nonce: Slice<u8>) -> ProxyVerdict {
+    var v = ProxyVerdict { proxied: false, good: false, key: String.create(), badBase64: false };
+    if (proxySig.length == 0 || config.proxies.length == 0) {
+        return v;
+    }
+    v.proxied = true;
+    // base64.RawURLEncoding only: its alphabet, no padding, and no length that leaves a single character over.
+    for (i in 0..proxySig.length) {
+        let c = proxySig[i];
+        let inAlphabet = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8;
+        if (!inAlphabet) {
+            v.badBase64 = true;
+        }
+    }
+    if (proxySig.length % 4 == 1) {
+        v.badBase64 = true;
+    }
+    if (v.badBase64) {
+        return v;
+    }
+    for (k in 0..config.proxies.length) {
+        if (verifySigned(config.proxies[k].view().bytes(), nonce, proxySig)) {
+            v.good = true;
+            v.key = copyText(config.proxies[k].view());
+            return v;
+        }
+    }
+    return v;
+}
 
 fn copyList(list: borrow Vector<String>?) -> Result<Vector<String>?, AllocError> {
     match (list) {
@@ -270,6 +321,8 @@ public fn copyPermissions(p: borrow Permissions) -> Permissions => match (copyAl
 /// Who CONNECT authenticated as: no one, someone without permissions, a user of the list, or a JWT's user.
 public enum Identity {
     Denied,
+    /// ErrAuthProxyRequired: the user logs in only through a trusted proxy, and this connection is not from one.
+    NeedsProxy,
     Unrestricted,
     ListedUser(usize),
     JwtUser(JwtGrant),
@@ -335,8 +388,7 @@ public struct JwtGrant {
     public accountExpires: i64;
 }
 
-/// isClientAuthorized for users lists as well. With nkey users, a CONNECT that names an nkey must be one of them
-/// and sign the nonce; otherwise a listed user by name, then its password.
+/// isClientAuthorized for users lists as well, with no trusted proxy and no connection type checked.
 public fn identify(
     config: borrow AuthConfig,
     user: Slice<u8>,
@@ -346,10 +398,27 @@ public fn identify(
     sig: Slice<u8>,
     nonce: Slice<u8>,
     jwt: Slice<u8>,
+) -> Identity => identifyThrough(config, user, pass, token, nkey, sig, nonce, jwt, false, "");
+
+/// processClientOrLeafAuthentication: with nkey users, a CONNECT that names an nkey must be one of them and sign
+/// the nonce; otherwise a listed user by name, then its password; else the single user or token. A user is looked
+/// up with its connection types (`kind`; empty: not checked), then its proxy_required is checked against
+/// `trustedProxy`, before its secret.
+public fn identifyThrough(
+    config: borrow AuthConfig,
+    user: Slice<u8>,
+    pass: Slice<u8>,
+    token: Slice<u8>,
+    nkey: Slice<u8>,
+    sig: Slice<u8>,
+    nonce: Slice<u8>,
+    jwt: Slice<u8>,
+    trustedProxy: bool,
+    kind: StringView,
 ) -> Identity {
     // Operator mode: only users with a JWT (trustedKeys).
     if (config.operator.isSome()) {
-        return identifyJwt(config, jwt, sig, nonce);
+        return identifyJwt(config, jwt, sig, nonce, trustedProxy);
     }
     let noAuth = config.noAuthUser.view().bytes();
     let bare = user.length == 0 && pass.length == 0 && token.length == 0;
@@ -357,7 +426,7 @@ public fn identify(
         // no_auth_user as an nkey: that user, without a signature.
         for (i in 0..config.users.length) {
             if (config.users[i].nkey.view().bytes() == noAuth) {
-                return Identity.ListedUser(i);
+                return listedUser(config, i, kind, trustedProxy, true);
             }
         }
     }
@@ -368,8 +437,8 @@ public fn identify(
             if (key.length > 0) {
                 hasNkeys = true;
                 if (key == nkey) {
-                    return if (sig.length > 0 && verifyNonce(key, nonce, sig)) Identity.ListedUser(i)
-                        else Identity.Denied;
+                    let ok = sig.length > 0 && verifyNonce(key, nonce, sig);
+                    return listedUser(config, i, kind, trustedProxy, ok);
                 }
             }
         }
@@ -392,15 +461,30 @@ public fn identify(
         }
         for (i in 0..config.users.length) {
             if (config.users[i].nkey.view().length() == 0 && config.users[i].user.view().bytes() == name) {
-                return if (comparePasswords(
-                    config.users[i].pass.view().bytes(),
-                    password,
-                )) Identity.ListedUser(i) else Identity.Denied;
+                let ok = comparePasswords(config.users[i].pass.view().bytes(), password);
+                return listedUser(config, i, kind, trustedProxy, ok);
             }
         }
         return Identity.Denied;
     }
+    // Simple auth: authorization's own proxy_required.
+    if (config.proxyRequired && !trustedProxy) {
+        return Identity.NeedsProxy;
+    }
     return if (authorized(config, user, pass, token)) Identity.Unrestricted else Identity.Denied;
+}
+
+/// A listed user found: refused when the connection is not of its types, then when it needs a trusted proxy, then
+/// when its secret (`ok`) did not match.
+fn listedUser(config: borrow AuthConfig, i: usize, kind: StringView, trustedProxy: bool, ok: bool) -> Identity {
+    let u = borrow config.users[i];
+    if (kind.length() > 0 && !connectionTypeAllowed(borrow u.connectionTypes, kind)) {
+        return Identity.Denied;
+    }
+    if (u.proxyRequired && !trustedProxy) {
+        return Identity.NeedsProxy;
+    }
+    return if (ok) Identity.ListedUser(i) else Identity.Denied;
 }
 
 /// The permissions a listed user has: its own, else the default_permissions.

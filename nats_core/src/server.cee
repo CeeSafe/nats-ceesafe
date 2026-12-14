@@ -926,6 +926,9 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
 fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     var c = AuthConfig.none();
     c.callout = copyCallout(borrow a.callout);
+    c.proxyRequired = a.proxyRequired;
+    c.proxiesSet = a.proxiesSet;
+    c.proxies = copyTexts(borrow a.proxies)?;
     let ok = c.user.append(
         a.user.view(),
     ).isOk() && c.pass.append(a.pass.view()).isOk() && c.token.append(a.token.view()).isOk();
@@ -946,6 +949,7 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
                 permissions: permissions,
                 account: u.account,
                 connectionTypes: copyTexts(borrow u.connectionTypes)?,
+                proxyRequired: u.proxyRequired,
             },
         )) {
             Ok() => {}
@@ -1449,6 +1453,8 @@ struct Session {
     mqtt: bool;
     /// The auth callout authorized it.
     byCallout: bool;
+    /// The trusted proxy the client came through (proxyCheck), empty if none.
+    proxyKey: String;
     /// An MQTT client over WebSocket (its connection type is MQTT_WS).
     mqttWs: bool;
     /// The CONNECT being handled is no_auth_user's stand-in for one the client did not send: no +OK, and the
@@ -1613,7 +1619,19 @@ async fn handle(
             }
             // The name an auth callout's user JWT gives replaces the CONNECT's user (and its nkey and token).
             var calloutName = String.create();
-            if (cfg.authRequired && !session.connected) {
+            // proxyCheck, which nats-server runs for every client: a proxy signature that no trusted proxy made
+            // refuses it, auth or not.
+            let proxy = if (session.connected) ProxyVerdict {
+                proxied: false,
+                good: false,
+                key: String.create(),
+                badBase64: false,
+            } else proxyCheck(borrow cfg.auth, o.proxySig.view().bytes(), nonce);
+            let untrusted = proxy.proxied && !proxy.good;
+            if (proxy.good) {
+                session.proxyKey = copyText(proxy.key.view());
+            }
+            if ((cfg.authRequired || untrusted) && !session.connected) {
                 // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
                 var needsBcrypt = isBcrypt(
                     cfg.auth.token.view().bytes(),
@@ -1628,24 +1646,39 @@ async fn handle(
                 let nkey = o.nkey.view().bytes();
                 let sig = o.sig.view().bytes();
                 let jwt = o.jwt.view().bytes();
-                let found = if (needsBcrypt) await Async.blocking(
-                    () => identify(auth, user, pass, token, nkey, sig, nonce, jwt),
-                )
-                    else identify(auth, user, pass, token, nkey, sig, nonce, jwt);
+                let trusted = proxy.good;
+                let kind = clientKind(session);
+                let found = if (untrusted) Identity.Denied
+                    else if (needsBcrypt) await Async.blocking(
+                        () => identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind),
+                    )
+                    else identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind);
                 // A client that gave no credentials takes no_auth_user's name (or nkey), as nats-server copies it
                 // into the client's options: a refusal names it.
                 var shownUser = copyText(o.user.view());
                 var shownNkey = copyText(o.nkey.view());
-                if (user.length == 0 && nkey.length == 0 && jwt.length == 0 && token.length == 0) {
-                    match (borrow found) {
-                        Identity.ListedUser(i) => {
-                            shownUser = copyText(auth.users[*i].user.view());
-                            shownNkey = copyText(auth.users[*i].nkey.view());
+                if (user.length == 0 && nkey.length == 0 && jwt.length == 0 && token.length == 0 &&
+                    pass.length == 0 && auth.noAuthUser.view().length() > 0) {
+                    for (i in 0..auth.users.length) {
+                        let u = borrow auth.users[i];
+                        if (u.user.view() == auth.noAuthUser.view() || u.nkey.view() == auth.noAuthUser.view()) {
+                            shownUser = copyText(u.user.view());
+                            shownNkey = copyText(u.nkey.view());
                         }
-                        _ => {}
                     }
                 }
-                let configured = allowedOn(auth, found, clientKind(session));
+                let configured = allowedOn(auth, found, kind);
+                // setProxyAuthError, when the lookup finds the user: before any callout, whose refusal then keeps
+                // the reason.
+                let neededProxy = match (configured) {
+                    Identity.NeedsProxy => true,
+                    _ => false,
+                };
+                var refusal = CLOSED_AUTH_VIOLATION;
+                if (neededProxy) {
+                    refusal = CLOSED_PROXY_REQUIRED;
+                    await connLine(borrow shared.logger, clog, "[DBG] ", "proxy connection required".bytes());
+                }
                 // auth_callout (callout.cee): the service decides in place of the configuration, unless the user is
                 // one of its own, or of an account it does not cover.
                 var outcome = CalloutOutcome.Skipped;
@@ -1657,9 +1690,11 @@ async fn handle(
                         let account = configuredAccount(auth, borrow configured);
                         let userId = configuredUserId(auth, borrow configured, user, nkey, token);
                         authUser = isAuthUser(c, userId.view());
-                        if (calloutApplies(c, auth, account, userId.view())) {
+                        if (!untrusted && calloutApplies(c, auth, account, userId.view())) {
                             let _ = connected.trySend(AUTH_TIMER_OFF);
-                            outcome = await runCallout(c, shared, cfg, session, borrow o, clientIp, nonce, commands)?;
+                            outcome = await runCallout(
+                                c, shared, cfg, session, borrow o, clientIp, nonce, commands, neededProxy, trusted,
+                            )?;
                         }
                     }
                     null => {}
@@ -1671,6 +1706,18 @@ async fn handle(
                 // (none when that account is not there).
                 var eventAccount: u32 = 0;
                 var who = configured;
+                // setProxyAuthError: the reason is logged at debug level, and is why the connection closes; a
+                // signature no trusted proxy made is refused before the account's auth error event is set up.
+                if (untrusted) {
+                    refusal = CLOSED_PROXY_NOT_TRUSTED;
+                    eventAccount = NO_SYSTEM;
+                    if (proxy.badBase64) {
+                        await connLine(
+                            borrow shared.logger, clog, "[DBG] ", "Proxy signature not valid base64".bytes(),
+                        );
+                    }
+                    await connLine(borrow shared.logger, clog, "[DBG] ", "proxy is not trusted".bytes());
+                }
                 match (outcome) {
                     CalloutOutcome.Skipped => {}
                     CalloutOutcome.Granted(g) => {
@@ -1680,6 +1727,9 @@ async fn handle(
                     CalloutOutcome.Refused(text, delsub) => {
                         who = Identity.Denied;
                         eventAccount = calloutAccount ?? NO_SYSTEM;
+                        if (text.view() == PROXY_REQUIRED_TEXT) {
+                            refusal = CLOSED_PROXY_REQUIRED;
+                        }
                         // A refused reply is logged after the client's closing line, then the reply subscription's
                         // end; an error before the request goes out, before the client's error line.
                         if (delsub.view().length() > 0) {
@@ -1697,6 +1747,11 @@ async fn handle(
                     }
                 }
                 match (who) {
+                    Identity.NeedsProxy => { who = Identity.Denied; }
+                    _ => {}
+                }
+                match (who) {
+                    Identity.NeedsProxy => {}
                     Identity.Denied => {
                         if (fetchedInVain(auth, jwt)) {
                             // The account's fetch from other servers times out first (DirAccResolver.Fetch).
@@ -1717,6 +1772,7 @@ async fn handle(
                                         name: Vector<u8>.create(),
                                         nameIsNkey: false,
                                         jwt: ownBytes(o.jwt.view().bytes())?,
+                                        proxySig: Vector<u8>.create(),
                                     },
                                     account: eventAccount,
                                     echo: o.echo,
@@ -1735,6 +1791,7 @@ async fn handle(
                                     accountConnections: -1,
                                     protocol: o.protocol,
                                     byCallout: false,
+                                    proxyKey: copyText(session.proxyKey.view()),
                                 },
                             ),
                         )?;
@@ -1758,7 +1815,7 @@ async fn handle(
                         if (late.view().length() > 0) {
                             clog.setLate(late.view());
                         }
-                        session.closeReason = CLOSED_AUTH_VIOLATION;
+                        session.closeReason = refusal;
                         let _ = session.refusedUser.extend(
                             if (shownNkey.view().length() > 0) shownNkey.view().bytes() else shownUser.view().bytes(),
                         );
@@ -1875,6 +1932,7 @@ async fn handle(
                     name: ownBytes(session.name.view())?,
                     nameIsNkey: session.nameIsNkey,
                     jwt: ownBytes(o.jwt.view().bytes())?,
+                    proxySig: ownBytes(o.proxySig.view().bytes())?,
                 },
                 account: session.account,
                 echo: o.echo,
@@ -1903,6 +1961,7 @@ async fn handle(
                 accountConnections: session.accountConnLimit,
                 protocol: o.protocol,
                 byCallout: session.byCallout,
+                proxyKey: copyText(session.proxyKey.view()),
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
             if (session.accountConnLimit >= 0) {
@@ -2180,6 +2239,7 @@ async fn reader(
         mqttWs: mqttKind == MQTT_OVER_WS,
         implicitConnect: false,
         byCallout: false,
+        proxyKey: String.create(),
     };
     var buf = Vector<u8>.create();
     match (buf.resize(65536, 0u8)) {
@@ -4643,6 +4703,7 @@ public struct Server {
                 if (options.auth.system != NO_SYSTEM) options.auth.accounts[options.auth.system as usize].view()
                     else "",
             ),
+            proxies: if (options.auth.proxiesSet) Some(copyTexts(borrow options.auth.proxies)?) else null,
             websocket: copyWebsocket(borrow options.websocket),
             wsHost: copyText(StringView.fromUtf8(shared.get().wsHost.view()) ?? ""),
             wsPort: shared.get().wsPort,
@@ -6280,7 +6341,12 @@ async fn reload(
     refreshMonitorInfo(shared, arc.get(), next.configDigest.view(), next.certNotAfter);
     // "Reloaded server configuration (<digest>)", which the router logs after the clients it closed
     // (reloadAuthorization closes them before the reload ends).
-    var done = copyText("[INF] Reloaded server configuration ");
+    // proxiesReload (Options order: after the error reports): the clients of a trusted proxy that is gone are closed
+    // first, then its notices; so the router logs them with the last line, after its closes.
+    var done = String.create();
+    let _ = done.append(proxiesNotice(borrow current.auth.proxies, borrow next.auth.proxies, "removed").view());
+    let _ = done.append(proxiesNotice(borrow next.auth.proxies, borrow current.auth.proxies, "added").view());
+    let _ = done.append("[INF] Reloaded server configuration ");
     if (next.configDigest.view().length() > 0) {
         let _ = done.append("(");
         let _ = done.append(next.configDigest.view());
@@ -6500,6 +6566,8 @@ async fn runCallout(
     clientIp: Slice<u8>,
     nonce: Slice<u8>,
     commands: borrow Channel<Batch>,
+    proxyRequired: bool,
+    trustedProxy: bool,
 ) -> Result<CalloutOutcome, ServeError> {
     let accountName = c.account.view();
     let account = match (authAccountIndex(borrow cfg.auth, accountName)) {
@@ -6645,6 +6713,8 @@ async fn runCallout(
                 clientType,
                 Clock.now().seconds,
                 opened,
+                proxyRequired,
+                trustedProxy,
             );
             match (decided) {
                 Ok(g) => {
@@ -6716,4 +6786,29 @@ async fn logIfAny(logger: borrow Logger, text: StringView) {
     if (text.length() > 0) {
         await log(logger, text);
     }
+}
+
+/// proxiesReload's notice: the keys of `from` that `to` does not have, as %q writes a []string; empty if none.
+fn proxiesNotice(from: borrow Vector<String>, to: borrow Vector<String>, what: StringView) -> String {
+    var keys = Vector<u8>.create();
+    for (i in 0..from.length) {
+        var kept = false;
+        for (k in 0..to.length) {
+            kept = kept || to[k].view() == from[i].view();
+        }
+        if (!kept) {
+            let _ = keys.push(if (keys.length == 0) 91u8 else 32u8);
+            goQuoteFull(mut keys, from[i].view().bytes());
+        }
+    }
+    var line = String.create();
+    if (keys.length > 0) {
+        let _ = keys.push(93u8);
+        let _ = line.append("[INF] Reloaded: proxies trusted keys ");
+        let _ = line.append(StringView.fromUtf8(keys.view()) ?? "");
+        let _ = line.append(" were ");
+        let _ = line.append(what);
+        let _ = line.append("\n");
+    }
+    return line;
 }

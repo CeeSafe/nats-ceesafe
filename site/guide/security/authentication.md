@@ -74,8 +74,8 @@ authorization {
 ```
 
 Each entry takes `user` (or `username`), `password` (or `pass`), `permissions` (or `permission`), `nkey` and
-`allowed_connection_types` (see below). `proxy_required` is refused as not supported yet; any other key is an
-unknown field.
+`allowed_connection_types` (see below) and `proxy_required` (see [Trusted proxies](#trusted-proxies)); any other
+key is an unknown field.
 
 ### Connection types
 
@@ -234,6 +234,38 @@ authorization {
 - A reload cannot change `auth_callout`. A reload that changes the users, the single user, the token,
   `no_auth_user` or the server's tags closes the clients the callout authorized, so that they log in again.
 
+## Trusted proxies
+
+A proxy in front of the server can vouch for the clients it forwards. The server lists the proxies it trusts by
+their public nkeys:
+
+```text
+proxies {
+  trusted: [
+    { key: NAMEOTVYQZPDWM6KBDNHK2XLQFBPM5ZPXUI6YTBHNDH4ZIUZKONC5PSO }
+  ]
+}
+authorization {
+  users: [ { user: app, password: "s3cret", proxy_required: true } ]
+}
+```
+
+With a `proxies` block, every client's INFO carries a nonce. A proxy signs it with its seed and puts the signature in
+the client's `CONNECT` as `proxy_sig` (base64, URL alphabet, no padding). The server then checks it:
+
+- A `proxy_sig` that no trusted key signed, or that is not base64, is refused before anything else, with or without
+  authorization: the server logs `proxy is not trusted` at debug level, and the client gets
+  `-ERR 'Authorization Violation'` and is closed as `Proxy Not Trusted`.
+- A user with `proxy_required: true` logs in only with a good `proxy_sig`. Without one, the server logs
+  `proxy connection required` at debug level and the client is closed as `Proxy Required`. `proxy_required` works on
+  users, nkey users, the single user or token of `authorization`, leaf node users (`leafnodes { authorization }`, on
+  a user or the whole block), user JWTs in operator mode, and users that an auth callout admits.
+- A client that came through a trusted proxy shows its key in `/connz` as `proxy: { key }`, and `/varz` lists the
+  trusted keys under `proxies`.
+
+A reload can change the list. Clients of a key that was removed are closed as `Proxy Not Trusted`, and the server logs
+`Reloaded: proxies trusted keys ["…"] were removed` (and `were added` for new keys).
+
 ## Authorization timeout
 
 A client must finish its `CONNECT` within the authorization timeout, or it gets `-ERR 'Authentication Timeout'` and
@@ -273,7 +305,6 @@ These are refused at startup, with an error that names them:
 | Option | Error |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
-| a user's `proxy_required` | `user 'proxy_required' is not supported yet` |
 | `tls { verify_and_map: true }` (users identified by their certificate) | `tls 'verify_and_map' is not supported yet` |
 | an account's `nkey` | `account 'nkey' is not supported yet` |
 

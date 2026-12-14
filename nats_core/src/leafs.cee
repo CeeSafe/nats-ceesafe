@@ -20,6 +20,8 @@ public struct LeafUser {
     public user: String;
     public pass: String;
     public account: String;
+    /// proxy_required: the leaf logs in as this user only through a trusted proxy.
+    public proxyRequired: bool;
 }
 
 /// A remote (RemoteLeafOpts): the hub this server connects to as a leaf, by its URLs (tried in turn), the local
@@ -84,6 +86,8 @@ public struct LeafOptions {
     public pass: String;
     public account: String;
     public users: Vector<LeafUser>;
+    /// authorization { proxy_required }: every leaf login needs a trusted proxy.
+    public proxyRequired: bool;
     /// compression: s2_auto unless set (nats-server's default for leaf nodes), and s2_auto's thresholds.
     public compression: Compression;
     public rttThresholds: Vector<u64>;
@@ -349,6 +353,7 @@ public fn noLeafnodes() -> LeafOptions => LeafOptions {
     pass: String.create(),
     account: String.create(),
     users: Vector<LeafUser>.create(),
+    proxyRequired: false,
     compression: Compression.Auto,
     rttThresholds: defaultRttThresholds(),
     noAdvertise: false,
@@ -371,6 +376,7 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
             user: copyText(o.users[i].user.view()),
             pass: copyText(o.users[i].pass.view()),
             account: copyText(o.users[i].account.view()),
+            proxyRequired: o.users[i].proxyRequired,
         });
     }
     var rtts = Vector<u64>.create();
@@ -388,6 +394,7 @@ public fn copyLeafnodes(o: borrow LeafOptions) -> LeafOptions {
         pass: copyText(o.pass.view()),
         account: copyText(o.account.view()),
         users: users,
+        proxyRequired: o.proxyRequired,
         compression: o.compression,
         rttThresholds: rtts,
         noAdvertise: o.noAdvertise,
@@ -728,7 +735,13 @@ async fn announceLeafUrls(shared: borrow Shared, commands: borrow Channel<Batch>
 
 /// The account a leaf's CONNECT binds it to (by index), or null when it is not authorized: the leafnode users
 /// (each with its account), else its one user, else the server's own users (as a client's), else `$G`.
-fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>, kind: StringView) -> u32? {
+fn leafAccount(
+    shared: borrow Shared,
+    connect: Slice<u8>,
+    nonce: Slice<u8>,
+    kind: StringView,
+    refusal: borrow mut u8,
+) -> u32? {
     let doc = match (Json.parse(connect)) {
         Ok(d) => d,
         Err(_) => { return null; }
@@ -738,16 +751,34 @@ fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>, kind
     let settings = settingsOf(shared);
     let auth = borrow settings.get().auth;
     let o = borrow shared.leafnodes;
+    // isLeafNodeAuthorized's isAuthorized: proxyCheck, then the user's (or the block's) proxy_required, then the
+    // name and password.
+    let proxySig = leafField(borrow doc, "proxy_sig");
+    let proxy = proxyCheck(auth, proxySig.view().bytes(), nonce);
+    if (proxy.proxied && !proxy.good) {
+        *refusal = CLOSED_PROXY_NOT_TRUSTED;
+        return null;
+    }
     if (o.users.length > 0) {
         for (i in 0..o.users.length) {
-            if (o.users[i].user.view() == user.view() &&
-                comparePasswords(o.users[i].pass.view().bytes(), pass.view().bytes())) {
-                return accountIndexOf(auth, o.users[i].account.view());
+            if (o.users[i].user.view() == user.view()) {
+                if ((o.users[i].proxyRequired || o.proxyRequired) && !proxy.good) {
+                    *refusal = CLOSED_PROXY_REQUIRED;
+                    return null;
+                }
+                if (comparePasswords(o.users[i].pass.view().bytes(), pass.view().bytes())) {
+                    return accountIndexOf(auth, o.users[i].account.view());
+                }
+                return null;
             }
         }
         return null;
     }
     if (o.user.view().length() > 0) {
+        if (o.proxyRequired && !proxy.good) {
+            *refusal = CLOSED_PROXY_REQUIRED;
+            return null;
+        }
         if (o.user.view() == user.view() && comparePasswords(o.pass.view().bytes(), pass.view().bytes())) {
             return accountIndexOf(auth, o.account.view());
         }
@@ -762,7 +793,7 @@ fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>, kind
     let sig = leafField(borrow doc, "sig");
     let nkey = leafField(borrow doc, "nkey");
     // A leaf logging in as a configured user is a LEAFNODE (or LEAFNODE_WS) connection to its allowed types.
-    let found = identify(
+    let found = identifyThrough(
         auth,
         user.view().bytes(),
         pass.view().bytes(),
@@ -771,9 +802,15 @@ fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>, kind
         sig.view().bytes(),
         nonce,
         jwt.view().bytes(),
+        proxy.good,
+        kind,
     );
     return match (allowedOn(auth, found, kind)) {
         Identity.Denied => null,
+        Identity.NeedsProxy => {
+            *refusal = CLOSED_PROXY_REQUIRED;
+            null
+        }
         Identity.Unrestricted => 0,
         Identity.ListedUser(i) => auth.users[i].account,
         Identity.JwtUser(g) => g.account,
@@ -1118,14 +1155,35 @@ async fn leafAcceptedBody(
         }
         null => { return Ok(); }
     };
+    var refusal = CLOSED_AUTH_VIOLATION;
     let account = match (leafAccount(
         shared.get(),
         connect.view(),
         nonce.view(),
         if (tag == "lid_ws") "LEAFNODE_WS" else "LEAFNODE",
+        mut refusal,
     )) {
         Some(a) => a,
         null => {
+            // authViolation: setProxyAuthError's reason at debug level, the error naming the user, and the reason
+            // the leaf closes.
+            let logger = borrow shared.get().logger;
+            if (refusal == CLOSED_PROXY_REQUIRED && logger.debugOn()) {
+                await linkLine(logger, "[DBG] ", borrow address, tag, id, "proxy connection required");
+            } else if (refusal == CLOSED_PROXY_NOT_TRUSTED && logger.debugOn()) {
+                await linkLine(logger, "[DBG] ", borrow address, tag, id, "proxy is not trusted");
+            }
+            let line = match (Json.parse(connect.view())) {
+                Ok(doc) => authErrorLine(
+                    leafField(borrow doc, "nkey").view().bytes(),
+                    leafField(borrow doc, "user").view().bytes(),
+                    leafField(borrow doc, "jwt").view().bytes(),
+                    leafField(borrow doc, "auth_token").view().bytes(),
+                ),
+                Err(_) => authErrorLine([], [], [], []),
+            };
+            await linkLine(logger, "[ERR] ", borrow address, tag, id, StringView.fromUtf8(line.view()) ?? "");
+            end.reason = copyText(closedText(refusal));
             let _ = await routeSend(mut wire, level, "-ERR 'Authorization Violation'\r\n".bytes());
             return Ok();
         }

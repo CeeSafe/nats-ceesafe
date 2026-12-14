@@ -38,7 +38,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | Refused: `auth_callout with trusted operators is not supported yet` |
 | a user JWT from the auth callout with `src` or `times` | The client is refused, with a warning that names its account |
-| a user's `proxy_required` | Refused |
 | TLS certificate identities: `tls { verify_and_map }` | Refused |
 | `leafnodes { authorization { nkey } }` | Refused |
 | `cluster { authorization { ... } }` keys other than `user`, `password` and `timeout` | Refused |
@@ -74,7 +73,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | claims requests with the MEMORY resolver | Not served |
 | account JWTs with external authorization (auth callout), message tracing, export latency tracking, or account scoped functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
 | user JWTs with `src` or `times` restrictions | Refused at login |
-| user JWTs with `proxy_required` | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
@@ -105,7 +103,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
 | `leafnodes { dial_timeout }` | Accepted, no effect |
 | a leaf remote's `dial_timeout` | Accepted, no effect |
-| `leafnodes { authorization { timeout, proxy_required } }` | Accepted; a leaf node's login has the client authorization timeout |
+| `leafnodes { authorization { timeout } }` | Accepted; a leaf node's login has the client authorization timeout |
 
 ## JetStream
 

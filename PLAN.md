@@ -5525,6 +5525,33 @@ error line); each matched on a rerun. MQTT's connection log lines are left out (
 authentication (connection types, no_auth_user without CONNECT), configuration, not-supported. Check, fmt, the unit
 tests, plain and under the alloc sweep.
 
+**Step 63: trusted proxies and proxy_required.** `proxies { trusted: [ {key | public_key: <public nkey>} ] }` and
+`proxy_required` are taken as nats-server takes them (they were refused, and the leaf `proxy_required` ignored).
+- proxyCheck runs first for every client and leaf: a `proxy_sig` (RawURL base64 of the nonce's signature) that no
+  trusted key made is refused before any lookup, with `proxy is not trusted` (and `Proxy signature not valid base64`)
+  at debug level, closed as `Proxy Not Trusted`, and no account auth error event. With trusted proxies every INFO
+  carries a nonce.
+- `proxy_required` on users, nkey users, the single user or token, leaf users and the leaf block, and user JWTs
+  (before the other JWT checks): without a trusted proxy, `proxy connection required` at debug level, the usual
+  `[ERR]` and `-ERR`, closed as `Proxy Required`. An auth callout refuses with `Proxy connection required` when the
+  configured user needed a proxy or its answer's user JWT requires one. A no_auth_user that needs one is refused.
+- `/connz` shows a proxied client's `proxy: {key}`; `/varz` has `proxies` (its `trusted` keys) with a proxies block.
+- A reload may change the keys: the clients of a removed key are closed as `Proxy Not Trusted` (no event), then
+  `Reloaded: proxies trusted keys [...] were removed` / `were added`, before the reload's last line.
+- Config errors in nats-server's words, and `proxy trusted key "" is invalid` from validateOptions without a file.
+
+Older differences the probe showed, fixed on the way:
+- A leaf refused at login logs nats-server's `[ERR] ... authentication error - User "a"` and closes as
+  `Authentication Failure` (was a silent `Client Closed`).
+
+**Checked:** `release/proxies.py` (new; `release/proxyclient`, a raw client that signs the nonce as a proxy) against
+nats-server, 26 cases: users, nkey users, single user, token, no auth, no_auth_user, an empty block, leaf users and
+the leaf block (a nats-server spoke), ten config errors, four reloads. `callout.py` 25 cases (new: proxies) with only
+the known timing case different; `conntypes.py` (its two run-to-run cases matched on rerun), `reloadlines.py`,
+`conferr.py` 83/0. Unit tests `proxiesParse` and `proxiesDecideLogins`. Every conformance suite CI runs, differing 0.
+Docs: authentication (Trusted proxies), configuration, operator mode, leaf nodes, not-supported. Check, fmt, the unit
+tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
