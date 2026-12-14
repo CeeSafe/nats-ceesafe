@@ -93,8 +93,7 @@ listed in advance. `allow_responses` lets a user publish to the reply subject of
 
 ## default_permissions
 
-Permissions in `authorization` apply to every user without a `permissions` block of its own, including users of
-accounts:
+Permissions in `authorization` apply to the users of that block without a `permissions` block of their own:
 
 ```text
 authorization {
@@ -109,9 +108,20 @@ authorization {
 }
 ```
 
-`default_permission` and `permissions` are accepted as the key's name as well. Per-account
-`default_permissions` (inside an `accounts` entry) are refused as not supported yet. In operator mode, an account JWT's
-default permissions apply to its users that have none of their own.
+`default_permission` and `permissions` are accepted as the key's name as well. They do not apply to the users of
+`accounts`: an account has its own `default_permissions` (only that name), for its users without permissions, as in
+nats-server:
+
+```text
+accounts {
+  APP {
+    default_permissions: { publish: "app.>", subscribe: ["app.>", "_INBOX.>"] }
+    users: [ { user: worker, password: w } ]
+  }
+}
+```
+
+In operator mode, an account JWT's default permissions apply to its users that have none of their own.
 
 ## What a violation looks like
 

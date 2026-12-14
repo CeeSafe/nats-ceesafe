@@ -48,8 +48,12 @@ An account entry accepts these keys:
 | `jetstream` | JetStream for the account: `enabled`, `disabled`, or a map of limits; see [Limits](/guide/jetstream/limits) |
 | `mappings` (or `maps`) | subject mappings for the account's publishes; see [`mappings`](/reference/configuration#mappings) |
 | `limits` | the account's connection, subscription, payload and leaf node limits; see [Account limits](#account-limits) |
+| `default_permissions` | permissions for the account's users that have no `permissions` of their own |
 
-`default_permissions`, `nkey`, `msg_trace` and `trace_dest` are refused at startup
+The top-level `authorization { default_permissions }` applies only to the users of the `authorization` block, and an
+account's only to that account's users, as in nats-server. A user with `permissions: {}` keeps no permissions.
+
+`nkey`, `msg_trace` and `trace_dest` are refused at startup
 as not supported yet. Any other key is refused as unknown.
 
 ### Account limits
@@ -229,7 +233,7 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- account `default_permissions`, `nkey`, `msg_trace` and `trace_dest`;
+- account `nkey`, `msg_trace` and `trace_dest`;
 - export `latency`, `account_token_position` and `allow_trace`;
 - import `share: true` and `allow_trace`;
 - `{{account-hash()}}` and the other account scoped functions in import subjects.

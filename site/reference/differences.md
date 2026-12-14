@@ -43,8 +43,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **Configuration warnings** (such as `Cluster 'ping_interval' will reset to 30s which is the max for routes`) have
   nats-server's text, but are logged as `[WRN]` lines naming the file, where nats-server prints them to standard
   error with the line and column before it starts logging. When the file also has an error, the warnings found before
-  it are written before the error, as nats-server does. Reading stops at the error, so a warning nats-server finds
-  later, such as the one for the same block's `permissions`, is not written.
+  it are written before the error, as nats-server does. Reading stops at the error, so a warning nats-server would
+  find later in the file is not written.
 - **Unsupported options** are refused with `... is not supported yet`, where nats-server would accept them.
 
 ## Configuration

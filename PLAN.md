@@ -5648,6 +5648,25 @@ nodes (two spokes, one allowed), the errors. Unit test accountLimitsParse. `oper
 `conferr.py`; every conformance suite CI runs, differing 0. Docs: accounts (Account limits), configuration,
 not-supported. Check, fmt, the unit tests, plain and under the alloc sweep.
 
+**Step 69: account default_permissions.** An account's `default_permissions` (only that name, as nats-server reads
+it) go to the account's users without permissions of their own, after the whole block is read
+(applyDefaultPermissions).
+- Fixed on the way: the top-level `authorization { default_permissions }` applied to every user, account users too;
+  nats-server applies it to the authorization block's users only. Defaults are now applied when the config is read,
+  per block, and a user's permissions are its own or its block's (permissionsOf has no fallback any more). The
+  authorization guide said the old behaviour and is corrected.
+- Errors as nats-server writes them: `Expected permissions to be a map/struct, got 5`, and an invalid subject in
+  permissions as a plain error, without the file's name (ConfError's noFile); with warnings before it, the error's
+  line has no file name either. A cluster authorization block's bad permissions now give the deprecation warning
+  before the error, as in nats-server (linkauth.py's last case).
+
+**Checked:** `release/defperms.py` (new) against nats-server, 11 cases: account defaults with users with and without
+their own, defaults after the users, top-level defaults not reaching account users, both levels, allow_responses,
+`permissions: {}`, a no_auth_user, the errors (not a map, a bad subject, `default_permission` and `permissions` as
+unknown fields). `linkauth.py` 15 of 15, `conferr.py`; every conformance suite CI runs, differing 0. Unit test
+defaultPermissionsPerBlock. Docs: accounts, authorization, configuration, not-supported, differences. Check, fmt,
+the unit tests, plain and under the alloc sweep.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

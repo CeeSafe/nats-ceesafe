@@ -44,7 +44,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| an account's `default_permissions` | Refused (the server-wide `default_permissions` works) |
 | an account's `nkey` | Refused |
 | an account's `msg_trace`, `trace_dest`: message tracing | Refused |
 | an export's `latency`: latency tracking | Refused |
