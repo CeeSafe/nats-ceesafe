@@ -5618,6 +5618,16 @@ other is a bad subject in the block's permissions, where nats-server writes the 
 0. Docs: routes, gateways, configuration, authentication, not-supported, differences. Check, fmt, the unit tests,
 plain and under the alloc sweep.
 
+**Step 67: ceesafec v0.95.91, and the operator's zone names.** The compiler pin moves to v0.95.91 (ci.yml,
+docker.yml, the Dockerfile, building.md). Its lib/std has `Clock.localZoneName` (ADR 0351), so the operator's
+`Issued` and `Expires` lines end with the zone's name as Go's time.String writes it (`EST`, `CEST`, `+03`), where they
+had the offset as a name; the difference is gone from differences.md. (`ceesafec run --interp` answers `UTC` for
+every zone, as ADR 0351 records: the interpreter has no time-zone data. Builds, which the server always is, are right.)
+
+**Checked:** `release/operators.py` under TZ America/New_York, Asia/Kolkata, Asia/Riyadh and UTC, 24 of 24 each, the
+Issued lines compared (`-0500 EST`). Every package's check and fmt at v0.95.91, the history units' check and tests,
+the unit tests plain and under the alloc sweep, every conformance suite CI runs, differing 0.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

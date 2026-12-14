@@ -79,9 +79,6 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **The system account's own messages** (its events and replies, which nats-server traces as `ACCOUNT - <<- [PUB
   $SYS...]`) are not traced.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
-- **The operator's issue and expiry times** end with the local zone's offset as a name (`+03`, `-05`, `UTC`), as
-  tzdata names zones without a lettered abbreviation; nats-server writes the lettered ones (`EST`, `CET`) where the
-  zone has them.
 - **An integer just before `]` in a list** (`[5]`, `[1, 2]`) is read; nats-server's lexer stops there with
   `Expected an array value terminator "," or an array terminator "]"`. A space before the `]` is read by both.
 - **Several operators, a directory resolver and no system account** stop the start with `using nats based account
