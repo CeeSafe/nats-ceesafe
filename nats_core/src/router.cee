@@ -426,6 +426,13 @@ fn bytesText(b: Slice<u8>) -> String {
     return s;
 }
 
+/// The permissions of the user an accepted leaf node logged in as, for the hub's side (none for a leaf this server
+/// dialed), and where a violation goes to be logged.
+public struct LeafLink {
+    public permissions: Permissions?;
+    public violation: Channel<String>;
+}
+
 public enum Cmd {
     /// Every subscription, when the flag is set, and each account's counters
     Subs(Channel<SubsReport>, bool),
@@ -433,7 +440,7 @@ public enum Cmd {
     /// What CONNECT set
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
-    LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool, bool),
+    LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool, bool, LeafLink),
     /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
     RouteOrigin(u64, Vector<u8>),
     /// JetStream's: an answer published in an account (no reply), and a stream's subject subscribed or not.
@@ -605,6 +612,10 @@ struct Conn {
     spoke: bool;
     /// A leaf's permissions: publish, what is sent over it; subscribe, what is taken from it and the interest it hears.
     leafPerms: ConnPermissions?;
+    /// On a hub, the permissions of the user the leaf logged in as (c.opts.Export): what it may send here, and where
+    /// a violation goes to be logged.
+    leafUser: ConnPermissions?;
+    leafViolations: Channel<String>?;
     /// A leaf's cluster (its CONNECT's, or the hub's INFO's), and whether a route's server reads origins (lnoc).
     leafCluster: Vector<u8>;
     lnoc: bool;
@@ -2107,6 +2118,21 @@ public struct Router {
                 Some(c) => {
                     c.outMsgs += 1;
                     c.outBytes += message.length as u64;
+                    // allow_responses: a leaf's reply subject, unless it may hear it anyway (deliverMsg's check).
+                    if (c.leaf && c.responses.isSome()) {
+                        match (useReply) {
+                            Some(r) => {
+                                let allowed = match (borrow mut c.leafPerms) {
+                                    Some(p) => p.canPublish(r),
+                                    null => true,
+                                };
+                                if (!allowed && !grantReply(mut c, r).isOk()) {
+                                    return Err(RouterError.NoMemory);
+                                }
+                            }
+                            null => {}
+                        }
+                    }
                 }
                 null => {}
             }
@@ -2407,6 +2433,9 @@ public struct Router {
             this.endClient(id, text.view(), CLOSED_PROTOCOL)?;
             return Ok();
         }
+        if (leaf && !this.leafMayHear(id, subject.view())) {
+            return this.leafViolation(id, subject.view(), false);
+        }
         let unit: i64 = if (queue.isSome() && weight > 0) weight else 1;
         var key = Vector<u8>.create();
         let ok = (origin.length == 0 || (key.extend(origin.view()).isOk() && key.push(1u8).isOk())) &&
@@ -2537,18 +2566,94 @@ public struct Router {
 
     fn isLds(subject: Slice<u8>) -> bool => subject.length > 5 && subject[0..5] == "$LDS.".bytes();
 
-    /// leafSendAllowed and leafReceiveAllowed: a leaf's permissions, which service replies pass.
+    /// deliverMsg's check of a leaf's permissions (`send`: what goes over it, without a gateway's reply prefix), or
+    /// leafMsgAllowed's (what comes from it). Service replies pass.
     fn leafAllows(borrow mut this, conn: u64, subject: Slice<u8>, send: bool) -> bool {
         if (subject.length > 4 && subject[0..4] == "_R_.".bytes()) {
             return true;
         }
-        return match (this.conns.getMut(borrow conn)) {
-            Some(c) => match (borrow mut c.leafPerms) {
-                Some(p) => if (send) p.canPublish(subject) else p.canSubscribe(subject, null),
-                null => true,
-            },
-            null => true,
+        let routed = isGatewayReply(subject);
+        let inner = if (routed) subject[GATEWAY_REPLY_OFFSET..subject.length] else subject;
+        var tracked = false;
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => {
+                if (send) {
+                    return match (borrow mut c.leafPerms) {
+                        Some(p) => p.canPublish(inner),
+                        null => true,
+                    };
+                }
+                if (c.spoke) {
+                    return routed || match (borrow mut c.leafPerms) {
+                        Some(p) => p.canSubscribe(inner, null),
+                        null => true,
+                    };
+                }
+                // leafSendAllowed: the user's own lists, without the JetStream denies.
+                let allowed = match (borrow mut c.leafUser) {
+                    Some(p) => p.canPublish(inner),
+                    null => true,
+                };
+                if (allowed) {
+                    return true;
+                }
+                tracked = c.responses.isSome();
+            }
+            null => { return true; }
+        }
+        return tracked && this.responseAllowed(conn, subject);
+    }
+
+    /// leafPermViolation on a hub: the leaf sent a message, or has interest, that its user is not permitted. It is
+    /// told, and closed; its task logs it.
+    fn leafViolation(borrow mut this, id: u64, subject: Slice<u8>, publish: bool) -> Result<void, RouterError> {
+        var quoted = Vector<u8>.create();
+        goQuoteFull(mut quoted, subject);
+        let named = StringView.fromUtf8(quoted.view()) ?? "";
+        let what = if (publish) "Publish" else "Subscription";
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                match (borrow c.leafViolations) {
+                    Some(to) => {
+                        var said = copyText(what);
+                        let _ = said.append(" Violation on ");
+                        let _ = said.append(named);
+                        let _ = to.trySend(said);
+                    }
+                    null => {}
+                }
+            }
+            null => { return Ok(); }
+        }
+        var text = String.create();
+        let ok = text.append("-ERR 'Permissions Violation for ").isOk() && text.append(what).isOk() &&
+            text.append(" to ").isOk() && text.append(named).isOk() && text.append("'\r\n").isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.endClient(id, text.view(), CLOSED_PROTOCOL);
+    }
+
+    /// processLeafSub's check on a hub: interest in one subject that the leaf's user may not subscribe to.
+    fn leafMayHear(borrow mut this, id: u64, subject: Slice<u8>) -> bool {
+        if (Router.isLds(subject) || (subject.length > 5 && subject[0..5] == "_GR_.".bytes()) ||
+            (subject.length > 4 && subject[0..4] == "$GR.".bytes()) || !isValidLiteralSubject(subject)) {
+            return true;
+        }
+        let tracked = match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                let allowed = c.spoke || match (borrow mut c.leafPerms) {
+                    Some(p) => p.canPublish(subject),
+                    null => true,
+                };
+                if (allowed) {
+                    return true;
+                }
+                c.responses.isSome()
+            }
+            null => { return true; }
         };
+        return tracked && this.responseAllowed(id, subject);
     }
 
     fn copyOf(bytes: Slice<u8>) -> Vector<u8> {
@@ -2940,7 +3045,7 @@ public struct Router {
                     }
                     if (delta > 0) {
                         let heard = match (borrow mut c.leafPerms) {
-                            Some(p) => p.canSubscribe(subject, null),
+                            Some(p) => p.canHear(subject),
                             null => true,
                         };
                         if (!heard) {
@@ -3016,7 +3121,7 @@ public struct Router {
                 continue;
             }
             let heard = match (borrow mut checks) {
-                Some(c) => c.canSubscribe(sub.subject.view(), null),
+                Some(c) => c.canHear(sub.subject.view()),
                 null => true,
             };
             if (!heard) {
@@ -3039,7 +3144,12 @@ public struct Router {
         }
         var extra = Vector<Vector<u8>>.create();
         for (k in 0..this.imports.services.length) {
-            if (this.imports.services[k].into == account) {
+            // A spoke tells the hub only what it may subscribe to there.
+            let heard = !spoke || match (borrow mut checks) {
+                Some(c) => c.canHear(this.imports.services[k].from.view().bytes()),
+                null => true,
+            };
+            if (this.imports.services[k].into == account && heard) {
                 var key = Vector<u8>.create();
                 if (!key.extend(this.imports.services[k].from.view().bytes()).isOk() || !extra.push(key).isOk()) {
                     return Err(RouterError.NoMemory);
@@ -3050,7 +3160,7 @@ public struct Router {
         let sources = this.jsDomainSources(account)?;
         for (k in 0..sources.length) {
             let heard = !spoke || match (borrow mut checks) {
-                Some(c) => c.canSubscribe(sources[k].view(), null),
+                Some(c) => c.canHear(sources[k].view()),
                 null => true,
             };
             if (heard) {
@@ -3062,8 +3172,12 @@ public struct Router {
         }
         if (this.replyPrefixes[account as usize].length > 0) {
             var key = Vector<u8>.create();
-            let ok = key.extend(this.replyPrefixes[account as usize].view()).isOk() && key.push(62u8).isOk() &&
-                extra.push(key).isOk();
+            var ok = key.extend(this.replyPrefixes[account as usize].view()).isOk() && key.push(62u8).isOk();
+            let heard = !spoke || match (borrow mut checks) {
+                Some(c) => c.canHear(key.view()),
+                null => true,
+            };
+            ok = ok && (!heard || extra.push(key).isOk());
             if (!ok) {
                 return Err(RouterError.NoMemory);
             }
@@ -4949,6 +5063,8 @@ public struct Router {
                     leafMap: HashMap<Vector<u8>, i64>.create(),
                     spoke: false,
                     leafPerms: null,
+                    leafUser: null,
+                    leafViolations: null,
                     leafCluster: Vector<u8>.create(),
                     lnoc: false,
                     isolated: false,
@@ -5099,7 +5215,26 @@ public struct Router {
             Cmd.Reload(_) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
-            Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain) => {
+            Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain, user) => {
+                match (this.conns.getMut(borrow id)) {
+                    Some(c) => {
+                        c.leafViolations = user.violation.clone();
+                        match (borrow user.permissions) {
+                            Some(p) => {
+                                c.leafUser = match (ConnPermissions.create(p)) {
+                                    Ok(cp) => cp,
+                                    Err(_) => { return Err(RouterError.NoMemory); }
+                                };
+                                c.responses = match (borrow p.responses) {
+                                    Some(r) => ResponsePermission { maxMsgs: r.maxMsgs, expiresMs: r.expiresMs },
+                                    null => null,
+                                };
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
                 if (mapDomain) {
                     this.mapJsDomain(account)?;
                 }
@@ -5295,8 +5430,16 @@ public struct Router {
                         let gw = this.isGateway(id);
                         let given = replace(mut this.pendingOrigin, Vector<u8>.create());
                         this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
-                        // leafMsgAllowed: what a leaf may not send here is dropped.
-                        if (leaf && !this.leafAllows(id, subject.view(), false)) {
+                        // leafMsgAllowed: what a hub may not send here is dropped; a leaf that sends what its user
+                        // may not is closed, and nothing after it is taken.
+                        let ended = leaf && match (this.conns.get(borrow id)) {
+                            Some(c) => c.closing,
+                            null => true,
+                        };
+                        if (ended || (leaf && !this.leafAllows(id, subject.view(), false))) {
+                            if (!ended && !this.isSpoke(id)) {
+                                this.leafViolation(id, subject.view(), true)?;
+                            }
                             return Ok();
                         }
                         this.fromRoute = !leaf && !gw;
