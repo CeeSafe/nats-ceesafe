@@ -255,7 +255,7 @@ A name may appear only once. See [Accounts](/guide/security/accounts).
 | `service` | map | `{ account: <name>, subject: <subject> }`: the service to import. |
 | `to` | subject | The local subject the import appears on. |
 | `prefix` | string | For streams: a prefix for the local subjects. A stream import cannot have both `prefix` and `to`. |
-| `share` | boolean | Only `false` is accepted; `true` is **refused**. |
+| `share` | boolean | For services: `true` gives the exporting account the requester's details, in `Nats-Request-Info` and in latency measurements. Default `false`. |
 | `allow_trace` | boolean | For streams: a traced message is traced on in the importing account. |
 
 ### Account JetStream limits

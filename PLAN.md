@@ -5832,6 +5832,28 @@ same (the first error of each; nats-server goes on and gives those that follow).
 plain and under the alloc sweep, check and fmt; the conformance suites accounts, imports, operator and links differing
 0.
 
+**Step 74: an import's share (item 15).** `share: true` was refused in a config; a JWT's was read, shown by /accountz
+and used in latency measurements only. Now:
+
+- A config import's `share` is read as parseImportStreamOrService reads it: a boolean, before or after `service`, and
+  read but not used on a stream import. A reload that changes it is refused with the accounts.
+- A request through a shared import carries the whole of getClientInfo(true) in `Nats-Request-Info`, for configs and
+  JWTs. An import from the system account that is not shared gets the server and its clusters too
+  (addServerAndClusterInfo).
+- An accepted leaf node keeps what its CONNECT says (user, name, version, and a JWT with its issuer, name and tags).
+  The request info, a measurement's requestor, the client of a JetStream API audit, /connz and $SYS's CONNZ left
+  these out for a leaf.
+
+Not done: /connz's `name_tag`, for any connection (known before this step).
+
+**Checked:** against nats-server, the same: the new `release/share.py` (17 sessions on one server, a cluster, gateways
+and a leaf node, also with nats-server on either side, and 12 configs), `release/jwtshare.py` (nsc's JWTs, with tags)
+and `release/leafaudit.py` (the audit of a leaf's requests). The latency and message tracing probes, `connz.sh`,
+`connzkinds.sh`, `leafz.sh`, `conferr.py`, the unit tests (310), plain and under the alloc sweep, check and fmt.
+Conformance: all 17 suite runs differing 0. `release/timezones.py` varies: the zone of a route's or gateway's
+`last_activity` differed in 2 of 4 runs, for a route once with UTC from nats-server only and once from nats-ceesafe
+only; the other 2 runs were the same.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

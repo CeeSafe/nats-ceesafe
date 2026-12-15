@@ -181,11 +181,18 @@ accounts {
 | `service: { account, subject }` | the exporting account and the service subject to call |
 | `prefix` | stream imports: a token put in front of the subject. No wildcards. |
 | `to` | the subject in the importing account. For a stream, where messages arrive; for a service, the subject this account's clients send requests to. |
+| `share` | service imports: `true` tells the exporting account who the requester is (below). Default `false`. |
 
 When the import's subject has wildcards, `to` may name them in any order with `$1`-style references or
 `{{wildcard(1)}}`, as nats-server allows; `*` takes the next one. A stream import of `foo.*.*` with `to: "bar.$2.$1"`
 delivers `foo.a.b` as `bar.b.a`, and a service import of `svc.*.*` with `to: "req.$2.$1"` sends a request on `req.a.b`
 to `svc.b.a`. No other mapping function is allowed. When the subject has no wildcards, `$1` and the rest are plain text.
+
+A request that goes through a service import carries a `Nats-Request-Info` header, a JSON object. It names the
+importing account (`acc`) and the client's round trip (`rtt`, in nanoseconds). With `share: true` it also has the
+client's address, id, user, name, language and version, its server and, for a JWT user, the JWT itself, its issuer, name
+and tags. A [latency measurement](#service-latency) describes the requester the same way. Share only with accounts you trust
+with that: a user's JWT holds its permissions, though not its key.
 
 The server checks every import against the exports when it reads the configuration. It refuses to start when:
 
@@ -197,7 +204,6 @@ The server checks every import against the exports when it reads the configurati
   `{{wildcard(n)}}` (`failed to create mapping transform for stream import subject from "foo.*.*" to "bar.$1": ...`);
 - a subject, `prefix` or `to` uses an account scoped function, `{{account-hash()}}` and its kin
   (`account scoped mapping functions are not supported yet`);
-- `share: true` is set (`share: false` is accepted);
 - `allow_trace` is set on a service import (`Detected allow_trace directive on a non-stream`). On a stream import,
   `allow_trace: true` lets a traced message be traced on in the importing account.
 

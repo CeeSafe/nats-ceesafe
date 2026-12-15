@@ -626,6 +626,26 @@ fn rawAuthUser(credentials: borrow Credentials?) -> String {
     return s;
 }
 
+/// rawAuthUser for a client, and for a leaf what its CONNECT gave.
+fn connUser(c: borrow Conn) -> String {
+    if (c.leaf) {
+        return match (borrow c.leafAbout) {
+            Some(a) => match (borrow a.login) {
+                Some(l) => copyText(l.user.view()),
+                null => String.create(),
+            },
+            null => String.create(),
+        };
+    }
+    return rawAuthUser(borrow c.credentials);
+}
+
+/// c.leaf.remoteServer.
+fn leafServerName(c: borrow Conn) -> StringView => match (borrow c.leafAbout) {
+    Some(a) => a.name.view(),
+    null => "",
+};
+
 /// The counters /varz and /connz report.
 public struct Snapshot {
     public connections: Vector<ConnInfo>;
@@ -2197,7 +2217,7 @@ public struct Router {
                     proxyKey: copyText(c.proxyKey.view()),
                     account: c.account,
                     // A login refused keeps the user it tried (getRawAuthUser reads the CONNECT's).
-                    user: if (c.credentials.isSome()) rawAuthUser(borrow c.credentials) else bytesText(refused),
+                    user: if (c.credentials.isSome() || c.leaf) connUser(c) else bytesText(refused),
                     issuerKey: copyText(c.issuerKey.view()),
                     leaf: c.leaf,
                     stopNs: nowNs(),
@@ -5365,7 +5385,7 @@ public struct Router {
         match (borrow this.sysInfo) {
             Some(info) => {
                 // A leaf's server is the one at its other end (its CONNECT's name).
-                let server = if (c.leaf) c.name.view() else info.name.view();
+                let server = if (c.leaf) leafServerName(c) else info.name.view();
                 if (server.length() > 0) {
                     jsonKey(mut out, "server", false)?;
                     jsonText(mut out, server.bytes())?;
@@ -5399,6 +5419,9 @@ public struct Router {
     }
 
     fn userOf(c: borrow Conn) -> Vector<u8> {
+        if (c.leaf) {
+            return Router.copyOf(connUser(c).view().bytes());
+        }
         var v = Vector<u8>.create();
         match (borrow c.credentials) {
             Some(cr) => { let _ = v.extend(cr.name.view()); }
@@ -7554,6 +7577,16 @@ public struct Router {
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
                         c.traceable = about.proto >= 3;
+                        match (borrow about.login) {
+                            Some(l) => {
+                                c.name = copyText(l.name.view());
+                                c.version = copyText(l.version.view());
+                                c.issuerKey = copyText(l.issuer.view());
+                                c.userName = copyText(l.userName.view());
+                                c.userTags = copyTags(borrow l.tags);
+                            }
+                            null => {}
+                        }
                         c.leafAbout = about;
                     }
                     null => {}
@@ -9114,8 +9147,21 @@ public struct Router {
             Some(c) => c.rttNs,
             null => 0,
         };
+        // getClientInfo(share): everything about the requester when the import shares it; to the system account, the
+        // server and its clusters at least.
+        let (info, _) = match (this.latencyClient(from, this.imports.services[k].share, dest == this.system)) {
+            Ok(i) => i,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
         var msg = Vector<u8>.create();
-        var newHdr = match (withRequestInfo(mut msg, hdr, message, this.names[into as usize].view().bytes(), rtt)) {
+        let stamped = if (info.length > 0) withHeader(
+            mut msg,
+            hdr,
+            message,
+            "Nats-Request-Info".bytes(),
+            info.view(),
+        ) else withRequestInfo(mut msg, hdr, message, this.names[into as usize].view().bytes(), rtt);
+        var newHdr = match (stamped) {
             Ok(h) => h,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
@@ -9763,9 +9809,10 @@ public struct Router {
         return key;
     }
 
-    /// getClientInfo, as JSON, and the round trip: the account and the round trip, and with `detailed` the rest.
+    /// getClientInfo, as JSON, and the round trip: the account and the round trip, and with `detailed` the rest;
+    /// with `withServer`, the server and its clusters too (addServerAndClusterInfo).
     /// Empty for a route, a gateway or the system client, which have none.
-    fn latencyClient(borrow this, id: u64, detailed: bool) -> Result<(Vector<u8>, i64), AllocError> {
+    fn latencyClient(borrow this, id: u64, detailed: bool, withServer: bool) -> Result<(Vector<u8>, i64), AllocError> {
         var out = Vector<u8>.create();
         let c = match (this.conns.get(borrow id)) {
             Some(x) => x,
@@ -9788,7 +9835,7 @@ public struct Router {
         jsonKey(mut out, "acc", !detailed)?;
         jsonText(mut out, this.names[c.account as usize].view().bytes())?;
         if (detailed) {
-            let user = rawAuthUser(borrow c.credentials);
+            let user = connUser(c);
             let texts = [user.view(), c.name.view(), c.lang.view(), c.version.view()];
             let keys = ["user", "name", "lang", "ver"];
             for (i in 0..4) {
@@ -9802,11 +9849,11 @@ public struct Router {
             jsonKey(mut out, "rtt", false)?;
             jsonNumber(mut out, c.rttNs)?;
         }
-        if (detailed) {
+        if (detailed || withServer) {
             match (borrow this.sysInfo) {
                 Some(info) => {
                     // A leaf's server is the one at its other end.
-                    let server = if (c.leaf) c.name.view() else info.name.view();
+                    let server = if (c.leaf) leafServerName(c) else info.name.view();
                     if (server.length() > 0) {
                         jsonKey(mut out, "server", false)?;
                         jsonText(mut out, server.bytes())?;
@@ -9833,14 +9880,21 @@ public struct Router {
             if (this.gwOuts.length > 0) {
                 out.push(93u8)?;
             }
-            match (borrow c.credentials) {
-                Some(cr) => {
-                    if (cr.jwt.length > 0) {
-                        jsonKey(mut out, "jwt", false)?;
-                        jsonText(mut out, cr.jwt.view())?;
-                    }
-                }
-                null => {}
+        }
+        if (detailed) {
+            let jwt: Slice<u8> = match (borrow c.credentials) {
+                Some(cr) => cr.jwt.view(),
+                null => match (borrow c.leafAbout) {
+                    Some(a) => match (borrow a.login) {
+                        Some(l) => l.jwt.view().bytes(),
+                        null => [],
+                    },
+                    null => [],
+                },
+            };
+            if (jwt.length > 0) {
+                jsonKey(mut out, "jwt", false)?;
+                jsonText(mut out, jwt)?;
             }
             let names = [c.issuerKey.view(), c.userName.view()];
             let nameKeys = ["issuer_key", "name_tag"];
@@ -9880,7 +9934,7 @@ public struct Router {
             m.requestor.extend(t.gone.view())?;
             rtt = t.goneRtt;
         } else {
-            let (info, measured) = this.latencyClient(t.requestor, t.share)?;
+            let (info, measured) = this.latencyClient(t.requestor, t.share, false)?;
             m.requestor = info;
             rtt = measured;
         }
@@ -9959,7 +10013,7 @@ public struct Router {
             };
             let (metric, requestRtt) = made;
             var m = metric;
-            let responder = match (this.latencyClient(from, true)) {
+            let responder = match (this.latencyClient(from, true, false)) {
                 Ok(r) => r,
                 Err(_) => { return Err(RouterError.NoMemory); }
             };
@@ -10135,7 +10189,7 @@ public struct Router {
                 },
                 null => false,
             };
-            let made = match (this.latencyClient(id, share)) {
+            let made = match (this.latencyClient(id, share, false)) {
                 Ok(m) => m,
                 Err(_) => { return; }
             };
@@ -10292,7 +10346,7 @@ public struct Router {
         at: u64,
     ) -> Result<(Vector<u8>, Vector<u8>), AllocError> {
         var m = emptyMetric();
-        let (info, rtt) = this.latencyClient(from, true)?;
+        let (info, rtt) = this.latencyClient(from, true, false)?;
         m.status = 200;
         m.responder = info;
         m.startNs = at;
@@ -10593,7 +10647,7 @@ public struct Router {
                 mqttClient: copyText(StringView.fromUtf8(c.mqttClient.view()) ?? ""),
                 proxyKey: copyText(c.proxyKey.view()),
                 account: c.account,
-                user: rawAuthUser(borrow c.credentials),
+                user: connUser(c),
                 issuerKey: copyText(c.issuerKey.view()),
                 leaf: c.leaf,
                 stopNs: 0,
