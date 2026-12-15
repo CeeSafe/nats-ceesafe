@@ -186,7 +186,20 @@ accounts {
 When the import's subject has wildcards, `to` may name them in any order with `$1`-style references or
 `{{wildcard(1)}}`, as nats-server allows; `*` takes the next one. A stream import of `foo.*.*` with `to: "bar.$2.$1"`
 delivers `foo.a.b` as `bar.b.a`, and a service import of `svc.*.*` with `to: "req.$2.$1"` sends a request on `req.a.b`
-to `svc.b.a`. No other mapping function is allowed. When the subject has no wildcards, `$1` and the rest are plain text.
+to `svc.b.a`. Besides these, only the account functions below are allowed. When the subject has no wildcards, `$1` and the rest are
+plain text.
+
+Two functions stand for a token made from an account's name (8 characters, the same on every server). They are replaced
+once, when the server reads the configuration or the account's JWT:
+
+| Function | Becomes the hash of | Where |
+|---|---|---|
+| `{{account-hash()}}` | the account the entry is in | exports; an import's `subject`, `prefix` and `to`; [subject mappings](/reference/configuration) |
+| `{{account-hash-import()}}` | the account imported from | an import's `subject`, `prefix` and `to` |
+
+An export of `req.{{account-hash()}}` in `A` is imported as `subject: "req.{{account-hash-import()}}"`. As in
+nats-server, a configured service export whose subject has a function cannot have a `threshold`, `latency` or
+`allow_trace`; an account JWT's can.
 
 A request that goes through a service import carries a `Nats-Request-Info` header, a JSON object. It names the
 importing account (`acc`) and the client's round trip (`rtt`, in nanoseconds). With `share: true` it also has the
@@ -202,8 +215,6 @@ The server checks every import against the exports when it reads the configurati
 - a stream import has both `prefix` and `to`;
 - `to` does not use every wildcard of the subject, names one it does not have, or uses a mapping function other than
   `{{wildcard(n)}}` (`failed to create mapping transform for stream import subject from "foo.*.*" to "bar.$1": ...`);
-- a subject, `prefix` or `to` uses an account scoped function, `{{account-hash()}}` and its kin
-  (`account scoped mapping functions are not supported yet`);
 - `allow_trace` is set on a service import (`Detected allow_trace directive on a non-stream`). On a stream import,
   `allow_trace: true` lets a traced message be traced on in the importing account.
 
@@ -270,10 +281,5 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 [Operator mode and JWTs](/guide/security/operator-mode).
 
 ## Not supported yet
-
-Refused at startup, with an error naming the option:
-
-- import `share: true`;
-- `{{account-hash()}}` and the other account scoped functions in import subjects.
 
 Not followed: chained imports beyond one hop. See [Not supported yet](/reference/not-supported) for the whole list.

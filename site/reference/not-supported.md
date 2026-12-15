@@ -44,7 +44,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| `{{account-hash()}}` and the other account scoped functions in import subjects | Refused: `account scoped mapping functions are not supported yet` |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
 | adding, removing or changing accounts, exports, imports or subject mappings by a reload | Refused by the reload: `config reload not supported yet for adding, removing or changing accounts, imports and exports`; the server keeps its old configuration |
 | a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |

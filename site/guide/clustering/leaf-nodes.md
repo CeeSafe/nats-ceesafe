@@ -176,8 +176,8 @@ A server becomes a leaf by listing remotes. It does not need a leafnode port of 
 | `nkey` | An nkey user seed. `seed` is the same key. A remote may not have both `credentials` and `nkey`. |
 | `tls` | TLS settings for the connection (CA, client certificate, `insecure`). A `tls://` or `wss://` URL also turns TLS on. |
 | `compression` | As on the hub; the default is `s2_auto`. |
-| `deny_imports` | Subjects not taken from the hub. `deny_import` is the same key. |
-| `deny_exports` | Subjects not sent to the hub. `deny_export` is the same key. |
+| `deny_imports` | Subjects not taken from the hub. `deny_import` is the same key. A token may be `{{account-hash()}}`, a hash of the local account's name, or `{{account-hash-leaf-remote()}}`, of the hub's account. |
+| `deny_exports` | Subjects not sent to the hub. `deny_export` is the same key. The same functions as `deny_imports`. |
 | `hub` | `true` makes this server the hub of the connection, although it dials. |
 | `isolate` | `true`: this connection hears no other leaf's interest. `isolate_leafnode_interest` is the same key. |
 | `request_isolation` | `true` asks the hub to do the same for its side. |

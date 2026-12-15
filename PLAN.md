@@ -5854,6 +5854,37 @@ Conformance: all 17 suite runs differing 0. `release/timezones.py` varies: the z
 `last_activity` differed in 2 of 4 runs, for a route once with UTC from nats-server only and once from nats-ceesafe
 only; the other 2 runs were the same.
 
+**Step 75: account scoped mapping functions (item 16).** `{{account-hash()}}`, `{{account-hash-import()}}` and
+`{{account-hash-leaf-remote()}}` were replaced in account mappings only, and refused in imports. Now
+(`expandSubject` in mappings.cee, as expandSubjectPlaceholders):
+
+- **Config exports and imports:** resolved where resolveLinks installs them, with nats-server's errors. nats-server
+  then looks a service export's threshold, latency and allow_trace up by the subject as written, so a config export with
+  a function and one of these is refused, here too. (Not followed: nats-server takes it when another export of the
+  account has a wildcard that covers the subject as written.)
+- **Account JWTs:** an export or import whose function has no value is logged
+  (`[ERR] Error adding stream import "..." for account [<key>/<name>]: ...`) and left out.
+- **Leaf remotes' `deny_imports` and `deny_exports`:** the dialing side resolves them once the hub's INFO names its
+  account; the hub resolves the `deny_pub` it is sent from the leaf's side. Errors that the configuration can show are
+  given at startup.
+- Found on the way, as nats-server: a remote given twice is refused (`duplicate remote urls=[...], account="..."`), and
+  a remote's `nkey` must be a user seed.
+- A connection reset during a TLS handshake is logged in Go's words (`read tcp <local>-><remote>: read: connection
+  reset by peer`), no longer as `socket error`.
+
+**Checked:** against nats-server, the same: the new `release/accounthash.py` (69: configs, live traffic, account JWTs
+and leaf nodes with nats-server on either side), `release/leafnkey.py` (15), `conferr.py` (83 cases) and a forced
+reset on the client and leaf node ports. The unit tests (311), plain and under the alloc sweep, check and fmt.
+Conformance: all 17 suite runs differing 0.
+
+29 probes in `release/` defaulted to `server/out/nats-ceesafe`, a build of 2026-12-12; the build writes
+`nats_ceesafe`. Runs since then without the binary named tested the old one, step 74's `connz.sh`, `connzkinds.sh` and
+`leafz.sh` among them. The default is corrected and 25 of them were run again on this step's build: the same, but for
+`checkconfig.sh` (4 of 19: the line and column in a config error), `tlsfirst.py` (the TLS 1.2 cipher suite),
+`tlsminver.py` and `tlslinks.sh` (ceetls's reasons), all known, and `leaftlsfirst.py`, which varies: a hub whose
+peer gives up logs EOF or a reset, from either server. `tlslinks.sh` gave one `TLS handshake timeout` more from
+nats-ceesafe in 1 of 4 runs; the cause was not found. Not run again: `gaps.sh`, `mqtt040.sh`, `refuse.sh`, `xdir.sh`.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

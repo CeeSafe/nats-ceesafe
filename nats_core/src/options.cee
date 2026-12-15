@@ -499,7 +499,10 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
         ConfValue.Array(l) => l,
         _ => { return Err(configError("Expected remotes field to be an array, got ", goTypeOf(v), "")); }
     };
+    var names = Vector<String>.create();
     for (i in 0..list.length) {
+        // The URLs as written: nats-server adds the default port later.
+        var written = Vector<String>.create();
         let m = match (borrow list[i]) {
             ConfValue.Map(m) => m,
             _ => { return Err(configError("Expected remote leafnode entry to be a map/struct", "", "")); }
@@ -532,15 +535,17 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
                 match (value) {
                     ConfValue.Array(us) => {
                         for (u in 0..us.length) {
-                            let url = leafUrl(textValue(borrow us[u], name)?.view())?;
-                            if (!r.urls.push(url).isOk()) {
+                            let text = textValue(borrow us[u], name)?;
+                            let url = leafUrl(text.view())?;
+                            if (!r.urls.push(url).isOk() || !written.push(text).isOk()) {
                                 return Err(configError("out of memory", "", ""));
                             }
                         }
                     }
                     _ => {
-                        let url = leafUrl(textValue(value, name)?.view())?;
-                        if (!r.urls.push(url).isOk()) {
+                        let text = textValue(value, name)?;
+                        let url = leafUrl(text.view())?;
+                        if (!r.urls.push(url).isOk() || !written.push(text).isOk()) {
                             return Err(configError("out of memory", "", ""));
                         }
                     }
@@ -587,10 +592,14 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
                 }
                 r.credentials = textValue(value, name)?;
             } else if (name == "nkey" || name == "seed") {
+                let seed = textValue(value, name)?;
+                if (!seed.view().startsWith("SU") || seedUserKey(seed.view().bytes()).isNull()) {
+                    return Err(configError("Remote leafnode nkey is not a valid seed: ", q(seed.view()).view(), ""));
+                }
                 if (r.credentials.view().length() > 0) {
                     return Err(configError("Remote leafnode can not have both creds and nkey defined", "", ""));
                 }
-                r.nkey = textValue(value, name)?;
+                r.nkey = seed;
             } else if (name == "isolate" || name == "isolate_leafnode_interest") {
                 r.localIsolation = match (value) {
                     ConfValue.Bool(b) => *b,
@@ -615,6 +624,15 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
             } else if (!m.usedAt(k)) {
                 return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
             }
+        }
+        let name = leafRemoteName(borrow written, borrow r, false);
+        for (n in 0..names.length) {
+            if (names[n].view() == name.view()) {
+                return Err(configError("duplicate remote ", leafRemoteName(borrow written, borrow r, true).view(), ""));
+            }
+        }
+        if (!names.push(name).isOk()) {
+            return Err(configError("out of memory", "", ""));
         }
         if (!disabled && !leaf.remotes.push(r).isOk()) {
             return Err(configError("out of memory", "", ""));
@@ -1446,7 +1464,7 @@ fn accounts(
         }
         _ => { return Err(configError("Expected an array or map of account entries", "", "")); }
     }
-    return resolveLinks(borrow links, mut options);
+    return resolveLinks(mut links, mut options);
 }
 
 fn addAccount(options: borrow mut ServerOptions, name: StringView) -> Result<u32, ConfError> {
@@ -2498,7 +2516,63 @@ fn redactedUrl(text: StringView) -> String {
     return out;
 }
 
+/// RemoteLeafOpts.safeName, or its name with `redacted` false; `urls` are the remote's, with or without default ports.
+fn leafRemoteName(urls: borrow Vector<String>, r: borrow LeafRemote, redacted: bool) -> String {
+    var s = ownText("urls=[");
+    for (u in 0..urls.length) {
+        if (u > 0) {
+            let _ = s.append(" ");
+        }
+        let url = if (redacted) redactedUrl(urls[u].view()) else ownText(urls[u].view());
+        let _ = s.append(q(url.view()).view());
+    }
+    let _ = s.append("], account=");
+    let _ = s.append(q(if (r.account.view().length() > 0) r.account.view() else "$G").view());
+    if (r.credentials.view().length() > 0) {
+        let _ = s.append(", credentials=");
+        let _ = s.append(q(r.credentials.view()).view());
+    } else if (r.nkey.view().length() > 0) {
+        let _ = s.append(", nkey=");
+        let _ = s.append(q(if (redacted) "[REDACTED]" else r.nkey.view()).view());
+    }
+    return s;
+}
+
 fn validateLeafRemotes(options: borrow ServerOptions) -> Result<void, ConfError> {
+    // validateLeafNode: the deny lists' account scoped mapping functions (the remote account is known only once
+    // connected), and no remote twice.
+    for (r in 0..options.leafnodes.remotes.length) {
+        let remote = borrow options.leafnodes.remotes[r];
+        let account = if (remote.account.view().length() > 0) remote.account.view() else "$G";
+        for (k in 0..2) {
+            var problems = String.create();
+            let list = if (k == 0) borrow remote.denyImports else borrow remote.denyExports;
+            match (expandDenyList(list, account, "", true, mut problems)) {
+                Ok(_) => {}
+                Err(_) => { return Err(configError("out of memory", "", "")); }
+            }
+            if (problems.view().length() > 0) {
+                return Err(error4(
+                    if (k == 0) "invalid deny_imports for remote " else "invalid deny_exports for remote ",
+                    leafRemoteName(borrow remote.urls, remote, true).view(),
+                    ": ",
+                    problems.view(),
+                ));
+            }
+        }
+        for (o in 0..r) {
+            let other = borrow options.leafnodes.remotes[o];
+            if (leafRemoteName(
+                borrow other.urls,
+                other,
+                false,
+            ).view() == leafRemoteName(borrow remote.urls, remote, false).view()) {
+                return Err(
+                    configError("duplicate remote ", leafRemoteName(borrow remote.urls, remote, true).view(), ""),
+                );
+            }
+        }
+    }
     // If a remote has a websocket URL, all of its URLs must be websocket ones.
     for (r in 0..options.leafnodes.remotes.length) {
         let urls = borrow options.leafnodes.remotes[r].urls;
@@ -2581,6 +2655,7 @@ struct ExportEntry {
     accounts: Vector<String>;
     responseType: ResponseType;
     thresholdMs: u64;
+    thresholdSet: bool;
     allowTrace: bool;
     latency: ExportLatency?;
     /// account_token_position: the subject's token (from 1) that must be the importing account's name; 0: none.
@@ -2678,6 +2753,7 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
             accounts: Vector<String>.create(),
             responseType: ResponseType.Singleton,
             thresholdMs: RESPONSE_THRESHOLD_MS,
+            thresholdSet: false,
             allowTrace: false,
             latency: null,
             accountPosition: 0,
@@ -2746,6 +2822,7 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
                         ));
                     }
                 };
+                e.thresholdSet = e.thresholdMs != 0;
             } else if (name == "accounts") {
                 e.accounts = textList(m.valueAt(k), "accounts")?;
             } else if (name == "allow_trace") {
@@ -2871,11 +2948,13 @@ fn latencyError(
     e: borrow ExportEntry,
     l: borrow ExportLatency,
     options: borrow ServerOptions,
+    written: StringView,
+    renamed: bool,
 ) -> ConfError? {
     let reason = if (options.noSystemAccount) {
         return Some(error4(
             "Error adding service latency sampling for ",
-            q(e.subject.view()).view(),
+            q(written).view(),
             ": system account not setup",
             "",
         ));
@@ -2883,14 +2962,14 @@ fn latencyError(
         borrow options.auth.imports.exports,
         e.account,
         l.results.view(),
-    )) "invalid publish subject" else match (e.responseType) {
+    )) "invalid publish subject" else if (renamed) "service missing" else match (e.responseType) {
         ResponseType.Singleton => "",
         _ => "bad service response type",
     };
     if (reason == "") {
         return null;
     }
-    var text = q(e.subject.view());
+    var text = q(written);
     let _ = text.append(" on subject ");
     let _ = text.append(q(l.results.view()).view());
     return Some(error4("Error adding service latency sampling for ", text.view(), ": ", reason));
@@ -3109,25 +3188,72 @@ fn importError(service: bool, subject: StringView, reason: StringView) -> ConfEr
     );
 }
 
+fn noExportError(what: StringView, subject: StringView) -> ConfError {
+    let name = q(subject);
+    return error4(what, name.view(), ": no export defined for ", name.view());
+}
+
+/// expandSubjectsPlaceholders for an import's subjects, in place and in nats-server's order.
+fn expandImport(e: borrow mut ImportEntry, importer: StringView, exporter: StringView) -> Result<void, ConfError> {
+    e.subject = match (expandSubject(e.subject.view(), importer, exporter, "", false)) {
+        Ok(s) => s,
+        Err(reason) => { return Err(importError(e.service, e.subject.view(), reason.view())); }
+    };
+    if (!e.service) {
+        e.prefix = match (expandSubject(e.prefix.view(), importer, exporter, "", false)) {
+            Ok(s) => s,
+            Err(reason) => { return Err(importError(false, e.subject.view(), reason.view())); }
+        };
+    }
+    e.to = match (expandSubject(e.to.view(), importer, exporter, "", false)) {
+        Ok(s) => s,
+        Err(reason) => { return Err(importError(e.service, e.subject.view(), reason.view())); }
+    };
+    return Ok();
+}
+
 /// The end of parseAccounts: exports first, then the imports, checked against them.
-fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+fn resolveLinks(links: borrow mut Links, options: borrow mut ServerOptions) -> Result<void, ConfError> {
     for (i in 0..links.exports.length) {
-        let e = borrow links.exports[i];
-        for (a in 0..e.accounts.length) {
-            if (accountIndex(options, e.accounts[a].view()).isNull()) {
+        // The account scoped mapping functions are resolved once, here; the errors name the subject as written.
+        let written = ownText(links.exports[i].subject.view());
+        let expanded = expandSubject(
+            written.view(),
+            options.auth.accounts[links.exports[i].account as usize].view(),
+            "",
+            "",
+            false,
+        );
+        let entry = borrow links.exports[i];
+        for (a in 0..entry.accounts.length) {
+            if (accountIndex(options, entry.accounts[a].view()).isNull()) {
                 return Err(configError(
-                    q(e.accounts[a].view()).view(),
-                    if (e.service) " account not defined for service export"
+                    q(entry.accounts[a].view()).view(),
+                    if (entry.service) " account not defined for service export"
                         else " account not defined for stream export",
                     "",
                 ));
             }
         }
+        let subject = match (expanded) {
+            Ok(s) => s,
+            Err(reason) => {
+                return Err(error4(
+                    if (entry.service) "Error adding service export " else "Error adding stream export ",
+                    q(written.view()).view(),
+                    ": ",
+                    reason.view(),
+                ));
+            }
+        };
+        let renamed = subject.view() != written.view();
+        links.exports[i].subject = subject;
+        let e = borrow links.exports[i];
         let placed = positionFits(e.subject.view(), e.accountPosition);
         if (!isValidSubject(e.subject.view().bytes()) || !placed) {
             return Err(error4(
                 if (e.service) "Error adding service export " else "Error adding stream export ",
-                q(e.subject.view()).view(),
+                q(written.view()).view(),
                 ": ",
                 if (placed) "invalid subject" else "sublist: invalid subject",
             ));
@@ -3152,22 +3278,29 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
         if (!pushed.isOk()) {
             return Err(configError("out of memory", "", ""));
         }
+        // nats-server looks the export up by the subject as written, so one with a function has no threshold, latency
+        // or allow_trace.
+        if (renamed && e.service && e.thresholdSet) {
+            return Err(noExportError("Error adding service export response threshold for ", written.view()));
+        }
         match (borrow e.latency) {
             Some(l) => {
-                match (latencyError(e, l, options)) {
+                match (latencyError(e, l, options, written.view(), renamed)) {
                     Some(problem) => { return Err(problem); }
                     null => {}
                 }
             }
             null => {}
         }
+        if (renamed && e.service && e.allowTrace) {
+            return Err(noExportError("Error adding allow_trace for ", written.view()));
+        }
     }
     for (i in 0..links.imports.length) {
-        let e = borrow links.imports[i];
-        let subject = e.subject.view();
-        let exporter = match (accountIndex(options, e.source.view())) {
+        let exporter = match (accountIndex(options, links.imports[i].source.view())) {
             Some(x) => x,
             null => {
+                let e = borrow links.imports[i];
                 return Err(configError(
                     q(e.source.view()).view(),
                     if (e.service) " account not defined for service import"
@@ -3176,12 +3309,12 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
                 ));
             }
         };
-        let importer = options.auth.accounts[e.account as usize].view();
+        let importer = options.auth.accounts[links.imports[i].account as usize].view();
+        expandImport(mut links.imports[i], importer, options.auth.accounts[exporter as usize].view())?;
+        let e = borrow links.imports[i];
+        let subject = e.subject.view();
         if (!isValidSubject(subject.bytes()) || (e.service && !isValidSubject(e.to.view().bytes()))) {
             return Err(importError(e.service, subject, "invalid subject"));
-        }
-        if (hasAccountFunction(subject) || hasAccountFunction(e.to.view()) || hasAccountFunction(e.prefix.view())) {
-            return Err(importError(e.service, subject, "account scoped mapping functions are not supported yet"));
         }
         let export = match (approvedExport(links, exporter, e.service, subject, importer)) {
             Some(x) => x,

@@ -27,7 +27,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   JSON and JWT error messages therefore read differently.
 - **Certificate errors** give nats-server's message up to the colon. The reason after it comes from ceetls, not
   from Go's TLS library. The same goes for a failed TLS handshake's log line (`TLS handshake error: ...`), with
-  three exceptions that use Go's words: a peer that hung up (`EOF`), a timeout, and a plaintext first record. A
+  four exceptions that use Go's words: a peer that hung up (`EOF`), a reset connection, a timeout, and a plaintext
+  first record. A
   client certificate that failed verification is named after the reason, by its subject and SHA-256, as nats-server
   names it.
 - **The TLS 1.2 cipher suite** a handshake agrees can differ from nats-server's choice: ceetls prefers AES-GCM, where
