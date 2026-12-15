@@ -5885,6 +5885,48 @@ Conformance: all 17 suite runs differing 0.
 peer gives up logs EOF or a reset, from either server. `tlslinks.sh` gave one `TLS handshake timeout` more from
 nats-ceesafe in 1 of 4 runs; the cause was not found. Not run again: `gaps.sh`, `mqtt040.sh`, `refuse.sh`, `xdir.sh`.
 
+**Step 76: reload of accounts (item 17).** A reload that added, removed or changed accounts, exports, imports or
+mappings was refused. Now (the new account_reload.cee, as reloadAuthorization and configureAccounts):
+
+- **Places:** everything in the server is keyed by an account's index. `placeAccounts` gives the new file's accounts
+  the places they have, whatever the file's order. A removed account leaves an empty name in its place, and gets the
+  place back when a later reload adds it again; new accounts go after the others. A removed account is not found by
+  name any more.
+- **Clients:** those of a removed account, or of users now in another one, are closed. The account's new limits apply
+  to connected clients: over `max_connections` or `max_subscriptions` they are closed, with nats-server's errors.
+- **Interest:** the import subscriptions are made again, and leaf nodes hear of changed service imports and of $G's
+  mappings.
+- **JetStream:** an account's limits change and JetStream is enabled or disabled with the file. A removed account's
+  streams stay, in /jsz too, and are there when it is back. $G keeps JetStream once it has it.
+- **nats-server's own oddity, kept:** a file without top-level `mappings` leaves $G's old ones in force;
+  `mappings: {}` removes them.
+- **Operator mode:** a reload reads a resolver's directory again, for new accounts and for changed files of accounts
+  not used yet. An account in use, or imported from by one, keeps its JWT, as nats-server's reload makes a new
+  resolver that tells no one of the files that changed.
+- Found on the way: `"$G"` in `accounts` is refused (`"$G" is a Reserved Account`); $G has no JetStream when there
+  are other accounts, though none of them names JetStream (globalAccountOnly); the debug line
+  `Creating import subscription on ... from account ...`.
+
+A kept difference: a stream import added or removed applies to a connected leaf node's subscriptions at once, where
+nats-server's follow when the leaf subscribes again (differences.md).
+
+**Checked:** against nats-server: the new `release/accreload.py` (28 sessions on one server: the same) and
+`release/accreload_links.py` (a cluster, leaf nodes, and a resolver's directory, with nats-server on either side: 9 the
+same, and the 2 with the leaf node difference above). The same: `reloadlines.py`, `varzreload.py`, `acclimits.py`,
+`defperms.py`, `accnkey.py`, `jwttraceupdate.py`, `share.py`, `jwtshare.py`, `tokenpos.py`, `mappings.py`,
+`importmaps.py`, `latency.py`, `msgtrace.py`, `jwtmsgtrace.py`, `accounthash.py`, `certmap.py`, `operators.py`,
+`trusted.py`, `leafnkey.py` and `conferr.py`. `checkconfig.sh`: the known 4 of 19. `proxies.py` and `conntypes.py` vary
+between runs in the order of two log lines. The unit tests (313), plain and under the alloc sweep, check and fmt.
+Conformance: all 16 suite runs differing 0.
+
+Open, found here and not from this step (step 75's build does the same): `callout.py`'s `reload drops the callout
+user` differs each time. The closed client is back before the first callout's timeout, where with nats-server it comes
+back after it. `refuse.sh` still lists options that later steps made work, so it fails until it is brought up to date.
+
+`tools/conf/run.sh` defaulted to `server/out/nats-ceesafe`, the build of 2026-12-12 that step 75 found the probes
+using. Conformance results since then are of that build wherever the binary was not named; this step's are of its own
+build.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -227,6 +227,8 @@ resolver {
 At startup, each `resolver_preload` JWT is written into the directory unless the file there is newer, then every
 `.jwt` file in the directory is loaded. A file that does not decode, is not trusted, or uses a feature this server
 does not have, gives an account that no one can log in to; the server still starts.
+A configuration reload (SIGHUP) reads the directory again: it takes new files, and changed files of accounts that no
+connection has used yet. An account in use keeps its JWT until a claims update changes it, as on nats-server.
 The start then logs `Managing all jwt in exclusive directory <path>`, with the directory's absolute path.
 
 An account the directory does not hold is not fetched from other servers. A user of such an account is refused

@@ -293,7 +293,7 @@ whether a server running with this configuration could reload to that file, or w
 
 On SIGHUP the server reads the file and the command line again and applies what changed. Some settings cannot be
 changed this way: the client host and port, the server name, the monitoring host and port, `max_pending`,
-`max_subscriptions`, the lame duck settings, accounts and their imports and exports, and (not yet) logging,
+`max_subscriptions`, the lame duck settings, and (not yet) the log file,
 clustering, JetStream, operator mode, `websocket` and `mqtt`. A reload that changes one of them is refused as a
 whole, and the old configuration stays. See
 [Signals, reload and lame duck mode](/guide/running/signals) for the details.

@@ -141,6 +141,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   deleted JWT's other claims in the tombstone too.
 - **A JWT that does not decode**: the reason given, and the list of validation issues, are not worded as Go's jwt
   library words them.
+- **A reload that adds or removes a stream import** applies to the subscriptions of connected leaf nodes at once.
+  nats-server changes its clients' subscriptions only: a leaf node's follow when it subscribes again.
 
 ## Clustering
 

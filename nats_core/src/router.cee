@@ -853,6 +853,8 @@ public enum Cmd {
     Linkz(LinkzAsk, Channel<Vector<u8>>),
     /// How many leaf node connections an account has here (MaxTotalLeafNodesReached).
     LeafCount(u32, Channel<u64>),
+    /// The accounts connections have used here (a JWT account nats-server has registered).
+    UsedAccounts(Channel<Vector<u32>>),
     JszDetail(u64, JszExtra),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
     GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool, bool, GatewayTraceInfo),
@@ -915,7 +917,7 @@ public enum Cmd {
     Dropped(u64, u64),
     /// A config reload: the new settings; connected clients are authorized again (reloadAuthorization).
     /// The new settings, and the reload's last line, logged once the connections it closed are gone.
-    Reload(Arc<Settings>, String),
+    Reload(Arc<Settings>, String, AccountsReload),
     /// Lame duck mode begins (enterLameDuckMode): $SYS.SERVER.<id>.LAMEDUCK for the other servers, and JetStream's
     /// leaders hand over (transferRaftLeaders); answered once JetStream has been told, with whether it runs.
     LameDuckEvent(Channel<bool>),
@@ -1635,6 +1637,8 @@ public struct Router {
     servers: HashMap<Vector<u8>, u64>;
     /// Each account's connection limit as its clients and its JWT last gave it (absent or -1: none).
     accountLimits: HashMap<u64, i64>;
+    /// The accounts a reload removed (placeAccounts).
+    goneAccounts: HashMap<u64, bool>;
     /// Each account's msg_trace destination, for a routed message traced by its traceparent alone.
     traceDests: HashMap<u64, Vector<u8>>;
     /// The response mappings of traced requests through service imports with allow_trace, and the next key.
@@ -1642,6 +1646,8 @@ public struct Router {
     traceRsiNext: u64;
     /// shouldLogMaxSubErr: when each account last logged a client's `maximum subscriptions exceeded` (ns).
     subLimitLogged: HashMap<u64, u64>;
+    /// RateLimitErrorf: when each account last logged `maximum account active connections exceeded` (ns).
+    connLimitLogged: HashMap<u64, u64>;
     /// Traces handed over for each connection's next publish, and the one being delivered (c.pa.trace).
     pendingTraces: HashMap<u64, TraceStart>;
     /// Trace events waiting for JetStream's `js` event, by their number, and the next number.
@@ -1860,10 +1866,12 @@ public struct Router {
             remoteConns: HashMap<Vector<u8>, u64>.create(),
             servers: HashMap<Vector<u8>, u64>.create(),
             accountLimits: HashMap<u64, i64>.create(),
+            goneAccounts: HashMap<u64, bool>.create(),
             traceDests: HashMap<u64, Vector<u8>>.create(),
             traceRsis: HashMap<u64, TraceRsi>.create(),
             traceRsiNext: 0,
             subLimitLogged: HashMap<u64, u64>.create(),
+            connLimitLogged: HashMap<u64, u64>.create(),
             pendingTraces: HashMap<u64, TraceStart>.create(),
             jsTraces: HashMap<u64, PendingJsTrace>.create(),
             jsTraceNext: 0,
@@ -2351,8 +2359,10 @@ public struct Router {
             // callout gave it, unless what decides who goes to the callout changed (closeCallouts), or its account
             // is gone.
             if (byCallout) {
-                if (cfg.closeCallouts || (account as usize) >= auth.accounts.length) {
+                if (cfg.closeCallouts || this.isGone(account as usize)) {
                     this.reloadClose(id)?;
+                } else {
+                    let _ = this.overReloadedLimits(id, cfg)?;
                 }
                 continue;
             }
@@ -2440,6 +2450,9 @@ public struct Router {
             let _ = again.append(mapWarning.view());
             if (again.view().length() > 0 && !this.logLater(again).isOk()) {
                 return Err(RouterError.NoMemory);
+            }
+            if (auth.operator.isNull() && this.overReloadedLimits(id, cfg)?) {
+                continue;
             }
             this.applyPermissions(id, permissions)?;
         }
@@ -3495,9 +3508,13 @@ public struct Router {
         return Ok();
     }
 
+    /// An account a reload removed.
+    fn isGone(borrow this, a: usize) -> bool => this.goneAccounts.length() > 0 &&
+        this.goneAccounts.get(borrow (a as u64)).isSome();
+
     fn accountNamed(borrow this, name: Slice<u8>) -> u32? {
         for (a in 0..this.names.length) {
-            if (this.names[a].view().bytes() == name) {
+            if (this.names[a].view().bytes() == name && !this.isGone(a)) {
                 return truncate<u32>(a);
             }
         }
@@ -3634,7 +3651,7 @@ public struct Router {
         this.linkInterest(id, account, subj.view(), if (hasQ) qcopy.view() else null, unit, origin.view());
         // A leaf's subscription is a client's of its account: stream imports shadow it.
         if (leaf) {
-            this.addShadows(slot)?;
+            this.addShadows(slot, true)?;
         }
         return Ok();
     }
@@ -4048,6 +4065,11 @@ public struct Router {
                 this.noteRecent(account, subject);
             }
         }
+        this.leafSmap(account, subject, queue, delta, source);
+    }
+
+    /// updateLeafNodes: leafInterest for the leafs alone.
+    fn leafSmap(borrow mut this, account: u32, subject: Slice<u8>, queue: Slice<u8>?, delta: i64, source: u64) {
         if (this.leafs.length == 0 || delta == 0) {
             return;
         }
@@ -4320,33 +4342,7 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
         }
-        // New accounts, after the ones there were (their indexes stay).
-        while (this.names.length < auth.accounts.length) {
-            let a = this.names.length;
-            let sublist = match (Sublist.create()) {
-                Ok(s) => s,
-                Err(_) => { return Err(RouterError.NoMemory); }
-            };
-            let ok = this.names.push(copyText(auth.accounts[a].view())).isOk() && this.accounts.push(sublist).isOk() &&
-                this.responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
-                this.replyPrefixes.push(Vector<u8>.create()).isOk() &&
-                this.spaceStats.push(SpaceStats { subscriptions: 0, inserts: 0, removes: 0, matches: 0, clients: 0 })
-                    .isOk() &&
-                this.counters.push(AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 })
-                    .isOk() &&
-                this.importHeads.push(Vector<Vector<u8>>.create()).isOk() && this.importWild.push(false).isOk() &&
-                this.interest.push(HashMap<Vector<u8>, i64>.create()).isOk() &&
-                (this.system == NO_SYSTEM || this.connsLast.push(0).isOk());
-            if (!ok) {
-                return Err(RouterError.NoMemory);
-            }
-        }
-        this.setTags(borrow auth.accountTags);
-        this.setAccountTraces(borrow auth.accountTraces);
-        this.setLazyAccounts(borrow auth.jwtAccounts)?;
-        // The account JWTs' mappings, as updateAccountClaims adds and removes them. Leaf nodes hear of new sources
-        // only when they connect, as nats-server's AddWeightedMappings does not tell them either.
-        this.mappings = SubjectMappings.compile(borrow auth.mappings, borrow auth.accounts);
+        this.replaceAccounts(auth)?;
         if (this.monitor.isSome()) {
             match (borrow update.monitor) {
                 Some(m) => { this.monitor = m.clone(); }
@@ -4355,41 +4351,6 @@ public struct Router {
         }
         // JetStream's accounts: each one's settings from its JWT.
         this.jsSendSettings(borrow update.before.get().auth.jwtAccounts, borrow auth.jwtAccounts)?;
-        // The imports: every shadow ended, the imports replaced, the shadows made again.
-        var clientSlots = Vector<u32>.create();
-        for (s in 0..this.subs.length) {
-            let sub = borrow this.subs[s];
-            if (sub.used && sub.importOf != 0) {
-                this.endSubscription(truncate<u32>(s));
-            }
-        }
-        for (s in 0..this.subs.length) {
-            let sub = borrow mut this.subs[s];
-            if (sub.used && sub.importOf == 0) {
-                sub.shadows.clear();
-                if (sub.conn != SYSTEM_CONN) {
-                    match (clientSlots.push(truncate<u32>(s))) {
-                        Ok() => {}
-                        Err(_) => { return Err(RouterError.NoMemory); }
-                    }
-                }
-            }
-        }
-        this.imports = match (auth.imports.copy()) {
-            Ok(c) => c,
-            Err(_) => { return Err(RouterError.NoMemory); }
-        };
-        this.importHits.clear();
-        for (k in 0..this.imports.services.length) {
-            match (this.importHits.push(0)) {
-                Ok() => {}
-                Err(_) => { return Err(RouterError.NoMemory); }
-            }
-        }
-        this.indexImportHeads()?;
-        for (i in 0..clientSlots.length) {
-            this.addShadows(clientSlots[i])?;
-        }
         // The clients, oldest first.
         var ids = Vector<u64>.create();
         for (i in 0..this.conns.length()) {
@@ -5588,6 +5549,34 @@ public struct Router {
         return Ok();
     }
 
+    /// maxSubsExceeded: the error is logged at most every 2 s for an account (shouldLogMaxSubErr).
+    fn maxSubsExceeded(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+        let now = nowNs();
+        let last = match (this.subLimitLogged.get(borrow (account as u64))) {
+            Some(t) => *t,
+            null => 0,
+        };
+        if (last == 0 || now - last >= 2000000000) {
+            if (!this.subLimitLogged.put(account as u64, now).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            var line = String.create();
+            match (this.conns.get(borrow id)) {
+                Some(c) => {
+                    match (borrow c.log) {
+                        Some(l) => { line = l.get().line("[ERR] ", "maximum subscriptions exceeded".bytes()); }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (line.view().length() > 0 && !this.logLater(line).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return this.sendLine(id, "-ERR 'maximum subscriptions exceeded'\r\n".bytes());
+    }
+
     /// A reload closes a client (ClientClosed); the reload waits until it is gone.
     fn reloadClose(borrow mut this, id: u64) -> Result<void, RouterError> {
         if (!this.reloadClosing.push(id).isOk()) {
@@ -6000,7 +5989,7 @@ public struct Router {
             if (k == subject.length || subject[k] == 46u8) {
                 if (token == 3) {
                     for (n in 0..this.names.length) {
-                        if (this.names[n].view().bytes() == subject[start..k]) {
+                        if (this.names[n].view().bytes() == subject[start..k] && !this.isGone(n)) {
                             return truncate<u32>(n);
                         }
                     }
@@ -6413,7 +6402,7 @@ public struct Router {
                                 filter = null;
                                 unknown = true;
                                 for (n in 0..this.names.length) {
-                                    if (this.names[n].view() == name) {
+                                    if (this.names[n].view() == name && !this.isGone(n)) {
                                         filter = truncate<u32>(n);
                                         unknown = false;
                                     }
@@ -6447,7 +6436,7 @@ public struct Router {
                                     Some(item) => {
                                         let name = item.asStr() ?? "";
                                         for (n in 0..this.names.length) {
-                                            if (this.names[n].view() == name) {
+                                            if (this.names[n].view() == name && !this.isGone(n)) {
                                                 wanted.push(truncate<u32>(n))?;
                                             }
                                         }
@@ -6566,7 +6555,7 @@ public struct Router {
             }
             var known = name.view().length() == 0;
             for (n in 0..this.names.length) {
-                if (this.names[n].view() == name.view()) {
+                if (this.names[n].view() == name.view() && !this.isGone(n)) {
                     known = true;
                 }
             }
@@ -6946,7 +6935,7 @@ public struct Router {
                     asked = true;
                 }
             }
-            if (!asked) {
+            if (!asked || this.isGone(a)) {
                 continue;
             }
             var conns: u64 = 0;
@@ -7087,7 +7076,8 @@ public struct Router {
                         this.traceIngressError(error.view())?;
                         this.traceEnd()?;
                     }
-                    Cmd.Reload(settings, line) => {
+                    Cmd.Reload(settings, line, change) => {
+                        this.reloadAccounts(borrow settings.get().auth, change)?;
                         await this.reload(settings)?;
                         this.reloadDone = Some(line);
                         this.reloadGone(0)?;
@@ -7398,7 +7388,7 @@ public struct Router {
                     null => {}
                 }
             }
-            Cmd.Reload(_, _) => {}
+            Cmd.Reload(_, _, _) => {}
             Cmd.Accounts(_) => {}
             Cmd.Tick => { this.tick()?; }
             Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain, headers) => {
@@ -7490,6 +7480,18 @@ public struct Router {
             Cmd.JszWith(q, answer) => { this.jszRequest(q, JszTo.Http(answer))?; }
             Cmd.LeafCount(account, answer) => {
                 let _ = answer.trySend(this.accountLeafs(account).length as u64);
+            }
+            Cmd.UsedAccounts(answer) => {
+                var used = Vector<u32>.create();
+                for (a in 0..this.names.length) {
+                    if (this.tracked.get(borrow (a as u64)).isSome() ||
+                        this.accountLeafs(truncate<u32>(a)).length > 0) {
+                        if (!used.push(truncate<u32>(a)).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                }
+                let _ = answer.trySend(used);
             }
             Cmd.Linkz(ask, answer) => {
                 var body = Vector<u8>.create();
@@ -7962,30 +7964,7 @@ public struct Router {
         // changes nothing but still gets its +OK.
         if (atLimit) {
             // maxSubsExceeded: the error is logged at most every 2 s for an account (shouldLogMaxSubErr).
-            let now = nowNs();
-            let last = match (this.subLimitLogged.get(borrow (account as u64))) {
-                Some(t) => *t,
-                null => 0,
-            };
-            if (last == 0 || now - last >= 2000000000) {
-                if (!this.subLimitLogged.put(account as u64, now).isOk()) {
-                    return Err(RouterError.NoMemory);
-                }
-                var line = String.create();
-                match (this.conns.get(borrow id)) {
-                    Some(c) => {
-                        match (borrow c.log) {
-                            Some(l) => { line = l.get().line("[ERR] ", "maximum subscriptions exceeded".bytes()); }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-                if (line.view().length() > 0 && !this.logLater(line).isOk()) {
-                    return Err(RouterError.NoMemory);
-                }
-            }
-            return this.sendLine(id, "-ERR 'maximum subscriptions exceeded'\r\n".bytes());
+            return this.maxSubsExceeded(id, account);
         }
         if (!valid) {
             return this.sendLine(id, "-ERR 'Invalid Subject'\r\n".bytes());
@@ -8039,13 +8018,14 @@ public struct Router {
             weight: 1,
             origin: Vector<u8>.create(),
         };
-        this.addShadows(slot)?;
+        this.addShadows(slot, true)?;
         return Ok();
     }
 
     /// addShadowSubscriptions: for each stream import of the subscription's account that can deliver to it, a
     /// shadow subscription in the exporting account, with the same connection, sid and queue.
-    fn addShadows(borrow mut this, slot: u32) -> Result<void, RouterError> {
+    /// `note`: with newShadowSub's debug line (a reload makes the same ones again without it).
+    fn addShadows(borrow mut this, slot: u32, note: bool) -> Result<void, RouterError> {
         let account = this.subs[slot as usize].account;
         var shadowAt = Vector<u8>.create();
         for (k in 0..this.imports.streams.length) {
@@ -8064,6 +8044,9 @@ public struct Router {
                 continue;
             }
             let exporter = this.imports.streams[k].from;
+            if (note) {
+                this.noteShadow(this.subs[slot as usize].conn, shadowAt.view(), exporter)?;
+            }
             let shadow = this.newSlot()?;
             var subjectCopy = Vector<u8>.create();
             var queueCopy = Vector<u8>.create();
@@ -8113,6 +8096,33 @@ public struct Router {
         }
         return Ok();
     }
+
+    fn noteShadow(borrow mut this, conn: u64, subject: Slice<u8>, exporter: u32) -> Result<void, RouterError> {
+        var line = String.create();
+        match (this.conns.get(borrow conn)) {
+            Some(c) => {
+                match (borrow c.log) {
+                    Some(l) => {
+                        if (l.get().debug) {
+                            var text = Vector<u8>.create();
+                            let _ = text.extend("Creating import subscription on ".bytes());
+                            goQuoteFull(mut text, subject);
+                            let _ = text.extend(" from account ".bytes());
+                            goQuoteFull(mut text, this.names[exporter as usize].view().bytes());
+                            line = l.get().line("[DBG] ", text.view());
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (line.view().length() > 0 && !this.logLater(line).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
     /// processUnsub: with a maximum above what was delivered, the subscription stays until it is reached.
     fn unsubscribe(borrow mut this, id: u64, sid: Slice<u8>, max: i64) {
         var key = Vector<u8>.create();

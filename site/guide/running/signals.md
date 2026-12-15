@@ -86,7 +86,9 @@ These settings take effect on reload:
 - `ping_interval` and `ping_max`;
 - `max_payload` and `max_control_line`;
 - `max_connections`;
-- client TLS: the certificate files, `verify` and `timeout`.
+- client TLS: the certificate files, `verify` and `timeout`;
+- accounts, with their exports, imports, mappings, limits and JetStream settings (see
+  [Changing accounts at runtime](/guide/security/accounts#changing-accounts-at-runtime)).
 
 New connections use the new settings at once. Connected clients are checked against them:
 
@@ -123,7 +125,6 @@ A change to any of these refuses the reload. The name in the message is nats-ser
 | `no_auth_user`, when added or changed | `NoAuthUser` |
 | anything in `websocket` but its TLS files | `Websocket` |
 | anything in `mqtt` but its TLS files and the fields `ack_wait`, `max_ack_pending`, `stream_replicas`, `consumer_replicas`, `consumer_memory_storage`, `consumer_inactive_threshold` | `MQTT` |
-| accounts, their exports and imports | `config reload not supported yet for adding, removing or changing accounts, imports and exports` |
 
 `no_auth_user` may be removed, together with its user.
 

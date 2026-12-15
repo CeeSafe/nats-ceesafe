@@ -1,0 +1,564 @@
+// A reload that adds, removes or changes accounts (PLAN.md, after 1.0, step 76): nats-server's reloadAuthorization and
+// configureAccounts(reloading). Everything the server keeps for an account is found by its index, so an account that
+// stays keeps its own whatever the file's order, one that goes leaves its place empty (an empty name, which nothing
+// looks up), one that comes back takes its place again, and new ones follow. The router then replaces the imports,
+// exports and mappings as it does for a claims update (replaceAccounts).
+
+/// An account a reload removed, and the place it left.
+public struct RemovedAccount {
+    public index: u32;
+    public name: String;
+}
+
+/// An account's JetStream settings as a reload changed them.
+public struct JetStreamChange {
+    account: u32;
+    on: bool;
+    tiers: Vector<JsTier>;
+}
+
+/// What a reload changed of the accounts, for the router.
+public struct AccountsReload {
+    /// The accounts, imports, exports or mappings are not as they were.
+    changed: bool;
+    jetstream: Vector<JetStreamChange>;
+    monitor: Arc<MonitorInfo>?;
+}
+
+/// The index of `old` in the new places.
+fn movedIndex(places: borrow Vector<u32>, old: u32) -> u32 =>
+    if ((old as usize) < places.length) places[old as usize] else old;
+
+/// Puts `next`'s accounts where `current` has them, and every index `next` holds with them. With an operator's
+/// directory resolver the accounts are built again in the order they had; a MEMORY resolver's cannot have changed.
+///
+/// `used`: an operator's accounts that connections have used (Cmd.UsedAccounts).
+public fn placeAccounts(
+    current: borrow ServerOptions,
+    next: borrow mut ServerOptions,
+    used: borrow Vector<u32>,
+) -> Result<void, AllocError> {
+    for (r in 0..current.removedAccounts.length) {
+        let gone = borrow current.removedAccounts[r];
+        next.removedAccounts.push(RemovedAccount { index: gone.index, name: copyText(gone.name.view()) })?;
+    }
+    keepGlobalMappings(current, next)?;
+    if (next.auth.operator.isSome()) {
+        if (next.resolverDir.view().length() > 0) {
+            next.auth.accounts.clear();
+            for (a in 0..current.auth.accounts.length) {
+                next.auth.accounts.push(copyText(current.auth.accounts[a].view()))?;
+            }
+            // The reload's resolver is a new one, which tells no one of the files that changed: the accounts in use
+            // keep their JWTs, and the others' files are read when they are used.
+            let loaded = loadedAccounts(borrow current.auth, used)?;
+            var keys = Vector<String>.create();
+            var jwts = Vector<String>.create();
+            for (k in 0..current.storedKeys.length) {
+                for (a in 0..loaded.length) {
+                    if (loaded[a] && current.auth.accounts[a].view() == current.storedKeys[k].view()) {
+                        keys.push(copyText(current.storedKeys[k].view()))?;
+                        jwts.push(copyText(current.storedJwts[k].view()))?;
+                    }
+                }
+            }
+            let _ = rebuildJwtAccountsKeeping(next, borrow keys, borrow jwts);
+        }
+        return Ok();
+    }
+    var names = Vector<String>.create();
+    for (a in 0..current.auth.accounts.length) {
+        names.push(String.create())?;
+    }
+    var places = Vector<u32>.create();
+    for (a in 0..next.auth.accounts.length) {
+        let name = next.auth.accounts[a].view();
+        var place = names.length;
+        for (c in 0..current.auth.accounts.length) {
+            if (current.auth.accounts[c].view() == name) {
+                place = c;
+            }
+        }
+        var r: usize = 0;
+        while (r < next.removedAccounts.length) {
+            if (next.removedAccounts[r].name.view() == name) {
+                place = next.removedAccounts[r].index as usize;
+                let _ = next.removedAccounts.remove(r);
+            } else {
+                r += 1;
+            }
+        }
+        if (place == names.length) {
+            names.push(copyText(name))?;
+        } else {
+            names[place] = copyText(name);
+        }
+        places.push(truncate<u32>(place))?;
+    }
+    for (c in 0..current.auth.accounts.length) {
+        if (names[c].view().length() == 0 && current.auth.accounts[c].view().length() > 0) {
+            next.removedAccounts.push(
+                RemovedAccount { index: truncate<u32>(c), name: copyText(current.auth.accounts[c].view()) },
+            )?;
+        }
+    }
+    let auth = borrow mut next.auth;
+    auth.accounts = names;
+    for (i in 0..auth.users.length) {
+        auth.users[i].account = movedIndex(borrow places, auth.users[i].account);
+    }
+    for (i in 0..auth.accountLimits.length) {
+        auth.accountLimits[i].account = movedIndex(borrow places, auth.accountLimits[i].account);
+    }
+    for (i in 0..auth.accountTraces.length) {
+        auth.accountTraces[i].account = movedIndex(borrow places, auth.accountTraces[i].account);
+    }
+    for (i in 0..auth.mappings.length) {
+        auth.mappings[i].account = movedIndex(borrow places, auth.mappings[i].account);
+    }
+    for (i in 0..auth.imports.streams.length) {
+        auth.imports.streams[i].into = movedIndex(borrow places, auth.imports.streams[i].into);
+        auth.imports.streams[i].from = movedIndex(borrow places, auth.imports.streams[i].from);
+    }
+    for (i in 0..auth.imports.services.length) {
+        auth.imports.services[i].into = movedIndex(borrow places, auth.imports.services[i].into);
+        auth.imports.services[i].dest = movedIndex(borrow places, auth.imports.services[i].dest);
+    }
+    for (i in 0..auth.imports.exports.length) {
+        auth.imports.exports[i].account = movedIndex(borrow places, auth.imports.exports[i].account);
+    }
+    if (auth.system != NO_SYSTEM) {
+        auth.system = movedIndex(borrow places, auth.system);
+    }
+    return Ok();
+}
+
+/// configureAccounts goes through the accounts of the file, and the global account is one only when the file has
+/// `mappings` at its top level: without them, it keeps the mappings it had.
+fn keepGlobalMappings(current: borrow ServerOptions, next: borrow mut ServerOptions) -> Result<void, AllocError> {
+    if (next.globalMappings) {
+        return Ok();
+    }
+    for (i in 0..current.auth.mappings.length) {
+        if (current.auth.mappings[i].account == 0) {
+            next.auth.mappings.push(copyMappingConfig(borrow current.auth.mappings[i]))?;
+        }
+    }
+    return Ok();
+}
+
+fn jsSettingsOf(o: borrow ServerOptions) -> Result<JsAccountSettings, AllocError> => jsAccountSettings(
+    borrow o.auth.accounts,
+    borrow o.jetstream.accounts,
+    borrow o.jetstream.limits,
+    borrow o.auth.jwtAccounts,
+    o.auth.operator.isSome(),
+    o.auth.system,
+);
+
+fn sameLimits(a: borrow JsLimits, b: borrow JsLimits) -> bool => a.maxMemory == b.maxMemory &&
+    a.maxStore == b.maxStore && a.maxStreams == b.maxStreams && a.maxConsumers == b.maxConsumers &&
+    a.maxAckPending == b.maxAckPending && a.memoryMaxStreamBytes == b.memoryMaxStreamBytes &&
+    a.storeMaxStreamBytes == b.storeMaxStreamBytes && a.maxBytesRequired == b.maxBytesRequired;
+
+fn sameTierList(a: borrow Vector<JsTier>, b: borrow Vector<JsTier>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i].name.view() != b[i].name.view() || !sameLimits(borrow a[i].limits, borrow b[i].limits)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// enableJetStreamAccounts on a reload: the accounts whose settings changed. The global account keeps JetStream once
+/// it has it (its limits were set at the start), and so does an account that was removed, whose streams stay.
+public fn jetStreamChanges(
+    old: borrow ServerOptions,
+    new: borrow ServerOptions,
+) -> Result<Vector<JetStreamChange>, AllocError> {
+    var out = Vector<JetStreamChange>.create();
+    if (new.auth.operator.isSome()) {
+        return Ok(out); // the account JWTs' (jsSendSettings)
+    }
+    let before = jsSettingsOf(old)?;
+    let after = jsSettingsOf(new)?;
+    for (a in 0..after.on.length) {
+        if (new.auth.accounts[a].view().length() == 0) {
+            continue;
+        }
+        let known = a < before.on.length && old.auth.accounts[a].view().length() > 0;
+        if (known && before.on[a] == after.on[a] && sameTierList(borrow before.tiers[a], borrow after.tiers[a])) {
+            continue;
+        }
+        if (a == 0 && !after.on[a]) {
+            continue;
+        }
+        out.push(
+            JetStreamChange { account: truncate<u32>(a), on: after.on[a], tiers: copyTiers(borrow after.tiers[a])? },
+        )?;
+    }
+    return Ok(out);
+}
+
+/// The accounts nats-server has fetched: the system account, the used ones, and those they import from.
+fn loadedAccounts(auth: borrow AuthConfig, used: borrow Vector<u32>) -> Result<Vector<bool>, AllocError> {
+    var loaded = Vector<bool>.create();
+    for (a in 0..auth.accounts.length) {
+        var is = truncate<u32>(a) == auth.system;
+        for (u in 0..used.length) {
+            is = is || used[u] == truncate<u32>(a);
+        }
+        loaded.push(is)?;
+    }
+    var more = true;
+    while (more) {
+        more = false;
+        for (i in 0..auth.imports.streams.length) {
+            let s = borrow auth.imports.streams[i];
+            if (loaded[s.into as usize] && !loaded[s.from as usize]) {
+                loaded[s.from as usize] = true;
+                more = true;
+            }
+        }
+        for (i in 0..auth.imports.services.length) {
+            let s = borrow auth.imports.services[i];
+            if (loaded[s.into as usize] && !loaded[s.dest as usize]) {
+                loaded[s.dest as usize] = true;
+                more = true;
+            }
+        }
+    }
+    return Ok(loaded);
+}
+
+/// The directory resolver's accounts whose JWT is new or not what it was.
+public fn storedChanges(old: borrow ServerOptions, new: borrow ServerOptions) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (n in 0..new.storedKeys.length) {
+        var same = false;
+        for (o in 0..old.storedKeys.length) {
+            same = same || (old.storedKeys[o].view() == new.storedKeys[n].view() &&
+                old.storedJwts[o].view() == new.storedJwts[n].view());
+        }
+        if (!same) {
+            let _ = out.push(copyText(new.storedKeys[n].view()));
+        }
+    }
+    return out;
+}
+
+impl Router {
+    /// reloadAuthorization's accounts, before the clients are looked at.
+    fn reloadAccounts(borrow mut this, auth: borrow AuthConfig, change: AccountsReload) -> Result<void, RouterError> {
+        if (change.changed) {
+            this.replaceAccounts(auth)?;
+        }
+        if (this.monitor.isSome()) {
+            match (change.monitor) {
+                Some(m) => { this.monitor = m; }
+                null => {}
+            }
+        }
+        if (auth.operator.isNull()) {
+            for (a in 0..auth.accounts.length) {
+                let conns = configLimit(auth, truncate<u32>(a)).conns;
+                if (!this.accountLimits.put(a as u64, conns).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        for (i in 0..change.jetstream.length) {
+            let c = borrow change.jetstream[i];
+            let tiers = match (copyTiers(borrow c.tiers)) {
+                Ok(t) => t,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            this.jsSendSetting(c.account, c.on, tiers)?;
+        }
+        return Ok();
+    }
+
+    /// The accounts, traces, mappings, imports and exports as `auth` has them now: new accounts get their subject
+    /// spaces, and every subscription's shadows are made again.
+    fn replaceAccounts(borrow mut this, auth: borrow AuthConfig) -> Result<void, RouterError> {
+        // New accounts, after the ones there were (their indexes stay).
+        while (this.names.length < auth.accounts.length) {
+            let a = this.names.length;
+            let sublist = match (Sublist.create()) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let ok = this.names.push(copyText(auth.accounts[a].view())).isOk() && this.accounts.push(sublist).isOk() &&
+                this.responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
+                this.replyPrefixes.push(Vector<u8>.create()).isOk() &&
+                this.spaceStats.push(SpaceStats { subscriptions: 0, inserts: 0, removes: 0, matches: 0, clients: 0 })
+                    .isOk() &&
+                this.counters.push(AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 })
+                    .isOk() &&
+                this.importHeads.push(Vector<Vector<u8>>.create()).isOk() && this.importWild.push(false).isOk() &&
+                this.interest.push(HashMap<Vector<u8>, i64>.create()).isOk() &&
+                (this.system == NO_SYSTEM || this.connsLast.push(0).isOk());
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // The accounts that went keep their names for what is still to be said of their clients, but are not found
+        // by them; one that is back starts its counts again (a new Account).
+        for (a in 0..auth.accounts.length) {
+            let gone = auth.accounts[a].view().length() == 0;
+            if (gone) {
+                if (!this.goneAccounts.put(a as u64, true).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            } else if (this.goneAccounts.remove(borrow (a as u64)).isSome()) {
+                this.counters[a] = AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 };
+            }
+        }
+        this.setTags(borrow auth.accountTags);
+        this.setAccountTraces(borrow auth.accountTraces);
+        this.setLazyAccounts(borrow auth.jwtAccounts)?;
+        // The mappings, as updateAccountClaims adds and removes them. Leaf nodes hear of new sources only when they
+        // connect, as nats-server's AddWeightedMappings does not tell them either, but for the global account's
+        // (configureAccounts).
+        let fresh = SubjectMappings.compile(borrow auth.mappings, borrow auth.accounts);
+        let oldSources = this.mappingSources()?;
+        this.mappings = fresh;
+        let newSources = this.mappingSources()?;
+        this.tellLeafs(0, borrow oldSources, borrow newSources);
+        // The imports: every shadow ended, the imports replaced, the shadows made again.
+        var clientSlots = Vector<u32>.create();
+        for (s in 0..this.subs.length) {
+            let sub = borrow this.subs[s];
+            if (sub.used && sub.importOf != 0) {
+                this.endSubscription(truncate<u32>(s));
+            }
+        }
+        for (s in 0..this.subs.length) {
+            let sub = borrow mut this.subs[s];
+            if (sub.used && sub.importOf == 0) {
+                sub.shadows.clear();
+                if (sub.conn != SYSTEM_CONN) {
+                    match (clientSlots.push(truncate<u32>(s))) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+        }
+        var before = Vector<Vector<Vector<u8>>>.create();
+        for (a in 0..this.names.length) {
+            if (!before.push(this.importSubjects(truncate<u32>(a))?).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        var imported = Vector<String>.create();
+        for (a in 0..this.names.length) {
+            if (!imported.push(this.streamImportsText(truncate<u32>(a))).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        this.imports = match (auth.imports.copy()) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        for (a in 0..this.names.length) {
+            let after = this.importSubjects(truncate<u32>(a))?;
+            this.tellLeafs(truncate<u32>(a), borrow before[a], borrow after);
+        }
+        this.importHits.clear();
+        for (k in 0..this.imports.services.length) {
+            match (this.importHits.push(0)) {
+                Ok() => {}
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        this.indexImportHeads()?;
+        for (i in 0..clientSlots.length) {
+            let into = this.subs[clientSlots[i] as usize].account as usize;
+            let noted = into < imported.length &&
+                imported[into].view() != this.streamImportsText(truncate<u32>(into)).view();
+            this.addShadows(clientSlots[i], noted)?;
+        }
+        return Ok();
+    }
+
+    /// An account's stream imports as text (checkStreamImportsEqual).
+    fn streamImportsText(borrow this, account: u32) -> String {
+        var s = String.create();
+        for (k in 0..this.imports.streams.length) {
+            let i = borrow this.imports.streams[k];
+            if (i.into == account) {
+                let _ = s.appendNumber(i.from as u64);
+                let _ = s.append(i.subject.view());
+                let _ = s.append(" ");
+                let _ = s.append(i.to.view());
+                let _ = s.append(if (i.allowTrace) " t;" else ";");
+            }
+        }
+        return s;
+    }
+
+    /// RateLimitErrorf: whether the account's connection limit is logged now (once a minute).
+    fn connLimitDue(borrow mut this, account: u32) -> bool {
+        let now = nowNs();
+        let last = match (this.connLimitLogged.get(borrow (account as u64))) {
+            Some(t) => *t,
+            null => 0,
+        };
+        if (last != 0 && now - last < 60000000000) {
+            return false;
+        }
+        let _ = this.connLimitLogged.put(account as u64, now);
+        return true;
+    }
+
+    /// maxAccountConnExceeded's line.
+    fn connLimitText(borrow this, account: u32, cr: borrow Credentials) -> String {
+        var text = copyText("maximum account active connections exceeded - Account:");
+        let _ = text.append(this.names[account as usize].view());
+        if (cr.name.length > 0) {
+            let _ = text.append(if (cr.nameIsNkey) " - nkey:" else " - user:");
+            let _ = text.append(StringView.fromUtf8(cr.name.view()) ?? "");
+        }
+        return text;
+    }
+
+    /// The connections that count against an account's limit, but `except` and those being closed.
+    fn countedConnections(borrow this, account: u32, except: u64) -> u64 {
+        var n: u64 = 0;
+        for (i in 0..this.conns.length()) {
+            let id = this.conns.keyAt(i);
+            let c = this.conns.valueAt(i);
+            if (id != except && id != SYSTEM_CONN && c.live && c.connected && !c.closing && c.account == account) {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// The global account's mapped subjects.
+    fn mappingSources(borrow this) -> Result<Vector<Vector<u8>>, RouterError> => match (this.mappings.sources(0)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(RouterError.NoMemory),
+    };
+
+    /// The subjects of an account's service imports.
+    fn importSubjects(borrow this, account: u32) -> Result<Vector<Vector<u8>>, RouterError> {
+        var out = Vector<Vector<u8>>.create();
+        if (this.leafs.length == 0) {
+            return Ok(out); // no one to tell
+        }
+        for (k in 0..this.imports.services.length) {
+            if (this.imports.services[k].into == account &&
+                !out.push(Router.copyOf(this.imports.services[k].from.view().bytes())).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(out);
+    }
+
+    /// updateLeafNodes for the subjects an account's leaf nodes were told of and the ones it has now.
+    fn tellLeafs(
+        borrow mut this,
+        account: u32,
+        before: borrow Vector<Vector<u8>>,
+        after: borrow Vector<Vector<u8>>,
+    ) {
+        for (i in 0..after.length) {
+            if (!holds(before, after[i].view())) {
+                this.leafSmap(account, after[i].view(), null, 1, SYSTEM_CONN);
+            }
+        }
+        for (i in 0..before.length) {
+            if (!holds(after, before[i].view())) {
+                this.leafSmap(account, before[i].view(), null, -1, SYSTEM_CONN);
+            }
+        }
+    }
+
+    /// applyAccountLimits and registerWithAccount for a client a reload keeps: whether it is over its account's
+    /// limits now, and is closed.
+    fn overReloadedLimits(borrow mut this, id: u64, cfg: borrow Settings) -> Result<bool, RouterError> {
+        let auth = borrow cfg.auth;
+        let account = this.connAccount(id);
+        let limit = configLimit(auth, account);
+        var line = String.create();
+        if (limit.conns >= 0 &&
+            this.countedConnections(account, id) + this.remoteCount(account) >= truncate<u64>(limit.conns)) {
+            let due = this.connLimitDue(account);
+            match (this.conns.get(borrow id)) {
+                Some(c) => {
+                    match (borrow c.log, borrow c.credentials) {
+                        (Some(l), Some(cr)) => {
+                            let who = authErrorLine(
+                                cr.nkey.view().bytes(), cr.user.view().bytes(), cr.jwt.view().bytes(),
+                                cr.token.view().bytes(),
+                            );
+                            if (due) {
+                                line = l.get().line("[ERR] ", this.connLimitText(account, cr).view().bytes());
+                            }
+                            let _ = line.append(l.get().line("[ERR] ", who.view()).view());
+                        }
+                        _ => {}
+                    }
+                }
+                null => {}
+            }
+            if (!this.logLater(line).isOk() || !this.reloadClosing.push(id).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            this.endClient(
+                id, "-ERR 'maximum account active connections exceeded'\r\n", CLOSED_MAX_ACCOUNT_CONNECTIONS,
+            )?;
+            return Ok(true);
+        }
+        var subs: i64 = 0;
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                subs = truncate<i64>(c.sids.length());
+                if (limit.subs >= 0 || !c.byCallout) {
+                    c.maxSubs = limit.subs;
+                }
+            }
+            null => {}
+        }
+        // applyAccountLimits' notes: the server's limits are lower than the account's.
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                match (borrow c.log) {
+                    Some(l) => {
+                        if (l.get().debug) {
+                            let notes = serverLimitNotes(limit.payload, limit.subs, cfg);
+                            for (n in 0..notes.length) {
+                                let _ = line.append(l.get().line("[DBG] ", notes[n].view().bytes()).view());
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (line.view().length() > 0 && !this.logLater(line).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (limit.subs >= 0 && subs > limit.subs) {
+            this.maxSubsExceeded(id, account)?;
+            this.endClient(id, "", CLOSED_MAX_SUBSCRIPTIONS)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+
+fn holds(list: borrow Vector<Vector<u8>>, subject: Slice<u8>) -> bool {
+    for (i in 0..list.length) {
+        if (list[i].view() == subject) {
+            return true;
+        }
+    }
+    return false;
+}

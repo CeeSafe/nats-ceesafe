@@ -274,10 +274,21 @@ Every other account imports four services from the system account, so that its o
 
 ## Changing accounts at runtime
 
-A configuration reload cannot add, remove or change accounts, their exports or their imports. It is refused with
-`config reload not supported yet for adding, removing or changing accounts, imports and exports`, and the server
-keeps running with the old configuration. Restart the server to change accounts. Users and permissions inside an
-account can be changed by a reload. In operator mode, accounts change at runtime through claims updates; see
+A configuration reload (see [Signals](/guide/running/signals)) adds, removes and changes accounts, with their exports,
+imports, mappings, limits and JetStream settings. Connected clients stay, except that:
+
+- the clients of an account that was removed are closed, and so are users now in another account;
+- clients over the account's new `max_connections` or `max_subscriptions` are closed, with the same errors as when they
+  log in or subscribe over the limit.
+
+Subscriptions follow the new imports at once. As on nats-server:
+
+- **Streams stay** when their account is removed: they are there again when a later reload brings the account back. An
+  account that stays but has no `jetstream` any more has it turned off.
+- **The top-level `mappings`** stay in force when a reload drops the whole block. Leave an empty `mappings: {}` to
+  remove them.
+
+In operator mode, accounts change at runtime through claims updates; see
 [Operator mode and JWTs](/guide/security/operator-mode).
 
 ## Not supported yet

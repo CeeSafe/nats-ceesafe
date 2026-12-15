@@ -127,6 +127,10 @@ public struct ServerOptions {
     /// The config file's settings a reload cannot apply yet, as `<key>=<value as read>` (reloadPinnedKey): a
     /// reload that changes one is refused rather than taken and ignored.
     public pinned: Vector<String>;
+    /// The file has `mappings` at its top level (the global account is then one of its accounts).
+    public globalMappings: bool;
+    /// The accounts reloads removed, and where they were (placeAccounts).
+    public removedAccounts: Vector<RemovedAccount>;
 
     /// nats-server's defaults: 0.0.0.0:4222, max_payload 1 MiB, max_pending 64 MiB, max_control_line 4096,
     /// ping_interval 2 minutes, ping_max 2.
@@ -194,6 +198,8 @@ public struct ServerOptions {
         logging: defaultLogOptions(),
         version: String.create(),
         pinned: Vector<String>.create(),
+        globalMappings: false,
+        removedAccounts: Vector<RemovedAccount>.create(),
     };
 }
 
@@ -1473,6 +1479,9 @@ struct Session {
     /// And its tags.
     userTags: Vector<String>;
     maxSubs: i64;
+    /// Its user's own limits (-1: none), which a reload applies again under its account's.
+    userSubs: i64;
+    userPayload: i64;
     /// When the JWT the client logged in with expires (expirySignal), 0 for never.
     expiry: u64;
     /// Its account's connection limit (an account JWT's conn), -1 for none.
@@ -2481,6 +2490,8 @@ async fn reader(
         userName: String.create(),
         userTags: Vector<String>.create(),
         maxSubs: -1,
+        userSubs: -1,
+        userPayload: -1,
         expiry: 0,
         accountConnLimit: -1,
         cookies: match (ws) {
@@ -2550,6 +2561,15 @@ async fn reader(
             settings = if (mqtt) mqttSettings(shared) else clientSettings(shared, isWs);
             parser.setMaxPayload(settings.get().maxPayload);
             parser.setMaxControlLine(settings.get().maxControlLine);
+            if (session.connected) {
+                let userSubs = session.userSubs;
+                let userPayload = session.userPayload;
+                var notes = Vector<String>.create();
+                accountLimitsApplied(
+                    mut session, mut parser, settings.get(), borrow settings.get()
+                        .auth, userSubs, userPayload, mut notes,
+                );
+            }
         }
         // parseSome stops after each CONNECT, so its options apply to what follows it in the same read.
         var at: usize = 0;
@@ -4819,6 +4839,7 @@ public struct Server {
             borrow options.jetstream.limits,
             borrow options.auth.jwtAccounts,
             options.auth.operator.isSome(),
+            options.auth.system,
         )) {
             Ok(s) => s,
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -5050,6 +5071,7 @@ public struct Server {
             counters: shared.get().counters.clone(),
             certNotAfter: options.certNotAfter,
             accountNames: accountNames,
+            accountsGone: Vector<bool>.create(),
             links: match (options.auth.imports.copy()) {
                 Ok(c) => c,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -6290,7 +6312,7 @@ fn numberText(n: i64) -> String {
     return s;
 }
 
-/// The accounts, their imports and exports, as text to compare: a reload may not change them yet.
+/// The accounts, their imports, exports, mappings and traces, as text: whether a reload changed them.
 fn accountsText(o: borrow ServerOptions) -> String {
     var s = String.create();
     for (i in 0..o.auth.accounts.length) {
@@ -6479,13 +6501,6 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
         }
         null => {}
     }
-    if (accountsText(old).view() != accountsText(new).view()) {
-        var s = String.create();
-        let _ = s.append(
-            "config reload not supported yet for adding, removing or changing accounts, imports and exports",
-        );
-        return s;
-    }
     return null;
 }
 
@@ -6563,6 +6578,26 @@ fn keepSysOnlyUser(current: borrow ServerOptions, next: borrow mut ServerOptions
     next.auth.sysOnlyUser = copyText(old);
 }
 
+/// The accounts connections have used here, from the router; null when it cannot be asked.
+async fn usedAccounts(commands: borrow Channel<Batch>) -> Vector<u32>? {
+    let reply = match (Channel<Vector<u32>>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return null; }
+    };
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.UsedAccounts(reply.clone())).isOk()) {
+        return null;
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return null; }
+    }
+    return match (await reply.recvAsync()) {
+        Ok(Some(u)) => Some(u),
+        _ => null,
+    };
+}
+
 async fn reload(
     shared: borrow Shared,
     commands: borrow Channel<Batch>,
@@ -6600,6 +6635,19 @@ async fn reload(
         return Err(copyText(next.systemAccountError.view()));
     }
     let sysDropped = dropUnfetchableSys(current, mut next, true);
+    var used = Vector<u32>.create();
+    if (next.auth.operator.isSome() && next.resolverDir.view().length() > 0) {
+        used = (await usedAccounts(commands)) ?? { return Err(String.create()); };
+    }
+    let usedNow = borrow used;
+    let placed = await Async.blocking(() => placeAccounts(current, mut next, usedNow).isOk());
+    if (!placed) {
+        return Err(String.create());
+    }
+    let jetstream = match (jetStreamChanges(current, borrow next)) {
+        Ok(j) => j,
+        Err(_) => { return Err(String.create()); }
+    };
     var tlsConfig: TlsConfig? = null;
     if (next.tls.enabled) {
         let tlsOptions = borrow next.tls;
@@ -6725,6 +6773,7 @@ async fn reload(
         );
     }
     shared.logger.setLevels(now);
+    let before = settingsOf(shared);
     storeSettings(shared, arc.clone());
     refreshMonitorInfo(shared, arc.get(), next.configDigest.view(), next.certNotAfter);
     // "Reloaded server configuration (<digest>)", which the router logs after the clients it closed
@@ -6751,8 +6800,52 @@ async fn reload(
         let _ = line.append("\n");
         await log(borrow shared.logger, line.view());
     }
+    // removeAllServiceImportSubs: the internal client of each account that went, when it had service imports.
+    if (now.debug) {
+        for (a in 0..next.auth.accounts.length) {
+            if (a >= current.auth.accounts.length || next.auth.accounts[a].view().length() > 0 ||
+                current.auth.accounts[a].view().length() == 0) {
+                continue;
+            }
+            var imports = false;
+            for (k in 0..current.auth.imports.services.length) {
+                imports = imports || current.auth.imports.services[k].into == truncate<u32>(a);
+            }
+            if (imports) {
+                await log(borrow shared.logger, "[DBG] ACCOUNT - Account connection closed: Internal Client\n");
+            }
+        }
+    }
     var cmds = Vector<Cmd>.create();
-    match (cmds.push(Cmd.Reload(arc, done))) {
+    // With a directory resolver, the accounts whose files are new (nats-server fetches them when they are asked for).
+    let operator = next.auth.operator.isSome();
+    let accountsChanged = accountsText(current).view() != accountsText(borrow next).view();
+    if (operator && next.resolverDir.view().length() > 0) {
+        let changed = accountIndexes(borrow next, borrow storedChanges(current, borrow next));
+        if (accountsChanged || changed.length > 0) {
+            let update = match (copyTexts(borrow next.storedKeys), copyTexts(borrow next.storedJwts)) {
+                (Ok(keys), Ok(jwts)) => AccountsUpdate {
+                    before: before,
+                    after: arc.clone(),
+                    storedKeys: keys,
+                    storedJwts: jwts,
+                    changed: changed,
+                    deleted: Vector<u32>.create(),
+                    monitor: shared.monitor.get().current(),
+                },
+                (_, _) => { return Err(String.create()); }
+            };
+            if (!cmds.push(Cmd.Accounts(update)).isOk()) {
+                return Err(String.create());
+            }
+        }
+    }
+    let change = AccountsReload {
+        changed: accountsChanged && !operator,
+        jetstream: jetstream,
+        monitor: shared.monitor.get().current(),
+    };
+    match (cmds.push(Cmd.Reload(arc, done, change))) {
         Ok() => {}
         Err(_) => { return Err(String.create()); }
     }
@@ -6786,7 +6879,7 @@ fn copyTags(tags: borrow Vector<String>) -> Vector<String> {
 }
 
 /// updateVarzConfigReloadableFields: after a reload, /varz's limits as the new settings have them, the time of the
-/// reload (s.configTime) and the new file's digest. The accounts are the settings' (a reload cannot change them).
+/// reload (s.configTime) and the new file's digest. The accounts are the settings'.
 fn refreshMonitorInfo(shared: borrow Shared, settings: borrow Settings, digest: StringView, notAfter: [u64; 6]) {
     let old = match (shared.monitor.get().current()) {
         Some(o) => o,
@@ -7134,6 +7227,26 @@ fn minLimit(value: i64, limit: i64) -> i64 {
     return limit;
 }
 
+/// applyAccountLimits' notes when the server's limits are under the ones the account or user set.
+fn serverLimitNotes(payload: i64, subs: i64, cfg: borrow Settings) -> Vector<String> {
+    var notes = Vector<String>.create();
+    if (payload != -1 && cfg.maxPayload != 0 && cfg.maxPayload < payload) {
+        var n = String.create();
+        let _ = n.append("Max Payload set to ");
+        let _ = n.appendNumber(cfg.maxPayload);
+        let _ = n.append(" from server overrides account or user config");
+        let _ = notes.push(n);
+    }
+    if (subs != -1 && cfg.maxSubscriptions != 0 && cfg.maxSubscriptions < subs) {
+        var n = String.create();
+        let _ = n.append("Max Subscriptions set to ");
+        let _ = n.appendNumber(cfg.maxSubscriptions);
+        let _ = n.append(" from server overrides account or user config");
+        let _ = notes.push(n);
+    }
+    return notes;
+}
+
 /// applyAccountLimits: the user's limits (-1: none) under its config account's, then the server's, with the notice
 /// nats-server logs when the server's overrides one the account or user set.
 fn accountLimitsApplied(
@@ -7145,26 +7258,18 @@ fn accountLimitsApplied(
     userPayload: i64,
     notes: borrow mut Vector<String>,
 ) {
+    session.userSubs = userSubs;
+    session.userPayload = userPayload;
     let l = configLimit(auth, session.account);
     let payload = minLimit(userPayload, l.payload);
     let subs = minLimit(userSubs, l.subs);
     let serverPayload = if (cfg.maxPayload == 0) -1 else cfg.maxPayload;
     let serverSubs = if (cfg.maxSubscriptions == 0) -1 else cfg.maxSubscriptions;
     let finalPayload = minLimit(payload, serverPayload);
-    if (finalPayload != payload && payload != -1) {
-        var n = String.create();
-        let _ = n.append("Max Payload set to ");
-        let _ = n.appendNumber(cfg.maxPayload);
-        let _ = n.append(" from server overrides account or user config");
-        let _ = notes.push(n);
-    }
     let finalSubs = minLimit(subs, serverSubs);
-    if (finalSubs != subs && subs != -1) {
-        var n = String.create();
-        let _ = n.append("Max Subscriptions set to ");
-        let _ = n.appendNumber(cfg.maxSubscriptions);
-        let _ = n.append(" from server overrides account or user config");
-        let _ = notes.push(n);
+    var overrides = serverLimitNotes(payload, subs, cfg);
+    for (n in 0..overrides.length) {
+        let _ = notes.push(replace(mut overrides[n], String.create()));
     }
     session.maxSubs = finalSubs;
     if (finalPayload >= 0 && finalPayload < cfg.maxPayload) {
