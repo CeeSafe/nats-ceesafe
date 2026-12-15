@@ -25,7 +25,8 @@ for each step, is in [PLAN.md](PLAN.md).
 | **JetStream, the rest:** stream snapshots and restore (alone and clustered), JetStream limits from config and JWTs (with tiers), domains over leaf nodes | done |
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server (sessions taken over across servers) | done |
-| **Not yet:** auth callout, subject mappings, message tracing, MQTT's `js_domain`, consumer pause and priority groups | |
+| **Message tracing:** `Nats-Trace-Dest` and `traceparent`, across servers, into streams and through imports | done |
+| **Not yet:** MQTT's `js_domain`, consumer pause and priority groups | |
 
 RELEASE.md lists every known gap and kept difference.
 

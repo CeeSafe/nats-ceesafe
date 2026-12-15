@@ -716,6 +716,26 @@ struct RouterTrace {
     /// `events` that goes.
     js: u64;
     jsAt: usize;
+    /// The response mappings made for it by service imports that allow tracing (traceRsis' key; 0: none).
+    rsi: u64;
+}
+
+/// A response mapping a traced request made through a service import with allow_trace: the exporting account's
+/// `_R_.` subject that the other servers' events go to, back to the trace's destination.
+struct RsiKey {
+    account: u32;
+    key: Vector<u8>;
+}
+
+/// msgTraceRespServiceImport's tree, by hop path ("" the root: the hops this server sent the message to): how many
+/// hops each node's server sent it on to (-1 until its event comes), and how many of their events came. The
+/// mappings go once every event has come.
+struct TraceRsi {
+    keys: Vector<RsiKey>;
+    rooted: bool;
+    paths: Vector<Vector<u8>>;
+    hops: Vector<i64>;
+    received: Vector<i64>;
 }
 
 /// MsgTraceRequest: the header (omitempty) and the message's size (omitempty).
@@ -1039,6 +1059,9 @@ struct Response {
     /// When it was made or last used (monotonic nanoseconds), and how long it lasts.
     at: u64;
     thresholdNs: u64;
+    /// A traced request's mapping for the other servers' events (traceRsis' key), kept until they have all come;
+    /// 0 for a reply's.
+    trace: u64;
 }
 
 /// Go's %q for the ASCII subjects in -ERR lines.
@@ -1437,6 +1460,11 @@ public struct Router {
     servers: HashMap<Vector<u8>, u64>;
     /// Each account's connection limit as its clients and its JWT last gave it (absent or -1: none).
     accountLimits: HashMap<u64, i64>;
+    /// Each account's msg_trace destination, for a routed message traced by its traceparent alone.
+    traceDests: HashMap<u64, Vector<u8>>;
+    /// The response mappings of traced requests through service imports with allow_trace, and the next key.
+    traceRsis: HashMap<u64, TraceRsi>;
+    traceRsiNext: u64;
     /// shouldLogMaxSubErr: when each account last logged a client's `maximum subscriptions exceeded` (ns).
     subLimitLogged: HashMap<u64, u64>;
     /// Traces handed over for each connection's next publish, and the one being delivered (c.pa.trace).
@@ -1653,6 +1681,9 @@ public struct Router {
             remoteConns: HashMap<Vector<u8>, u64>.create(),
             servers: HashMap<Vector<u8>, u64>.create(),
             accountLimits: HashMap<u64, i64>.create(),
+            traceDests: HashMap<u64, Vector<u8>>.create(),
+            traceRsis: HashMap<u64, TraceRsi>.create(),
+            traceRsiNext: 0,
             subLimitLogged: HashMap<u64, u64>.create(),
             pendingTraces: HashMap<u64, TraceStart>.create(),
             jsTraces: HashMap<u64, PendingJsTrace>.create(),
@@ -1918,6 +1949,14 @@ public struct Router {
     public fn setMappings(borrow mut this, mappings: SubjectMappings, cluster: StringView) {
         this.mappings = mappings;
         this.mappingCluster = copyText(cluster);
+    }
+
+    /// The accounts' msg_trace destinations (sampling is the origin server's).
+    public fn setAccountTraces(borrow mut this, traces: borrow Vector<AccountTrace>) {
+        this.traceDests.clear();
+        for (i in 0..traces.length) {
+            let _ = this.traceDests.put(traces[i].account as u64, Router.copyOf(traces[i].dest.view().bytes()));
+        }
     }
 
     public fn setTags(borrow mut this, tags: borrow Vector<String>) {
@@ -4112,6 +4151,7 @@ public struct Router {
             }
         }
         this.setTags(borrow auth.accountTags);
+        this.setAccountTraces(borrow auth.accountTraces);
         this.setLazyAccounts(borrow auth.jwtAccounts)?;
         // The account JWTs' mappings, as updateAccountClaims adds and removes them. Leaf nodes hear of new sources
         // only when they connect, as nats-server's AddWeightedMappings does not tell them either.
@@ -4552,6 +4592,7 @@ public struct Router {
             encoding: start.encoding,
             js: 0,
             jsAt: 0,
+            rsi: 0,
         };
         match (borrow start.mapped) {
             Some(to) => {
@@ -4664,6 +4705,24 @@ public struct Router {
     /// setHopHeader: the hop id of the trace's next route, gateway or leaf (its hop, a dot, and the count), counted.
     fn traceNextHop(borrow mut this) -> Result<Vector<u8>, RouterError> {
         var out = Vector<u8>.create();
+        // setHopHeader: from the origin server, with the destination a service import's response mapping, each hop
+        // is one more event to wait for.
+        var rsi: u64 = 0;
+        match (borrow this.trace) {
+            Some(t) => {
+                if (t.kind == KIND_CLIENT && t.dest.length > 4 && t.dest[0..4] == "_R_.".bytes()) {
+                    rsi = t.rsi;
+                }
+            }
+            null => {}
+        }
+        match (this.traceRsis.getMut(borrow rsi)) {
+            Some(r) => {
+                r.rooted = true;
+                r.hops[0] += 1;
+            }
+            null => {}
+        }
         match (borrow mut this.trace) {
             Some(t) => {
                 t.hops += 1;
@@ -4748,13 +4807,21 @@ public struct Router {
         if (hdr <= 0 || truncate<usize>(hdr) > message.length) {
             return Ok(true);
         }
-        let headers = match (traceHeaders(message[0..truncate<usize>(hdr)])) {
+        var headers = match (traceHeaders(message[0..truncate<usize>(hdr)])) {
             Ok(Some(t)) => t,
             Ok(null) => { return Ok(true); }
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        if (headers.external) {
-            return Ok(true);
+        if (headers.external && headers.origin.length == 0) {
+            // The account's msg_trace destination, without sampling: the origin server sampled it.
+            match (this.traceDests.get(borrow (account as u64))) {
+                Some(d) => {
+                    if (!headers.dest.extend(d.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => { return Ok(true); }
+            }
         }
         if (headers.dest.length == 0 || headers.origin.length > 0) {
             return Ok(!headers.only);
@@ -4798,6 +4865,7 @@ public struct Router {
             encoding: headers.encoding,
             js: 0,
             jsAt: 0,
+            rsi: 0,
         });
         return Ok(true);
     }
@@ -7921,8 +7989,9 @@ public struct Router {
     /// Whether a subscription can take a message from `from` now.
     /// A client subscription's delivery while a message is traced (processMsgResults and deliverMsg): null when
     /// the caller delivers as usual. A shadow's stream export is traced; without allow_trace, trace-only ends
-    /// there (delivered, for no responders' sake) and a delivery goes on untraced. Otherwise a denied subscription
-    /// and a trace-only delivery are egress events, and a delivery is followed by one.
+    /// there (delivered, for no responders' sake) and a delivery goes on untraced. Otherwise (a client's own
+    /// subscription, or the import allows tracing) a denied subscription and a trace-only delivery are egress events,
+    /// and a delivery is followed by one.
     fn traceDelivery(
         borrow mut this,
         slot: u32,
@@ -7935,8 +8004,11 @@ public struct Router {
         if (this.trace.isNull()) {
             return Ok(null);
         }
+        let allowTrace = isShadow && this.imports.streams[(this.subs[slot as usize].importOf - 1) as usize].allowTrace;
         if (isShadow) {
             this.traceStreamExport(slot, target)?;
+        }
+        if (isShadow && !allowTrace) {
             if (this.traceOnly()) {
                 return Ok(true);
             }
@@ -8697,12 +8769,16 @@ public struct Router {
             return Ok(false);
         }
         // addServiceImportEvent; without allow_trace a trace-only message stops here, and a delivered one goes on
-        // untraced, its Nats-Trace-Dest "trace disabled".
+        // untraced, its Nats-Trace-Dest "trace disabled". With it, the trace goes on in the exporting account, and
+        // the other servers send their events to a response mapping back to the trace's destination
+        // (setupResponseServiceImport).
         let tracing = this.trace.isSome();
+        let only = this.traceOnly();
+        let allowTrace = this.imports.services[k].allowTrace;
         if (tracing) {
             let name = Router.copyOf(this.names[dest as usize].view().bytes());
             this.traceServiceImport(name.view(), subject, to.view())?;
-            if (this.traceOnly()) {
+            if (only && !allowTrace) {
                 return Ok(false);
             }
         }
@@ -8719,29 +8795,229 @@ public struct Router {
             Ok(h) => h,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
+        var traceKey = Vector<u8>.create();
+        var savedDest = Vector<u8>.create();
         if (tracing) {
-            var disabled = Vector<u8>.create();
-            newHdr = match (withHeader(mut disabled, newHdr, msg.view(), TRACE_DEST.bytes(), TRACE_DISABLED.bytes())) {
-                Ok(h) => h,
-                Err(_) => { return Err(RouterError.NoMemory); }
-            };
-            msg = disabled;
+            var changed = Vector<u8>.create();
+            if (allowTrace) {
+                let current = match (borrow this.trace) {
+                    Some(t) => Router.copyOf(t.dest.view()),
+                    null => Vector<u8>.create(),
+                };
+                traceKey = this.addResponse(dest, into, current.view(), responseType, thresholdMs)?;
+                this.traceRsiAdd(dest, traceKey.view())?;
+                newHdr = match (withHeader(mut changed, newHdr, msg.view(), TRACE_DEST.bytes(), traceKey.view())) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                match (borrow mut this.trace) {
+                    Some(t) => { savedDest = replace(mut t.dest, Router.copyOf(traceKey.view())); }
+                    null => {}
+                }
+            } else {
+                newHdr = match (withHeader(
+                    mut changed,
+                    newHdr,
+                    msg.view(),
+                    TRACE_DEST.bytes(),
+                    TRACE_DISABLED.bytes(),
+                )) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+            }
+            msg = changed;
         }
         let nr: Slice<u8>? = match (borrow newReply) {
             Some(v) => v.view(),
             null => null,
         };
-        let saved = replace(mut this.trace, null);
+        let saved = if (allowTrace) null else replace(mut this.trace, null);
         let result = this.deliverIn(dest, to.view(), nr, newHdr, msg.view(), from, true, true);
-        this.trace = saved;
+        if (!allowTrace) {
+            this.trace = saved;
+        }
+        if (tracing && allowTrace) {
+            // The trace's destination back; the mapping goes when no other server was sent the message.
+            var rsi: u64 = 0;
+            match (borrow mut this.trace) {
+                Some(t) => {
+                    t.dest = savedDest;
+                    rsi = t.rsi;
+                }
+                null => {}
+            }
+            this.traceRsiDrop(rsi, dest, traceKey.view());
+        }
         let delivered = result?;
-        if (!delivered) {
+        if (!delivered || (tracing && only)) {
             match (borrow newReply) {
                 Some(v) => { let _ = this.responses[dest as usize].remove(v); }
                 null => {}
             }
         }
         return Ok(delivered);
+    }
+
+    /// The response mapping `key`, in `account`, made for the trace's events: kept with the trace's others.
+    fn traceRsiAdd(borrow mut this, account: u32, key: Slice<u8>) -> Result<void, RouterError> {
+        var id = match (borrow this.trace) {
+            Some(t) => t.rsi,
+            null => { return Ok(); }
+        };
+        if (id == 0) {
+            this.traceRsiNext += 1;
+            id = this.traceRsiNext;
+            var root = TraceRsi {
+                keys: Vector<RsiKey>.create(),
+                rooted: false,
+                paths: Vector<Vector<u8>>.create(),
+                hops: Vector<i64>.create(),
+                received: Vector<i64>.create(),
+            };
+            let made = root.paths.push(Vector<u8>.create()).isOk() && root.hops.push(0).isOk() &&
+                root.received.push(0).isOk() && this.traceRsis.put(id, root).isOk();
+            if (!made) {
+                return Err(RouterError.NoMemory);
+            }
+            match (borrow mut this.trace) {
+                Some(t) => { t.rsi = id; }
+                null => {}
+            }
+        }
+        match (this.traceRsis.getMut(borrow id)) {
+            Some(r) => {
+                if (!r.keys.push(RsiKey { account: account, key: Router.copyOf(key) }).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        match (this.responses[account as usize].getMut(borrow Router.copyOf(key))) {
+            Some(e) => { e.trace = id; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The end of processServiceImport with allow_trace: when no hop is waited for (msgTrace.rsi is nil), the mapping
+    /// it made goes.
+    fn traceRsiDrop(borrow mut this, id: u64, account: u32, key: Slice<u8>) {
+        var empty = false;
+        match (this.traceRsis.getMut(borrow id)) {
+            Some(r) => {
+                if (r.rooted) {
+                    return;
+                }
+                var i: usize = 0;
+                while (i < r.keys.length) {
+                    if (r.keys[i].account == account && r.keys[i].key.view() == key) {
+                        let _ = r.keys.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                empty = r.keys.length == 0;
+            }
+            null => {}
+        }
+        let _ = this.responses[account as usize].remove(borrow Router.copyOf(key));
+        if (empty) {
+            let _ = this.traceRsis.remove(borrow id);
+            match (borrow mut this.trace) {
+                Some(t) => {
+                    if (t.rsi == id) {
+                        t.rsi = 0;
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// handleRespServiceImport: an event that came back through the mappings (by its Nats-Trace-Hop and hops) fills
+    /// the tree; once every event has come, the mappings go. One that does not decode (a compressed one) is left to
+    /// the response threshold.
+    fn traceRsiEvent(borrow mut this, id: u64, payload: Slice<u8>) -> Result<void, RouterError> {
+        let doc = match (Json.parse(payload)) {
+            Ok(d) => d,
+            Err(_) => { return Ok(); }
+        };
+        let hop = match (doc.get("request")) {
+            Some(r) => match (r.get("header")) {
+                Some(h) => match (h.get(TRACE_HOP)) {
+                    Some(list) => {
+                        if (list.length() != 1) {
+                            return Ok();
+                        }
+                        match (list.at(0)) {
+                            Some(v) => Router.copyOf((v.asStr() ?? "").bytes()),
+                            null => { return Ok(); }
+                        }
+                    }
+                    null => { return Ok(); }
+                },
+                null => { return Ok(); }
+            },
+            null => { return Ok(); }
+        };
+        let eventHops = match (doc.get("hops")) {
+            Some(h) => h.asI64() ?? 0,
+            null => 0,
+        };
+        var done = false;
+        var keys = Vector<RsiKey>.create();
+        match (this.traceRsis.getMut(borrow id)) {
+            Some(r) => {
+                if (!r.rooted) {
+                    return Ok();
+                }
+                var parent: usize = 0;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i <= hop.length) {
+                    if (i == hop.length || hop[i] == 46u8) {
+                        let path = hop.view()[0..i];
+                        var at = r.paths.length;
+                        for (p in 0..r.paths.length) {
+                            if (r.paths[p].view() == path) {
+                                at = p;
+                            }
+                        }
+                        if (at == r.paths.length) {
+                            let made = r.paths.push(Router.copyOf(path)).isOk() && r.hops.push(-1).isOk() &&
+                                r.received.push(0).isOk();
+                            if (!made) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                        if (r.hops[at] == -1 && i == hop.length) {
+                            r.hops[at] = eventHops;
+                            r.received[parent] += 1;
+                        }
+                        parent = at;
+                        start = i + 1;
+                    }
+                    i += 1;
+                }
+                let _ = start;
+                done = true;
+                for (p in 0..r.paths.length) {
+                    done = done && r.hops[p] == r.received[p];
+                }
+                if (done) {
+                    keys = replace(mut r.keys, Vector<RsiKey>.create());
+                }
+            }
+            null => { return Ok(); }
+        }
+        if (done) {
+            for (i in 0..keys.length) {
+                let _ = this.responses[keys[i].account as usize].remove(borrow keys[i].key);
+            }
+            let _ = this.traceRsis.remove(borrow id);
+        }
+        return Ok();
     }
 
     /// processServiceImport for JetStream's import of $JS.API.> from the system account: the request in the system
@@ -8861,6 +9137,7 @@ public struct Router {
             responseType: responseType,
             at: now,
             thresholdNs: thresholdMs * 1000000,
+            trace: 0,
         })) {
             Ok(_) => {}
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -8870,6 +9147,7 @@ public struct Router {
 
     /// checkExpiredResponses: mappings past their threshold go.
     fn expireResponses(borrow mut this, now: u64) {
+        var traces = Vector<u64>.create();
         for (a in 0..this.responses.length) {
             var old = Vector<Vector<u8>>.create();
             let map = borrow this.responses[a];
@@ -8880,11 +9158,17 @@ public struct Router {
                     if (key.extend(map.keyAt(i).view()).isOk()) {
                         let _ = old.push(key);
                     }
+                    if (e.trace != 0) {
+                        let _ = traces.push(e.trace);
+                    }
                 }
             }
             for (i in 0..old.length) {
                 let _ = this.responses[a].remove(borrow old[i]);
             }
+        }
+        for (i in 0..traces.length) {
+            let _ = this.traceRsis.remove(borrow traces[i]);
         }
     }
 
@@ -8910,9 +9194,11 @@ public struct Router {
         var responseType = ResponseType.Singleton;
         var thresholdNs: u64 = 0;
         var expired = false;
+        var trace: u64 = 0;
         match (this.responses[account as usize].get(borrow key)) {
             Some(e) => {
                 dest = e.dest;
+                trace = e.trace;
                 responseType = e.responseType;
                 thresholdNs = e.thresholdNs;
                 expired = now - e.at > e.thresholdNs;
@@ -8924,7 +9210,21 @@ public struct Router {
         }
         if (expired) {
             let _ = this.responses[account as usize].remove(borrow key);
+            if (trace != 0) {
+                let _ = this.traceRsis.remove(borrow trace);
+            }
             return Ok(false);
+        }
+        if (trace != 0) {
+            // A trace event from another server: delivered, and the mapping kept until the last one has come
+            // (only the last mapping of a chain, which names the trace's own destination, reads it).
+            let delivered = this.deliverIn(dest, to.view(), null, hdr, message, from, true, true)?;
+            if (!(to.length > 4 && to[0..4] == "_R_.".bytes())) {
+                let payload = if (hdr > 0 && truncate<usize>(hdr) <= message.length) message[truncate<usize>(hdr)..]
+                    else message;
+                this.traceRsiEvent(trace, payload)?;
+            }
+            return Ok(delivered);
         }
         let newReply: Vector<u8>? = match (reply) {
             Some(rp) => this.addResponse(dest, account, rp, responseType, thresholdNs / 1000000)?,

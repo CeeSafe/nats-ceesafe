@@ -230,7 +230,7 @@ accounts {
 | `limits` | map | The account's `max_connections` (`max_conn`), `max_subscriptions` (`max_subs`), `max_payload` (`max_pay`) and `max_leafnodes` (`max_leafs`). See [Account limits](/guide/security/accounts#account-limits). |
 | `default_permissions` | map | Permissions for the account's users without their own (the top-level ones do not apply to account users). |
 | `nkey` | string | The account's public nkey; it must be a valid account key (`Not a valid public nkey for an account`), and is not used otherwise, as in nats-server. |
-| `msg_trace` / `trace_dest` | | **Refused.** |
+| `msg_trace` / `trace_dest` | string or map | Where the events of messages traced by a `traceparent` header alone go: a subject, or `{ dest: <subject>, sampling: <1 to 100, or "n%"> }` (sampling defaults to 100). See [Message tracing](/guide/running/message-tracing#a-traceparent-header-alone). |
 
 A name may appear only once. See [Accounts](/guide/security/accounts).
 
@@ -245,7 +245,7 @@ A name may appear only once. See [Accounts](/guide/security/accounts).
 | `response_threshold` / `threshold` / `response_max_time` / `response_time` | duration string | `"2m"` | For services: how long a response is waited for. |
 | `latency` | | | **Refused.** |
 | `account_token_position` | | | **Refused.** |
-| `allow_trace` | | | **Refused.** |
+| `allow_trace` | boolean | `false` | For services: a traced request is traced on in the exporting account. |
 
 ### imports
 
@@ -256,7 +256,7 @@ A name may appear only once. See [Accounts](/guide/security/accounts).
 | `to` | subject | The local subject the import appears on. |
 | `prefix` | string | For streams: a prefix for the local subjects. A stream import cannot have both `prefix` and `to`. |
 | `share` | boolean | Only `false` is accepted; `true` is **refused**. |
-| `allow_trace` | | **Refused.** |
+| `allow_trace` | boolean | For streams: a traced message is traced on in the importing account. |
 
 ### Account JetStream limits
 

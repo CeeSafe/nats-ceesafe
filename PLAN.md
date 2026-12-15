@@ -5761,6 +5761,31 @@ duplicates, maximum size and TTL, sealed, compressed): 36 the same. `release/msg
 on three servers (delivered, trace-only, and each kind of failed check, from each server; compared by `js` events
 and acks, as the leader is elected): the same in five runs, and the same trace events as nats-server for a publish.
 
+**Step 71d: the accounts' msg_trace, and allow_trace (items 11 and 14).** The last of message tracing: a message
+with a sampled `traceparent` and no Nats-Trace-Dest, and traces that go on through exports and imports.
+- An account's `msg_trace` (or `trace_dest`) is a destination, or `{ dest, sampling }` with the sampling a number or
+  a percentage, read as parseAccountMsgTrace does, with its errors and its warning for a sampling without a
+  destination. An account JWT's `trace` is the same (Account.Validate's checks, then updateAccountClaims'), and was
+  refused before. A claims update changes it for the clients and the router. A reload that changes it is refused
+  with the accounts.
+- initMsgTrace's external case: a client's message is sampled (`rand <= sampling`), and one not picked has its
+  Nats-Trace-Dest set to "trace disabled"; a message from a route, gateway or leaf takes the destination of the
+  account it is in, unsampled. Nats-Trace-Only is ignored.
+- A stream import's `allow_trace` (or its claim) traces the delivery to the importing account's subscription, after
+  the `se` event. A service export's `allow_trace`, which its imports take: the trace goes on in the exporting
+  account. setupResponseServiceImport makes a `_R_.` mapping there back to the trace's destination, which is the
+  Nats-Trace-Dest the request carries, so that other servers' events come back. It goes at once when the request
+  went to no other server, else when handleRespServiceImport's tree (by Nats-Trace-Hop and `hops`) has every event,
+  or at the response threshold. Before this, a JWT's `allow_trace` was read and ignored.
+
+**Checked:** `release/msgtrace.py` gains five cases, `release/msgtrace_links.py` six (with nats-server on either
+side), and the new `release/msgtracecfg.py` (41 config cases) and `release/jwtmsgtrace.py` (five cases with nsc's
+JWTs) compare the config's errors and the JWTs' claims, and `release/jwttraceupdate.py` a claims update that sets,
+changes and removes the trace: all the same. `conferr.py`, the unit tests (302), plain and under the alloc sweep,
+check and fmt. Conformance: 16 suites differing 0; `user` differed in some runs and not in others, with either server
+the late one, on a machine at a load of 380 (its logins are bcrypt's). A late publish to a finished trace's `_R_.`
+subject reaches no one on either server, on one server and across a route.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

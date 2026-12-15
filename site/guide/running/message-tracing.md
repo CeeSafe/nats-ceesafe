@@ -27,6 +27,7 @@ A subscriber to `my.trace` gets one event for the message:
 | Header | Effect |
 |---|---|
 | `Nats-Trace-Dest` | Where the event goes. It must be a valid subject without wildcards that the publisher may publish to; `trace disabled` turns tracing off. |
+| `traceparent` | A W3C trace context. With its sampled flag set and no `Nats-Trace-Dest`, the account's `msg_trace` decides; see [below](#a-traceparent-header-alone). |
 | `Nats-Trace-Only` | `1`, `true` or `on` (any case): the message is traced but not delivered. Without `Nats-Trace-Dest`, such a message is dropped. |
 | `Accept-Encoding` | `gzip`, or `snappy` or `s2`: the event is sent compressed, with a `Content-Encoding` header. Any other value: sent as it is, with `Content-Encoding: identity`. |
 | `Nats-Trace-Hop` | Set by servers on their links: which route, gateway or leaf node the message came by. |
@@ -49,9 +50,43 @@ acknowledged (a failed check is still answered). The event is sent once the stre
 replicated stream, once its leader has proposed it (nats-server: applied it; see
 [Differences](/reference/differences)).
 
-Without `allow_trace` on the import, tracing stops at a stream export or a service import, as in nats-server: a
-trace-only message goes no further, and a delivered one goes on untraced, its `Nats-Trace-Dest` header set to
-`trace disabled`.
+## Imports and exports
+
+Without `allow_trace`, tracing stops at a stream export or a service import, as in nats-server: a trace-only message
+goes no further, and a delivered one goes on untraced (through a service import, its `Nats-Trace-Dest` header set to
+`trace disabled`).
+
+- `allow_trace: true` on a stream import: the message is traced on to the importing account's subscribers (`eg`
+  events with their account).
+- `allow_trace: true` on a service export: the request is traced on in the exporting account. The request it delivers
+  there carries a `Nats-Trace-Dest` of a `_R_.` subject of the exporting account, mapped back to the trace's
+  destination, so that the other servers' events come back to the requester's account. The mapping lasts until every
+  server's event has come (or the export's response threshold passes).
+
+In account JWTs, these are the export's and the import's `allow_trace` claims.
+
+## A traceparent header alone
+
+A message with a `traceparent` header whose sampled flag is set (`00-<trace id>-<parent id>-01`), and no
+`Nats-Trace-Dest`, is traced when its account has a `msg_trace` destination:
+
+```text
+accounts {
+  APP {
+    users: [ {user: app, password: secret} ]
+    msg_trace: { dest: "trace.app", sampling: 25 }
+  }
+}
+```
+
+The server that the message comes in to picks `sampling` percent of such messages (100 when it is left out); one not
+picked has its `Nats-Trace-Dest` set to `trace disabled`, so no other server traces it. A picked one is traced as if
+it had `Nats-Trace-Dest: trace.app`, and the other servers it reaches send their events to their own account's
+`msg_trace` destination. `Nats-Trace-Only` has no effect on such a message. `msg_trace: trace.app` is the same as
+`{ dest: "trace.app" }`. An account JWT's `trace` (`nsc edit account --trace-context-subject`) does the same.
+
+A `msg_trace` with a `sampling` but no `dest` is ignored, with nats-server's warning `Trace destination sampling
+ignored since no destination was set`.
 
 The event's `ts` times are in the server's local time zone, and the server object is that of the server's other
 system messages.
@@ -67,8 +102,3 @@ message still goes over the links, and each server traces it without delivering 
 nats-ceesafe announces protocol 3 on its routes, gateways and leaf nodes, as nats-server does, and traces with
 nats-server on either side. A server that announces less does not trace: a trace-only message is not sent to it (its
 `eg` event says so), and any other is sent with an `eg` error saying there will be no event from there.
-
-## Not yet
-
-The accounts' `msg_trace` (a `traceparent` header alone, sampling) and `allow_trace` are not done yet: see
-[Not supported](/reference/not-supported).

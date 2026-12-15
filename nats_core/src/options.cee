@@ -1268,8 +1268,121 @@ fn accountLimitsBlock(v: borrow ConfValue, account: u32, options: borrow mut Ser
     return Ok();
 }
 
+/// parseAccountMsgTrace: a destination, or a map of `dest` and `sampling` (a number or a percentage); then a
+/// destination without sampling is 100%, and a sampling without destination is dropped with a warning.
+fn accountMsgTrace(
+    v: borrow ConfValue,
+    topKey: StringView,
+    account: u32,
+    options: borrow mut ServerOptions,
+    warnings: borrow mut Vector<String>,
+) -> Result<void, ConfError> {
+    var at = options.auth.accountTraces.length;
+    for (i in 0..options.auth.accountTraces.length) {
+        if (options.auth.accountTraces[i].account == account) {
+            at = i;
+        }
+    }
+    if (at == options.auth.accountTraces.length) {
+        let fresh = AccountTrace { account: account, dest: String.create(), sampling: 0 };
+        if (!options.auth.accountTraces.push(fresh).isOk()) {
+            return Err(configError("out of memory", "", ""));
+        }
+    }
+    match (v) {
+        ConfValue.Str(s) => { traceDestSet(s.view(), mut options.auth.accountTraces[at])?; }
+        ConfValue.Map(m) => {
+            for (k in 0..m.length()) {
+                let key = lowerKey(m.keyAt(k));
+                if (key.view() == "dest") {
+                    match (m.valueAt(k)) {
+                        ConfValue.Str(s) => { traceDestSet(s.view(), mut options.auth.accountTraces[at])?; }
+                        other => {
+                            return Err(
+                                error4("Field ", q(m.keyAt(k)).view(), " should be a string, got ", goType(other)),
+                            );
+                        }
+                    }
+                } else if (key.view() == "sampling") {
+                    let n: i64 = match (m.valueAt(k)) {
+                        ConfValue.Int(n) => *n,
+                        ConfValue.Str(s) => {
+                            let text = s.view();
+                            let digits = if (text.endsWith("%")) text.slice(0, text.length() - 1) else text;
+                            match (goAtoi(digits)) {
+                                Some(n) => n,
+                                null => {
+                                    return Err(
+                                        configError("Invalid trace destination sampling value ", q(text).view(), ""),
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(error4(
+                                "Trace destination sampling field ",
+                                q(m.keyAt(k)).view(),
+                                " should be an integer or a percentage, got ",
+                                goType(other),
+                            ));
+                        }
+                    };
+                    if (n <= 0 || n > 100) {
+                        let shown = decimalText(n);
+                        return Err(configError(
+                            "Ttrace destination sampling value ",
+                            StringView.fromUtf8(shown.view()) ?? "",
+                            " is invalid, needs to be [1..100]",
+                        ));
+                    }
+                    options.auth.accountTraces[at].sampling = n;
+                } else if (!m.usedAt(k)) {
+                    return Err(error4(
+                        "Unknown field ",
+                        q(m.keyAt(k)).view(),
+                        " parsing account message trace map/struct ",
+                        q(topKey).view(),
+                    ));
+                }
+            }
+        }
+        other => {
+            return Err(error4(
+                "Expected account message trace ",
+                q(topKey).view(),
+                " to be a string or a map/struct, got ",
+                goType(other),
+            ));
+        }
+    }
+    let t = borrow mut options.auth.accountTraces[at];
+    if (t.dest.view().length() > 0 && t.sampling == 0) {
+        t.sampling = 100;
+    } else if (t.sampling > 0 && t.dest.view().length() == 0) {
+        note(mut warnings, "Trace destination sampling ignored since no destination was set", "", "");
+        t.sampling = 0;
+    }
+    return Ok();
+}
+
+/// processDest: a publish subject.
+fn traceDestSet(dest: StringView, t: borrow mut AccountTrace) -> Result<void, ConfError> {
+    if (!isValidSubject(dest.bytes()) || !isValidLiteralSubject(dest.bytes())) {
+        return Err(configError("Trace destination ", q(dest).view(), " is not valid"));
+    }
+    t.dest.clear();
+    if (!t.dest.append(dest).isOk()) {
+        return Err(configError("out of memory", "", ""));
+    }
+    return Ok();
+}
+
 /// parseAccounts: a map of accounts, each with its users, or a list of account names.
-fn accounts(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<void, ConfError> {
+fn accounts(
+    v: borrow ConfValue,
+    options: borrow mut ServerOptions,
+    warnings: borrow mut Vector<String>,
+) -> Result<void, ConfError> {
     var links = Links { exports: Vector<ExportEntry>.create(), imports: Vector<ImportEntry>.create() };
     match (v) {
         ConfValue.Array(names) => {
@@ -1319,7 +1432,7 @@ fn accounts(v: borrow ConfValue, options: borrow mut ServerOptions) -> Result<vo
                                     ));
                                 }
                             } else if (name == "msg_trace" || name == "trace_dest") {
-                                return Err(configError("account '", body.keyAt(k), "' is not supported yet"));
+                                accountMsgTrace(body.valueAt(k), body.keyAt(k), index, mut options, mut warnings)?;
                             } else {
                                 return Err(configError("unknown field \"", body.keyAt(k), "\""));
                             }
@@ -1998,7 +2111,7 @@ public fn applyConfigWarned(
         } else if (k == "authorization") {
             authorization(v, mut options)?;
         } else if (k == "accounts") {
-            accounts(v, mut options)?;
+            accounts(v, mut options, mut report.warnings)?;
         } else if (k == "tls") {
             tlsBlock(v, mut options)?;
         } else if (k == "max_connections" || k == "max_conn") {
@@ -2468,6 +2581,7 @@ struct ExportEntry {
     accounts: Vector<String>;
     responseType: ResponseType;
     thresholdMs: u64;
+    allowTrace: bool;
 }
 
 /// An account's import, as written (parseImportStreamOrService).
@@ -2478,6 +2592,7 @@ struct ImportEntry {
     subject: String;
     to: String;
     prefix: String;
+    allowTrace: bool;
 }
 
 /// What the accounts block exports and imports, resolved once every account is known.
@@ -2559,9 +2674,11 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
             accounts: Vector<String>.create(),
             responseType: ResponseType.Singleton,
             thresholdMs: RESPONSE_THRESHOLD_MS,
+            allowTrace: false,
         };
         var kindSeen = false;
         var responseSeen = false;
+        var traceSeen = false;
         for (k in 0..m.length()) {
             let key = lowerKey(m.keyAt(k));
             let name = key.view();
@@ -2625,7 +2742,13 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
                 };
             } else if (name == "accounts") {
                 e.accounts = textList(m.valueAt(k), "accounts")?;
-            } else if (name == "latency" || name == "account_token_position" || name == "allow_trace") {
+            } else if (name == "allow_trace") {
+                traceSeen = true;
+                e.allowTrace = goBool(m.valueAt(k))?;
+                if (kindSeen && !e.service) {
+                    return Err(configError("Detected allow_trace directive on non-service", "", ""));
+                }
+            } else if (name == "latency" || name == "account_token_position") {
                 return Err(configError("export '", m.keyAt(k), "' is not supported yet"));
             } else if (!m.usedAt(k)) {
                 return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
@@ -2636,6 +2759,9 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
         }
         if (responseSeen && !e.service) {
             return Err(configError("Detected response directive on non-service", "", ""));
+        }
+        if (traceSeen && !e.service) {
+            return Err(configError("Detected allow_trace directive on non-service", "", ""));
         }
         if (!links.exports.push(e).isOk()) {
             return Err(configError("out of memory", "", ""));
@@ -2695,8 +2821,10 @@ fn imports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
             subject: String.create(),
             to: String.create(),
             prefix: String.create(),
+            allowTrace: false,
         };
         var kindSeen = false;
+        var traceSeen = false;
         for (k in 0..m.length()) {
             let key = lowerKey(m.keyAt(k));
             let name = key.view();
@@ -2723,13 +2851,20 @@ fn imports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
                     _ => { return Err(configError("import 'share' is not supported yet", "", "")); }
                 }
             } else if (name == "allow_trace") {
-                return Err(configError("import 'allow_trace' is not supported yet", "", ""));
+                if (kindSeen && e.service) {
+                    return Err(configError("Detected allow_trace directive on a non-stream", "", ""));
+                }
+                traceSeen = true;
+                e.allowTrace = goBool(m.valueAt(k))?;
             } else if (!m.usedAt(k)) {
                 return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
             }
         }
         if (!kindSeen) {
             continue;
+        }
+        if (traceSeen && e.service) {
+            return Err(configError("Detected allow_trace directive on a non-stream", "", ""));
         }
         if (!e.service && e.prefix.view().length() > 0 && e.to.view().length() > 0) {
             return Err(configError("Stream import can not have a 'prefix' and a 'to' property", "", ""));
@@ -2857,6 +2992,7 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
             service: e.service,
             responseType: e.responseType,
             accounts: accounts,
+            allowTrace: e.allowTrace,
         });
         if (!pushed.isOk()) {
             return Err(configError("out of memory", "", ""));
@@ -2922,6 +3058,7 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
                 thresholdMs: links.exports[export].thresholdMs,
                 share: false,
                 expires: 0,
+                allowTrace: links.exports[export].allowTrace,
             });
             if (!pushed.isOk()) {
                 return Err(configError("out of memory", "", ""));
@@ -2976,6 +3113,7 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
                 to: ownText(StringView.fromUtf8(plain.view()) ?? ""),
                 order: order,
                 expires: 0,
+                allowTrace: e.allowTrace,
             });
             if (!pushed.isOk()) {
                 return Err(configError("out of memory", "", ""));

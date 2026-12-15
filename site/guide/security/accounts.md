@@ -54,8 +54,8 @@ An account entry accepts these keys:
 The top-level `authorization { default_permissions }` applies only to the users of the `authorization` block, and an
 account's only to that account's users, as in nats-server. A user with `permissions: {}` keeps no permissions.
 
-`msg_trace` and `trace_dest` are refused at startup
-as not supported yet. Any other key is refused as unknown.
+`msg_trace` (or `trace_dest`) is where the events of a message traced by its `traceparent` header alone go; see
+[Message tracing](/guide/running/message-tracing#a-traceparent-header-alone). Any other key is refused as unknown.
 
 ### Account limits
 
@@ -112,8 +112,10 @@ accounts {
 | `response` (or `response_type`) | service | how many replies a request gets: `single` (the default), `stream` or `chunked` |
 | `threshold` (or `response_threshold`) | service | how long a reply path stays open, as a duration; the default is 2 minutes |
 
-An entry may not mix `stream` and `service`, and a response setting on a stream export is refused. The `latency`,
-`account_token_position` and `allow_trace` keys are refused as not supported yet.
+An entry may not mix `stream` and `service`, and a response setting on a stream export is refused. `allow_trace: true`
+on a service export lets a traced request be traced on in the exporting account (on a stream export it is refused:
+`Detected allow_trace directive on non-service`). The `latency` and `account_token_position` keys are refused as not
+supported yet.
 
 A `single` service gets one reply per request. With `stream` or `chunked`, the replies keep flowing until the
 threshold passes. On the importing side the reply subject is rewritten to an internal `_R_.` subject and mapped back
@@ -166,7 +168,9 @@ The server checks every import against the exports when it reads the configurati
   `{{wildcard(n)}}` (`failed to create mapping transform for stream import subject from "foo.*.*" to "bar.$1": ...`);
 - a subject, `prefix` or `to` uses an account scoped function, `{{account-hash()}}` and its kin
   (`account scoped mapping functions are not supported yet`);
-- `share: true` or `allow_trace` is set (`share: false` is accepted).
+- `share: true` is set (`share: false` is accepted);
+- `allow_trace` is set on a service import (`Detected allow_trace directive on a non-stream`). On a stream import,
+  `allow_trace: true` lets a traced message be traced on in the importing account.
 
 An import is satisfied by an export of the same subject, or else by the first export whose subject contains it. An
 export of `req.*` therefore satisfies an import of `req.foo`.
@@ -234,9 +238,8 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- account `msg_trace` and `trace_dest`;
-- export `latency`, `account_token_position` and `allow_trace`;
-- import `share: true` and `allow_trace`;
+- export `latency` and `account_token_position`;
+- import `share: true`;
 - `{{account-hash()}}` and the other account scoped functions in import subjects.
 
 Not followed: chained imports beyond one hop. See [Not supported yet](/reference/not-supported) for the whole list.
