@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1) | 2026-12-16 | Security fix: the permissions of the user a leaf node logs in as are enforced. Nothing else changes from 1.0.0. | `vkuttyp/nats-ceesafe:1.0.1` |
 | [1.0.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.0) | 2026-12-10 | No new protocol features. Performance work, and the every-release gates run in full on macOS and Linux, with the faults they found fixed. | `vkuttyp/nats-ceesafe:1.0.0` |
 | [0.4.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.4.0) | 2026-12-09 | Operations: logging options, signals and lame duck mode, the real JetStream memory limit on Linux; and the fixes from fuzzing, crash recovery and the 24-hour soak. | `vkuttyp/nats-ceesafe:0.4.0` |
 | [0.3.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.3.0) | 2026-12-07 | Clustered JetStream completed (the remaining meta group work, META.RESCUE, snapshots and restore, JetStream in operator mode, domains over leaf nodes), MQTT 3.1.1 and WebSocket. | `vkuttyp/nats-ceesafe:0.3.0` |
@@ -19,6 +20,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.1: security fix
+
+Before 1.0.1, a hub ignored the permissions of the user a leaf node logged in as: the leaf node could publish and
+subscribe to everything in that user's account. Upgrade a server that accepts leaf nodes logging in as its own users
+(configured or JWT), and its nats-ceesafe leaf nodes. Servers without leaf nodes, and the users of
+`leafnodes { authorization }`, are not affected.
+
+Check those users' permissions before you upgrade, since limits that had no effect now apply. See
+[Authorization on the hub](/guide/clustering/leaf-nodes#authorization-on-the-hub) and the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1).
 
 ## 1.0.0 highlights
 

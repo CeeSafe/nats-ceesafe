@@ -5963,6 +5963,13 @@ judges the message; and messages behind the denied one are dropped, where nats-s
 Next (step 78): the callout for leaf nodes; user JWTs with `src`, `times` and connection types; the expiry of a leaf
 node's user JWT, which is not enforced yet.
 
+**1.0.1 (2026-12-16).** Step 77's leaf node permissions alone, on 1.0.0 (branch `release-1.0.1`, 45a2384, ceesafec
+v0.95.66). An empty permission list still denies everything there, so that a security release loosens nothing; the
+violation is logged by the leaf's own task, since 1.0.0's router has no log. Checked on macOS: 225 unit tests, plain and
+under the alloc sweep; conformance, 16 suite runs differing 0; `leafperms.py`, 88 of 96 the same, the other 8 the empty
+lists; `leafpermsraw.py` and `leafpermsjwt.py`, which differ in the empty lists, in the PING read with the CONNECT and in
+log lines 1.0.0 does not have. CI passed on Linux and macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

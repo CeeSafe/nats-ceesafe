@@ -85,8 +85,9 @@ asks for one denied subject, gets `-ERR 'Permissions Violation for Publish to "â
 a client. A reload does not change the permissions of a connected leaf node: they apply when it connects again.
 
 ::: warning
-Version 1.0.0 ignores these permissions: a leaf node logged in as a limited user could publish and subscribe to
-everything in the user's account.
+Versions before 1.0.1 ignore these permissions: a leaf node logged in as a limited user could publish and subscribe to
+everything in the user's account. [1.0.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1) fixes it: upgrade
+both the hub and its leaf nodes.
 :::
 
 **One leaf user.** A single user and password, and the account to bind:
