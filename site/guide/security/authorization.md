@@ -177,5 +177,6 @@ In operator mode, the same happens when an account JWT is updated; see
 
 - **Routes** take `cluster { permissions { import, export } }`: what this server accepts from, and sends to, the
   other servers. Queue groups and `allow_responses` are refused there. See [Clusters](/guide/clustering/routes).
+- **Leaf nodes** that log in as one of the server's users have that user's permissions on the hub.
 - **Leaf node remotes** take `deny_imports` and `deny_exports`. See [Leaf nodes](/guide/clustering/leaf-nodes).
 - **Accounts** limit what crosses between them with exports and imports. See [Accounts](/guide/security/accounts).

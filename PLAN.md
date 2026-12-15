@@ -5927,6 +5927,42 @@ back after it. `refuse.sh` still lists options that later steps made work, so it
 using. Conformance results since then are of that build wherever the binary was not named; this step's are of its own
 build.
 
+**Step 77: the permissions of a leaf node's user (security).** Found while reading for the user JWT entries, and not on
+the list: the hub ignored the permissions of the user a leaf node logs in as (`authorization`, `accounts`, or a user
+JWT, with a scoped key's template or the account's default permissions). 1.0.0 does too: such a leaf node could publish
+and subscribe to everything in the user's account. Now, as in nats-server:
+
+- The hub reverses the user's permissions on the link (`hubLeafPermissions`), under `deny_pub` and the JetStream denies
+  it already had. It sends only what the user may subscribe to, and tells the leaf only of interest the user may publish
+  to; a wildcard that takes in an allowed subject is told (`canHear`).
+- Its INFO after CONNECT has `import` and `export`. A leaf of ours applies them with its own denies
+  (`leafInfoPermissions`, `underHub`), so it neither sends nor takes what a hub would refuse.
+- A leaf that sends a denied message, or interest in one denied subject, gets the `-ERR`, the hub logs the violation, and
+  the link closes as `Protocol Violation`. `allow_responses` lets a leaf answer what it was sent.
+
+Two more differences found by the probes and fixed: an empty `publish` or `subscribe` list in the configuration, which
+limits nothing in nats-server, denied everything here, for clients too; and a hub did not answer a PING that came in the
+same read as the leaf's CONNECT.
+
+**The auth callout and leaf nodes.** nats-server asks the callout for a leaf node that logs in as a server user; here
+the configuration alone decided, so a leaf went round the callout. Until the callout is asked for leaf nodes, such a
+leaf is refused unless its user is one of the `auth_users`, with a warning line.
+
+**Checked:** against nats-server: the new `release/leafperms.py` (each server on either side of the link, 96 runs: the
+same; one reference run had the messages in another order, and was the same when run again), `leafpermsraw.py` (a leaf
+that does not keep to its permissions, 15 sessions: the same) and `leafpermsjwt.py` (JWT users, a scoped key, account
+defaults, 8: the same). The same: `leafaudit.py`, `leafnkey.py`, `leaftlsfirst.py`, `leafz.sh`, `leafredial.sh`,
+`linklog.sh`, `linkauth.py`, `share.py`, `accounthash.py`, `msgtrace_links.py`, `jwtshare.py`, `defperms.py`,
+`accnkey.py` and `certmap.py` (`leafnkey.py` with 3 cases and `linkauth.py` with 1 differed in one run and in none of
+the two after it; what differed was not kept). `accreload_links.py`: step 76's 2. `callout.py`: the open reload case.
+The unit tests (316), plain and under the alloc sweep, check and fmt. Conformance: all 16 suite runs differing 0.
+
+Kept: a PING behind a denied message in one read is answered before the `-ERR`, as the reader answers it and the router
+judges the message; and messages behind the denied one are dropped, where nats-server still delivers what it had read.
+
+Next (step 78): the callout for leaf nodes; user JWTs with `src`, `times` and connection types; the expiry of a leaf
+node's user JWT, which is not enforced yet.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

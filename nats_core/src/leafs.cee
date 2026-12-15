@@ -606,6 +606,7 @@ fn leafInfoJson(
     nonce: Slice<u8>,
     compression: Compression,
     remoteAccount: StringView?,
+    user: borrow Permissions?,
 ) -> Result<Vector<u8>, AllocError> {
     var out = Vector<u8>.create();
     out.extend("INFO {".bytes())?;
@@ -691,6 +692,14 @@ fn leafInfoJson(
         }
         null => {}
     }
+    // sendPermsAndAccountInfo: the leaf's user's permissions, for the leaf to apply on its side.
+    match (user) {
+        Some(p) => {
+            leafInfoSide(mut out, "import", borrow p.subscribe)?;
+            leafInfoSide(mut out, "export", borrow p.publish)?;
+        }
+        null => {}
+    }
     out.extend(",\"info_on_connect\":true".bytes())?;
     // leafnode_urls: where leafs may reconnect (the host is the machine's address for a port on 0.0.0.0 or ::, set
     // in serve as setLeafNodeInfoHostPortAndIP does): this server's, then those its routes gave (leafURLsMap).
@@ -726,7 +735,7 @@ fn ownLeafUrl(shared: borrow Shared) -> String {
 /// sendAsyncLeafNodeInfo: the leafnode URLs changed, so every leaf connection gets the INFO again (no client id,
 /// nonce or compression).
 async fn announceLeafUrls(shared: borrow Shared, commands: borrow Channel<Batch>) {
-    match (leafInfoJson(shared, 0, [], Compression.NotSupported, null)) {
+    match (leafInfoJson(shared, 0, [], Compression.NotSupported, null, null)) {
         Ok(info) => {
             var cmds = Vector<Cmd>.create();
             if (cmds.push(Cmd.LeafInfo(info)).isOk()) {
@@ -735,6 +744,150 @@ async fn announceLeafUrls(shared: borrow Shared, commands: borrow Channel<Batch>
         }
         Err(_) => {}
     }
+}
+
+/// What an accepted leaf's login gives it: its account, and the permissions of the user it logged in as (a user of
+/// the server's, not one of the leafnodes block's, which have none).
+struct LeafGrant {
+    account: u32;
+    permissions: Permissions?;
+}
+
+fn grantOf(account: u32?) -> LeafGrant? => match (account) {
+    Some(a) => LeafGrant { account: a, permissions: null },
+    null => null,
+};
+
+/// A list without its queue entries, whose queue counts only for a subscription.
+fn plainSubjects(list: borrow Vector<String>) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        let text = list[i].view().trim();
+        if (text.indexOf(" ").isNull()) {
+            out.push(copyTextOk(text)?)?;
+        }
+    }
+    return Ok(out);
+}
+
+/// `more` after a deny list's entries.
+fn addDenies(to: borrow mut (Vector<String>?), more: borrow Vector<String>?) -> Result<void, AllocError> {
+    match (more) {
+        Some(list) => {
+            if (list.length == 0) {
+                return Ok();
+            }
+            var all = replace(mut to, null) ?? Vector<String>.create();
+            for (i in 0..list.length) {
+                all.push(copyTextOk(list[i].view())?)?;
+            }
+            *to = all;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// processLeafNodeConnect's reversal of a leaf's user's permissions, over the connection's own denies: what the user
+/// may subscribe to is what this hub may send, and what it may publish is the interest the leaf hears of.
+public fn hubLeafPermissions(user: borrow Permissions, mine: Permissions?) -> Result<Permissions, AllocError> {
+    var p = mine ?? Permissions.none();
+    match (borrow user.subscribe.allow) {
+        Some(list) => {
+            if (list.length > 0) {
+                p.publish.allow = plainSubjects(list)?;
+            }
+        }
+        null => {}
+    }
+    match (borrow user.subscribe.deny) {
+        Some(list) => {
+            let plain: Vector<String>? = plainSubjects(list)?;
+            addDenies(mut p.publish.deny, borrow plain)?;
+        }
+        null => {}
+    }
+    match (borrow user.publish.allow) {
+        Some(list) => { p.subscribe.allow = plainSubjects(list)?; }
+        null => {}
+    }
+    addDenies(mut p.subscribe.deny, borrow user.publish.deny)?;
+    return Ok(p);
+}
+
+/// One side of a hub's INFO permissions (a SubjectPermission; null when it has none).
+fn infoSide(v: (borrow JsonValue)?) -> Result<SubjectPermission, AllocError> {
+    var side = SubjectPermission.none();
+    match (v) {
+        Some(x) => {
+            side.allow = optionalStrings(x.get("allow"))?;
+            side.deny = optionalStrings(x.get("deny"))?;
+        }
+        null => {}
+    }
+    return Ok(side);
+}
+
+/// processLeafnodeInfo: the permissions a hub's INFO gives this leaf (export: what it may send; import: what it may
+/// hear), null when it has none.
+public fn leafInfoPermissions(info: borrow JsonValue) -> Result<Permissions?, AllocError> {
+    if (info.get("import").isNull() && info.get("export").isNull()) {
+        return Ok(null);
+    }
+    return Ok(Some(Permissions {
+        publish: infoSide(info.get("export"))?,
+        subscribe: infoSide(info.get("import"))?,
+        responses: null,
+    }));
+}
+
+/// The hub's permissions with the remote's own denies added.
+public fn underHub(hub: Permissions?, mine: Permissions?) -> Result<Permissions?, AllocError> {
+    var p = hub ?? { return Ok(mine); };
+    match (mine) {
+        Some(o) => {
+            addDenies(mut p.publish.deny, borrow o.publish.deny)?;
+            addDenies(mut p.subscribe.deny, borrow o.subscribe.deny)?;
+        }
+        null => {}
+    }
+    return Ok(Some(p));
+}
+
+/// `,"<name>":{"allow":[...],"deny":[...]}`, when the side has a list.
+fn leafInfoSide(
+    out: borrow mut Vector<u8>,
+    name: StringView,
+    side: borrow SubjectPermission,
+) -> Result<void, AllocError> {
+    if (side.allow.isNull() && side.deny.isNull()) {
+        return Ok();
+    }
+    jsonKey(out, name, false)?;
+    out.push(123u8)?;
+    var first = true;
+    let keys = ["allow", "deny"];
+    for (k in 0..2) {
+        match (if (k == 0) borrow side.allow else borrow side.deny) {
+            Some(list) => {
+                if (list.length > 0) {
+                    jsonKey(out, keys[k], first)?;
+                    first = false;
+                    out.push(91u8)?;
+                    for (i in 0..list.length) {
+                        if (i > 0) {
+                            out.push(44u8)?;
+                        }
+                        jsonText(out, list[i].view().bytes())?;
+                    }
+                    out.push(93u8)?;
+                }
+            }
+            null => {}
+        }
+    }
+    out.push(125u8)?;
+    return Ok();
 }
 
 /// The account a leaf's CONNECT binds it to (by index), or null when it is not authorized: the leafnode users
@@ -746,7 +899,7 @@ fn leafAccount(
     kind: StringView,
     refusal: borrow mut u8,
     note: borrow mut u8,
-) -> u32? {
+) -> LeafGrant? {
     let doc = match (Json.parse(connect)) {
         Ok(d) => d,
         Err(_) => { return null; }
@@ -785,7 +938,7 @@ fn leafAccount(
             *note = 3;
             return null;
         }
-        return accountIndexOf(auth, o.account.view());
+        return grantOf(accountIndexOf(auth, o.account.view()));
     }
     if (proxy.proxied && !proxy.good) {
         *refusal = CLOSED_PROXY_NOT_TRUSTED;
@@ -799,7 +952,7 @@ fn leafAccount(
                     return null;
                 }
                 if (comparePasswords(o.users[i].pass.view().bytes(), pass.view().bytes())) {
-                    return accountIndexOf(auth, o.users[i].account.view());
+                    return grantOf(accountIndexOf(auth, o.users[i].account.view()));
                 }
                 return null;
             }
@@ -812,13 +965,13 @@ fn leafAccount(
             return null;
         }
         if (o.user.view() == user.view() && comparePasswords(o.pass.view().bytes(), pass.view().bytes())) {
-            return accountIndexOf(auth, o.account.view());
+            return grantOf(accountIndexOf(auth, o.account.view()));
         }
         return null;
     }
     // No leafnode authorization, and none for clients either: the leaf is bound to $G.
     if (!auth.required()) {
-        return 0;
+        return grantOf(0);
     }
     let token = leafField(borrow doc, "auth_token");
     let jwt = leafField(borrow doc, "jwt");
@@ -838,16 +991,31 @@ fn leafAccount(
         kind,
         CertUser.Off,
     );
-    return match (allowedOn(auth, found, kind)) {
+    let decided = allowedOn(auth, found, kind);
+    // processClientOrLeafAuthentication sends every leaf but an auth user to the auth callout, whatever the
+    // configuration says of it. That is not here yet, so such a leaf is refused.
+    match (borrow auth.callout) {
+        Some(c) => {
+            let userId = configuredUserId(
+                auth, borrow decided, user.view().bytes(), nkey.view().bytes(), token.view().bytes(),
+            );
+            if (!isAuthUser(c, userId.view())) {
+                *note = 4;
+                return null;
+            }
+        }
+        null => {}
+    }
+    return match (decided) {
         Identity.Denied => null,
         Identity.NeedsCertificate(_) => null,
         Identity.NeedsProxy => {
             *refusal = CLOSED_PROXY_REQUIRED;
             null
         }
-        Identity.Unrestricted => 0,
-        Identity.ListedUser(i) => auth.users[i].account,
-        Identity.JwtUser(g) => g.account,
+        Identity.Unrestricted => grantOf(0),
+        Identity.ListedUser(i) => LeafGrant { account: auth.users[i].account, permissions: permissionsOf(auth, i) },
+        Identity.JwtUser(g) => LeafGrant { account: g.account, permissions: g.permissions },
     };
 }
 
@@ -1004,7 +1172,7 @@ async fn leafConnection(
         Ok(n) => n,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null)) {
+    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null, null)) {
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -1119,7 +1287,7 @@ async fn leafWsConnection(
         Ok(n) => n,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
-    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null)) {
+    let info = match (leafInfoJson(shared.get(), id, nonce.view(), configured, null, null)) {
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -1230,6 +1398,7 @@ async fn leafAcceptedBody(
                     nonce.view(),
                     infoCompression(configured, chosen),
                     null,
+                    null,
                 )) {
                     Ok(i) => i,
                     Err(_) => { return Err(ServeError.NoMemory); }
@@ -1247,7 +1416,7 @@ async fn leafAcceptedBody(
     };
     var refusal = CLOSED_AUTH_VIOLATION;
     var note: u8 = 0;
-    let account = match (leafAccount(
+    let grant = match (leafAccount(
         shared.get(),
         connect.view(),
         nonce.view(),
@@ -1255,7 +1424,7 @@ async fn leafAcceptedBody(
         mut refusal,
         mut note,
     )) {
-        Some(a) => a,
+        Some(g) => g,
         null => {
             // authViolation: setProxyAuthError's reason at debug level, the error naming the user, and the reason
             // the leaf closes.
@@ -1265,7 +1434,12 @@ async fn leafAcceptedBody(
             } else if (refusal == CLOSED_PROXY_NOT_TRUSTED && logger.debugOn()) {
                 await linkLine(logger, "[DBG] ", borrow address, tag, id, "proxy is not trusted");
             }
-            if (note != 0 && logger.debugOn()) {
+            if (note == 4) {
+                await linkLine(
+                    logger, "[WRN] ", borrow address, tag, id,
+                    "Leafnode logins through auth_callout are not supported yet",
+                );
+            } else if (note != 0 && logger.debugOn()) {
                 let text = if (note == 1) "Signature missing" else if (note == 2) "Signature not valid base64"
                     else "Signature not verified";
                 await linkLine(logger, "[DBG] ", borrow address, tag, id, text);
@@ -1285,6 +1459,8 @@ async fn leafAcceptedBody(
             return Ok();
         }
     };
+    let account = grant.account;
+    let userPerms = grant.permissions;
     let settingsNow = settingsOf(shared.get());
     let now = settingsNow.get();
     // registerWithAccount: an account at its leaf limit (its JWT's, or its limits block's max_leafnodes) refuses the
@@ -1410,7 +1586,13 @@ async fn leafAcceptedBody(
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     let acceptedPerms = match (withLeafJs(leafDenyPermissions(borrow denyPub, borrow noImports), borrow jsRules)) {
-        Ok(p) => p,
+        Ok(p) => match (borrow userPerms) {
+            Some(u) => match (hubLeafPermissions(u, p)) {
+                Ok(h) => Some(h),
+                Err(_) => { return Err(ServeError.NoMemory); }
+            },
+            null => p,
+        },
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     // is_hub: the leaf is the hub here, so this connection is a spoke's.
@@ -1433,7 +1615,14 @@ async fn leafAcceptedBody(
         Err(_) => { return Err(ServeError.NoMemory); }
     }
     parser.handshakeDone();
-    let bound = match (leafInfoJson(shared.get(), id, [], Compression.NotSupported, Some(accountName.view()))) {
+    let bound = match (leafInfoJson(
+        shared.get(),
+        id,
+        [],
+        Compression.NotSupported,
+        Some(accountName.view()),
+        borrow userPerms,
+    )) {
         Ok(i) => i,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
@@ -1474,6 +1663,7 @@ async fn leafAcceptedBody(
         shared,
         commands,
         acceptedPerms,
+        userPerms,
         leafCluster,
         isolated,
         jsRules.mapDomain,
@@ -1537,6 +1727,7 @@ async fn leafRun(
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     perms: Permissions?,
+    userPerms: Permissions?,
     cluster: Vector<u8>,
     isolated: bool,
     mapDomain: bool,
@@ -1571,6 +1762,11 @@ async fn leafRun(
         },
         Err(_) => { return Err(ServeError.NoMemory); }
     };
+    // Why the router or the writer ended the link.
+    let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
+        Ok(a) => a,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
     var ip = Vector<u8>.create();
     var remotePort: u16 = 0;
     match (address) {
@@ -1593,20 +1789,31 @@ async fn leafRun(
         startNs: startNs,
         ws: false,
         mqtt: false,
-        endReason: null,
+        endReason: linkEnd.clone(),
         log: null,
     };
     var register = Vector<Cmd>.create();
     if (!register.push(Cmd.Register(id, handle)).isOk() || !register.push(
-        Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain, headers),
+        Cmd.LeafUp(id, account, spoke, perms, cluster, isolated, mapDomain, headers, LeafLink {
+            permissions: userPerms,
+            tag: copyText(tag),
+            debug: shared.get().logger.debugOn(),
+        }),
     ).isOk() || !register.push(Cmd.LeafAbout(id, about)).isOk()) {
         return Err(ServeError.NoMemory);
     }
     if (rttNs > 0 && !register.push(Cmd.Rtt(id, rttNs)).isOk()) {
         return Err(ServeError.NoMemory);
     }
+    // A PING that came with the handshake is answered once the router has the link.
+    var pings = 0;
     while (ops.length > 0) {
-        match (routeCommand(id, ops.remove(0))) {
+        let op = ops.remove(0);
+        match (borrow op) {
+            RouteOp.Ping => { pings += 1; }
+            _ => {}
+        }
+        match (routeCommand(id, op)) {
             Some(cmd) => {
                 if (!register.push(cmd).isOk()) {
                     return Err(ServeError.NoMemory);
@@ -1622,6 +1829,10 @@ async fn leafRun(
     match (await answer.recvAsync()) {
         Ok(_) => {}
         Err(_) => { return Ok(reconnect); }
+    }
+    while (pings > 0) {
+        pings -= 1;
+        let _ = sendText(borrow out, borrow pending, "PONG\r\n");
     }
     let unanswered = match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
         Ok(a) => a,
@@ -1650,10 +1861,6 @@ async fn leafRun(
     match (socket) {
         Some(w) => {
             var ws = w;
-            let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
-                Ok(a) => a,
-                Err(_) => { return Err(ServeError.NoMemory); }
-            };
             let stale = await leafWsTasks(
                 mut ws,
                 mut parser,
@@ -1686,12 +1893,11 @@ async fn leafRun(
             if (linkEnd.get().load() == CLOSED_SLOW_CONSUMER_WRITE as u64) {
                 end.reason = copyText("Slow Consumer (Write Deadline)");
             }
+            if (linkEnd.get().load() == CLOSED_PROTOCOL as u64) {
+                end.reason = copyText("Protocol Violation");
+            }
         }
         null => {
-            let linkEnd = match (Arc<AtomicU64>.create(AtomicU64.create(CLOSED_CLIENT as u64))) {
-                Ok(a) => a,
-                Err(_) => { return Err(ServeError.NoMemory); }
-            };
             let stale = await routeTasks(
                 borrow plain,
                 mut session,
@@ -1724,6 +1930,9 @@ async fn leafRun(
             }
             if (linkEnd.get().load() == CLOSED_SLOW_CONSUMER_WRITE as u64) {
                 end.reason = copyText("Slow Consumer (Write Deadline)");
+            }
+            if (linkEnd.get().load() == CLOSED_PROTOCOL as u64) {
+                end.reason = copyText("Protocol Violation");
             }
         }
     }
@@ -2329,7 +2538,14 @@ async fn leafSolicitedBody(
     let rttNs = if (!wsCompressed && autoChosen(remote.compression, info.view())) sinceAtLeastOneWall(startNs) else 0;
     if (writerLevel(chosen) > 0) {
         level = writerLevel(chosen);
-        let mine = match (leafInfoJson(shared.get(), id, [], infoCompression(remote.compression, chosen), null)) {
+        let mine = match (leafInfoJson(
+            shared.get(),
+            id,
+            [],
+            infoCompression(remote.compression, chosen),
+            null,
+            null,
+        )) {
             Ok(i) => i,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
@@ -2396,11 +2612,18 @@ async fn leafSolicitedBody(
     );
     // The hub's INFO naming the account (connect_info), or its refusal.
     var remoteAccount = String.create();
+    var hubPerms: Permissions? = null;
     if (infoOnConnect) {
         match (await leafRead(mut wire, mut parser, mut input, mut ops, level)) {
             Some(LeafHello.Info(json)) => {
                 match (Json.parse(json.view())) {
-                    Ok(doc) => { remoteAccount = leafField(borrow doc, "remote_account"); }
+                    Ok(doc) => {
+                        remoteAccount = leafField(borrow doc, "remote_account");
+                        hubPerms = match (leafInfoPermissions(borrow doc)) {
+                            Ok(p) => p,
+                            Err(_) => { return Err(ServeError.NoMemory); }
+                        };
+                    }
                     Err(_) => {}
                 }
             }
@@ -2463,7 +2686,10 @@ async fn leafSolicitedBody(
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     let perms = match (withLeafJs(
-        leafDenyPermissions(borrow denyExports, borrow denyImports),
+        match (underHub(hubPerms, leafDenyPermissions(borrow denyExports, borrow denyImports))) {
+            Ok(p) => p,
+            Err(_) => { return Err(ServeError.NoMemory); }
+        },
         borrow jsRules,
     )) {
         Ok(p) => p,
@@ -2500,6 +2726,7 @@ async fn leafSolicitedBody(
         shared,
         commands,
         perms,
+        null,
         hubCluster,
         isolatedHere,
         jsRules.mapDomain,

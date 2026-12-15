@@ -77,6 +77,18 @@ of the server's users, with a password, a token, an nkey or a JWT. The leaf conn
 account. This is the arrangement in the example above. With no authentication configured anywhere, the leaf is bound
 to the global account, `$G`.
 
+That user's [permissions](/guide/security/authorization) limit the leaf connection. The leaf node may send what the
+user may publish, and receive what the user may subscribe to. The hub tells the leaf node these limits when it
+connects, and the leaf node keeps to them without an error to its clients. A leaf node that sends a denied message, or
+asks for one denied subject, gets `-ERR 'Permissions Violation for Publish to "…"'` (or `Subscription`), the hub logs
+`Publish Violation on "…" - Check other side configuration`, and the connection closes. `allow_responses` works as for
+a client. A reload does not change the permissions of a connected leaf node: they apply when it connects again.
+
+::: warning
+Version 1.0.0 ignores these permissions: a leaf node logged in as a limited user could publish and subscribe to
+everything in the user's account.
+:::
+
 **One leaf user.** A single user and password, and the account to bind:
 
 ```text

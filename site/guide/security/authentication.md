@@ -230,6 +230,8 @@ authorization {
 - With `xkey`, the server seals each request for that key with its own curve key, the `xkey` in its `INFO`, and
   names its key in the request's `Nats-Server-Xkey` header. The service may seal its answer the same way.
 - The user JWT's `src` and `times` restrictions are not supported yet: a client given one is refused.
+- A leaf node that logs in as one of the server's users must be one of the `auth_users`: the callout is not asked for
+  leaf nodes yet, and any other is refused. The users of `leafnodes { authorization }` are not affected.
 - An auth callout cannot be combined with `trusted`, `trusted_keys` or an `operator` yet.
 - A reload cannot change `auth_callout`. A reload that changes the users, the single user, the token,
   `no_auth_user` or the server's tags closes the clients the callout authorized, so that they log in again.
