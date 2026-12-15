@@ -5820,6 +5820,18 @@ the alloc sweep, check and fmt. Conformance: all 17 suite runs differing 0, `use
 step 71d. One case varies: in `msgtrace_links.py`'s "gateway: allow_trace service import", two nats-servers gave the
 second server's trace event in 2 of 5 repeats; two nats-ceesafe servers gave it in all 5.
 
+**Step 73: account_token_position (item 13).** A config export's `account_token_position` was refused (a JWT
+export's was honoured). It is read as parseExportStreamOrService reads it, checked as setExportAuth does (the token
+must be there and be a `*`, else `sublist: invalid subject`), and approves an import as checkAuth does: by the
+importing account's name at that token, before `accounts`, and never an import of the export's own subject. A reload
+that changes it is refused with the accounts. At a negative position nats-server's check reads outside the token
+list; here it is an invalid subject.
+
+**Checked:** the new `release/tokenpos.py`, 29 configs and two sessions through the imports, against nats-server: the
+same (the first error of each; nats-server goes on and gives those that follow). `conferr.py`, the unit tests (309),
+plain and under the alloc sweep, check and fmt; the conformance suites accounts, imports, operator and links differing
+0.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -244,7 +244,7 @@ A name may appear only once. See [Accounts](/guide/security/accounts).
 | `response_type` / `response` | string | `singleton` | For services: `singleton` (or `single`), `stream`, or `chunked` (or `chunk`). |
 | `response_threshold` / `threshold` / `response_max_time` / `response_time` | duration string | `"2m"` | For services: how long a response is waited for. |
 | `latency` | string or map | | For services with a single response: the subject measurements are published on, or `{ sampling: <1 to 100, "n%" or headers>, subject: <subject> }` (`sampling` defaults to 100). See [Service latency](/guide/security/accounts#service-latency). |
-| `account_token_position` | | | **Refused.** |
+| `account_token_position` | integer | `0` | The subject's token, counted from 1, that must be a `*` here and the importing account's name in its import. `0`: none. |
 | `allow_trace` | boolean | `false` | For services: a traced request is traced on in the exporting account. |
 
 ### imports

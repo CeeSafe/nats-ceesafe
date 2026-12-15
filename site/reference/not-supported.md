@@ -44,7 +44,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| an export's `account_token_position` | Refused (honoured in account JWTs) |
 | an import's `share: true` | Refused |
 | `{{account-hash()}}` and the other account scoped functions in import subjects | Refused: `account scoped mapping functions are not supported yet` |
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |

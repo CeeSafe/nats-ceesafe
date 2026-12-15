@@ -111,11 +111,17 @@ accounts {
 | `accounts` | both | the accounts allowed to import it. Without it, the export is public. |
 | `response` (or `response_type`) | service | how many replies a request gets: `single` (the default), `stream` or `chunked` |
 | `threshold` (or `response_threshold`) | service | how long a reply path stays open, as a duration; the default is 2 minutes |
+| `account_token_position` | both | the subject's token, counted from 1, that must name the importing account; see below |
 | `latency` | service | where measurements of the service's answers go; see [Service latency](#service-latency) |
 
 An entry may not mix `stream` and `service`, and a response setting on a stream export is refused. `allow_trace: true`
 on a service export lets a traced request be traced on in the exporting account (on a stream export it is refused:
-`Detected allow_trace directive on non-service`). The `account_token_position` key is refused as not supported yet.
+`Detected allow_trace directive on non-service`).
+
+`account_token_position` lets every account import only its own part of an export. The token there must be a `*` in
+the exported subject, and the importing account's name in the imported one; `accounts` is then not looked at. With
+`{ service: "req.*.>", account_token_position: 2 }` in account A, account B may import `req.B.>`, and not `req.C.>`
+or `req.*.>` (`service import not authorized`).
 
 A `single` service gets one reply per request. With `stream` or `chunked`, the replies keep flowing until the
 threshold passes. On the importing side the reply subject is rewritten to an internal `_R_.` subject and mapped back
@@ -261,7 +267,6 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- export `account_token_position`;
 - import `share: true`;
 - `{{account-hash()}}` and the other account scoped functions in import subjects.
 
