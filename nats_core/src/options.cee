@@ -2582,6 +2582,7 @@ struct ExportEntry {
     responseType: ResponseType;
     thresholdMs: u64;
     allowTrace: bool;
+    latency: ExportLatency?;
 }
 
 /// An account's import, as written (parseImportStreamOrService).
@@ -2675,6 +2676,7 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
             responseType: ResponseType.Singleton,
             thresholdMs: RESPONSE_THRESHOLD_MS,
             allowTrace: false,
+            latency: null,
         };
         var kindSeen = false;
         var responseSeen = false;
@@ -2748,7 +2750,12 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
                 if (kindSeen && !e.service) {
                     return Err(configError("Detected allow_trace directive on non-service", "", ""));
                 }
-            } else if (name == "latency" || name == "account_token_position") {
+            } else if (name == "latency") {
+                e.latency = Some(serviceLatency(m.valueAt(k))?);
+                if (kindSeen && !e.service) {
+                    return Err(configError("Detected latency directive on non-service", "", ""));
+                }
+            } else if (name == "account_token_position") {
                 return Err(configError("export '", m.keyAt(k), "' is not supported yet"));
             } else if (!m.usedAt(k)) {
                 return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
@@ -2760,6 +2767,9 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
         if (responseSeen && !e.service) {
             return Err(configError("Detected response directive on non-service", "", ""));
         }
+        if (e.latency.isSome() && !e.service) {
+            return Err(configError("Detected latency directive on non-service", "", ""));
+        }
         if (traceSeen && !e.service) {
             return Err(configError("Detected allow_trace directive on non-service", "", ""));
         }
@@ -2769,6 +2779,128 @@ fn exports(v: borrow ConfValue, account: u32, links: borrow mut Links) -> Result
     }
     return Ok();
 }
+
+/// parseServiceLatency: the results subject, or a map with it and the sampling (a number, a percentage, or
+/// "headers").
+fn serviceLatency(v: borrow ConfValue) -> Result<ExportLatency, ConfError> {
+    var l = ExportLatency { sampling: 100, results: String.create(), service: String.create() };
+    match (v) {
+        ConfValue.Str(s) => { l.results = ownText(s.view()); }
+        ConfValue.Map(m) => {
+            var subjectSeen = false;
+            for (k in 0..m.length()) {
+                if (m.keyAt(k) != "sampling") {
+                    continue;
+                }
+                var headers = false;
+                var sample: i64 = 0;
+                match (m.valueAt(k)) {
+                    ConfValue.Int(n) => { sample = *n; }
+                    ConfValue.Str(s) => {
+                        let text = s.view();
+                        if (lowerKey(text.trim()).view() == "headers") {
+                            headers = true;
+                        } else {
+                            let digits = if (text.endsWith("%")) text.slice(0, text.length() - 1) else text;
+                            sample = match (goAtoi(digits)) {
+                                Some(n) => n,
+                                null => {
+                                    return Err(error4(
+                                        "Failed to parse latency sample: strconv.Atoi: parsing ",
+                                        q(digits).view(),
+                                        if (atoiDigits(digits)) ": value out of range" else ": invalid syntax",
+                                        "",
+                                    ));
+                                }
+                            };
+                        }
+                    }
+                    other => {
+                        return Err(configError(
+                            "Expected latency sample to be a string or map/struct, got ",
+                            goType(other),
+                            "",
+                        ));
+                    }
+                }
+                if (!headers && (sample < 1 || sample > 100)) {
+                    return Err(configError("bad sampling percentage, should be 1-100", "", ""));
+                }
+                l.sampling = sample;
+            }
+            for (k in 0..m.length()) {
+                if (m.keyAt(k) != "subject") {
+                    continue;
+                }
+                subjectSeen = true;
+                match (m.valueAt(k)) {
+                    ConfValue.Str(s) => { l.results = ownText(s.view()); }
+                    // nats-server names the type of the string it failed to fill.
+                    _ => { return Err(configError("Expected latency subject to be a string, got string", "", "")); }
+                }
+            }
+            if (!subjectSeen) {
+                return Err(configError("Latency subject required, but missing", "", ""));
+            }
+        }
+        _ => {
+            return Err(configError("Expected latency entry to be a map/struct or string, got ", goType(v), ""));
+        }
+    }
+    return Ok(l);
+}
+
+/// Whether strconv.Atoi's syntax is right: an optional sign and digits.
+fn atoiDigits(text: StringView) -> bool {
+    let b = text.bytes();
+    let from: usize = if (b.length > 0 && (b[0] == 43u8 || b[0] == 45u8)) 1 else 0;
+    for (i in from..b.length) {
+        if (b[i] < 48u8 || b[i] > 57u8) {
+            return false;
+        }
+    }
+    return b.length > from;
+}
+
+/// TrackServiceExportWithSampling's checks on an export's latency, in the order nats-server makes them.
+fn latencyError(
+    e: borrow ExportEntry,
+    l: borrow ExportLatency,
+    options: borrow ServerOptions,
+) -> ConfError? {
+    let reason = if (options.noSystemAccount) {
+        return Some(error4(
+            "Error adding service latency sampling for ",
+            q(e.subject.view()).view(),
+            ": system account not setup",
+            "",
+        ));
+    } else if (!latencyResultsValid(l.results.view()) || exportsService(
+        borrow options.auth.imports.exports,
+        e.account,
+        l.results.view(),
+    )) "invalid publish subject" else match (e.responseType) {
+        ResponseType.Singleton => "",
+        _ => "bad service response type",
+    };
+    if (reason == "") {
+        return null;
+    }
+    var text = q(e.subject.view());
+    let _ = text.append(" on subject ");
+    let _ = text.append(q(l.results.view()).view());
+    return Some(error4("Error adding service latency sampling for ", text.view(), ": ", reason));
+}
+
+/// The export's latency with its own subject, as the exports and their imports keep it.
+fn exportLatency(e: borrow ExportEntry) -> ExportLatency? => match (borrow e.latency) {
+    Some(l) => Some(ExportLatency {
+        sampling: l.sampling,
+        results: ownText(l.results.view()),
+        service: ownText(e.subject.view()),
+    }),
+    null => null,
+};
 
 /// parseAccount: an import's {account, subject}.
 fn importSource(v: borrow ConfValue, service: bool, e: borrow mut ImportEntry) -> Result<void, ConfError> {
@@ -2993,9 +3125,20 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
             responseType: e.responseType,
             accounts: accounts,
             allowTrace: e.allowTrace,
+            thresholdMs: e.thresholdMs,
+            latency: exportLatency(e),
         });
         if (!pushed.isOk()) {
             return Err(configError("out of memory", "", ""));
+        }
+        match (borrow e.latency) {
+            Some(l) => {
+                match (latencyError(e, l, options)) {
+                    Some(problem) => { return Err(problem); }
+                    null => {}
+                }
+            }
+            null => {}
         }
     }
     for (i in 0..links.imports.length) {
@@ -3059,6 +3202,7 @@ fn resolveLinks(links: borrow Links, options: borrow mut ServerOptions) -> Resul
                 share: false,
                 expires: 0,
                 allowTrace: links.exports[export].allowTrace,
+                latency: exportLatency(borrow links.exports[export]),
             });
             if (!pushed.isOk()) {
                 return Err(configError("out of memory", "", ""));

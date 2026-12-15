@@ -1,0 +1,408 @@
+// Service latency tracking (PLAN.md, "After 1.0", step 72): an export's `latency`, as server/accounts.go measures it.
+//
+// - **Sampling** (shouldSample): every request, a share of them, or those whose tracing headers ask for it (Uber,
+//   Zipkin's B3 in its two forms, W3C's traceparent); the headers that asked go with the measurement.
+// - **The measurement** (ServiceLatency) is published in the exporting account on the export's results subject: the
+//   requester's and the responder's round trips, the service's time and the server's own.
+// - **Across servers** the responder's server measures too (M2) and sends it to the requester's server on
+//   `$SYS.LATENCY.M2.<node>`, the node being in the request's reply subject, `_R_.<account>.<id>.<node>.T`.
+
+/// A service export's latency tracking.
+public struct ExportLatency {
+    /// 1 to 100 percent; 0: the requests whose headers ask for it.
+    public sampling: i64;
+    /// The subject the measurements are published on, in the exporting account.
+    public results: String;
+    /// The export's own subject: one response timer serves each export.
+    public service: String;
+
+    public fn copy(borrow this) -> Result<ExportLatency, AllocError> {
+        var results = String.create();
+        results.append(this.results.view())?;
+        var service = String.create();
+        service.append(this.service.view())?;
+        return Ok(ExportLatency { sampling: this.sampling, results: results, service: service });
+    }
+}
+
+public fn copyLatency(l: borrow ExportLatency?) -> Result<ExportLatency?, AllocError> {
+    match (l) {
+        Some(x) => { return Ok(Some(x.copy()?)); }
+        null => { return Ok(null); }
+    }
+}
+
+/// ServiceLatencyType.
+public const LATENCY_TYPE: StringView = "io.nats.server.metric.v1.service_latency";
+
+/// The end of a tracked reply (isTrackedReply).
+const TRACKED_SUFFIX: StringView = ".T";
+
+/// isTrackedReply.
+public fn isTrackedReply(reply: Slice<u8>) -> bool =>
+    reply.length > 4 && reply[reply.length - 2..reply.length] == TRACKED_SUFFIX.bytes();
+
+/// remoteLatencySubjectForResponse: $SYS.LATENCY.M2. and the token before the last of a tracked reply.
+public fn remoteLatencySubject(reply: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend("$SYS.LATENCY.M2.".bytes())?;
+    let end = reply.length - 2;
+    var start = end;
+    while (start > 0 && reply[start - 1] != 46u8) {
+        start -= 1;
+    }
+    out.extend(reply[start..end])?;
+    return Ok(out);
+}
+
+/// A ServiceLatency: times in nanoseconds, clients and headers as their JSON (empty: left out).
+public struct LatencyMetric {
+    /// The event's id and time; an M2 has neither, nor a type.
+    public id: Vector<u8>;
+    public timeNs: u64;
+    public status: u64;
+    public requestor: Vector<u8>;
+    public responder: Vector<u8>;
+    public responderRtt: i64;
+    public headers: Vector<u8>;
+    public startNs: u64;
+    public service: i64;
+    public system: i64;
+    public total: i64;
+
+    /// merge: M1's total and the M2's service time are right; the system's time is worked out from them.
+    public fn merge(borrow mut this, m2: borrow LatencyMetric) -> Result<void, AllocError> {
+        this.system = this.service - (m2.service + m2.responderRtt);
+        this.service = m2.service;
+        this.responder.clear();
+        this.responder.extend(m2.responder.view())?;
+        this.sanitize();
+        return Ok();
+    }
+
+    /// sanitizeLatencyMetric: the round trips are estimates, so the differences may come out below zero.
+    public fn sanitize(borrow mut this) {
+        if (this.service < 0) {
+            this.service = 0;
+        }
+        if (this.system < 0) {
+            this.system = 0;
+        }
+    }
+
+    public fn json(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        out.extend("{\"type\":".bytes())?;
+        let typed = this.id.length > 0;
+        jsonText(mut out, if (typed) LATENCY_TYPE.bytes() else "".bytes())?;
+        jsonKey(mut out, "id", false)?;
+        jsonText(mut out, this.id.view())?;
+        jsonKey(mut out, "timestamp", false)?;
+        if (typed) {
+            let at = formatTime(this.timeNs);
+            jsonText(mut out, at.view().bytes())?;
+        } else {
+            jsonText(mut out, "0001-01-01T00:00:00Z".bytes())?;
+        }
+        jsonKey(mut out, "status", false)?;
+        jsonNumber(mut out, this.status)?;
+        let description = statusText(this.status);
+        if (description.length() > 0) {
+            jsonKey(mut out, "description", false)?;
+            jsonText(mut out, description.bytes())?;
+        }
+        if (this.requestor.length > 0) {
+            jsonKey(mut out, "requestor", false)?;
+            out.extend(this.requestor.view())?;
+        }
+        if (this.responder.length > 0) {
+            jsonKey(mut out, "responder", false)?;
+            out.extend(this.responder.view())?;
+        }
+        if (this.headers.length > 0) {
+            jsonKey(mut out, "header", false)?;
+            out.extend(this.headers.view())?;
+        }
+        jsonKey(mut out, "start", false)?;
+        let start = formatTime(this.startNs);
+        jsonText(mut out, start.view().bytes())?;
+        jsonKey(mut out, "service", false)?;
+        signedNumber(mut out, this.service)?;
+        jsonKey(mut out, "system", false)?;
+        signedNumber(mut out, this.system)?;
+        jsonKey(mut out, "total", false)?;
+        signedNumber(mut out, this.total)?;
+        out.push(125u8)?;
+        return Ok();
+    }
+}
+
+/// The description nats-server gives a status that is not a success.
+fn statusText(status: u64) -> StringView => if (status == 400) "Bad Request" else if (status == 408) "Request Timeout"
+    else if (status == 503) "Service Unavailable" else if (status == 504) "Service Timeout" else "";
+
+public fn emptyMetric() -> LatencyMetric => LatencyMetric {
+    id: Vector<u8>.create(),
+    timeNs: 0,
+    status: 0,
+    requestor: Vector<u8>.create(),
+    responder: Vector<u8>.create(),
+    responderRtt: 0,
+    headers: Vector<u8>.create(),
+    startNs: 0,
+    service: 0,
+    system: 0,
+    total: 0,
+};
+
+fn signedNumber(out: borrow mut Vector<u8>, n: i64) -> Result<void, AllocError> {
+    if (n < 0) {
+        out.push(45u8)?;
+        return jsonNumber(mut out, truncate<u64>(0 - n));
+    }
+    return jsonNumber(mut out, truncate<u64>(n));
+}
+
+/// shouldSample: null when the request is not measured, else the headers that asked for it as JSON (empty when it
+/// was the sampling). `hdr` is the message's header, empty for none.
+public fn latencySample(sampling: i64, hdr: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    let none: Vector<u8> = Vector<u8>.create();
+    if (sampling < 0) {
+        return Ok(null);
+    }
+    if (sampling >= 100 || (sampling > 0 && traceSampled(sampling))) {
+        return Ok(Some(none));
+    }
+    let pairs = match (mimeHeader(hdr)?) {
+        Some(p) => p,
+        null => { return Ok(null); }
+    };
+    match (firstValue(borrow pairs, "Uber-Trace-Id")) {
+        Some(id) => {
+            if (id.length > 0) {
+                return if (uberSampled(id)) pickHeaders(borrow pairs, ["Uber-Trace-Id"][..], "Uberctx-") else Ok(null);
+            }
+        }
+        null => {}
+    }
+    let b3 = ["X-B3-Sampled", "X-B3-Traceid", "X-B3-Parentspanid", "X-B3-Spanid"];
+    match (firstValue(borrow pairs, "X-B3-Sampled")) {
+        Some(v) => {
+            if (v == "1".bytes()) {
+                return pickHeaders(borrow pairs, b3[..], "");
+            }
+            if (v == "0".bytes()) {
+                return Ok(null);
+            }
+        }
+        null => {}
+    }
+    if (firstValue(borrow pairs, "X-B3-Traceid").isSome()) {
+        return pickHeaders(borrow pairs, b3[..], "");
+    }
+    match (firstValue(borrow pairs, "B3")) {
+        Some(v) => {
+            // Denied by a third part of "0", or a value of "0" alone.
+            var part: usize = 0;
+            var start: usize = 0;
+            var third = false;
+            for (i in 0..v.length + 1) {
+                if (i == v.length || v[i] == 45u8) {
+                    if (part == 2 && v[start..i] == "0".bytes()) {
+                        third = true;
+                    }
+                    part += 1;
+                    start = i + 1;
+                }
+            }
+            if (third || v == "0".bytes()) {
+                return Ok(null);
+            }
+            return pickHeaders(borrow pairs, ["B3"][..], "");
+        }
+        null => {}
+    }
+    match (firstValue(borrow pairs, "Traceparent")) {
+        Some(v) => {
+            if (sampledParent(v)) {
+                return pickHeaders(borrow pairs, ["Traceparent", "Tracestate"][..], "");
+            }
+        }
+        null => {}
+    }
+    return Ok(null);
+}
+
+/// Uber-Trace-Id's flags: four parts split on ':', the last one or two hexadecimal digits, odd.
+fn uberSampled(id: Slice<u8>) -> bool {
+    var parts: u32 = 1;
+    var last: usize = 0;
+    for (i in 0..id.length) {
+        if (id[i] == 58u8) {
+            parts += 1;
+            last = i + 1;
+        }
+    }
+    let flags = id[last..id.length];
+    if (parts != 4 || flags.length == 0 || flags.length > 2) {
+        return false;
+    }
+    var value: u8 = 0;
+    for (i in 0..flags.length) {
+        let c = flags[i];
+        if (c >= 48u8 && c <= 57u8) {
+            value = c - 48u8;
+        } else if (c >= 97u8 && c <= 102u8) {
+            value = c - 87u8;
+        } else if (c >= 65u8 && c <= 70u8) {
+            value = c - 55u8;
+        } else {
+            return false;
+        }
+    }
+    return value % 2 == 1;
+}
+
+fn firstValue<region r>(pairs: borrow(r) Vector<HeaderValue>, key: StringView) -> Slice<r, u8>? {
+    for (i in 0..pairs.length) {
+        if (pairs[i].key.view() == key.bytes()) {
+            return pairs[i].value.view();
+        }
+    }
+    return null;
+}
+
+/// The headers named, and those that begin with `prefix` unless it is empty, as http.Header's JSON.
+fn pickHeaders(
+    pairs: borrow Vector<HeaderValue>,
+    keys: Slice<StringView>,
+    prefix: StringView,
+) -> Result<Vector<u8>?, AllocError> {
+    var picked = Vector<HeaderValue>.create();
+    for (i in 0..pairs.length) {
+        let key = pairs[i].key.view();
+        var wanted = prefix.length() > 0 && key.length >= prefix.length() && key[0..prefix.length()] == prefix.bytes();
+        for (k in 0..keys.length) {
+            wanted = wanted || key == keys[k].bytes();
+        }
+        if (wanted) {
+            var p = HeaderValue { key: Vector<u8>.create(), value: Vector<u8>.create() };
+            p.key.extend(key)?;
+            p.value.extend(pairs[i].value.view())?;
+            picked.push(p)?;
+        }
+    }
+    var out = Vector<u8>.create();
+    headerJson(mut out, borrow picked)?;
+    return Ok(Some(out));
+}
+
+/// parseState.getHeader: textproto's ReadMIMEHeader after the version line, keys in their canonical form; null when
+/// there is no header or it does not parse.
+fn mimeHeader(hdr: Slice<u8>) -> Result<Vector<HeaderValue>?, AllocError> {
+    var at: usize = 0;
+    while (at < hdr.length && hdr[at] != 10u8) {
+        at += 1;
+    }
+    at += 1;
+    var pairs = Vector<HeaderValue>.create();
+    while (at < hdr.length) {
+        var end = at;
+        while (end < hdr.length && hdr[end] != 10u8) {
+            end += 1;
+        }
+        let stop = if (end > at && hdr[end - 1] == 13u8) end - 1 else end;
+        let line = hdr[at..stop];
+        at = end + 1;
+        if (line.length == 0) {
+            break;
+        }
+        if (line[0] == 32u8 || line[0] == 9u8) {
+            // A continued line: one space and its text; a first line cannot be one.
+            if (pairs.length == 0) {
+                return Ok(null);
+            }
+            let last = pairs.length - 1;
+            pairs[last].value.push(32u8)?;
+            pairs[last].value.extend(trimmed(line))?;
+            continue;
+        }
+        var colon = line.length;
+        for (i in 0..line.length) {
+            if (line[i] == 58u8) {
+                colon = i;
+                break;
+            }
+        }
+        if (colon == line.length) {
+            return Ok(null);
+        }
+        var p = HeaderValue { key: Vector<u8>.create(), value: Vector<u8>.create() };
+        if (!canonicalKey(line[0..colon], mut p.key)?) {
+            return Ok(null);
+        }
+        let value = trimmed(line[colon + 1..line.length]);
+        for (i in 0..value.length) {
+            if ((value[i] < 32u8 && value[i] != 9u8) || value[i] == 127u8) {
+                return Ok(null);
+            }
+        }
+        p.value.extend(value)?;
+        if (p.key.length > 0) {
+            pairs.push(p)?;
+        }
+    }
+    return Ok(Some(pairs));
+}
+
+/// textproto's canonicalMIMEHeaderKey: a capital at the start and after each '-', small letters elsewhere; a key
+/// with a space stays as written, and any other character that is not a token's is refused (false).
+fn canonicalKey(key: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, AllocError> {
+    var spaced = false;
+    for (i in 0..key.length) {
+        let c = key[i];
+        if (c == 32u8) {
+            spaced = true;
+            continue;
+        }
+        let letter = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+        var mark = false;
+        for (m in "!#$%&'*+-.^_`|~".bytes()) {
+            mark = mark || m == c;
+        }
+        if (!letter && !mark) {
+            return Ok(false);
+        }
+    }
+    if (spaced) {
+        out.extend(key)?;
+        return Ok(true);
+    }
+    var upper = true;
+    for (i in 0..key.length) {
+        var c = key[i];
+        if (upper && c >= 97u8 && c <= 122u8) {
+            c -= 32u8;
+        } else if (!upper && c >= 65u8 && c <= 90u8) {
+            c += 32u8;
+        }
+        out.push(c)?;
+        upper = c == 45u8;
+    }
+    return Ok(true);
+}
+
+/// IsValidPublishSubject, for a results subject.
+public fn latencyResultsValid(results: StringView) -> bool =>
+    isValidSubject(results.bytes()) && !hasWildcard(results.bytes());
+
+/// Account.IsExportService: whether one of the account's service exports so far takes the subject in, so that
+/// measurements published there would be requests.
+public fn exportsService(exports: borrow Vector<ExportInfo>, account: u32, subject: StringView) -> bool {
+    for (i in 0..exports.length) {
+        let e = borrow exports[i];
+        if (e.account == account && e.service && isSubset(subject.bytes(), e.subject.view().bytes())) {
+            return true;
+        }
+    }
+    return false;
+}

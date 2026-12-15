@@ -5786,6 +5786,40 @@ check and fmt. Conformance: 16 suites differing 0; `user` differed in some runs 
 the late one, on a machine at a load of 380 (its logins are bcrypt's). A late publish to a finished trace's `_R_.`
 subject reaches no one on either server, on one server and across a route.
 
+**Step 72: export latency (item 12).** A service export's `latency` was refused in a config, and in an account JWT
+it was ignored without a word: the refusal looked for `latency`, but the claim is `service_latency`.
+- `latency.cee`: shouldSample (a percentage, or the Uber, B3 and traceparent headers), the ServiceLatency JSON, and
+  the merge of two servers' halves. The config is read as parseServiceLatency does, the claim is checked as
+  ServiceLatency.Validate does, and both as TrackServiceExportWithSampling. /accountz shows it on exports and imports.
+- A sampled request's `_R_.` reply ends in the requester's server and `.T`. The requester's server measures the
+  first response (M1); when the responder is on another server, that one sends its half on
+  `$SYS.LATENCY.M2.<node>`. Failures: 400 without a reply, 408 when the reply's interest goes, 503 undelivered, 504
+  at the threshold, from one timer per export. A response's own reply is tracked too, but times out without a word.
+
+Found on the way, and now as nats-server:
+- **Times:** connection times (`start`, `stop`, `last_activity`) are in the local zone, but for leaf nodes' and
+  websocket clients' `start` and the `last_activity` a CONNECT sets. They were all UTC. `last_activity` also moves
+  with deliveries, and no longer with a PONG.
+- **Reserved replies:** a client's publish with a reply in `_R_.`, `$JS.`, `_GR_.` or `$GR.` gets `Permissions
+  Violation for Publish with Reply of "..."` and is dropped. A response, or a leaf's message without a reply, no
+  longer makes a JetStream request through an import under another name (isJSAliasRequestOnBehalf).
+- **Service imports** are not applied to what a route or gateway brings: the publisher's server has done it. A
+  second server with the same import answered the request again.
+- **Leaf nodes:** a Nats-Request-Info a leaf sends names the account the leaf is bound to, a request's own header of
+  that name is replaced, and links have a round trip (from the PONG, and for s2_auto leaf nodes from the start), in
+  /routez, /leafz and /gatewayz too. CONNZ over the system account lists leaf nodes, and MQTT and websocket types.
+
+Not done: /accountz's `responses` map. Measurements sampled below 100% are random and are not compared.
+
+**Checked** against nats-server, all the same: `release/latency.py` (18 cases on one server; 7 across a route, a
+gateway and a leaf node, also with nats-server on either side), `release/latencycfg.py` (43 configs),
+`release/jwtlatency.py` (5 cases with nsc's JWTs), `release/reserved.py` (26 cases) and `release/timezones.py` (the
+zone of every time in the monitoring endpoints and events). The
+message tracing probes, `routez.sh`, `leafz.sh`, `gatewayz.sh`, `conferr.py`, the unit tests (308), plain and under
+the alloc sweep, check and fmt. Conformance: all 17 suite runs differing 0, `user` too, which had differed at times in
+step 71d. One case varies: in `msgtrace_links.py`'s "gateway: allow_trace service import", two nats-servers gave the
+second server's trace event in 2 of 5 repeats; two nats-ceesafe servers gave it in all 5.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -10,8 +10,10 @@
 //   subject, within its times and not revoked by the export.
 // - **An import** that is not authorized, or whose subjects do not map, is left out (nats-server logs it and goes
 //   on). An activation's expiry is kept with the import, which ends with it.
-// - **Features this server does not have** make the config fail: external authorization, message tracing, latency
-//   tracking, and `$n` references in an import's local subject.
+// - **An export's latency tracking** (service_latency) is left out, as TrackServiceExportWithSampling refuses it, when
+//   its results would reach one of the account's own services or the service answers more than once.
+// - **Features this server does not have** make the config fail: external authorization, and account scoped mapping
+//   functions in an import.
 // - **Subject mappings** (jwt's Mapping) are read into the account's mappings; Mapping.Validate's problems make the
 //   account invalid.
 
@@ -455,6 +457,18 @@ fn linkDecodes(item: borrow JsonValue) -> bool {
             null => {}
         }
     }
+    match (item.get("service_latency")) {
+        Some(l) => {
+            let results = match (l.get("results")) {
+                Some(r) => r.isNull() || r.asStr().isSome(),
+                null => true,
+            };
+            if (!l.isNull() && (l.asObject().isNull() || jwtSampling(l).isNull() || !results)) {
+                return false;
+            }
+        }
+        null => {}
+    }
     let flags = ["token_req", "share", "allow_trace"];
     for (k in 0..flags.length) {
         match (item.get(flags[k])) {
@@ -604,15 +618,24 @@ public fn accountJwtValid(key: StringView, nats: borrow JsonValue) -> Result<boo
         let kind = claimText(e, CK_TYPE);
         let subject = claimText(e, CK_SUBJECT);
         let responseType = claimText(e, CK_RESPONSE_TYPE);
-        if (present(e.get("latency"))) {
-            return Err(unsupported("latency tracking of exports", key));
-        }
         valid = valid && (kind == "stream" || kind == "service");
         if (kind == "service") {
             valid = valid && (responseType == "" || responseType == "Singleton" || responseType == "Stream" ||
                 responseType == "Chunked");
         } else {
             valid = valid && responseType == "" && !claimFlag(e, "allow_trace");
+        }
+        match (e.get("service_latency")) {
+            Some(l) => {
+                if (!l.isNull()) {
+                    // ServiceLatency.Validate.
+                    let sampling = jwtSampling(l) ?? -1;
+                    let results = latencyResults(l);
+                    valid = valid && kind == "service" && sampling >= 0 && sampling <= 100 && !jwtSubjectBad(results) &&
+                        !jwtHasWildcards(results);
+                }
+            }
+            null => {}
         }
         let threshold = claimInt(e, "response_threshold");
         valid = valid && threshold >= 0 && !(threshold > 0 && kind != "service");
@@ -685,6 +708,20 @@ public fn accountJwtValid(key: StringView, nats: borrow JsonValue) -> Result<boo
     return Ok(valid);
 }
 
+fn latencyResults(l: borrow JsonValue) -> StringView => match (l.get("results")) {
+    Some(v) => v.asStr() ?? "",
+    null => "",
+};
+
+/// jwt's SamplingRate: a whole number or "headers" (0, as a missing one is); null when it does not decode.
+fn jwtSampling(l: borrow JsonValue) -> i64? => match (l.get("sampling")) {
+    Some(v) => if (v.isNull()) Some(0i64) else if (v.asStr().isSome()) (if (lowerEquals(
+        (v.asStr() ?? "").bytes(),
+        "headers",
+    )) Some(0i64) else null) else v.asI64(),
+    null => Some(0i64),
+};
+
 /// An export from an account JWT, with what authorizing an import needs.
 struct JwtExport {
     account: u32;
@@ -699,6 +736,7 @@ struct JwtExport {
     thresholdMs: u64;
     /// allow_trace (a service export's).
     allowTrace: bool;
+    latency: ExportLatency?;
 }
 
 /// isRevoked: the key, or "*", revoked at or after the activation was issued.
@@ -851,6 +889,11 @@ fn validJwtAccount(auth: borrow AuthConfig, key: StringView) -> u32? {
     return null;
 }
 
+fn linkLatency(l: borrow ExportLatency) -> Result<ExportLatency?, ConfError> => match (l.copy()) {
+    Ok(c) => Ok(Some(c)),
+    Err(_) => Err(ConfError { message: linkOutOfMemory(), noFile: false }),
+};
+
 /// updateAccountClaimsWithRefresh's exports and imports for every valid account: `claims[i]` is the JWT of account
 /// i + 1 (account 0 is $G).
 public fn resolveJwtLinks(
@@ -895,6 +938,7 @@ public fn resolveJwtLinks(
                 responseType: responseTypeOf(claimText(e, CK_RESPONSE_TYPE)),
                 thresholdMs: RESPONSE_THRESHOLD_MS,
                 allowTrace: claimFlag(e, "allow_trace"),
+                latency: null,
             };
             let threshold = claimInt(e, "response_threshold");
             if (threshold > 0) {
@@ -921,7 +965,34 @@ public fn resolveJwtLinks(
                 responseType: x.responseType,
                 accounts: Vector<String>.create(),
                 allowTrace: x.allowTrace,
+                thresholdMs: x.thresholdMs,
+                latency: null,
             }))?;
+            // TrackServiceExportWithSampling, after the export is added: a latency it refuses is left out.
+            match (e.get("service_latency")) {
+                Some(l) => {
+                    let results = latencyResults(l);
+                    let single = match (x.responseType) {
+                        ResponseType.Singleton => true,
+                        _ => false,
+                    };
+                    if (!l.isNull() && x.service && single && latencyResultsValid(results) && !exportsService(
+                        borrow auth.imports.exports,
+                        account,
+                        results,
+                    )) {
+                        let made = ExportLatency {
+                            sampling: jwtSampling(l) ?? 0,
+                            results: linkText(results)?,
+                            service: linkText(x.subject.view())?,
+                        };
+                        let last = auth.imports.exports.length - 1;
+                        auth.imports.exports[last].latency = linkLatency(borrow made)?;
+                        x.latency = Some(made);
+                    }
+                }
+                null => {}
+            }
             linkPushed(exports.push(x))?;
         }
     }
@@ -1000,6 +1071,10 @@ public fn resolveJwtLinks(
                     share: claimFlag(i, "share"),
                     expires: approval.expires,
                     allowTrace: e.allowTrace,
+                    latency: match (borrow e.latency) {
+                        Some(l) => linkLatency(l)?,
+                        null => null,
+                    },
                 }))?;
             } else {
                 // AddMappedStreamImportWithClaim with the local subject, else AddStreamImportWithClaim with "to"

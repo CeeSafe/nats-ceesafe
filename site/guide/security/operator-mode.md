@@ -313,7 +313,7 @@ What the server reads from an account JWT:
 - **Tags** and the account's name, for scoped signing key templates.
 
 An import's local subject may name the subject's wildcards with `$n` references, as in a configuration file. An
-account JWT with external authorization (auth callout), message tracing, latency tracking on an export, or an
+account JWT with external authorization (auth callout), or an
 account scoped function (`{{account-hash()}}` and its kin) in an import, is not supported. With a MEMORY resolver the server refuses to start
 (`account JWT <key>: external authorizations are not supported yet`); with a directory resolver the account
 cannot be used, and a claims update is answered with `jwt validation failed`.
@@ -378,7 +378,7 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 |---|---|
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
-| account JWTs with auth callout, tracing, export latency, account scoped functions in imports | refused at startup (MEMORY), or the account is unusable (directory) |
+| account JWTs with auth callout, or account scoped functions in imports | refused at startup (MEMORY), or the account is unusable (directory) |
 | users with `src` or `times` | refused at login |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |
 | a connected client's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |

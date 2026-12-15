@@ -44,7 +44,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| an export's `latency`: latency tracking | Refused |
 | an export's `account_token_position` | Refused (honoured in account JWTs) |
 | an import's `share: true` | Refused |
 | `{{account-hash()}}` and the other account scoped functions in import subjects | Refused: `account scoped mapping functions are not supported yet` |
@@ -63,7 +62,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `resolver { interval }`: periodic exchange of JWTs between servers | Accepted, no effect |
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
-| account JWTs with external authorization (auth callout), message tracing, export latency tracking, or account scoped functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
+| account JWTs with external authorization (auth callout) or account scoped functions in imports | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
 | user JWTs with `src` or `times` restrictions | Refused at login |
 | user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
@@ -152,6 +151,8 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
 | `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
+| `/accountz`'s `responses`: the reply subjects of service requests in progress | Not given |
+| `$SYS.REQ.SERVER.*.CONNZ` and `$SYS.REQ.ACCOUNT.*.CONNZ` options other than `acc` | Ignored: the open connections, by `cid` |
 
 ## Logging
 

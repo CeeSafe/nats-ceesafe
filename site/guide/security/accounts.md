@@ -111,15 +111,38 @@ accounts {
 | `accounts` | both | the accounts allowed to import it. Without it, the export is public. |
 | `response` (or `response_type`) | service | how many replies a request gets: `single` (the default), `stream` or `chunked` |
 | `threshold` (or `response_threshold`) | service | how long a reply path stays open, as a duration; the default is 2 minutes |
+| `latency` | service | where measurements of the service's answers go; see [Service latency](#service-latency) |
 
 An entry may not mix `stream` and `service`, and a response setting on a stream export is refused. `allow_trace: true`
 on a service export lets a traced request be traced on in the exporting account (on a stream export it is refused:
-`Detected allow_trace directive on non-service`). The `latency` and `account_token_position` keys are refused as not
-supported yet.
+`Detected allow_trace directive on non-service`). The `account_token_position` key is refused as not supported yet.
 
 A `single` service gets one reply per request. With `stream` or `chunked`, the replies keep flowing until the
 threshold passes. On the importing side the reply subject is rewritten to an internal `_R_.` subject and mapped back
 to the requester's own reply subject.
+
+### Service latency
+
+A service export's `latency` names a subject of the exporting account. For the requests sampled, the server publishes
+there how long the service took to answer:
+
+```
+exports: [
+  { service: "req.*", latency: lat.req }                                  # every request
+  { service: "pay", latency: { sampling: "10%", subject: lat.pay } }      # one in ten
+  { service: "bill", latency: { sampling: headers, subject: lat.bill } }  # those that ask
+]
+```
+
+`sampling` is a percentage from 1 to 100 (the default is 100), or `headers`: the requests whose tracing headers ask
+for it (`Uber-Trace-Id`, Zipkin's `X-B3-*` and `B3`, or a sampled `traceparent`), which the measurement then carries.
+
+A measurement is nats-server's `io.nats.server.metric.v1.service_latency` JSON: the requester and the responder with
+their round trips, and the `service`, `system` and `total` times in nanoseconds. The requester is named by its account
+only. A request that fails is measured too, by its `status`: 400 (sent without a reply subject), 408 (the requester
+went away), 503 (no responder) and 504 (no answer within `threshold`).
+
+The service must give a single response, and the latency subject may not be one of the account's own services.
 
 ## Imports
 
@@ -238,7 +261,7 @@ account can be changed by a reload. In operator mode, accounts change at runtime
 
 Refused at startup, with an error naming the option:
 
-- export `latency` and `account_token_position`;
+- export `account_token_position`;
 - import `share: true`;
 - `{{account-hash()}}` and the other account scoped functions in import subjects.
 

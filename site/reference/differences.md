@@ -108,7 +108,6 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **`/varz`'s `gateway.gateways`** lists each remote's configured URLs; nats-server adds the URLs the remote's
   INFO gives, in an order that varies. With a made-up cluster name that a peer's name replaces, `/varz`'s
   `cluster.name` stays the made-up one.
-- **Times are UTC** (`...Z`). nats-server writes some times, such as `/connz`'s `start`, in the server's local zone.
 - **Order of lists.** `/accountz` lists accounts, exports and imports in configuration order; nats-server's order comes
   from Go maps and varies.
 - **JWT exports in `/accountz`** are listed without their token settings.

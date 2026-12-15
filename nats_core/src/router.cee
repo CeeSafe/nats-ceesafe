@@ -49,8 +49,8 @@ public struct PermitSlot {
     public permissions: Mutex<Permissions?>;
     /// Set by the router when it refuses the connection's CONNECT (its account's connection limit).
     public refused: AtomicU64;
-    /// Publishes the router refused under allow_responses (not a reply the connection was given): their subjects,
-    /// for the reader's "Publish Violation" lines, and how many wait.
+    /// Publishes the router refused under allow_responses (not a reply the connection was given): their "Publish
+    /// Violation" lines, for the reader to log, and how many wait.
     denied: Mutex<Vector<Vector<u8>>>;
     deniedCount: AtomicU64;
 
@@ -62,8 +62,8 @@ public struct PermitSlot {
         deniedCount: AtomicU64.create(0),
     });
 
-    fn deny(borrow this, subject: Vector<u8>) {
-        var held: Vector<u8>? = subject;
+    fn deny(borrow this, line: Vector<u8>) {
+        var held: Vector<u8>? = line;
         loop {
             match (this.denied.tryLock()) {
                 Some(g) => {
@@ -377,6 +377,8 @@ public const SYS_LOG: u8 = 37;
 const DEBUG_SUBS: u8 = 38;
 const NSUBS_REQUEST: u8 = 39;
 const NSUBS_REPLY: u8 = 40;
+/// $SYS.LATENCY.M2.<node>: the responder's server's measurements (remoteLatencyUpdate).
+const REMOTE_LATENCY: u8 = 42;
 /// An internal publish in an account for the control task to trace (`ACCOUNT - <<- [PUB <subject>  <len>]` and its
 /// payload): the subject is the request's reply, the message its body.
 public const SYS_TRACE_PUB: u8 = 41;
@@ -464,8 +466,9 @@ public struct ConnOptions {
     announce: bool;
     /// A JWT user's issuer (for events), and its subscription limit (-1: the server's).
     issuerKey: String;
-    /// A JWT user's name (USER.INFO's user_name).
+    /// A JWT user's name (USER.INFO's user_name) and tags.
     userName: String;
+    userTags: Vector<String>;
     maxSubscriptions: i64;
     /// The account's connection limit (an account JWT's conn), -1 for none.
     accountConnections: i64;
@@ -483,6 +486,8 @@ public struct ConnInfo {
     public port: u16;
     public startNs: u64;
     public lastNs: u64;
+    /// last_activity is the CONNECT's, which nats-server takes in UTC (other times are local).
+    public lastUtc: bool;
     public pendingBytes: u64;
     public inMsgs: u64;
     public inBytes: u64;
@@ -528,6 +533,7 @@ public fn unregisteredInfo(
     port: port,
     startNs: startNs,
     lastNs: startNs,
+    lastUtc: leaf,
     pendingBytes: 0,
     inMsgs: 0,
     inBytes: 0,
@@ -578,6 +584,7 @@ fn copyConnInfo(c: borrow ConnInfo) -> ConnInfo {
         port: c.port,
         startNs: c.startNs,
         lastNs: c.lastNs,
+        lastUtc: c.lastUtc,
         pendingBytes: c.pendingBytes,
         inMsgs: c.inMsgs,
         inBytes: c.inBytes,
@@ -931,6 +938,9 @@ struct Conn {
     port: u16;
     startNs: u64;
     lastNs: u64;
+    lastUtc: bool;
+    /// Messages were written to it in this batch.
+    fed: bool;
     inMsgs: u64;
     inBytes: u64;
     outMsgs: u64;
@@ -959,6 +969,9 @@ struct Conn {
     log: Arc<ConnLog>?;
     issuerKey: String;
     userName: String;
+    userTags: Vector<String>;
+    /// rrTracking: the tracked requests another server sent here and this client was given, by reply subject.
+    rrTracking: HashMap<Vector<u8>, RemoteTrack>;
     /// The connection's own subscription limit (a JWT user's), -1 for none.
     maxSubs: i64;
     /// The JWT a refused CONNECT offered, for its disconnect event.
@@ -1062,6 +1075,52 @@ struct Response {
     /// A traced request's mapping for the other servers' events (traceRsis' key), kept until they have all come;
     /// 0 for a reply's.
     trace: u64;
+    /// The request's latency measurement, if it is tracked.
+    latency: LatencyTrack?;
+}
+
+/// A tracked request, kept with its response mapping (a serviceImport's rc, ts, trackingHdr, didDeliver and m1).
+struct LatencyTrack {
+    latency: ExportLatency;
+    share: bool;
+    headers: Vector<u8>;
+    /// When the request came (Unix time, nanoseconds).
+    atNs: u64;
+    /// The requester, and once it has gone, its ClientInfo and round trip.
+    requestor: u64;
+    gone: Vector<u8>;
+    goneRtt: i64;
+    /// rc: a measurement is still to be sent.
+    waiting: bool;
+    /// didDeliver: a response has come.
+    delivered: bool;
+    /// This server's half, waiting for the responder's server's, or that one, come first.
+    m1: LatencyMetric?;
+    m2: LatencyMetric?;
+    /// A response's own reply: kept in the requester's account, where no export's timer looks, so it times out
+    /// without a word.
+    chained: bool;
+}
+
+/// A remoteLatency in the making: when the request went to the client, and how long it is kept.
+struct RemoteTrack {
+    atNs: u64;
+    thresholdNs: u64;
+}
+
+/// serviceExport.rtmr: an export's response timer, set at its first response mapping and again while any are left.
+struct LatencyTimer {
+    account: u32;
+    service: Vector<u8>;
+    fireAt: u64;
+    thresholdNs: u64;
+}
+
+/// rsiReason: why a response mapping is removed.
+enum RsiReason {
+    Done,
+    NoDelivery,
+    Timeout,
 }
 
 /// Go's %q for the ASCII subjects in -ERR lines.
@@ -1273,27 +1332,116 @@ fn withRequestInfo(
     account: Slice<u8>,
     rttNs: u64,
 ) -> Result<i64, AllocError> {
-    out.clear();
-    var payload = message;
-    if (hdr > 2) {
-        // The original header without its blank line.
-        let h = truncate<usize>(hdr);
-        out.extend(message[0..h - 2])?;
-        payload = message[h..message.length];
-    } else {
-        if (hdr >= 0) {
-            payload = message[truncate<usize>(hdr)..message.length];
-        }
-        out.extend("NATS/1.0\r\n".bytes())?;
+    var info = Vector<u8>.create();
+    info.extend("{\"acc\":".bytes())?;
+    appendJsonText(mut info, account)?;
+    if (rttNs > 0) {
+        info.extend(",\"rtt\":".bytes())?;
+        appendDecimal(mut info, rttNs)?;
     }
-    out.extend("Nats-Request-Info: {\"acc\":".bytes())?;
-    appendJsonText(mut out, account)?;
-    out.extend(",\"rtt\":".bytes())?;
-    appendDecimal(mut out, rttNs)?;
-    out.extend("}\r\n\r\n".bytes())?;
-    let size = out.length;
-    out.extend(payload)?;
-    return Ok(truncate<i64>(size));
+    info.push(125u8)?;
+    return withHeader(mut out, hdr, message, "Nats-Request-Info".bytes(), info.view());
+}
+
+/// A message with its header's length.
+struct BoundMessage {
+    hdr: i64;
+    message: Vector<u8>;
+}
+
+/// bindLeafClientInfoHeader: a leaf's message whose Nats-Request-Info names another account, with the leaf's own in
+/// its place; null when there is nothing to change.
+fn bindLeafInfo(hdr: i64, message: Slice<u8>, account: Slice<u8>) -> Result<BoundMessage?, AllocError> {
+    let size = truncate<usize>(hdr);
+    if (size > message.length) {
+        return Ok(null);
+    }
+    let info = sliceHeader("Nats-Request-Info".bytes(), message[0..size]) ?? { return Ok(null); };
+    var named = Vector<u8>.create();
+    named.extend("\"acc\":".bytes())?;
+    appendJsonText(mut named, account)?;
+    let changed = replaceFirstField(info, "\"acc\":".bytes(), named.view());
+    if (changed.view() == info) {
+        return Ok(null);
+    }
+    var out = Vector<u8>.create();
+    let h = withHeader(mut out, hdr, message, "Nats-Request-Info".bytes(), changed.view())?;
+    return Ok(Some(BoundMessage { hdr: h, message: out }));
+}
+
+/// Whether a connection's time.Now() was taken in UTC: a leaf's and a websocket client's (not MQTT's).
+public fn startsUtc(leaf: bool, ws: bool, mqtt: bool) -> bool => leaf || (ws && !mqtt);
+
+/// A time as nats-server's JSON has it: in UTC or in the local zone.
+public fn zoneTime(ns: u64, utc: bool) -> String => if (utc) formatTime(ns) else formatLocalTime(ns);
+
+fn startText(c: borrow Conn) -> String => zoneTime(c.startNs, startsUtc(c.leaf, c.ws, c.mqtt));
+
+/// Whether a command is a connection's activity (c.in.msgs or c.in.subs): a message or interest.
+fn isActivity(cmd: borrow Cmd) -> bool => match (cmd) {
+    Cmd.Pub(_, _, _, _, _) => true,
+    Cmd.ResponsePub(_, _, _, _, _, _, _) => true,
+    Cmd.Dropped(_, _) => true,
+    Cmd.Sub(_, _, _, _, _, _) => true,
+    Cmd.Unsub(_, _, _) => true,
+    Cmd.RouteSub(_, _, _, _, _) => true,
+    Cmd.RouteUnsub(_, _, _, _) => true,
+    Cmd.RoutedMsg(_, _, _, _, _, _, _) => true,
+    _ => false,
+};
+
+/// jsReservedKind: a JetStream subject with an effect: an API request (of a domain too), an ack, flow control, a
+/// snapshot's or an event's.
+fn jsReserved(subject: Slice<u8>) -> bool {
+    if (!startsWith(subject, "$JS.")) {
+        return false;
+    }
+    var rest = subject[4..subject.length];
+    for (token in 0..2) {
+        var end: usize = 0;
+        while (end < rest.length && rest[end] != 46u8) {
+            end += 1;
+        }
+        let t = rest[0..end];
+        if (t == "API".bytes()) {
+            return true;
+        }
+        if (token == 0 &&
+            (t == "ACK".bytes() || t == "FC".bytes() || t == "SNAPSHOT".bytes() || t == "EVENT".bytes())) {
+            return true;
+        }
+        rest = if (end < rest.length) rest[end + 1..rest.length] else rest[end..end];
+    }
+    return false;
+}
+
+/// isReservedReply: a reply subject a client may not give: a service import's, a JetStream one or a gateway's.
+fn isReservedReply(reply: Slice<u8>) -> bool {
+    let prefixes = ["_R_.", "$JS.", "_GR_.", "$GR."];
+    for (i in 0..prefixes.length) {
+        if (reply.length > prefixes[i].length() && startsWith(reply, prefixes[i])) {
+            return true;
+        }
+    }
+    return reply == "_R_.".bytes();
+}
+
+/// replySubjectViolation's -ERR line.
+fn replyViolation(reply: Slice<u8>) -> String {
+    var text = String.create();
+    let _ = text.append("-ERR 'Permissions Violation for Publish with Reply of ");
+    quoted(mut text, reply);
+    let _ = text.append("'\r\n");
+    return text;
+}
+
+/// A publish violation's log line: `what` and the subject, quoted.
+fn violationLine(what: StringView, subject: Slice<u8>) -> Vector<u8> {
+    var line = Vector<u8>.create();
+    let _ = line.extend("Publish Violation - ".bytes());
+    let _ = line.extend(what.bytes());
+    goQuoteFull(mut line, subject);
+    return line;
 }
 
 public enum RouterError {
@@ -1394,6 +1542,11 @@ public struct Router {
     claimRequests: Vector<ClaimRequest>;
     /// Subscriber counts waiting for other servers (debugSubscribers), and the last one's number.
     nsubsAsks: Vector<NsubsAsk>;
+    /// This server's node name (the hash of its name), in tracked replies; the reply subjects tracked requests gave
+    /// (the requester's account and the subject) with the mappings to them, and the exports' response timers.
+    latencyNode: Vector<u8>;
+    latencyReplies: HashMap<Vector<u8>, Vector<RsiKey>>;
+    latencyTimers: Vector<LatencyTimer>;
     nsubsSeq: u64;
     /// Per account: the local interest the routes are told of (updateRouteSubscriptionMap), by subject, or subject
     /// and queue, with its count; the routes; and while a routed message is delivered, the queue groups it names.
@@ -1428,6 +1581,8 @@ public struct Router {
     gwPort: u16;
     gwHash: Vector<u8>;
     fromGateway: u64;
+    /// The publish in hand was let through by allow_responses alone (c.pa.respGrant).
+    respGrant: bool;
     /// This server's hash in a _GR_ reply, and the subscriptions made in the last two seconds (the gateway's rsubs:
     /// a reply that matches one is mapped to come back here).
     gwServerHash: Vector<u8>;
@@ -1635,6 +1790,9 @@ public struct Router {
             claimsServed: false,
             claimRequests: Vector<ClaimRequest>.create(),
             nsubsAsks: Vector<NsubsAsk>.create(),
+            latencyNode: Vector<u8>.create(),
+            latencyReplies: HashMap<Vector<u8>, Vector<RsiKey>>.create(),
+            latencyTimers: Vector<LatencyTimer>.create(),
             nsubsSeq: 0,
             interest: interest,
             routes: Vector<u64>.create(),
@@ -1657,6 +1815,7 @@ public struct Router {
             gwPort: 0,
             gwHash: Vector<u8>.create(),
             fromGateway: 0,
+            respGrant: false,
             gwServerHash: Vector<u8>.create(),
             recentSubs: Vector<RecentSub>.create(),
             routePerms: null,
@@ -1748,6 +1907,7 @@ public struct Router {
             Ok() => {}
             Err(_) => { return Err(RouterError.NoMemory); }
         }
+        this.latencyNode = hashSize(info.name.view().bytes(), 8);
         this.sysInfo = info;
         let out = match (Channel<Vector<u8>>.create(1)) {
             Ok(c) => c,
@@ -1819,6 +1979,12 @@ public struct Router {
             subjects.push(copyText("$SYS.SERVER.*.LAMEDUCK")).isOk() && kinds.push(REMOTE_SHUTDOWN).isOk() &&
             subjects.push(copyText("$SYS.REQ.ACCOUNT.NSUBS")).isOk() && kinds.push(NSUBS_REQUEST).isOk() &&
             subjects.push(copyText("$SYS.DEBUG.SUBSCRIBERS")).isOk() && kinds.push(DEBUG_SUBS).isOk();
+        var latency = copyText("$SYS.LATENCY.M2.");
+        let latencyMade = latency.append(StringView.fromUtf8(this.latencyNode.view()) ?? "").isOk() &&
+            subjects.push(latency).isOk() && kinds.push(REMOTE_LATENCY).isOk();
+        if (!latencyMade) {
+            return Err(RouterError.NoMemory);
+        }
         let nsubsMade = nsubsInbox.append(".NSUBS.*").isOk() && subjects.push(nsubsInbox).isOk() &&
             kinds.push(NSUBS_REPLY).isOk();
         if (!nsubsMade) {
@@ -2013,6 +2179,7 @@ public struct Router {
                     port: c.port,
                     startNs: c.startNs,
                     lastNs: c.lastNs,
+                    lastUtc: c.lastUtc,
                     pendingBytes: c.pending.get().load(),
                     inMsgs: c.inMsgs,
                     inBytes: c.inBytes,
@@ -2867,6 +3034,7 @@ public struct Router {
             }
             match (this.conns.getMut(borrow t.conn)) {
                 Some(c) => {
+                    c.fed = true;
                     c.outMsgs += 1;
                     c.outBytes += message.length as u64;
                 }
@@ -3126,6 +3294,8 @@ public struct Router {
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
                 c.route = true;
+                // An accepted route's CONNECT (processConnect).
+                c.lastUtc = !peer.didSolicit;
                 c.headers = !this.noHeaders && peer.headers;
                 c.traceable = peer.proto >= 3;
                 c.lnoc = peer.lnoc;
@@ -4072,6 +4242,7 @@ public struct Router {
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
                 c.leaf = true;
+                c.lastUtc = true;
                 c.spoke = spoke;
                 c.leafPerms = checks;
                 c.leafCluster = cluster;
@@ -4529,13 +4700,18 @@ public struct Router {
     }
 
     /// TypedEvent's type, id and timestamp, then the server; `out` is left after the server object.
-    fn eventHead(borrow mut this, out: borrow mut Vector<u8>, kind: StringView) -> Result<void, AllocError> {
+    fn eventHead(
+        borrow mut this,
+        out: borrow mut Vector<u8>,
+        kind: StringView,
+        utc: bool,
+    ) -> Result<void, AllocError> {
         out.extend("{\"type\":".bytes())?;
         jsonText(mut out, kind.bytes())?;
         out.extend(",\"id\":\"".bytes())?;
         eventId(mut out)?;
         out.extend("\",\"timestamp\":".bytes())?;
-        jsonText(mut out, formatTime(nowNs()).view().bytes())?;
+        jsonText(mut out, zoneTime(nowNs(), utc).view().bytes())?;
         out.extend(",\"server\":".bytes())?;
         this.serverInfo(mut out)?;
         return Ok();
@@ -5025,7 +5201,7 @@ public struct Router {
         let subjects = ["$SYS.SERVER.ACCOUNT.", "$SYS.ACCOUNT."];
         let tails = [".CONNS", ".SERVER.CONNS"];
         var body = Vector<u8>.create();
-        let made = this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections").isOk() &&
+        let made = this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections", true).isOk() &&
             this.accountStat(mut body, account, false).isOk() && body.push(125u8).isOk();
         if (!made) {
             return Err(RouterError.NoMemory);
@@ -5042,7 +5218,7 @@ public struct Router {
             if (i == 1) {
                 // The second carries the next sequence number, as nats-server's second message does.
                 copy.clear();
-                let again = this.eventHead(mut copy, "io.nats.server.advisory.v1.account_connections").isOk() &&
+                let again = this.eventHead(mut copy, "io.nats.server.advisory.v1.account_connections", true).isOk() &&
                     this.accountStat(mut copy, account, false).isOk() && copy.push(125u8).isOk();
                 if (!again) {
                     return Err(RouterError.NoMemory);
@@ -5061,9 +5237,10 @@ public struct Router {
         c: borrow Conn,
         user: Slice<u8>,
         stopNs: u64?,
+        stopUtc: bool,
     ) -> Result<void, AllocError> {
         out.extend("{\"start\":".bytes())?;
-        jsonText(mut out, formatTime(c.startNs).view().bytes())?;
+        jsonText(mut out, startText(c).view().bytes())?;
         jsonKey(mut out, "host", false)?;
         jsonText(mut out, c.ip.view().bytes())?;
         jsonKey(mut out, "id", false)?;
@@ -5090,7 +5267,7 @@ public struct Router {
                     jsonNumber(mut out, c.rttNs)?;
                 }
                 jsonKey(mut out, "stop", false)?;
-                jsonText(mut out, formatTime(stop).view().bytes())?;
+                jsonText(mut out, zoneTime(stop, stopUtc).view().bytes())?;
             }
             null => {}
         }
@@ -5139,7 +5316,7 @@ public struct Router {
             // JetStream) creates, the account's internal client (kind Account) deletes; neither has a host or a
             // client type. Their ids here are the account's index plus one.
             out.extend("{\"start\":".bytes())?;
-            jsonText(mut out, formatTime(c.startNs).view().bytes())?;
+            jsonText(mut out, startText(c).view().bytes())?;
             jsonKey(mut out, "id", false)?;
             jsonNumber(mut out, (account as u64) + 1)?;
             jsonKey(mut out, "acc", false)?;
@@ -5161,7 +5338,7 @@ public struct Router {
             return Ok();
         }
         out.extend("{\"start\":".bytes())?;
-        jsonText(mut out, formatTime(c.startNs).view().bytes())?;
+        jsonText(mut out, startText(c).view().bytes())?;
         jsonKey(mut out, "host", false)?;
         jsonText(mut out, c.ip.view().bytes())?;
         jsonKey(mut out, "id", false)?;
@@ -5234,14 +5411,14 @@ public struct Router {
     fn connectEvent(borrow mut this, id: u64) -> Result<void, RouterError> {
         var body = Vector<u8>.create();
         var subject = Vector<u8>.create();
-        if (!this.eventHead(mut body, "io.nats.server.advisory.v1.client_connect").isOk()) {
+        if (!this.eventHead(mut body, "io.nats.server.advisory.v1.client_connect", true).isOk()) {
             return Err(RouterError.NoMemory);
         }
         match (this.conns.get(borrow id)) {
             Some(c) => {
                 let user = Router.userOf(c);
                 let ok = body.extend(",\"client\":".bytes()).isOk() &&
-                    this.clientInfo(mut body, id, c, user.view(), null).isOk() && body.push(125u8).isOk() &&
+                    this.clientInfo(mut body, id, c, user.view(), null, false).isOk() && body.push(125u8).isOk() &&
                     subject.extend("$SYS.ACCOUNT.".bytes()).isOk() &&
                     subject.extend(this.names[c.account as usize].view().bytes()).isOk() &&
                     subject.extend(".CONNECT".bytes()).isOk();
@@ -5269,9 +5446,9 @@ public struct Router {
         var subject = Vector<u8>.create();
         let known = Router.userOf(c);
         let name = if (known.length > 0) known.view() else user;
-        let ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect").isOk() &&
+        let ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect", false).isOk() &&
             body.extend(",\"client\":".bytes()).isOk() &&
-            this.clientInfo(mut body, id, c, name, nowNs()).isOk() &&
+            this.clientInfo(mut body, id, c, name, nowNs(), false).isOk() &&
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
             body.extend(",\"reason\":".bytes()).isOk() && jsonText(mut body, closedText(reason).bytes()).isOk() &&
@@ -5295,9 +5472,9 @@ public struct Router {
             Some(info) => copyText(info.id.view()),
             null => copyText(""),
         };
-        let ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect").isOk() &&
+        let ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect", true).isOk() &&
             body.extend(",\"client\":".bytes()).isOk() &&
-            this.clientInfo(mut body, id, c, name, nowNs()).isOk() &&
+            this.clientInfo(mut body, id, c, name, nowNs(), true).isOk() &&
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
             body.extend(",\"reason\":".bytes()).isOk() &&
@@ -5333,14 +5510,21 @@ public struct Router {
         let name = if (known.length > 0) known.view() else user;
         var body = Vector<u8>.create();
         var acc = Vector<u8>.create();
-        let ok = this.clientInfo(mut info, id, c, name, nowNs()).isOk() && acc.extend("\"acc\":".bytes()).isOk() &&
+        let ok = this.clientInfo(
+            mut info,
+            id,
+            c,
+            name,
+            nowNs(),
+            true,
+        ).isOk() && acc.extend("\"acc\":".bytes()).isOk() &&
             jsonText(mut acc, this.names[target as usize].view().bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
         }
         // The event's account is the one it is sent in, which a callout's refusal changes.
         let shown = replaceFirstField(info.view(), "\"acc\":".bytes(), acc.view());
-        let made = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect").isOk() &&
+        let made = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect", true).isOk() &&
             body.extend(",\"client\":".bytes()).isOk() && body.extend(shown.view()).isOk() &&
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
@@ -5443,6 +5627,10 @@ public struct Router {
                         return Err(RouterError.NoMemory);
                     }
                     this.mqttAnswered(req.subject.view(), body);
+                    continue;
+                }
+                if (req.kind == REMOTE_LATENCY) {
+                    this.remoteLatency(req)?;
                     continue;
                 }
                 if (req.kind == NSUBS_REPLY) {
@@ -6275,7 +6463,7 @@ public struct Router {
                         return Ok(null);
                     }
                     var body = Vector<u8>.create();
-                    this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections")?;
+                    this.eventHead(mut body, "io.nats.server.advisory.v1.account_connections", true)?;
                     this.accountStat(mut body, a, false)?;
                     body.push(125u8)?;
                     return Ok(body);
@@ -6455,7 +6643,7 @@ public struct Router {
             null => 0,
         };
         out.extend("{\"start\":".bytes())?;
-        jsonText(mut out, formatTime(start).view().bytes())?;
+        jsonText(mut out, formatLocalTime(start).view().bytes())?;
         jsonKey(mut out, "cores", false)?;
         jsonNumber(mut out, Thread.cpuCount() as u64)?;
         jsonKey(mut out, "connections", false)?;
@@ -6528,6 +6716,7 @@ public struct Router {
                 k += 1;
             }
         }
+        this.latencyTick(now)?;
         if (now >= this.statszNext) {
             this.statszEvery = if (this.statszEvery * 2 > STATSZ_MAX_NS) STATSZ_MAX_NS else this.statszEvery * 2;
             this.statszNext = now + this.statszEvery;
@@ -6628,7 +6817,7 @@ public struct Router {
                 Some(a) => c.account == a,
                 null => !unknown,
             };
-            if (id != SYSTEM_CONN && inAccount && c.connected && !c.route && !c.gwIn && !c.gwOut) {
+            if (id != SYSTEM_CONN && inAccount && (c.connected || c.leaf) && !c.route && !c.gwIn && !c.gwOut) {
                 ids.push(id)?;
             }
         }
@@ -6669,7 +6858,8 @@ public struct Router {
             out.extend("{\"cid\":".bytes())?;
             jsonNumber(mut out, ids[k])?;
             out.extend(
-                (if (c.leaf) ",\"kind\":\"Leafnode\""
+                (if (c.leaf) ",\"kind\":\"Leafnode\"" else if (c.mqtt) ",\"kind\":\"Client\",\"type\":\"mqtt\""
+                    else if (c.ws) ",\"kind\":\"Client\",\"type\":\"websocket\""
                     else ",\"kind\":\"Client\",\"type\":\"nats\"").bytes(),
             )?;
             jsonKey(mut out, "ip", false)?;
@@ -6677,9 +6867,9 @@ public struct Router {
             jsonKey(mut out, "port", false)?;
             jsonNumber(mut out, c.port as u64)?;
             jsonKey(mut out, "start", false)?;
-            jsonText(mut out, formatTime(c.startNs).view().bytes())?;
+            jsonText(mut out, startText(c).view().bytes())?;
             jsonKey(mut out, "last_activity", false)?;
-            jsonText(mut out, formatTime(c.lastNs).view().bytes())?;
+            jsonText(mut out, zoneTime(c.lastNs, c.lastUtc).view().bytes())?;
             jsonKey(mut out, "rtt", false)?;
             jsonText(mut out, goDuration(c.rttNs).view().bytes())?;
             jsonKey(mut out, "uptime", false)?;
@@ -6828,10 +7018,18 @@ public struct Router {
             };
             let from = batch.from;
             var fedSomeone = false;
-            if (from != 0) {
+            // c.last moves with messages and interest, not with a PONG.
+            var active = false;
+            for (k in 0..batch.cmds.length) {
+                active = active || isActivity(borrow batch.cmds[k]);
+            }
+            if (from != 0 && active) {
                 let now = nowNs();
                 match (this.conns.getMut(borrow from)) {
-                    Some(c) => { c.lastNs = now; }
+                    Some(c) => {
+                        c.lastNs = now;
+                        c.lastUtc = false;
+                    }
                     null => {}
                 }
             }
@@ -6874,11 +7072,33 @@ public struct Router {
                     Cmd.Accounts(update) => { await this.adoptAccounts(update)?; }
                     Cmd.ResponsePub(conn, subject, reply, hdr, message, verbose, refusal) => {
                         this.traceBegin(conn)?;
-                        if (this.responseAllowed(conn, subject.view())) {
+                        let granted = this.responseAllowed(conn, subject.view());
+                        let reserved = match (borrow reply) {
+                            Some(r) => isReservedReply(r.view()),
+                            null => false,
+                        };
+                        if (granted && reserved) {
+                            // replySubjectViolation
+                            let given = match (borrow reply) {
+                                Some(r) => Router.copyOf(r.view()),
+                                null => Vector<u8>.create(),
+                            };
+                            let line = replyViolation(given.view());
+                            let l = line.view().bytes();
+                            this.traceIngressError(l[6..l.length - 3])?;
+                            this.traceEnd()?;
+                            this.sendLine(conn, l)?;
+                            match (this.conns.get(borrow conn)) {
+                                Some(c) => { c.permits.get().deny(violationLine("Reply ", given.view())); }
+                                null => {}
+                            }
+                        } else if (granted) {
                             if (verbose) {
                                 this.sendLine(conn, "+OK\r\n".bytes())?;
                             }
+                            this.respGrant = true;
                             let done = this.publish(conn, subject.view(), reply, hdr, message.view());
+                            this.respGrant = false;
                             this.traceEnd()?;
                             done?;
                             fedSomeone = true;
@@ -6892,12 +7112,19 @@ public struct Router {
                             this.sendLine(conn, refusal.view())?;
                             // pubPermissionViolation's [ERR] line, which the connection's reader writes.
                             match (this.conns.get(borrow conn)) {
-                                Some(c) => { c.permits.get().deny(subject); }
+                                Some(c) => { c.permits.get().deny(violationLine("Subject ", subject.view())); }
                                 null => {}
                             }
                         }
                     }
                     other => { this.apply(other)?; }
+                }
+            }
+            if (active) {
+                // A CONNECT in the same read set it in UTC.
+                match (this.conns.getMut(borrow from)) {
+                    Some(c) => { c.lastUtc = false; }
+                    null => {}
                 }
             }
             this.sendDeferred()?;
@@ -6940,6 +7167,8 @@ public struct Router {
                     closeReason: CLOSED_CLIENT,
                     issuerKey: String.create(),
                     userName: String.create(),
+                    userTags: Vector<String>.create(),
+                    rrTracking: HashMap<Vector<u8>, RemoteTrack>.create(),
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
                     byCallout: false,
@@ -6980,6 +7209,8 @@ public struct Router {
                     port: handle.port,
                     startNs: handle.startNs,
                     lastNs: handle.startNs,
+                    lastUtc: handle.ws && !handle.mqtt,
+                    fed: false,
                     inMsgs: 0,
                     inBytes: 0,
                     outMsgs: 0,
@@ -7039,8 +7270,12 @@ public struct Router {
                         c.credentials = o.credentials;
                         c.permissions = o.permissions;
                         c.connected = true;
+                        // processConnect: c.last = time.Now().UTC()
+                        c.lastNs = nowNs();
+                        c.lastUtc = true;
                         c.issuerKey = o.issuerKey;
                         c.userName = o.userName;
+                        c.userTags = o.userTags;
                         c.maxSubs = o.maxSubscriptions;
                         c.protocol = o.protocol;
                         c.byCallout = o.byCallout;
@@ -7482,6 +7717,23 @@ public struct Router {
                             this.trace = null;
                             return Ok();
                         }
+                        // bindLeafClientInfoHeader: a leaf speaks only for the account it is bound to.
+                        var bound: Vector<u8>? = null;
+                        var boundHdr = hdr;
+                        if (leaf && reply.isSome() && hdr > 0 && a != this.system) {
+                            match (bindLeafInfo(hdr, message.view(), this.names[a as usize].view().bytes())) {
+                                Ok(Some(b)) => {
+                                    boundHdr = b.hdr;
+                                    bound = b.message;
+                                }
+                                Ok(null) => {}
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            }
+                        }
+                        let body = match (borrow bound) {
+                            Some(b) => b.view(),
+                            null => message.view(),
+                        };
                         this.fromRoute = !leaf && !gw;
                         this.fromLeaf = if (leaf) id else 0;
                         this.fromGateway = if (gw) id else 0;
@@ -7544,7 +7796,7 @@ public struct Router {
                             null => false,
                         };
                         let done = match (elsewhere) {
-                            Some(route) => this.forwardTo(route, a, s, reply, hdr, message.view()),
+                            Some(route) => this.forwardTo(route, a, s, reply, boundHdr, body),
                             null => {
                                 if (split) {
                                     this.deliverAs = jsDeliver;
@@ -7553,8 +7805,8 @@ public struct Router {
                                         a,
                                         s,
                                         Some(jsAck),
-                                        hdr,
-                                        message.view(),
+                                        boundHdr,
+                                        body,
                                     );
                                     this.deliverAs = Vector<u8>.create();
                                     sent
@@ -7564,8 +7816,8 @@ public struct Router {
                                         a,
                                         if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
                                         reply,
-                                        hdr,
-                                        message.view(),
+                                        boundHdr,
+                                        body,
                                     )
                                 }
                             }
@@ -7909,8 +8161,16 @@ public struct Router {
             null => {}
         }
         let shadows = replace(mut ending.shadows, Vector<u32>.create());
+        let endedAccount = ending.account;
+        let endedSubject = if (this.latencyReplies.length() > 0) Router.copyOf(ending.subject.view())
+            else Vector<u8>.create();
         for (i in 0..shadows.length) {
             this.endSubscription(shadows[i]);
+        }
+        // unsubscribe's checkForReverseEntry: routes' and gateways' interest does not go through it.
+        let linked = (this.connKind(conn) & CONN_ROUTE) != 0 || this.isGateway(conn);
+        if (endedSubject.length > 0 && !linked) {
+            this.latencyInterestGone(endedAccount, endedSubject.view());
         }
     }
 
@@ -7932,6 +8192,7 @@ public struct Router {
         for (i in 0..slots.length) {
             this.endSubscription(slots[i]);
         }
+        this.latencyRequestorGone(id);
         match (this.conns.remove(borrow id)) {
             Some(c) => {
                 c.out.close();
@@ -8117,6 +8378,14 @@ public struct Router {
             }
             null => {}
         }
+        match (given) {
+            Some(r) => {
+                if (isTrackedReply(r) && r.length > 15) {
+                    this.trackRemoteReply(this.subs[slot as usize].conn, subject, r)?;
+                }
+            }
+            null => {}
+        }
         // A shadow is a copy made at SUB time (addShadowSub), so UNSUB's maximum, set later on the subscription it
         // shadows, does not limit it: nats-server delivers imported messages past the maximum.
         let p = borrow mut this.subs[slot as usize];
@@ -8145,6 +8414,7 @@ public struct Router {
                 let size = (if (hdr > 0 && !c.headers) message.length - truncate<usize>(
                     hdr,
                 ) else message.length) as u64;
+                c.fed = true;
                 c.outMsgs += 1;
                 c.outBytes += size;
                 this.outMsgs += 1;
@@ -8629,6 +8899,7 @@ public struct Router {
             }
             null => {}
         }
+        this.remoteTracked(from, account, if (routed.length > 0) routed.view() else subject)?;
         if (routed.length > 0) {
             return this.publishIn(from, account, routed.view(), reply, hdr, message);
         }
@@ -8695,7 +8966,9 @@ public struct Router {
                 }
             }
         }
-        for (k in 0..(if (mayImport) this.imports.services.length else 0)) {
+        // processServiceImport ignores a route's or a gateway's request: the server it was published on has done it.
+        let linked = this.fromRoute || this.fromGateway != 0;
+        for (k in 0..(if (mayImport && !linked) this.imports.services.length else 0)) {
             let si = borrow this.imports.services[k];
             if (si.into == account && importLive(si.expires) && isSubset(subject, si.from.view().bytes())) {
                 this.importHits[k] += 1;
@@ -8728,6 +9001,26 @@ public struct Router {
             served?;
         }
         return Ok();
+    }
+
+    /// isJSAliasRequestOnBehalf: whether a message would make a JetStream request through an import under another name,
+    /// with a subject its receiver picked: a response (one only allow_responses let through, or to a `_R_.` subject),
+    /// or a message without a reply (or with a JetStream one) from JetStream or a leaf node.
+    fn aliasOnBehalf(borrow this, from: u64, subject: Slice<u8>, reply: Slice<u8>?, to: Slice<u8>) -> bool {
+        let response = this.respGrant || startsWith(subject, "_R_.");
+        if (!jsReserved(to) || jsReserved(subject)) {
+            return false;
+        }
+        if (!response && from != SYSTEM_CONN && this.fromLeaf == 0) {
+            return false;
+        }
+        return match (reply) {
+            Some(r) => {
+                let plain = if (isGatewayReply(r)) r[GATEWAY_REPLY_OFFSET..r.length] else r;
+                response || plain.length == 0 || startsWith(plain, "$JS.")
+            }
+            null => true,
+        };
     }
 
     /// processServiceImport for a request: into the exporting account under the export's subject, with the
@@ -8768,6 +9061,9 @@ public struct Router {
         if (to.length == 0) {
             return Ok(false);
         }
+        if (this.aliasOnBehalf(from, subject, reply, to.view())) {
+            return Ok(false);
+        }
         // addServiceImportEvent; without allow_trace a trace-only message stops here, and a delivered one goes on
         // untraced, its Nats-Trace-Dest "trace disabled". With it, the trace goes on in the exporting account, and
         // the other servers send their events to a response mapping back to the trace's destination
@@ -8775,6 +9071,27 @@ public struct Router {
         let tracing = this.trace.isSome();
         let only = this.traceOnly();
         let allowTrace = this.imports.services[k].allowTrace;
+        // A $JS.ACK reply is kept as it is (it breaks pull consumers across accounts otherwise).
+        let ackPrefix = "$JS.ACK.".bytes();
+        let ackReply = match (reply) {
+            Some(rp) => rp.length >= ackPrefix.length && rp[0..ackPrefix.length] == ackPrefix,
+            null => false,
+        };
+        var track = if (ackReply) null else this.latencyRequest(k, from, hdr, message)?;
+        if (track.isSome() && (reply.isNull() || (tracing && only && !allowTrace))) {
+            // sendBadRequestTrackingLatency: a request without a reply; or a trace-only request, which goes no
+            // further, and whose response mapping goes at once as not delivered.
+            match (replace(mut track, null)) {
+                Some(t) => {
+                    if (reply.isNull()) {
+                        this.latencyError(dest, borrow t, 400)?;
+                    } else {
+                        this.latencyError(dest, borrow t, 503)?;
+                    }
+                }
+                null => {}
+            }
+        }
         if (tracing) {
             let name = Router.copyOf(this.names[dest as usize].view().bytes());
             this.traceServiceImport(name.view(), subject, to.view())?;
@@ -8783,7 +9100,14 @@ public struct Router {
             }
         }
         let newReply: Vector<u8>? = match (reply) {
-            Some(rp) => this.addResponse(dest, into, rp, responseType, thresholdMs)?,
+            Some(rp) => if (ackReply) Some(Router.copyOf(rp)) else Some(this.addResponse(
+                dest,
+                into,
+                rp,
+                responseType,
+                thresholdMs,
+                track,
+            )?),
             null => null,
         };
         let rtt = match (this.conns.get(borrow from)) {
@@ -8804,7 +9128,7 @@ public struct Router {
                     Some(t) => Router.copyOf(t.dest.view()),
                     null => Vector<u8>.create(),
                 };
-                traceKey = this.addResponse(dest, into, current.view(), responseType, thresholdMs)?;
+                traceKey = this.addResponse(dest, into, current.view(), responseType, thresholdMs, null)?;
                 this.traceRsiAdd(dest, traceKey.view())?;
                 newHdr = match (withHeader(mut changed, newHdr, msg.view(), TRACE_DEST.bytes(), traceKey.view())) {
                     Ok(h) => h,
@@ -8852,7 +9176,9 @@ public struct Router {
         let delivered = result?;
         if (!delivered || (tracing && only)) {
             match (borrow newReply) {
-                Some(v) => { let _ = this.responses[dest as usize].remove(v); }
+                Some(v) => {
+                    this.dropResponse(dest, v.view(), if (delivered) RsiReason.Done else RsiReason.NoDelivery)?;
+                }
                 null => {}
             }
         }
@@ -9058,7 +9384,14 @@ public struct Router {
                     Some(v)
                 } else {
                     mappedReply = true;
-                    Some(this.addResponse(this.system, account, rp, ResponseType.Singleton, JS_RESPONSE_THRESHOLD_MS)?)
+                    Some(this.addResponse(
+                        this.system,
+                        account,
+                        rp,
+                        ResponseType.Singleton,
+                        JS_RESPONSE_THRESHOLD_MS,
+                        null,
+                    )?)
                 }
             }
             null => null,
@@ -9101,6 +9434,7 @@ public struct Router {
         to: Slice<u8>,
         responseType: ResponseType,
         thresholdMs: u64,
+        track: LatencyTrack?,
     ) -> Result<Vector<u8>, RouterError> {
         let a = account as usize;
         if (this.replyPrefixes[a].length == 0) {
@@ -9121,8 +9455,13 @@ public struct Router {
         var key = Vector<u8>.create();
         var copy = Vector<u8>.create();
         var target = Vector<u8>.create();
-        let made = key.extend(this.replyPrefixes[a].view()).isOk() && randomDigits(mut key, 6).isOk() &&
-            copy.extend(key.view()).isOk() && target.extend(to).isOk();
+        var made = key.extend(this.replyPrefixes[a].view()).isOk() && randomDigits(mut key, 6).isOk();
+        if (track.isSome()) {
+            // newServiceReply's tracking suffix: the responder's server sends its measurement to this node.
+            made = made && key.push(46u8).isOk() && key.extend(this.latencyNode.view()).isOk() &&
+                key.extend(".T".bytes()).isOk();
+        }
+        made = made && copy.extend(key.view()).isOk() && target.extend(to).isOk();
         if (!made) {
             return Err(RouterError.NoMemory);
         }
@@ -9131,6 +9470,10 @@ public struct Router {
         if (this.madeResponses % 1024 == 0) {
             this.expireResponses(now);
         }
+        match (borrow track) {
+            Some(t) => { this.latencyNote(account, key.view(), dest, to, t, thresholdMs * 1000000, now)?; }
+            null => {}
+        }
         match (this.responses[a].put(copy, Response {
             dest: dest,
             to: target,
@@ -9138,6 +9481,7 @@ public struct Router {
             at: now,
             thresholdNs: thresholdMs * 1000000,
             trace: 0,
+            latency: track,
         })) {
             Ok(_) => {}
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -9153,7 +9497,11 @@ public struct Router {
             let map = borrow this.responses[a];
             for (i in 0..map.length()) {
                 let e = map.valueAt(i);
-                if (now - e.at > e.thresholdNs) {
+                let timed = match (borrow e.latency) {
+                    Some(t) => !t.chained,
+                    null => false,
+                };
+                if (now - e.at > e.thresholdNs && !timed) {
                     var key = Vector<u8>.create();
                     if (key.extend(map.keyAt(i).view()).isOk()) {
                         let _ = old.push(key);
@@ -9164,7 +9512,14 @@ public struct Router {
                 }
             }
             for (i in 0..old.length) {
-                let _ = this.responses[a].remove(borrow old[i]);
+                match (this.responses[a].remove(borrow old[i])) {
+                    Some(e) => {
+                        if (e.latency.isSome()) {
+                            this.latencyForget(e.dest, e.to.view(), truncate<u32>(a), old[i].view());
+                        }
+                    }
+                    null => {}
+                }
             }
         }
         for (i in 0..traces.length) {
@@ -9195,13 +9550,25 @@ public struct Router {
         var thresholdNs: u64 = 0;
         var expired = false;
         var trace: u64 = 0;
+        var tracked = false;
+        var delivering = false;
+        var chained = false;
         match (this.responses[account as usize].get(borrow key)) {
             Some(e) => {
+                match (borrow e.latency) {
+                    Some(t) => {
+                        tracked = true;
+                        chained = t.chained;
+                        delivering = !t.delivered;
+                    }
+                    null => {}
+                }
                 dest = e.dest;
                 trace = e.trace;
                 responseType = e.responseType;
                 thresholdNs = e.thresholdNs;
-                expired = now - e.at > e.thresholdNs;
+                // A tracked one ends with its export's timer (latencyTick), which says so.
+                expired = now - e.at > e.thresholdNs && (!tracked || chained);
                 if (!to.extend(e.to.view()).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
@@ -9210,6 +9577,9 @@ public struct Router {
         }
         if (expired) {
             let _ = this.responses[account as usize].remove(borrow key);
+            if (chained) {
+                this.latencyForget(dest, to.view(), account, key.view());
+            }
             if (trace != 0) {
                 let _ = this.traceRsis.remove(borrow trace);
             }
@@ -9226,10 +9596,19 @@ public struct Router {
             }
             return Ok(delivered);
         }
+        let again = if (tracked && reply.isSome()) this.latencyAgain(
+            account,
+            borrow key,
+            from,
+            hdr,
+            message,
+        )? else null;
         let newReply: Vector<u8>? = match (reply) {
-            Some(rp) => this.addResponse(dest, account, rp, responseType, thresholdNs / 1000000)?,
+            Some(rp) => this.addResponse(dest, account, rp, responseType, thresholdNs / 1000000, again)?,
             null => null,
         };
+        // sendTrackingLatency, at the first response.
+        let sent = delivering && this.latencyResponse(account, borrow key, from)?;
         let nr: Slice<u8>? = match (borrow newReply) {
             Some(v) => v.view(),
             null => null,
@@ -9239,8 +9618,10 @@ public struct Router {
             ResponseType.Singleton => true,
             _ => false,
         };
-        if (!delivered || single || (hdr < 0 && message.length == 0)) {
-            let _ = this.responses[account as usize].remove(borrow key);
+        if (tracked && !sent) {
+            // Kept for the other server's measurement, or until the response threshold.
+        } else if (!delivered || single || (hdr < 0 && message.length == 0)) {
+            this.dropResponse(account, key.view(), if (delivered) RsiReason.Done else RsiReason.NoDelivery)?;
         } else {
             match (this.responses[account as usize].getMut(borrow key)) {
                 Some(e) => { e.at = now; }
@@ -9248,6 +9629,775 @@ public struct Router {
             }
         }
         return Ok(delivered);
+    }
+
+    /// shouldSample for a request through import `k`: what its measurement needs, or null when it is not tracked.
+    fn latencyRequest(
+        borrow this,
+        k: usize,
+        from: u64,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<LatencyTrack?, RouterError> {
+        let si = borrow this.imports.services[k];
+        return match (borrow si.latency) {
+            Some(l) => Router.latencyTrack(l, si.share, from, hdr, message),
+            null => Ok(null),
+        };
+    }
+
+    fn latencyTrack(
+        l: borrow ExportLatency,
+        share: bool,
+        from: u64,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<LatencyTrack?, RouterError> {
+        let size = if (hdr > 0 && truncate<usize>(hdr) <= message.length) truncate<usize>(hdr) else 0;
+        let sampled = match (latencySample(l.sampling, message[0..size])) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let headers = match (sampled) {
+            Some(h) => h,
+            null => { return Ok(null); }
+        };
+        let latency = match (l.copy()) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        return Ok(Some(LatencyTrack {
+            latency: latency,
+            share: share,
+            headers: headers,
+            atNs: nowNs(),
+            requestor: from,
+            gone: Vector<u8>.create(),
+            goneRtt: 0,
+            waiting: true,
+            delivered: false,
+            m1: null,
+            m2: null,
+            chained: false,
+        }));
+    }
+
+    /// A tracked response that has a reply itself: the answer to it is tracked too, as a request through the same
+    /// import (processServiceImport samples a response's latency like a request's).
+    fn latencyAgain(
+        borrow this,
+        account: u32,
+        key: borrow Vector<u8>,
+        from: u64,
+        hdr: i64,
+        message: Slice<u8>,
+    ) -> Result<LatencyTrack?, RouterError> {
+        match (this.responses[account as usize].get(key)) {
+            Some(e) => {
+                match (borrow e.latency) {
+                    Some(t) => {
+                        var again = Router.latencyTrack(borrow t.latency, t.share, from, hdr, message)?;
+                        match (borrow mut again) {
+                            Some(x) => { x.chained = true; }
+                            null => {}
+                        }
+                        return Ok(again);
+                    }
+                    null => { return Ok(null); }
+                }
+            }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// addReverseRespMapEntry and setResponseThresholdTimer for a tracked request's mapping `key` in `account`.
+    fn latencyNote(
+        borrow mut this,
+        account: u32,
+        key: Slice<u8>,
+        dest: u32,
+        to: Slice<u8>,
+        track: borrow LatencyTrack,
+        thresholdNs: u64,
+        now: u64,
+    ) -> Result<void, RouterError> {
+        let reply = Router.latencyReplyKey(dest, to);
+        if (this.latencyReplies.get(borrow reply).isNull()) {
+            if (!this.latencyReplies.put(Router.copyOf(reply.view()), Vector<RsiKey>.create()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (this.latencyReplies.getMut(borrow reply)) {
+            Some(list) => {
+                if (!list.push(RsiKey { account: account, key: Router.copyOf(key) }).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        if (track.chained) {
+            return Ok();
+        }
+        let service = track.latency.service.view().bytes();
+        for (i in 0..this.latencyTimers.length) {
+            if (this.latencyTimers[i].account == account && this.latencyTimers[i].service.view() == service) {
+                return Ok();
+            }
+        }
+        let timer = LatencyTimer {
+            account: account,
+            service: Router.copyOf(service),
+            fireAt: now + thresholdNs,
+            thresholdNs: thresholdNs,
+        };
+        return if (this.latencyTimers.push(timer).isOk()) Ok() else Err(RouterError.NoMemory);
+    }
+
+    /// latencyReplies' key: the requester's account and its reply subject.
+    fn latencyReplyKey(account: u32, reply: Slice<u8>) -> Vector<u8> {
+        var key = Vector<u8>.create();
+        for (i in 0..4) {
+            let _ = key.push(truncate<u8>(account >> truncate<u32>(i * 8)));
+        }
+        let _ = key.extend(reply);
+        return key;
+    }
+
+    /// getClientInfo, as JSON, and the round trip: the account and the round trip, and with `detailed` the rest.
+    /// Empty for a route, a gateway or the system client, which have none.
+    fn latencyClient(borrow this, id: u64, detailed: bool) -> Result<(Vector<u8>, i64), AllocError> {
+        var out = Vector<u8>.create();
+        let c = match (this.conns.get(borrow id)) {
+            Some(x) => x,
+            null => { return Ok((out, 0)); }
+        };
+        if (id == SYSTEM_CONN || c.route || c.gwIn || c.gwOut) {
+            return Ok((out, 0));
+        }
+        out.push(123u8)?;
+        if (detailed) {
+            jsonKey(mut out, "start", true)?;
+            jsonText(mut out, startText(c).view().bytes())?;
+            if (c.ip.view().length() > 0) {
+                jsonKey(mut out, "host", false)?;
+                jsonText(mut out, c.ip.view().bytes())?;
+            }
+            jsonKey(mut out, "id", false)?;
+            jsonNumber(mut out, id)?;
+        }
+        jsonKey(mut out, "acc", !detailed)?;
+        jsonText(mut out, this.names[c.account as usize].view().bytes())?;
+        if (detailed) {
+            let user = rawAuthUser(borrow c.credentials);
+            let texts = [user.view(), c.name.view(), c.lang.view(), c.version.view()];
+            let keys = ["user", "name", "lang", "ver"];
+            for (i in 0..4) {
+                if (texts[i].length() > 0) {
+                    jsonKey(mut out, keys[i], false)?;
+                    jsonText(mut out, texts[i].bytes())?;
+                }
+            }
+        }
+        if (c.rttNs > 0) {
+            jsonKey(mut out, "rtt", false)?;
+            jsonNumber(mut out, c.rttNs)?;
+        }
+        if (detailed) {
+            match (borrow this.sysInfo) {
+                Some(info) => {
+                    // A leaf's server is the one at its other end.
+                    let server = if (c.leaf) c.name.view() else info.name.view();
+                    if (server.length() > 0) {
+                        jsonKey(mut out, "server", false)?;
+                        jsonText(mut out, server.bytes())?;
+                    }
+                    if (info.cluster.view().length() > 0) {
+                        jsonKey(mut out, "cluster", false)?;
+                        jsonText(mut out, info.cluster.view().bytes())?;
+                    }
+                }
+                null => {}
+            }
+            // The clusters this one's outbound gateways lead to.
+            for (i in 0..this.gwOuts.length) {
+                if (i == 0) {
+                    jsonKey(mut out, "alts", false)?;
+                }
+                out.push(if (i == 0) 91u8 else 44u8)?;
+                let remote = match (this.conns.get(borrow this.gwOuts[i])) {
+                    Some(g) => g.gwRemote.view(),
+                    null => "".bytes(),
+                };
+                jsonText(mut out, remote)?;
+            }
+            if (this.gwOuts.length > 0) {
+                out.push(93u8)?;
+            }
+            match (borrow c.credentials) {
+                Some(cr) => {
+                    if (cr.jwt.length > 0) {
+                        jsonKey(mut out, "jwt", false)?;
+                        jsonText(mut out, cr.jwt.view())?;
+                    }
+                }
+                null => {}
+            }
+            let names = [c.issuerKey.view(), c.userName.view()];
+            let nameKeys = ["issuer_key", "name_tag"];
+            for (i in 0..2) {
+                if (names[i].length() > 0) {
+                    jsonKey(mut out, nameKeys[i], false)?;
+                    jsonText(mut out, names[i].bytes())?;
+                }
+            }
+            for (i in 0..c.userTags.length) {
+                if (i == 0) {
+                    jsonKey(mut out, "tags", false)?;
+                }
+                out.push(if (i == 0) 91u8 else 44u8)?;
+                jsonText(mut out, c.userTags[i].view().bytes())?;
+            }
+            if (c.userTags.length > 0) {
+                out.push(93u8)?;
+            }
+            if (c.leaf) {
+                out.extend(",\"kind\":\"Leafnode\"".bytes())?;
+            } else {
+                out.extend(",\"kind\":\"Client\",\"client_type\":\"".bytes())?;
+                out.extend((if (c.mqtt) "mqtt" else if (c.ws) "websocket" else "nats").bytes())?;
+                out.push(34u8)?;
+            }
+        }
+        out.push(125u8)?;
+        return Ok((out, truncate<i64>(c.rttNs)));
+    }
+
+    /// The requester's side of a measurement: its ClientInfo, the headers, and when it sent the request.
+    fn latencyMetric(borrow this, t: borrow LatencyTrack) -> Result<(LatencyMetric, i64), AllocError> {
+        var m = emptyMetric();
+        var rtt: i64 = 0;
+        if (t.gone.length > 0) {
+            m.requestor.extend(t.gone.view())?;
+            rtt = t.goneRtt;
+        } else {
+            let (info, measured) = this.latencyClient(t.requestor, t.share)?;
+            m.requestor = info;
+            rtt = measured;
+        }
+        m.headers.extend(t.headers.view())?;
+        m.startNs = t.atNs - truncate<u64>(rtt);
+        eventId(mut m.id)?;
+        m.timeNs = nowNs();
+        return Ok((m, rtt));
+    }
+
+    /// sendLatencyResult and its callers': a measurement of a request that got no answer.
+    fn latencyError(
+        borrow mut this,
+        account: u32,
+        t: borrow LatencyTrack,
+        status: u64,
+    ) -> Result<void, RouterError> {
+        match (this.latencyMetric(t)) {
+            Ok(made) => {
+                let (metric, _) = made;
+                var m = metric;
+                m.status = status;
+                return this.latencySend(account, t.latency.results.view().bytes(), borrow m);
+            }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// sendInternalAccountMsg for a measurement: published in the exporting account, after what is being done.
+    fn latencySend(
+        borrow mut this,
+        account: u32,
+        results: Slice<u8>,
+        m: borrow LatencyMetric,
+    ) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        if (!m.json(mut body).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        match (this.deferred.push(DeferredEvent {
+            subject: Router.copyOf(results),
+            body: body,
+            account: Some(account),
+            hdr: -1,
+        })) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// sendTrackingLatency: the first response to a tracked request has come from `from`. Whether the measurement
+    /// is done: from another server it waits for that server's half.
+    fn latencyResponse(
+        borrow mut this,
+        account: u32,
+        key: borrow Vector<u8>,
+        from: u64,
+    ) -> Result<bool, RouterError> {
+        var taken: LatencyTrack? = null;
+        match (this.responses[account as usize].getMut(key)) {
+            Some(e) => { taken = replace(mut e.latency, null); }
+            null => {}
+        }
+        var t = match (taken) {
+            Some(x) => x,
+            null => { return Ok(true); }
+        };
+        t.delivered = true;
+        var done = true;
+        if (t.waiting) {
+            let at = nowNs();
+            let clock = Clock.monotonicNanos();
+            let made = match (this.latencyMetric(borrow t)) {
+                Ok(m) => m,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let (metric, requestRtt) = made;
+            var m = metric;
+            let responder = match (this.latencyClient(from, true)) {
+                Ok(r) => r,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let (info, responseRtt) = responder;
+            m.responder = info;
+            m.responderRtt = responseRtt;
+            m.status = 200;
+            let serviceRtt = truncate<i64>(at) - truncate<i64>(t.atNs);
+            m.service = serviceRtt - responseRtt;
+            m.total = requestRtt + serviceRtt;
+            if (responseRtt > 0) {
+                m.system = truncate<i64>(Clock.monotonicNanos() - clock);
+                m.total += m.system;
+            }
+            m.sanitize();
+            let local = match (this.conns.get(borrow from)) {
+                Some(c) => from != SYSTEM_CONN && isClientConn(c),
+                null => false,
+            };
+            if (!local) {
+                match (borrow t.m2) {
+                    Some(m2) => {
+                        if (!m.merge(m2).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
+                    }
+                    null => { done = false; }
+                }
+            }
+            if (done) {
+                this.latencySend(account, t.latency.results.view().bytes(), borrow m)?;
+                t.waiting = false;
+            } else {
+                t.m1 = Some(m);
+            }
+        }
+        match (this.responses[account as usize].getMut(key)) {
+            Some(e) => { e.latency = Some(t); }
+            null => {}
+        }
+        return Ok(done);
+    }
+
+    /// removeRespServiceImport: the mapping goes, and a tracked request that got no response is measured as
+    /// unavailable or timed out.
+    fn dropResponse(borrow mut this, account: u32, key: Slice<u8>, reason: RsiReason) -> Result<void, RouterError> {
+        let copy = Router.copyOf(key);
+        match (this.responses[account as usize].remove(borrow copy)) {
+            Some(e) => {
+                match (borrow e.latency) {
+                    Some(t) => {
+                        this.latencyForget(e.dest, e.to.view(), account, key);
+                        if (t.waiting && !t.delivered) {
+                            match (reason) {
+                                RsiReason.Done => { this.latencyError(account, t, 0)?; }
+                                RsiReason.NoDelivery => {
+                                    this.latencyError(account, t, 503)?;
+                                }
+                                RsiReason.Timeout => { this.latencyError(account, t, 504)?; }
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The mapping `key` is no longer one of the reply subject's.
+    fn latencyForget(borrow mut this, dest: u32, to: Slice<u8>, account: u32, key: Slice<u8>) {
+        let reply = Router.latencyReplyKey(dest, to);
+        var empty = false;
+        match (this.latencyReplies.getMut(borrow reply)) {
+            Some(list) => {
+                for (i in 0..list.length) {
+                    if (list[i].account == account && list[i].key.view() == key) {
+                        let _ = list.remove(i);
+                        break;
+                    }
+                }
+                empty = list.length == 0;
+            }
+            null => {}
+        }
+        if (empty) {
+            let _ = this.latencyReplies.remove(borrow reply);
+        }
+    }
+
+    /// checkForReverseEntry: a subscription in `account` ended. Tracked requests whose reply subject it took, and no
+    /// other does, are measured as lost (sendReplyInterestLostTrackLatency).
+    fn latencyInterestGone(borrow mut this, account: u32, subject: Slice<u8>) {
+        var replies = Vector<Vector<u8>>.create();
+        if (hasWildcard(subject)) {
+            let prefix = Router.latencyReplyKey(account, "".bytes());
+            for (i in 0..this.latencyReplies.length()) {
+                let key = this.latencyReplies.keyAt(i);
+                if (key.view()[0..4] == prefix.view() && isSubset(key.view()[4..key.length], subject)) {
+                    let _ = replies.push(Router.copyOf(key.view()));
+                }
+            }
+        } else {
+            let key = Router.latencyReplyKey(account, subject);
+            if (this.latencyReplies.get(borrow key).isSome()) {
+                let _ = replies.push(key);
+            }
+        }
+        for (i in 0..replies.length) {
+            let reply = replies[i].view()[4..replies[i].length];
+            var found = MatchResult.create();
+            let matched = this.accounts[account as usize].matchSubject(reply, mut found).isOk();
+            if (!matched || !found.isEmpty()) {
+                continue;
+            }
+            let keys = match (this.latencyReplies.remove(borrow replies[i])) {
+                Some(list) => list,
+                null => { continue; }
+            };
+            for (k in 0..keys.length) {
+                let a = keys[k].account;
+                let lost = match (this.responses[a as usize].get(borrow keys[k].key)) {
+                    Some(e) => match (borrow e.latency) {
+                        Some(t) => !t.delivered,
+                        null => false,
+                    },
+                    null => false,
+                };
+                if (!lost) {
+                    continue; // answered: kept for the other server's half
+                }
+                match (this.responses[a as usize].remove(borrow keys[k].key)) {
+                    Some(e) => {
+                        match (borrow e.latency) {
+                            Some(t) => {
+                                if (t.waiting) {
+                                    let _ = this.latencyError(a, t, 408);
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+    }
+
+    /// A connection ends: what its unanswered tracked requests' measurements will say of it.
+    fn latencyRequestorGone(borrow mut this, id: u64) {
+        var keys = Vector<RsiKey>.create();
+        for (i in 0..this.latencyReplies.length()) {
+            let list = this.latencyReplies.valueAt(i);
+            for (k in 0..list.length) {
+                let mine = match (this.responses[list[k].account as usize].get(borrow list[k].key)) {
+                    Some(e) => match (borrow e.latency) {
+                        Some(t) => t.requestor == id && t.waiting && !t.delivered,
+                        null => false,
+                    },
+                    null => false,
+                };
+                if (mine) {
+                    let _ = keys.push(RsiKey { account: list[k].account, key: Router.copyOf(list[k].key.view()) });
+                }
+            }
+        }
+        for (i in 0..keys.length) {
+            let share = match (this.responses[keys[i].account as usize].get(borrow keys[i].key)) {
+                Some(e) => match (borrow e.latency) {
+                    Some(t) => t.share,
+                    null => false,
+                },
+                null => false,
+            };
+            let made = match (this.latencyClient(id, share)) {
+                Ok(m) => m,
+                Err(_) => { return; }
+            };
+            let (info, rtt) = made;
+            match (this.responses[keys[i].account as usize].getMut(borrow keys[i].key)) {
+                Some(e) => {
+                    match (borrow mut e.latency) {
+                        Some(t) => {
+                            t.gone = info;
+                            t.goneRtt = rtt;
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// checkExpiredResponses for the exports with tracked requests, and pruneRemoteTracking.
+    fn latencyTick(borrow mut this, now: u64) -> Result<void, RouterError> {
+        var i: usize = 0;
+        while (i < this.latencyTimers.length) {
+            if (now < this.latencyTimers[i].fireAt) {
+                i += 1;
+                continue;
+            }
+            let account = this.latencyTimers[i].account;
+            let threshold = this.latencyTimers[i].thresholdNs;
+            let service = Router.copyOf(this.latencyTimers[i].service.view());
+            var old = Vector<Vector<u8>>.create();
+            var left: usize = 0;
+            let map = borrow this.responses[account as usize];
+            for (k in 0..map.length()) {
+                let e = map.valueAt(k);
+                let mine = match (borrow e.latency) {
+                    Some(t) => !t.chained && t.latency.service.view().bytes() == service.view(),
+                    null => false,
+                };
+                if (!mine) {
+                    continue;
+                }
+                if (e.at + threshold <= now) {
+                    if (!old.push(Router.copyOf(map.keyAt(k).view())).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                } else {
+                    left += 1;
+                }
+            }
+            for (k in 0..old.length) {
+                this.dropResponse(account, old[k].view(), RsiReason.Timeout)?;
+            }
+            if (left > 0) {
+                this.latencyTimers[i].fireAt = now + threshold;
+                i += 1;
+            } else {
+                let _ = this.latencyTimers.remove(i);
+            }
+        }
+        let wall = nowNs();
+        for (c in 0..this.conns.length()) {
+            let id: u64 = *this.conns.keyAt(c);
+            var old = Vector<Vector<u8>>.create();
+            let tracking = borrow this.conns.valueAt(c).rrTracking;
+            for (k in 0..tracking.length()) {
+                if (wall > tracking.valueAt(k).atNs + tracking.valueAt(k).thresholdNs) {
+                    let _ = old.push(Router.copyOf(tracking.keyAt(k).view()));
+                }
+            }
+            if (old.length > 0) {
+                match (this.conns.getMut(borrow id)) {
+                    Some(x) => {
+                        for (k in 0..old.length) {
+                            let _ = x.rrTracking.remove(borrow old[k]);
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// trackRemoteReply: a client here is given a tracked request that came from another server, for a service its
+    /// account exports.
+    fn trackRemoteReply(borrow mut this, conn: u64, subject: Slice<u8>, reply: Slice<u8>) -> Result<void, RouterError> {
+        if (!this.fromRoute && this.fromGateway == 0 && this.fromLeaf == 0) {
+            return Ok();
+        }
+        let account = match (this.conns.get(borrow conn)) {
+            Some(c) => if (conn != SYSTEM_CONN && isClientConn(c)) c.account else { return Ok(); },
+            null => { return Ok(); }
+        };
+        // getServiceExport: the export of that subject, or one that takes it in.
+        var threshold: u64? = null;
+        for (i in 0..this.imports.exports.length) {
+            let e = borrow this.imports.exports[i];
+            if (e.account != account || !e.service) {
+                continue;
+            }
+            if (e.subject.view().bytes() == subject) {
+                threshold = Some(e.thresholdMs);
+                break;
+            }
+            if (threshold.isNull() && isSubset(subject, e.subject.view().bytes())) {
+                threshold = Some(e.thresholdMs);
+            }
+        }
+        let ms = threshold ?? { return Ok(); };
+        match (this.conns.getMut(borrow conn)) {
+            Some(c) => {
+                let track = RemoteTrack { atNs: nowNs(), thresholdNs: ms * 1000000 };
+                if (!c.rrTracking.put(Router.copyOf(reply), track).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// processInboundClientMsg's remote tracking: a client answers a tracked request another server sent, so this
+    /// server's half of the measurement goes to that server.
+    fn remoteTracked(borrow mut this, from: u64, account: u32, subject: Slice<u8>) -> Result<void, RouterError> {
+        if (!isTrackedReply(subject)) {
+            return Ok();
+        }
+        var at: u64 = 0;
+        match (this.conns.getMut(borrow from)) {
+            Some(c) => {
+                match (c.rrTracking.remove(borrow Router.copyOf(subject))) {
+                    Some(t) => { at = t.atNs; }
+                    null => { return Ok(); }
+                }
+            }
+            null => { return Ok(); }
+        }
+        match (this.remoteLatencyBody(from, account, subject, at)) {
+            Ok(made) => {
+                let (to, body) = made;
+                return this.systemPublish(to.view(), body);
+            }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+    }
+
+    /// The subject and JSON of a remoteLatency.
+    fn remoteLatencyBody(
+        borrow this,
+        from: u64,
+        account: u32,
+        subject: Slice<u8>,
+        at: u64,
+    ) -> Result<(Vector<u8>, Vector<u8>), AllocError> {
+        var m = emptyMetric();
+        let (info, rtt) = this.latencyClient(from, true)?;
+        m.status = 200;
+        m.responder = info;
+        m.startNs = at;
+        m.service = truncate<i64>(nowNs()) - truncate<i64>(at) - rtt;
+        m.total = m.service + rtt;
+        m.sanitize();
+        var body = Vector<u8>.create();
+        body.extend("{\"account\":".bytes())?;
+        jsonText(mut body, this.names[account as usize].view().bytes())?;
+        jsonKey(mut body, "req_id", false)?;
+        jsonText(mut body, subject)?;
+        jsonKey(mut body, "m2", false)?;
+        m.json(mut body)?;
+        body.push(125u8)?;
+        return Ok((remoteLatencySubject(subject)?, body));
+    }
+
+    /// remoteLatencyUpdate: the responder's server's half of a measurement.
+    fn remoteLatency(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
+        let doc = match (Json.parse(req.body.view())) {
+            Ok(d) => d,
+            Err(e) => {
+                var line = copyText("[ERR] Error unmarshalling remote latency measurement: ");
+                let _ = line.append(e.message());
+                let _ = line.append("\n");
+                return if (this.logLater(line).isOk()) Ok() else Err(RouterError.NoMemory);
+            }
+        };
+        let name = match (doc.get("account")) {
+            Some(v) => copyText(v.asStr() ?? ""),
+            null => String.create(),
+        };
+        let account = match (this.accountNamed(name.view().bytes())) {
+            Some(a) => a,
+            null => {
+                var line = Vector<u8>.create();
+                let made = line.extend("[WRN] Could not lookup account ".bytes()).isOk() &&
+                    goQuote(mut line, name.view().bytes()).isOk() &&
+                    line.extend(" for latency measurement\n".bytes()).isOk() && this.logLater(
+                    copyText(StringView.fromUtf8(line.view()) ?? ""),
+                ).isOk();
+                return if (made) Ok() else Err(RouterError.NoMemory);
+            }
+        };
+        let id = match (doc.get("req_id")) {
+            Some(v) => Router.copyOf((v.asStr() ?? "").bytes()),
+            null => Vector<u8>.create(),
+        };
+        let short = if (isGatewayReply(id.view())) id.view()[GATEWAY_REPLY_OFFSET..id.length] else id.view();
+        let key = Router.copyOf(short);
+        var m2 = emptyMetric();
+        match (doc.get("m2")) {
+            Some(v) => {
+                match (v.get("service")) {
+                    Some(n) => { m2.service = n.asI64() ?? 0; }
+                    null => {}
+                }
+                match (v.get("responder")) {
+                    Some(r) => {
+                        if (!r.isNull()) {
+                            match (r.toBytes()) {
+                                Ok(b) => { m2.responder = b; }
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            }
+                            match (r.get("rtt")) {
+                                Some(n) => { m2.responderRtt = n.asI64() ?? 0; }
+                                null => {}
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        var half: LatencyMetric? = null;
+        var results = Vector<u8>.create();
+        match (this.responses[account as usize].getMut(borrow key)) {
+            Some(e) => {
+                match (borrow mut e.latency) {
+                    Some(t) => {
+                        if (t.m1.isNull()) {
+                            // The response is not here yet: it finds this one.
+                            t.m2 = Some(m2);
+                            return Ok();
+                        }
+                        half = replace(mut t.m1, null);
+                        results = Router.copyOf(t.latency.results.view().bytes());
+                        t.waiting = false;
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (half) {
+            Some(h) => {
+                var m1 = h;
+                if (!m1.merge(borrow m2).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                return this.latencySend(account, results.view(), borrow m1);
+            }
+            null => { return Ok(); }
+        }
     }
 
     /// nats-server's no responders message: HMSG to the publisher's own subscription on the reply subject.
@@ -9426,6 +10576,7 @@ public struct Router {
                 port: c.port,
                 startNs: c.startNs,
                 lastNs: c.lastNs,
+                lastUtc: c.lastUtc,
                 pendingBytes: c.pending.get().load(),
                 inMsgs: c.inMsgs,
                 inBytes: c.inBytes,
@@ -9538,6 +10689,12 @@ public struct Router {
             match (this.conns.getMut(borrow id)) {
                 Some(c) => {
                     c.dirty = false;
+                    if (c.fed) {
+                        // flushClients: what was delivered is activity too.
+                        c.fed = false;
+                        c.lastNs = nowNs();
+                        c.lastUtc = false;
+                    }
                     if (!c.live || c.buf.length == 0) {
                         c.buf.clear();
                         if (c.live && c.closing) {
