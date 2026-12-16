@@ -1,0 +1,168 @@
+// Where and when a user JWT lets its user connect (src/userlimits.cee) and the time zones it names (src/zoneinfo.cee).
+// The expected values are what nats-server's validateSrc and validateTimesAt and Go 1.27's time package give.
+
+import json.Json;
+
+fn limitsFrom(text: StringView) -> UserLimits => match (Json.parse(text.bytes())) {
+    Ok(doc) => userLimitsOf(borrow doc),
+    Err(_) => UserLimits.none(),
+};
+
+/// "bad src", "outside", or the time it ends (0: none).
+fn verdict(text: StringView, host: StringView, seconds: i64, nanoseconds: u32) -> String {
+    let l = limitsFrom(text);
+    var out = String.create();
+    match (checkUserLimits(borrow l, host, UnixTime { seconds: seconds, nanoseconds: nanoseconds })) {
+        LimitVerdict.Until(end) => { out.appendNumber(end)!; }
+        LimitVerdict.BadSource => { out.append("bad src")!; }
+        LimitVerdict.OutsideTimes => { out.append("outside")!; }
+    }
+    return out;
+}
+
+fn expectSource(wanted: bool, src: StringView, host: StringView) -> Result<void, TestFailure> {
+    var text = String.create();
+    text.append("{\"src\":")!;
+    text.append(src)!;
+    text.append("}")!;
+    return Check.equalText(if (wanted) "0" else "bad src", verdict(text.view(), host, 0, 0).view());
+}
+
+@test
+fn sourceNetworks() -> Result<void, TestFailure> {
+    expectSource(true, "[]", "")?;
+    expectSource(true, "null", "nonsense")?;
+    expectSource(true, "\"\"", "1.2.3.4")?;
+    expectSource(true, "[\"10.0.0.0/8\",\"127.0.0.0/8\"]", "127.0.0.1")?;
+    expectSource(true, "\"10.0.0.0/8, 127.0.0.1/32\"", "127.0.0.1")?;
+    expectSource(false, "[\"10.0.0.0/8\"]", "127.0.0.1")?;
+    expectSource(false, "[\"127.0.0.0/8\"]", "")?;
+    expectSource(true, "[\"192.168.1.130/25\"]", "192.168.1.200")?;
+    expectSource(false, "[\"192.168.1.130/25\"]", "192.168.1.100")?;
+    // One that does not parse refuses, unless an earlier one allowed the address.
+    expectSource(false, "[\"127.0.0.1\",\"127.0.0.0/8\"]", "127.0.0.1")?;
+    expectSource(true, "[\"127.0.0.0/8\",\"127.0.0.1\"]", "127.0.0.1")?;
+    expectSource(false, "[\"127.0.0.0/33\"]", "127.0.0.1")?;
+    // Each family's networks hold only its own addresses.
+    expectSource(true, "[\"::1/128\"]", "::1")?;
+    expectSource(false, "[\"::/0\"]", "127.0.0.1")?;
+    expectSource(false, "[\"0.0.0.0/0\"]", "::1")?;
+    expectSource(true, "[\"::ffff:127.0.0.0/104\"]", "127.0.0.1")?;
+    expectSource(false, "[\"::ffff:127.0.0.0/104\"]", "128.0.0.1")?;
+    expectSource(true, "[\"2001:db8::/33\"]", "2001:db8:7fff::1")?;
+    expectSource(false, "[\"2001:db8::/33\"]", "2001:db8:8000::1")?;
+    // Another JSON type lets no one in.
+    expectSource(false, "7", "127.0.0.1")?;
+    expectSource(false, "[7]", "127.0.0.1")?;
+    expectSource(false, "{\"a\":\"127.0.0.0/8\"}", "127.0.0.1")?;
+    return Ok();
+}
+
+fn expectTime(
+    wanted: StringView,
+    start: StringView,
+    end: StringView,
+    zone: StringView,
+    seconds: i64,
+) -> Result<void, TestFailure> {
+    var text = String.create();
+    text.append("{\"times\":[{\"start\":\"")!;
+    text.append(start)!;
+    text.append("\",\"end\":\"")!;
+    text.append(end)!;
+    text.append("\"}],\"times_location\":\"")!;
+    text.append(zone)!;
+    text.append("\"}")!;
+    return Check.equalText(wanted, verdict(text.view(), "", seconds, 0).view());
+}
+
+@test
+fn connectTimes() -> Result<void, TestFailure> {
+    // 2026-12-16T13:00:00Z is 1797426000.
+    let one: i64 = 1797426000;
+    expectTime("1797458400", "11:00:00", "22:00:00", "UTC", one)?;
+    expectTime("outside", "14:00:00", "22:00:00", "UTC", one)?;
+    // The ends are not in the window, until the second is under way.
+    expectTime("outside", "13:00:00", "22:00:00", "UTC", one)?;
+    expectTime("outside", "11:00:00", "13:00:00", "UTC", one)?;
+    let l = "{\"times\":[{\"start\":\"13:00:00\",\"end\":\"13:00:01\"}],\"times_location\":\"UTC\"}";
+    Check.equalText("1797426001", verdict(l, "", one, 1).view())?;
+    // Past midnight: before it, after it, and between.
+    expectTime("1797487200", "12:00:00", "06:00:00", "UTC", one)?;
+    expectTime("1797429600", "22:00:00", "14:00:00", "UTC", one)?;
+    expectTime("outside", "22:00:00", "06:00:00", "UTC", one)?;
+    // The latest end of several.
+    let two = "{\"times\":[{\"start\":\"12:00:00\",\"end\":\"15:00:00\"},{\"start\":\"12:00:00\",\"end\":\"14:00:00\"}],\"times_location\":\"UTC\"}";
+    Check.equalText("1797433200", verdict(two, "", one, 0).view())?;
+    // One window that cannot be read closes them all.
+    let bad = "{\"times\":[{\"start\":\"12:00:00\",\"end\":\"15:00:00\"},{\"start\":\"12:00\",\"end\":\"14:00:00\"}],\"times_location\":\"UTC\"}";
+    Check.equalText("outside", verdict(bad, "", one, 0).view())?;
+    expectTime("outside", "11:00:00", "22:00:00", "Nowhere/Land", one)?;
+    expectTime("outside", "11:00:00", "22:00:00", "../UTC", one)?;
+    return Ok();
+}
+
+@test
+fn secondsOfTheDay() -> Result<void, TestFailure> {
+    Check.isTrue(secondOfDay("15:04:05") == Some(54245), "15:04:05")?;
+    Check.isTrue(secondOfDay("9:04:05") == Some(32645), "9:04:05")?;
+    Check.isTrue(secondOfDay("15:04:05.25") == Some(54245), "a fraction")?;
+    for (bad in ["", "15:04", "15:4:05", "24:00:00", "15:60:00", "15:04:60", "15:04:05.", "15:04:05Z", " 5:04:05", "115:04:05"]) {
+        Check.isTrue(secondOfDay(bad).isNull(), bad)?;
+    }
+    return Ok();
+}
+
+@test
+fn posixZoneRules() -> Result<void, TestFailure> {
+    let summer: i64 = 1783000000; // 2026-07-02
+    let winter: i64 = 1797426000; // 2026-12-16
+    let york = "EST5EDT,M3.2.0,M11.1.0".bytes();
+    Check.isTrue(posixOffset(york, summer) == Some(-14400), "New York in summer")?;
+    Check.isTrue(posixOffset(york, winter) == Some(-18000), "New York in winter")?;
+    // 2026-03-08T07:00:00Z: the hour it changes.
+    Check.isTrue(posixOffset(york, 1772953199) == Some(-18000), "before the change")?;
+    Check.isTrue(posixOffset(york, 1772953200) == Some(-14400), "after the change")?;
+    let sydney = "AEST-10AEDT,M10.1.0,M4.1.0/3".bytes();
+    Check.isTrue(posixOffset(sydney, summer) == Some(36000), "Sydney in July")?;
+    Check.isTrue(posixOffset(sydney, winter) == Some(39600), "Sydney in December")?;
+    Check.isTrue(posixOffset("<+0330>-3:30".bytes(), winter) == Some(12600), "Tehran")?;
+    Check.isTrue(posixOffset("IST-1GMT0,M10.5.0,M3.5.0/1".bytes(), winter) == Some(0), "Dublin in winter")?;
+    Check.isTrue(posixOffset("EST5EDT,J60,J300".bytes(), summer) == Some(-14400), "days of the year")?;
+    for (bad in ["", "AB5", "EST", "EST5EDT,M13.1.0,M11.1.0", "EST5EDT,M3.2.0", "EST5EDT,M3.2.0,M11.1.0x"]) {
+        Check.isTrue(posixOffset(bad.bytes(), winter).isNull(), bad)?;
+    }
+    Check.isTrue(zoneFromData("TZif".bytes()).isNull(), "a file cut short")?;
+    return Ok();
+}
+
+@test
+fn limitsThatMakeAJwtInvalid() -> Result<void, TestFailure> {
+    let cases = [
+        ["{\"src\":[\"1.2.3.4\"]}", "invalid cidr \"1.2.3.4\" in user src limits"],
+        ["{\"times\":[{\"end\":\"10:00:00\"}]}", "time ranges start must contain a start"],
+        ["{\"times\":[{\"start\":\"10\",\"end\":\"10:00:00\"}]}", "start in time range is invalid \"10\""],
+        ["{\"times\":[{\"start\":\"10:00:00\"}]}", "time ranges end must contain an end"],
+        ["{\"times_location\":\"Nowhere/Land\"}", "could not parse iana time zone by name: unknown time zone Nowhere/Land"],
+        ["{\"src\":\"10.0.0.0/8\",\"times\":[{\"start\":\"10:00:00\",\"end\":\"11:00:00\"}]}", ""],
+    ];
+    for (i in 0..cases.length) {
+        let l = limitsFrom(cases[i][0]);
+        let issue = userLimitsIssue(borrow l) ?? String.create();
+        Check.equalText(cases[i][1], issue.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn leafGuardsKeepTheCalloutsSubjects() {
+    let request = "$SYS.REQ.USER.AUTH".bytes();
+    let answer = "$SYS._INBOX.x.y".bytes();
+    assert(!leafGuarded(GUARD_NONE, request));
+    // An auth user's leaf runs the service: it may answer, but not ask.
+    assert(leafGuarded(GUARD_REQUESTS, request));
+    assert(!leafGuarded(GUARD_REQUESTS, answer));
+    assert(leafGuarded(GUARD_ALL, request));
+    assert(leafGuarded(GUARD_ALL, answer));
+    assert(!leafGuarded(GUARD_ALL, "x.1".bytes()));
+}

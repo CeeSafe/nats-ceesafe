@@ -37,8 +37,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | Refused: `auth_callout with trusted operators is not supported yet` |
-| `auth_callout` for leaf nodes that log in as one of the server's users | Refused at login unless the user is one of the `auth_users`, with the warning `Leafnode logins through auth_callout are not supported yet` |
-| a user JWT from the auth callout with `src` or `times` | The client is refused, with a warning that names its account |
 | `verify_and_map` in the `leafnodes`, `cluster`, `gateway`, `websocket` and `mqtt` `tls` blocks (users from certificates on those listeners) | Refused |
 
 ### Accounts
@@ -60,9 +58,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
 | account JWTs with external authorization (auth callout) | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
-| user JWTs with `src` or `times` restrictions | Refused at login |
-| the expiry of the user JWT a leaf node logged in with | Checked at login only: the leaf node is not disconnected when the JWT expires |
-| user JWTs whose `allowed_connection_types` leave out `STANDARD` | Refused at login |
+| a system account JWT with JetStream limits | Accepted; nats-server does not start with one |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
@@ -92,7 +88,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
 | `leafnodes { dial_timeout }` | Accepted, no effect |
 | a leaf remote's `dial_timeout` | Accepted, no effect |
-| `leafnodes { authorization { timeout } }` | Accepted; a leaf node's login has the client authorization timeout |
 
 ## JetStream
 
@@ -157,6 +152,8 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Item | Status |
 |---|---|
 | debug and trace lines for routes, gateways and leaf node connections | Not done |
+| the `$SYS.SERVER.<id>.CLIENT.AUTH.ERR` and `$SYS.ACCOUNT.CLIENT.AUTH.ERR` events for a refused leaf node | Not sent; the log and `/connz?state=closed` have the refusal |
+| a `ZONEINFO` that names a zip file, for a user JWT's `times_location` | Not read: the zone is looked up in the system's directories |
 | MQTT packet tracing | Not done |
 | MQTT connection log lines | Not done |
 

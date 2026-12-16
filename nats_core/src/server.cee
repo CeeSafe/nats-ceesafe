@@ -1657,6 +1657,8 @@ async fn handle(
             }
             // The name an auth callout's user JWT gives replaces the CONNECT's user (and its nkey and token).
             var calloutName = String.create();
+            var mqttJwt = String.create();
+            var jwtUser = false;
             // proxyCheck, which nats-server runs for every client: a proxy signature that no trusted proxy made
             // refuses it, auth or not.
             let proxy = if (session.connected) ProxyVerdict {
@@ -1711,9 +1713,14 @@ async fn handle(
                 let token = o.authToken.view().bytes();
                 let nkey = o.nkey.view().bytes();
                 let sig = o.sig.view().bytes();
-                let jwt = o.jwt.view().bytes();
+                // MQTT can carry a user JWT as its password: it counts as one for the login and the auth callout.
+                if (session.mqtt && o.jwt.view().length() == 0 && passwordIsJwt(pass)) {
+                    mqttJwt = copyText(o.pass.view());
+                }
+                let jwt = if (mqttJwt.view().length() > 0) mqttJwt.view().bytes() else o.jwt.view().bytes();
                 let trusted = proxy.good;
                 let kind = clientKind(session);
+                let from = StringView.fromUtf8(clientIp) ?? "";
                 let found = if (untrusted) Identity.Denied
                     else if (needsBcrypt) await Async.blocking(
                         () => identifyThrough(auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind, cert),
@@ -1737,7 +1744,7 @@ async fn handle(
                         }
                     }
                 }
-                let configured = allowedOn(auth, found, kind);
+                let configured = await withinLimits(allowedOn(auth, found, kind), from);
                 // setProxyAuthError, when the lookup finds the user: before any callout, whose refusal then keeps
                 // the reason.
                 let neededProxy = match (configured) {
@@ -1746,6 +1753,12 @@ async fn handle(
                 };
                 var refusal = CLOSED_AUTH_VIOLATION;
                 match (configured) {
+                    Identity.BadSource => {
+                        await connLine(borrow shared.logger, clog, "[ERR] ", badSourceLine(from).view().bytes());
+                    }
+                    Identity.OutsideTimes => {
+                        await connLine(borrow shared.logger, clog, "[ERR] ", OUTSIDE_TIMES_TEXT.bytes());
+                    }
                     Identity.NeedsCertificate(i) => {
                         await connLine(borrow shared.logger, clog, "[DBG] ", certNeededLine(auth, i).view().bytes());
                     }
@@ -1768,8 +1781,28 @@ async fn handle(
                         authUser = isAuthUser(c, userId.view());
                         if (!untrusted && calloutApplies(c, auth, account, userId.view())) {
                             let _ = connected.trySend(AUTH_TIMER_OFF);
+                            var asked = withNoAuthUser(auth, borrow o);
+                            if (mqttJwt.view().length() > 0) {
+                                asked.jwt = copyText(mqttJwt.view());
+                            }
                             outcome = await runCallout(
-                                c, shared, cfg, session, borrow o, clientIp, nonce, commands, neededProxy, trusted,
+                                c,
+                                shared,
+                                cfg,
+                                CalloutFrom {
+                                    id: session.id,
+                                    leaf: false,
+                                    clientType: if (session.mqtt) "mqtt" else if (session.cookies.isSome()) "websocket"
+                                        else "nats",
+                                    kind: kind,
+                                    host: from,
+                                    waitMs: cfg.authTimeoutMs,
+                                },
+                                borrow asked,
+                                nonce,
+                                commands,
+                                neededProxy,
+                                trusted,
                             )?;
                         }
                     }
@@ -1802,6 +1835,10 @@ async fn handle(
                     }
                     CalloutOutcome.Refused(text, delsub) => {
                         who = Identity.Denied;
+                        match (calloutRefusalLine(text.view(), from)) {
+                            Some(l) => { await connLine(borrow shared.logger, clog, "[ERR] ", l.view().bytes()); }
+                            null => {}
+                        }
                         eventAccount = calloutAccount ?? NO_SYSTEM;
                         if (text.view() == PROXY_REQUIRED_TEXT) {
                             refusal = CLOSED_PROXY_REQUIRED;
@@ -1825,12 +1862,16 @@ async fn handle(
                 match (who) {
                     Identity.NeedsProxy => { who = Identity.Denied; }
                     Identity.NeedsCertificate(_) => { who = Identity.Denied; }
+                    Identity.BadSource => { who = Identity.Denied; }
+                    Identity.OutsideTimes => { who = Identity.Denied; }
                     _ => {}
                 }
                 var limitNotes = Vector<String>.create();
                 match (who) {
                     Identity.NeedsProxy => {}
                     Identity.NeedsCertificate(_) => {}
+                    Identity.BadSource => {}
+                    Identity.OutsideTimes => {}
                     Identity.Denied => {
                         if (fetchedInVain(auth, jwt)) {
                             // The account's fetch from other servers times out first (DirAccResolver.Fetch).
@@ -1877,7 +1918,12 @@ async fn handle(
                             ),
                         )?;
                         await flush(session, commands, answer)?;
-                        let failed = authErrorLine(shownNkey.view().bytes(), shownUser.view().bytes(), jwt, token);
+                        let failed = authErrorLine(
+                            shownNkey.view().bytes(),
+                            shownUser.view().bytes(),
+                            o.jwt.view().bytes(),
+                            token,
+                        );
                         await connLine(borrow shared.logger, clog, "[ERR] ", failed.view());
                         violation(out, pending);
                         var late = String.create();
@@ -1909,6 +1955,7 @@ async fn handle(
                     }
                     Identity.JwtUser(g) => {
                         // A JWT user: its account, permissions and limits; its key is its name.
+                        jwtUser = true;
                         session.account = g.account;
                         session.nameIsNkey = true;
                         session.name.clear();
@@ -1978,6 +2025,9 @@ async fn handle(
                     }
                     session.userPermissions = p;
                 }
+            }
+            if (jwtUser && mqttJwt.view().length() > 0) {
+                o.jwt = mqttJwt;
             }
             if (calloutName.view().length() > 0) {
                 o.user = calloutName;
@@ -6986,6 +7036,23 @@ fn effectiveAuthTimeoutMs(options: borrow ServerOptions) -> u64 =>
 
 /// What the auth callout decided (callout.cee): it was not asked, it placed the client, it refused it (with the
 /// reason), or no reply came in time (the debug line).
+/// Whom a callout request is for: its id, whether it is a leaf node, its type as the request names it
+/// (clientTypeString) and as a JWT allows it (STANDARD, LEAFNODE, ...), its address, and how long to wait.
+struct CalloutFrom<region r> {
+    id: u64;
+    leaf: bool;
+    clientType: StringView<r>;
+    kind: StringView<r>;
+    host: StringView<r>;
+    waitMs: u64;
+}
+
+/// jwt.DecodeUserClaims of an MQTT password.
+fn passwordIsJwt(pass: Slice<u8>) -> bool => pass.startsWith("eyJ".bytes()) && match (decodeJwt(pass)) {
+    Ok(j) => j.kind.view() == "user",
+    Err(_) => false,
+};
+
 enum CalloutOutcome {
     Skipped,
     Granted(CalloutGrant),
@@ -7037,14 +7104,13 @@ fn configuredUserId(
 
 /// processClientOrLeafCallout: the request, signed with the server's key, published on $SYS.REQ.USER.AUTH in the
 /// callout account with a reply subject of the system's ($SYS._INBOX.<hash>.<random>), and its answer, waited for
-/// as long as the auth timeout.
+/// as long as `from.waitMs`.
 async fn runCallout(
     c: borrow CalloutConfig,
     shared: borrow Shared,
     cfg: borrow Settings,
-    session: borrow Session,
+    from: CalloutFrom,
     o: borrow ConnectOptions,
-    clientIp: Slice<u8>,
     nonce: Slice<u8>,
     commands: borrow Channel<Batch>,
     proxyRequired: bool,
@@ -7066,17 +7132,17 @@ async fn runCallout(
     let expires = (nowMs + truncate<i64>(cfg.authTimeoutMs)) / 1000;
     let rawUser = if (o.nkey.view().length() > 0) o.nkey.view() else if (o.user.view().length() > 0) o.user.view()
         else if (o.jwt.view().length() > 0) "" else if (o.authToken.view().length() > 0) "[REDACTED]" else "";
-    let clientType = if (session.mqtt) "mqtt" else if (session.cookies.isSome()) "websocket" else "nats";
     let ask = CalloutAsk {
         serverName: copyText(StringView.fromUtf8(shared.serverName.view()) ?? ""),
         serverHost: copyText(StringView.fromUtf8(shared.host.view()) ?? ""),
         serverId: copyText(StringView.fromUtf8(shared.serverId.view()) ?? ""),
         cluster: if (shared.cluster.port != 0) clusterName(shared) else String.create(),
         tags: copyTexts(borrow cfg.serverTags)?,
-        clientHost: copyText(StringView.fromUtf8(clientIp) ?? ""),
-        clientId: session.id,
+        clientHost: copyText(from.host),
+        clientId: from.id,
         rawUser: copyText(rawUser),
-        clientType: copyText(clientType),
+        kind: copyText(if (from.leaf) "Leafnode" else "Client"),
+        clientType: copyText(from.clientType),
         mqttId: String.create(),
         nonce: if (o.sig.view().length() > 0) copyText(StringView.fromUtf8(nonce) ?? "") else String.create(),
         jwt: copyText(o.jwt.view()),
@@ -7158,10 +7224,10 @@ async fn runCallout(
     if (!cmds.push(Cmd.MqttRequest(account, subject, reply, hdrLen, request, answer.clone())).isOk()) {
         return Err(ServeError.NoMemory);
     }
-    if (!(await commands.sendAsync(Batch { from: session.id, cmds: cmds })).isOk()) {
+    if (!(await commands.sendAsync(Batch { from: from.id, cmds: cmds })).isOk()) {
         return Err(ServeError.Closed);
     }
-    match (await mqttRecvWithin(borrow answer, cfg.authTimeoutMs)?) {
+    match (await mqttRecvWithin(borrow answer, from.waitMs)?) {
         MqttRead.Data(got) => {
             let serverId = StringView.fromUtf8(shared.serverId.view()) ?? "";
             // A reply to a sealed request may be sealed too: anything but a JWT ("eyJ") is opened.
@@ -7184,18 +7250,27 @@ async fn runCallout(
                     }
                 }
             }
-            let decided = calloutAnswer(
-                borrow cfg.auth,
-                c,
-                v.view(),
-                accountName,
-                userKey.view(),
-                serverId,
-                clientType,
-                Clock.now().seconds,
-                opened,
-                proxyRequired,
-                trustedProxy,
+            // On a worker thread, as the user's times may name a zone to read.
+            let message = v.view();
+            let key = userKey.view();
+            let kind = from.kind;
+            let host = from.host;
+            let auth = borrow cfg.auth;
+            let decided = await Async.blocking(
+                () => calloutAnswer(
+                    auth,
+                    c,
+                    message,
+                    accountName,
+                    key,
+                    serverId,
+                    kind,
+                    host,
+                    Clock.now(),
+                    opened,
+                    proxyRequired,
+                    trustedProxy,
+                ),
             );
             match (decided) {
                 Ok(g) => {
@@ -7212,7 +7287,7 @@ async fn runCallout(
     }
     var cancel = Vector<Cmd>.create();
     if (cancel.push(Cmd.MqttCancel(replyCopy)).isOk()) {
-        let _ = await commands.sendAsync(Batch { from: session.id, cmds: cancel });
+        let _ = await commands.sendAsync(Batch { from: from.id, cmds: cancel });
     }
     var line = copyText("Authorization callout response not received in time on account ");
     appendGoQuoted(mut line, accountName);

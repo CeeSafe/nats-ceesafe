@@ -264,7 +264,9 @@ public struct CalloutAsk {
     public clientId: u64;
     /// getRawAuthUser: the nkey, else the user name, else "[REDACTED]" for a token.
     public rawUser: String;
-    /// clientTypeString: "nats", "websocket" or "mqtt".
+    /// kindString: "Client" or "Leafnode".
+    public kind: String;
+    /// clientTypeString: "nats", "websocket" or "mqtt"; a leaf node's is empty.
     public clientType: String;
     public mqttId: String;
     /// The server's nonce, when the CONNECT has a signature.
@@ -377,7 +379,12 @@ fn clientInfo(w: borrow mut Vector<u8>, a: borrow CalloutAsk) -> bool {
         "user",
         a.rawUser.view(),
     ) && objectField(mut w, mut first, "name", a.name.view()) &&
-        objectField(mut w, mut first, "kind", "Client") && objectField(mut w, mut first, "type", a.clientType.view()) &&
+        objectField(
+            mut w,
+            mut first,
+            "kind",
+            a.kind.view(),
+        ) && objectField(mut w, mut first, "type", a.clientType.view()) &&
         objectField(
             mut w,
             mut first,
@@ -461,12 +468,36 @@ public struct CalloutGrant {
     public maxPayload: i64;
     /// The user JWT's name, which replaces the client's user name when it has one.
     public name: String;
-    /// The user JWT's expiry (Unix seconds, 0: none).
+    /// The user JWT's expiry, or the end of its connect times if that is earlier (Unix seconds, 0: none).
     public expires: i64;
 }
 
+/// A callout request's CONNECT when the client gave no credentials: no_auth_user's name and password, or its nkey,
+/// which nats-server writes into the client's options. A CONNECT's JWT is left out, as nats-server discards it when it
+/// is not in operator mode, and a callout is refused with that.
+public fn withNoAuthUser(auth: borrow AuthConfig, o: borrow ConnectOptions) -> ConnectOptions {
+    var out = o.copy();
+    out.jwt = String.create();
+    let bare = o.user.view().length() == 0 && o.pass.view().length() == 0 && o.authToken.view().length() == 0 &&
+        o.nkey.view().length() == 0;
+    if (!bare || auth.noAuthUser.view().length() == 0) {
+        return out;
+    }
+    for (i in 0..auth.users.length) {
+        let u = borrow auth.users[i];
+        if (u.nkey.view() == auth.noAuthUser.view()) {
+            out.nkey = copyText(u.nkey.view());
+        } else if (u.user.view() == auth.noAuthUser.view()) {
+            out.user = copyText(u.user.view());
+            out.pass = copyText(u.pass.view());
+        }
+    }
+    return out;
+}
+
 /// decodeResponse and processReply: the response's checks, as nats-server makes them, and their errors as it logs
-/// them (titleCase). `account` is the callout account's name, `userKey` the key the request named.
+/// them (titleCase). `account` is the callout account's name, `userKey` the key the request named, `kind` and `host`
+/// the connection's type (STANDARD, LEAFNODE, ...) and address.
 public fn calloutAnswer(
     auth: borrow AuthConfig,
     c: borrow CalloutConfig,
@@ -474,12 +505,14 @@ public fn calloutAnswer(
     account: StringView,
     userKey: StringView,
     serverId: StringView,
-    clientType: StringView,
-    now: i64,
+    kind: StringView,
+    host: StringView,
+    at: UnixTime,
     encrypted: bool,
     proxyRequired: bool,
     trustedProxy: bool,
 ) -> Result<CalloutGrant, String> {
+    let now = at.seconds;
     if (message.length == 0) {
         var e = copyText("Auth callout violation: \"no reason supplied\" on account ");
         appendGoQuoted(mut e, account);
@@ -556,6 +589,18 @@ public fn calloutAnswer(
         let _ = e.append(issue);
         return Err(e);
     }
+    let limits = match (u.claims.get("nats")) {
+        Some(n) => userLimitsOf(n),
+        null => UserLimits.none(),
+    };
+    match (userLimitsIssue(borrow limits)) {
+        Some(issue) => {
+            var e = copyText("Error validating user JWT: ");
+            let _ = e.append(issue.view());
+            return Err(e);
+        }
+        null => {}
+    }
     if (u.subject.view() != userKey) {
         var e = copyText("Expected authorized user of ");
         appendGoQuoted(mut e, userKey);
@@ -605,18 +650,29 @@ public fn calloutAnswer(
             return Err(e);
         }
     };
-    // getExpirationAndAllowedConnections: src and times are not checked yet, so they refuse rather than pass.
-    if (nonEmpty(un.get("src")) || nonEmpty(un.get("times"))) {
-        var e = copyText("Authorized user on account ");
-        appendGoQuoted(mut e, account);
-        let _ = e.append(" uses src or times, which are not supported yet");
-        return Err(e);
+    // getExpirationAndAllowedConnections.
+    var until: i64 = 0;
+    match (checkUserLimits(borrow limits, host, at)) {
+        LimitVerdict.Until(end) => { until = end; }
+        LimitVerdict.BadSource => {
+            var e = copyText("Authorized user on account ");
+            appendGoQuoted(mut e, account);
+            let _ = e.append(" not allowed from source ");
+            appendGoQuoted(mut e, host);
+            return Err(e);
+        }
+        LimitVerdict.OutsideTimes => {
+            var e = copyText("Authorized user on account ");
+            appendGoQuoted(mut e, account);
+            let _ = e.append(OUTSIDE_TIMES_END);
+            return Err(e);
+        }
     }
     let types = match (strings(un.get("allowed_connection_types"))) {
         Ok(list) => list,
         Err(_) => { return Err(copyText("out of memory")); }
     };
-    match (connectionTypeRefusal(borrow types, clientType, account)) {
+    match (connectionTypeRefusal(borrow types, kind, account)) {
         Some(e) => { return Err(e); }
         null => {}
     }
@@ -630,18 +686,28 @@ public fn calloutAnswer(
         maxSubs: numberOr(un.get("subs"), -1),
         maxPayload: numberOr(un.get("payload"), -1),
         name: copyText(u.name.view()),
-        expires: u.expires,
+        expires: earlierExpiry(u.expires, until),
     });
 }
 
+const OUTSIDE_TIMES_END: StringView = " outside of valid connect times";
+
+/// The connection's own error line before a refusal for its address or the time of day; null for any other.
+public fn calloutRefusalLine(refusal: StringView, host: StringView) -> String? {
+    if (!refusal.startsWith("Authorized user on account ")) {
+        return null;
+    }
+    return if (refusal.endsWith(OUTSIDE_TIMES_END)) Some(copyText(OUTSIDE_TIMES_TEXT))
+        else if (refusal.contains(" not allowed from source ")) Some(badSourceLine(host)) else null;
+}
+
 /// convertAllowedConnectionTypes and connectionTypeAllowed: the types a user JWT allows, of those this server
-/// knows, must include the client's (STANDARD, WEBSOCKET or MQTT).
-fn connectionTypeRefusal(types: borrow Vector<String>, clientType: StringView, account: StringView) -> String? {
+/// knows, must include the connection's (`mine`).
+fn connectionTypeRefusal(types: borrow Vector<String>, mine: StringView, account: StringView) -> String? {
     if (types.length == 0) {
         return null;
     }
     let known = ["STANDARD", "WEBSOCKET", "LEAFNODE", "LEAFNODE_WS", "MQTT", "MQTT_WS", "IN_PROCESS"];
-    let mine = if (clientType == "websocket") "WEBSOCKET" else if (clientType == "mqtt") "MQTT" else "STANDARD";
     var valid = 0;
     var allowed = false;
     for (i in 0..types.length) {

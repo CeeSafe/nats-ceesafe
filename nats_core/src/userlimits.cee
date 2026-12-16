@@ -1,0 +1,451 @@
+// Where, when and how a user JWT lets its user connect: src, times with times_location, and
+// allowed_connection_types, as nats-server checks them (server/jwt.go: validateSrc, validateTimes) and jwt/v2 reads
+// and validates them (Limits.Validate, CIDRList).
+
+import json.JsonValue;
+
+/// A window of the day, as written: "15:04:05".
+public struct DayWindow {
+    public start: String;
+    public end: String;
+}
+
+/// UserLimits: the networks and hours a user connects from and in; empty lists limit nothing.
+public struct UserLimits {
+    public src: Vector<String>;
+    public times: Vector<DayWindow>;
+    public location: String;
+    /// The JSON has another type in it than jwt/v2 takes, or memory ran out: no one logs in with it.
+    public malformed: bool;
+
+    public fn none() -> UserLimits => UserLimits {
+        src: Vector<String>.create(),
+        times: Vector<DayWindow>.create(),
+        location: String.create(),
+        malformed: false,
+    };
+
+    public fn isUnlimited(borrow this) -> bool =>
+        this.src.length == 0 && this.times.length == 0 && this.location.view().length() == 0 && !this.malformed;
+}
+
+/// What the limits say of a login.
+public enum LimitVerdict {
+    /// Allowed, until then (Unix seconds; 0: no end).
+    Until(i64),
+    /// "Bad src Ip".
+    BadSource,
+    /// "Outside connect times".
+    OutsideTimes,
+}
+
+public fn copyUserLimits(l: borrow UserLimits) -> UserLimits {
+    var out = UserLimits.none();
+    out.malformed = l.malformed;
+    for (i in 0..l.src.length) {
+        out.malformed = !out.src.push(copyText(l.src[i].view())).isOk() || out.malformed;
+    }
+    for (i in 0..l.times.length) {
+        let w = DayWindow { start: copyText(l.times[i].start.view()), end: copyText(l.times[i].end.view()) };
+        out.malformed = !out.times.push(w).isOk() || out.malformed;
+    }
+    out.location = copyText(l.location.view());
+    out.malformed = out.malformed || !sameUserLimits(l, borrow out);
+    return out;
+}
+
+public fn sameUserLimits(a: borrow UserLimits, b: borrow UserLimits) -> bool {
+    var same = a.src.length == b.src.length && a.times.length == b.times.length &&
+        a.location.view() == b.location.view() && a.malformed == b.malformed;
+    for (i in 0..a.src.length) {
+        same = same && a.src[i].view() == b.src[i].view();
+    }
+    for (i in 0..a.times.length) {
+        same = same && a.times[i].start.view() == b.times[i].start.view() &&
+            a.times[i].end.view() == b.times[i].end.view();
+    }
+    return same;
+}
+
+/// The src, times and times_location of a user's (or a template's) JSON.
+public fn userLimitsOf(nats: borrow JsonValue) -> UserLimits {
+    var l = UserLimits.none();
+    match (nats.get("src")) {
+        Some(v) => { readSources(v, mut l); }
+        null => {}
+    }
+    match (nats.get("times")) {
+        Some(v) => {
+            if (!v.isNull()) {
+                l.malformed = l.malformed || !v.isArray();
+                for (i in 0..v.length()) {
+                    match (v.at(i)) {
+                        Some(w) => {
+                            l.malformed = l.malformed || !(w.isObject() || w.isNull());
+                            let start = textOr(w.get("start"), mut l.malformed);
+                            let end = textOr(w.get("end"), mut l.malformed);
+                            l.malformed = !l.times.push(DayWindow { start: start, end: end }).isOk() || l.malformed;
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+        null => {}
+    }
+    l.location = textOr(nats.get("times_location"), mut l.malformed);
+    return l;
+}
+
+/// CIDRList: a list of networks, or one text with commas between them (trimmed, in lower case, each once).
+fn readSources(v: borrow JsonValue, l: borrow mut UserLimits) {
+    if (v.isNull()) {
+        return;
+    }
+    match (v.asStr()) {
+        Some(text) => {
+            for (part in text.split(",")) {
+                let cidr = lowerText(part.trim().bytes());
+                var known = cidr.view().length() == 0;
+                for (i in 0..l.src.length) {
+                    known = known || l.src[i].view() == cidr.view();
+                }
+                if (!known) {
+                    l.malformed = !l.src.push(cidr).isOk() || l.malformed;
+                }
+            }
+            return;
+        }
+        null => {}
+    }
+    l.malformed = l.malformed || !v.isArray();
+    for (i in 0..v.length()) {
+        let cidr = textOr(v.at(i), mut l.malformed);
+        l.malformed = !l.src.push(cidr).isOk() || l.malformed;
+    }
+}
+
+/// A text member, "" when it is not there or null; `bad` is set when it is of another type.
+fn textOr(v: (borrow JsonValue)?, bad: borrow mut bool) -> String {
+    match (v) {
+        Some(x) => {
+            if (x.isNull()) {
+                return String.create();
+            }
+            match (x.asStr()) {
+                Some(s) => {
+                    let t = copyText(s);
+                    *bad = *bad || t.view().length() != s.length();
+                    return t;
+                }
+                null => { *bad = true; }
+            }
+        }
+        null => {}
+    }
+    return String.create();
+}
+
+/// A network: its address and its prefix length.
+struct Network {
+    address: SocketAddress;
+    bits: usize;
+}
+
+/// net.ParseCIDR, null when it is none.
+fn parseCidr(text: StringView) -> Network? {
+    let slash = text.indexOf("/") ?? { return null; };
+    let address = parseGoIp(text.sliceTo(slash)) ?? { return null; };
+    let digits = text.sliceFrom(slash + 1).bytes();
+    if (digits.length == 0) {
+        return null;
+    }
+    var bits: usize = 0;
+    for (i in 0..digits.length) {
+        if (digits[i] < 48u8 || digits[i] > 57u8) {
+            return null;
+        }
+        bits = bits * 10 + ((digits[i] - 48u8) as usize);
+        if (bits > 128) {
+            return null;
+        }
+    }
+    let most: usize = match (address) {
+        SocketAddress.V4(_, _) => 32,
+        SocketAddress.V6(_, _, _) => 128,
+    };
+    return if (bits > most) null else Some(Network { address: address, bits: bits });
+}
+
+/// An IPv6 address that stands for an IPv4 one (::ffff:a.b.c.d), as that one (net.IP.To4).
+fn asFour(a: SocketAddress) -> SocketAddress => match (a) {
+    SocketAddress.V6(ip, port, _) => {
+        var mapped = ip[10] == 255u8 && ip[11] == 255u8;
+        for (i in 0..10) {
+            mapped = mapped && ip[i] == 0u8;
+        }
+        if (mapped) SocketAddress.V4([ip[12], ip[13], ip[14], ip[15]], port) else a
+    }
+    _ => a,
+};
+
+fn samePrefix(a: Slice<u8>, b: Slice<u8>, bits: usize) -> bool {
+    for (i in 0..a.length) {
+        if (i * 8 >= bits) {
+            break;
+        }
+        let left = bits - i * 8;
+        let mask = if (left >= 8) 0xFFu8 else ~(0xFFu8 >> truncate<u32>(left));
+        if ((a[i] & mask) != (b[i] & mask)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// net.IPNet.Contains: an IPv4 address is only in an IPv4 network, and an IPv6 one in an IPv6 network.
+fn contains(n: borrow Network, address: SocketAddress) -> bool {
+    match (asFour(n.address), asFour(address)) {
+        (SocketAddress.V4(a, _), SocketAddress.V4(b, _)) => {
+            let bits = match (n.address) {
+                SocketAddress.V4(_, _) => n.bits,
+                // A prefix that cuts into ::ffff: is of IPv6 addresses.
+                SocketAddress.V6(_, _, _) => if (n.bits < 96) { return false; } else n.bits - 96,
+            };
+            return samePrefix(a[..], b[..], bits);
+        }
+        (SocketAddress.V6(a, _, _), SocketAddress.V6(b, _, _)) => { return samePrefix(a[..], b[..], n.bits); }
+        _ => { return false; }
+    }
+}
+
+/// validateSrc.
+fn sourceAllowed(l: borrow UserLimits, host: StringView) -> bool {
+    if (l.src.length == 0) {
+        return true;
+    }
+    let address = parseGoIp(host) ?? { return false; };
+    for (i in 0..l.src.length) {
+        let network = parseCidr(l.src[i].view()) ?? { return false; };
+        if (contains(borrow network, address)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// time.Parse("15:04:05"): the second of the day; the hour may have one digit, and a fraction is passed over.
+public fn secondOfDay(text: StringView) -> i64? {
+    let b = text.bytes();
+    var hourDigits: usize = 0;
+    while (hourDigits < 2 && hourDigits < b.length && b[hourDigits] >= 48u8 && b[hourDigits] <= 57u8) {
+        hourDigits += 1;
+    }
+    let rest = b[hourDigits..b.length];
+    if (hourDigits == 0 || rest.length < 6 || rest[0] != 58u8 || rest[3] != 58u8) {
+        return null;
+    }
+    var hour: i64 = 0;
+    for (i in 0..hourDigits) {
+        hour = hour * 10 + ((b[i] - 48u8) as i64);
+    }
+    let places = [1usize, 2, 4, 5];
+    for (p in 0..4) {
+        if (rest[places[p]] < 48u8 || rest[places[p]] > 57u8) {
+            return null;
+        }
+    }
+    let minute = ((rest[1] - 48u8) as i64) * 10 + ((rest[2] - 48u8) as i64);
+    let second = ((rest[4] - 48u8) as i64) * 10 + ((rest[5] - 48u8) as i64);
+    if (hour > 23 || minute > 59 || second > 59) {
+        return null;
+    }
+    if (rest.length > 6) {
+        if (rest.length < 8 || (rest[6] != 46u8 && rest[6] != 44u8)) {
+            return null;
+        }
+        for (i in 7..rest.length) {
+            if (rest[i] < 48u8 || rest[i] > 57u8) {
+                return null;
+            }
+        }
+    }
+    return hour * 3600 + minute * 60 + second;
+}
+
+/// validateTimes: until when a window that is open now stays open, the latest of them; null when none is open, or
+/// one cannot be read.
+fn windowEnd(l: borrow UserLimits, zone: borrow TimeZone, now: UnixTime) -> i64? {
+    let day = zone.dayAt(now.seconds);
+    var until: i64? = null;
+    for (i in 0..l.times.length) {
+        let from = secondOfDay(l.times[i].start.view()) ?? { return null; };
+        let to = secondOfDay(l.times[i].end.view()) ?? { return null; };
+        let start = zone.instant(day, from);
+        let end = zone.instant(day, to);
+        // validateTimeRangeAt: strictly between the two.
+        let started = start < now.seconds || (start == now.seconds && now.nanoseconds > 0);
+        var open: i64? = null;
+        if (started && end > now.seconds) {
+            open = end;
+        } else if (start > end) {
+            // The window passes midnight: it is after it, or before.
+            let next = zone.instant(day + 1, to);
+            if (end > now.seconds) {
+                open = end;
+            } else if (started && next > now.seconds) {
+                open = next;
+            }
+        }
+        match (open) {
+            Some(e) => {
+                if (until.isNull() || e > (until ?? 0)) {
+                    until = e;
+                }
+            }
+            null => {}
+        }
+    }
+    return until;
+}
+
+/// The zone its times are in: times_location's, else the system's.
+fn zoneNameOf(l: borrow UserLimits) -> StringView =>
+    if (l.location.view().length() == 0) "Local" else l.location.view();
+
+/// validateSrc, then validateTimes in `zone` (null: it could not be loaded).
+fn limitsVerdict(l: borrow UserLimits, zone: borrow (TimeZone?), host: StringView, now: UnixTime) -> LimitVerdict {
+    if (l.malformed || !sourceAllowed(l, host)) {
+        return LimitVerdict.BadSource;
+    }
+    if (l.times.length == 0) {
+        return LimitVerdict.Until(0);
+    }
+    let end = match (zone) {
+        Some(z) => windowEnd(l, z, now),
+        null => null,
+    };
+    return match (end) {
+        Some(e) => LimitVerdict.Until(e),
+        null => LimitVerdict.OutsideTimes,
+    };
+}
+
+/// validateSrc and validateTimes. It reads the zone's file.
+public fn checkUserLimits(l: borrow UserLimits, host: StringView, now: UnixTime) -> LimitVerdict {
+    let zone = match (loadZone(zoneNameOf(l))) {
+        Ok(z) => Some(z),
+        Err(_) => null,
+    };
+    return limitsVerdict(l, borrow zone, host, now);
+}
+
+/// identifyJwt's last checks (validateSrc, validateTimes), for a login it found: a JWT user from `host` as it is, with
+/// its expiry no later than the end of its connect times, or BadSource or OutsideTimes. A user's own times_location
+/// that no zone has makes its JWT invalid, which is a plain refusal; a template's is outside its times.
+public async fn withinLimits(who: Identity, host: StringView) -> Identity {
+    match (who) {
+        Identity.JwtUser(grant) => {
+            var g = grant;
+            let l = replace(mut g.limits, null) ?? { return Identity.JwtUser(g); };
+            var zone = builtInZone(zoneNameOf(borrow l));
+            if (zone.isNull()) {
+                let name = zoneNameOf(borrow l);
+                match (await Async.blocking(() => loadZone(name))) {
+                    Ok(z) => { zone = z; }
+                    Err(_) => {
+                        if (g.ownLimits) {
+                            return Identity.Denied;
+                        }
+                    }
+                }
+            }
+            match (limitsVerdict(borrow l, borrow zone, host, Clock.now())) {
+                LimitVerdict.Until(end) => { g.expires = earlierExpiry(g.expires, end); }
+                LimitVerdict.BadSource => { return Identity.BadSource; }
+                LimitVerdict.OutsideTimes => { return Identity.OutsideTimes; }
+            }
+            return Identity.JwtUser(g);
+        }
+        other => { return other; }
+    }
+}
+
+/// Limits.Validate: the first thing wrong with a user JWT's own limits, which makes the JWT invalid. A template's are
+/// not validated: they fail when they are checked. It reads the zone's file.
+public fn userLimitsIssue(l: borrow UserLimits) -> String? {
+    match (limitsTextIssue(l)) {
+        Some(e) => { return Some(e); }
+        null => {}
+    }
+    match (loadZone(l.location.view())) {
+        Ok(_) => { return null; }
+        Err(why) => {
+            var e = copyText("could not parse iana time zone by name: ");
+            let _ = e.append(why.view());
+            return Some(e);
+        }
+    }
+}
+
+/// userLimitsIssue for all but the zone, which withinLimits sees to.
+public fn limitsTextIssue(l: borrow UserLimits) -> String? {
+    if (l.malformed) {
+        return Some(copyText("src or times cannot be read"));
+    }
+    for (i in 0..l.src.length) {
+        if (parseCidr(l.src[i].view()).isNull()) {
+            var e = copyText("invalid cidr ");
+            appendGoQuoted(mut e, l.src[i].view());
+            let _ = e.append(" in user src limits");
+            return Some(e);
+        }
+    }
+    for (i in 0..l.times.length) {
+        let w = borrow l.times[i];
+        if (w.start.view().length() == 0) {
+            return Some(copyText("time ranges start must contain a start"));
+        }
+        if (secondOfDay(w.start.view()).isNull()) {
+            var e = copyText("start in time range is invalid ");
+            appendGoQuoted(mut e, w.start.view());
+            return Some(e);
+        }
+        if (w.end.view().length() == 0) {
+            return Some(copyText("time ranges end must contain an end"));
+        }
+        if (secondOfDay(w.end.view()).isNull()) {
+            var e = copyText("end in time range is invalid ");
+            appendGoQuoted(mut e, w.end.view());
+            return Some(e);
+        }
+    }
+    return null;
+}
+
+public const OUTSIDE_TIMES_TEXT: StringView = "Outside connect times";
+
+/// The error line of a connection whose address its user's src does not hold.
+public fn badSourceLine(host: StringView) -> String {
+    var l = copyText("Bad src Ip ");
+    let _ = l.append(host);
+    return l;
+}
+
+/// setExpiration: the earlier of a JWT's expiry and the end of its connect times, each 0 for none.
+public fn earlierExpiry(expires: i64, until: i64) -> i64 =>
+    if (until > 0 && (expires <= 0 || until < expires)) until else expires;
+
+/// convertAllowedConnectionTypes and connectionTypeAllowed for a JWT's types: in any letter case, and one this
+/// server does not know counts for nothing, so a list of only those refuses.
+public fn jwtTypesAllow(types: borrow Vector<String>, kind: StringView) -> bool {
+    if (types.length == 0) {
+        return true;
+    }
+    for (i in 0..types.length) {
+        if (types[i].view().equalsIgnoreAsciiCase(kind)) {
+            return true;
+        }
+    }
+    return false;
+}

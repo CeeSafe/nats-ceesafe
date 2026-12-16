@@ -24,8 +24,8 @@ as `nsc` writes it, holds both. The server checks, in order:
 3. the user was signed by the account's key, by one of its signing keys (the user JWT then names the account as
    `issuer_account`), or by a scoped signing key;
 4. the user is not revoked by the account;
-5. the user is not restricted to source networks or times of day, does not require a proxy, and its allowed
-   connection types (if any) include `STANDARD`;
+5. the connection comes from one of the user's source networks, at one of its times of day, through a trusted proxy
+   if it requires one, and is of one of its allowed connection types (each only if the JWT names any);
 6. the signature of the nonce is right, unless the user is a bearer token and the account allows bearer tokens.
 
 Any failure is an `Authorization Violation`.
@@ -331,11 +331,18 @@ What the server reads from a user JWT:
 - **`bearer_token`**: no nonce signature needed, unless the account disallows bearer tokens.
 - **`exp`**: the connection is closed at the user's or the account's expiry, with `-ERR 'User Authentication
   Expired'` or `-ERR 'Account Authentication Expired'`.
-- **`allowed_connection_types`**: every client of this server counts as `STANDARD`. A user whose list is not empty
-  and leaves out `STANDARD` is refused.
+- **`src`**: the networks (CIDR) the user may connect from. Another address is refused, with `Bad src Ip <address>` in
+  the log.
+- **`times`** and **`times_location`**: the windows of the day the user may connect in, in that time zone (the
+  server's own without one). Outside them it is refused, with `Outside connect times` in the log; a connection made
+  inside one is closed when the window ends, with `-ERR 'User Authentication Expired'`. Zones are read from the
+  system's time zone files, so a minimal container image needs them (`tzdata`).
+- **`allowed_connection_types`**: `STANDARD`, `WEBSOCKET`, `MQTT`, `MQTT_WS`, `LEAFNODE` and `LEAFNODE_WS`. A list that
+  leaves out the connection's type refuses it. See
+  [Connection types](/guide/security/authentication#connection-types).
 
-Users with `src` (source networks) or `times` (time-of-day windows) restrictions are refused, since the server does
-not check those restrictions yet. A user JWT with `proxy_required` logs in only through a
+An MQTT client sends its user JWT as the password. These checks, the expiry and the `subs` and `payload` limits apply
+to leaf nodes as to clients. A user JWT with `proxy_required` logs in only through a
 [trusted proxy](/guide/security/authentication#trusted-proxies).
 
 The account's `leaf` limit caps the leaf nodes that log in to the account. A leaf over it is refused with
@@ -382,9 +389,8 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
 | account JWTs with auth callout | refused at startup (MEMORY), or the account is unusable (directory) |
-| users with `src` or `times` | refused at login |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |
-| a connected client's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |
+| a connected client's or leaf node's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |
 | imports chained beyond one hop | not followed |
 
 See [Not supported yet](/reference/not-supported) for the whole list.

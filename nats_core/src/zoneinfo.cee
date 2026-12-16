@@ -1,0 +1,378 @@
+// The time zones a user JWT names (times_location), as Go's time.LoadLocation reads them (time/zoneinfo.go,
+// zoneinfo_read.go): the system's IANA database files, with the rule that covers the years after their last
+// transition. CeeSafe's Clock knows only the local zone.
+
+/// A zone loaded by name: its transitions (when, and which offset from then on), its offsets, and the rule for the
+/// years after the last transition (a POSIX TZ string, "" for none). `local` is the system's own zone.
+public struct TimeZone {
+    local: bool;
+    when: Vector<i64>;
+    index: Vector<u8>;
+    offsets: Vector<i64>;
+    daylight: Vector<bool>;
+    extend: Vector<u8>;
+
+    /// Seconds to add to UTC for this zone's time at `at` (Unix seconds).
+    public fn offsetAt(borrow this, at: i64) -> i64 {
+        if (this.local) {
+            return Clock.localOffset(UnixTime { seconds: at, nanoseconds: 0 }) as i64;
+        }
+        if (this.offsets.length == 0) {
+            return 0;
+        }
+        if (this.when.length > 0 && at < this.when[0]) {
+            return this.offsets[this.firstZone()];
+        }
+        if (this.when.length == 0) {
+            return this.ruleOffset(at) ?? this.offsets[0];
+        }
+        // The last transition at or before `at`.
+        var low: usize = 0;
+        var high = this.when.length;
+        while (high - low > 1) {
+            let middle = (low + high) / 2;
+            if (at < this.when[middle]) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let known = this.offsets[this.index[low] as usize];
+        if (low + 1 == this.when.length) {
+            return this.ruleOffset(at) ?? known;
+        }
+        return known;
+    }
+
+    /// lookupFirstZone: the offset in use before the first transition.
+    fn firstZone(borrow this) -> usize {
+        var used = false;
+        for (i in 0..this.index.length) {
+            used = used || this.index[i] == 0u8;
+        }
+        if (!used) {
+            return 0;
+        }
+        let first = this.index[0] as usize;
+        if (this.daylight[first]) {
+            var z = first;
+            while (z > 0) {
+                z -= 1;
+                if (!this.daylight[z]) {
+                    return z;
+                }
+            }
+        }
+        for (z in 0..this.daylight.length) {
+            if (!this.daylight[z]) {
+                return z;
+            }
+        }
+        return 0;
+    }
+
+    fn ruleOffset(borrow this, at: i64) -> i64? =>
+        if (this.extend.length == 0) null else posixOffset(this.extend.view(), at);
+
+    /// time.Date: the Unix seconds of a day (counted from 1970-01-01) and a second of it in this zone.
+    public fn instant(borrow this, day: i64, second: i64) -> i64 {
+        let wall = day * 86400 + second;
+        let offset = this.offsetAt(wall);
+        if (offset == 0) {
+            return wall;
+        }
+        return wall - this.offsetAt(wall - offset);
+    }
+
+    /// The day (from 1970-01-01) it is in this zone at `at`.
+    public fn dayAt(borrow this, at: i64) -> i64 => floorDiv(at + this.offsetAt(at), 86400);
+}
+
+fn floorDiv(a: i64, b: i64) -> i64 => if (a >= 0) a / b else -((b - 1 - a) / b);
+
+fn bareZone(local: bool) -> TimeZone => TimeZone {
+    local: local,
+    when: Vector<i64>.create(),
+    index: Vector<u8>.create(),
+    offsets: Vector<i64>.create(),
+    daylight: Vector<bool>.create(),
+    extend: Vector<u8>.create(),
+};
+
+/// The zones that need no file: UTC and the system's own. Null for any other.
+public fn builtInZone(name: StringView) -> TimeZone? =>
+    if (name.length() == 0 || name == "UTC") Some(bareZone(false)) else if (name == "Local") Some(bareZone(true))
+        else null;
+
+/// time.LoadLocation, or its error. It reads files.
+public fn loadZone(name: StringView) -> Result<TimeZone, String> {
+    match (builtInZone(name)) {
+        Some(z) => { return Ok(z); }
+        null => {}
+    }
+    if (name.contains("..") || name.startsWith("/") || name.startsWith("\\")) {
+        return Err(copyText("time: invalid location name"));
+    }
+    // $ZONEINFO (a directory; a zip file is not read), then the system's places.
+    var damaged = false;
+    var places = Vector<String>.create();
+    let _ = places.push(copyText(Environment.variable("ZONEINFO") ?? ""));
+    for (dir in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ", "/etc/zoneinfo"]) {
+        let _ = places.push(copyText(dir));
+    }
+    for (k in 0..places.length) {
+        if (places[k].view().length() == 0) {
+            continue;
+        }
+        var path = copyText(places[k].view());
+        let _ = path.append("/");
+        let _ = path.append(name);
+        match (readFileText(path.view())) {
+            Some(data) => {
+                match (zoneFromData(data.view())) {
+                    Some(z) => { return Ok(z); }
+                    null => { damaged = true; }
+                }
+            }
+            null => {}
+        }
+    }
+    if (damaged) {
+        return Err(copyText("malformed time zone information"));
+    }
+    var e = copyText("unknown time zone ");
+    let _ = e.append(name);
+    return Err(e);
+}
+
+/// `size` big-endian bytes at `at`, as a signed number; the caller checked that they are there.
+fn bigEndian(data: Slice<u8>, at: usize, size: usize) -> i64 {
+    var v: u64 = if (data[at] >= 128u8) 0xFFFFFFFFFFFFFFFFu64 else 0u64;
+    for (i in 0..size) {
+        v = (v << 8) | (data[at + i] as u64);
+    }
+    return truncate<i64>(v);
+}
+
+/// The six counts of a TZif header: UTC and standard indicators, leap seconds, transitions, zones, name bytes.
+/// Null when they are cut short or too large to be there.
+fn zoneCounts(data: Slice<u8>, at: usize) -> Vector<usize>? {
+    var n = Vector<usize>.create();
+    if (data.length < at + 24) {
+        return null;
+    }
+    for (i in 0..6usize) {
+        let v = bigEndian(data, at + i * 4, 4);
+        if (v < 0 || v > truncate<i64>(data.length) || !n.push(truncate<usize>(v)).isOk()) {
+            return null;
+        }
+    }
+    return n;
+}
+
+/// LoadLocationFromTZData: a TZif file, from its 64-bit part when it has one. Null when it is malformed.
+public fn zoneFromData(data: Slice<u8>) -> TimeZone? {
+    if (data.length < 44 || data[0..4] != "TZif".bytes()) {
+        return null;
+    }
+    let version = data[4];
+    if (version != 0u8 && version != 50u8 && version != 51u8) {
+        return null;
+    }
+    var n = zoneCounts(data, 20) ?? { return null; };
+    var at: usize = 44;
+    var size: usize = 4;
+    if (version != 0u8) {
+        at += n[3] * 5 + n[4] * 6 + n[5] + n[2] * 8 + n[1] + n[0] + 20;
+        n = zoneCounts(data, at) ?? { return null; };
+        at += 24;
+        size = 8;
+    }
+    let times = n[3];
+    let zones = n[4];
+    let names = n[5];
+    let zoneStart = at + times * size + times;
+    let end = zoneStart + zones * 6 + names + n[2] * (size + 4) + n[1] + n[0];
+    if (end > data.length || zones == 0) {
+        return null;
+    }
+    var z = bareZone(false);
+    for (i in 0..zones) {
+        let p = zoneStart + i * 6;
+        if (data[p + 5] as usize >= names || !z.offsets.push(bigEndian(data, p, 4)).isOk() ||
+            !z.daylight.push(data[p + 4] != 0u8).isOk()) {
+            return null;
+        }
+    }
+    for (i in 0..times) {
+        let which = data[at + times * size + i];
+        if (which as usize >= zones || !z.when.push(bigEndian(data, at + i * size, size)).isOk() ||
+            !z.index.push(which).isOk()) {
+            return null;
+        }
+    }
+    let rest = data[end..data.length];
+    if (rest.length > 2 && rest[0] == 10u8 && rest[rest.length - 1] == 10u8) {
+        if (!z.extend.extend(rest[1..rest.length - 1]).isOk()) {
+            return null;
+        }
+    }
+    return z;
+}
+
+// A POSIX TZ string (time/zoneinfo.go's tzset), read with a cursor.
+
+fn at(s: Slice<u8>, i: usize) -> u8 => if (i < s.length) s[i] else 0u8;
+
+/// tzsetName: passes over a zone's name.
+fn posixName(s: Slice<u8>, i: borrow mut usize) -> bool {
+    let from = *i;
+    if (at(s, from) == 60u8) {
+        while (*i < s.length) {
+            *i += 1;
+            if (s[*i - 1] == 62u8) {
+                return true;
+            }
+        }
+        return false;
+    }
+    while (*i < s.length) {
+        let c = s[*i];
+        if ((c >= 48u8 && c <= 57u8) || c == 44u8 || c == 45u8 || c == 43u8) {
+            break;
+        }
+        *i += 1;
+    }
+    return *i - from >= 3;
+}
+
+/// tzsetNum: a number from `min` to `max`.
+fn posixNumber(s: Slice<u8>, i: borrow mut usize, min: i64, max: i64) -> i64? {
+    let from = *i;
+    var v: i64 = 0;
+    while (*i < s.length && s[*i] >= 48u8 && s[*i] <= 57u8) {
+        v = v * 10 + ((s[*i] - 48u8) as i64);
+        if (v > max) {
+            return null;
+        }
+        *i += 1;
+    }
+    return if (*i == from || v < min) null else Some(v);
+}
+
+/// tzsetOffset: [+-]hh[:mm[:ss]] in seconds.
+fn posixTime(s: Slice<u8>, i: borrow mut usize) -> i64? {
+    let negative = at(s, *i) == 45u8;
+    if (negative || at(s, *i) == 43u8) {
+        *i += 1;
+    }
+    var v = (posixNumber(s, mut i, 0, 168) ?? { return null; }) * 3600;
+    if (at(s, *i) == 58u8) {
+        *i += 1;
+        v += (posixNumber(s, mut i, 0, 59) ?? { return null; }) * 60;
+        if (at(s, *i) == 58u8) {
+            *i += 1;
+            v += posixNumber(s, mut i, 0, 59) ?? { return null; };
+        }
+    }
+    return if (negative) -v else v;
+}
+
+fn leapYear(y: i64) -> bool => y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+
+/// The days before a month (1 to 13) of a year.
+fn daysBefore(month: i64, year: i64) -> i64 {
+    let days = [0i64, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+    return days[truncate<usize>(month - 1)] + (if (month > 2 && leapYear(year)) 1i64 else 0i64);
+}
+
+/// The day number (from 1970-01-01) of a year's first day.
+fn yearStart(year: i64) -> i64 {
+    let y = year - 1;
+    return 365 * y + floorDiv(y, 4) - floorDiv(y, 100) + floorDiv(y, 400) - 719162;
+}
+
+/// tzsetRule and tzruleTime: when a rule takes effect, in seconds from the start of `year` in UTC, the zone being
+/// `offset` from UTC until then.
+fn posixRule(s: Slice<u8>, i: borrow mut usize, year: i64, offset: i64) -> i64? {
+    var day: i64 = 0;
+    let kind = at(s, *i);
+    if (kind == 74u8) {
+        // Jn: a day of the year that never counts February 29.
+        *i += 1;
+        let n = posixNumber(s, mut i, 1, 365) ?? { return null; };
+        day = n - 1 + (if (leapYear(year) && n >= 60) 1i64 else 0i64);
+    } else if (kind == 77u8) {
+        // Mm.w.d: weekday d of week w (5: the last) of month m.
+        *i += 1;
+        let month = posixNumber(s, mut i, 1, 12) ?? { return null; };
+        if (at(s, *i) != 46u8) {
+            return null;
+        }
+        *i += 1;
+        let week = posixNumber(s, mut i, 1, 5) ?? { return null; };
+        if (at(s, *i) != 46u8) {
+            return null;
+        }
+        *i += 1;
+        let weekday = posixNumber(s, mut i, 0, 6) ?? { return null; };
+        let first = daysBefore(month, year);
+        // 1970-01-01 was a Thursday.
+        let firstDay = yearStart(year) + first + 4;
+        let monthsFirst = firstDay - floorDiv(firstDay, 7) * 7;
+        var d = (weekday - monthsFirst + 7) % 7 + (week - 1) * 7;
+        let length = daysBefore(month + 1, year) - first;
+        while (d >= length) {
+            d -= 7;
+        }
+        day = first + d;
+    } else {
+        day = posixNumber(s, mut i, 0, 365) ?? { return null; };
+    }
+    var time: i64 = 7200;
+    if (at(s, *i) == 47u8) {
+        *i += 1;
+        time = posixTime(s, mut i) ?? { return null; };
+    }
+    return day * 86400 + time - offset;
+}
+
+/// tzset: the offset a POSIX TZ string gives at `when`; null when it does not parse.
+public fn posixOffset(s: Slice<u8>, when: i64) -> i64? {
+    var i: usize = 0;
+    if (!posixName(s, mut i)) {
+        return null;
+    }
+    let standard = -(posixTime(s, mut i) ?? { return null; });
+    if (i >= s.length || s[i] == 44u8) {
+        return standard;
+    }
+    if (!posixName(s, mut i)) {
+        return null;
+    }
+    var daylight = standard + 3600;
+    if (i < s.length && s[i] != 44u8) {
+        daylight = -(posixTime(s, mut i) ?? { return null; });
+    }
+    let rules = if (i >= s.length) ",M3.2.0,M11.1.0".bytes() else s[i..s.length];
+    if (rules[0] != 44u8 && rules[0] != 59u8) {
+        return null;
+    }
+    let year = civil(floorDiv(when, 86400)).y as i64;
+    var r: usize = 1;
+    let starts = posixRule(rules, mut r, year, standard) ?? { return null; };
+    if (at(rules, r) != 44u8) {
+        return null;
+    }
+    r += 1;
+    let ends = posixRule(rules, mut r, year, daylight) ?? { return null; };
+    if (r < rules.length) {
+        return null;
+    }
+    let second = when - yearStart(year) * 86400;
+    if (ends < starts) {
+        // South of the equator the year starts and ends in daylight time.
+        return if (second < ends || second >= starts) daylight else standard;
+    }
+    return if (second < starts || second >= ends) standard else daylight;
+}

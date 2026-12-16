@@ -144,6 +144,10 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **A leaf node that sends a message its user may not publish** is told and closed, as by nats-server. What it sent
   after that message is dropped, where nats-server still takes what it had already read, and a `PING` read with the
   message is answered before the `-ERR`.
+- **The auth callout's subjects and leaf nodes.** A leaf node in the callout's account may not publish
+  `$SYS.REQ.USER.AUTH`, so it cannot send the service login requests of its own making (nor publish on
+  `$SYS._INBOX.>`, unless its user is one of the `auth_users`). Such a message is dropped without an error.
+  nats-server denies the subjects too, but does not check a leaf node's messages against that, and delivers them.
 - **A reload that adds or removes a stream import** applies to the subscriptions of connected leaf nodes at once.
   nats-server changes its clients' subscriptions only: a leaf node's follow when it subscribes again.
 

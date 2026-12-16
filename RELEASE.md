@@ -42,7 +42,7 @@ is not supported must be **refused at startup**, never silently ignored. Phase 2
 checks the rest.
 - **Core:** lame-duck mode and signals (reload, stop); logging options; the match cache; `max_payload` above 64 MiB.
 - **Security:** subject mappings (config and JWT), auth callout, message tracing, latency tracking, `$n` references
-  in import subjects, the CACHE and URL resolvers, users with `src` or `times` restrictions; chained imports (one
+  in import subjects, the CACHE and URL resolvers; chained imports (one
   hop only); after a claims update, a connected client's payload and subscription limits and a changed expiry stay
   as they were.
 - **JetStream:** `max_memory` defaults to 256 MiB, because the server does not read the system's memory size

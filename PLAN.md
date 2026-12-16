@@ -5960,8 +5960,38 @@ The unit tests (316), plain and under the alloc sweep, check and fmt. Conformanc
 Kept: a PING behind a denied message in one read is answered before the `-ERR`, as the reader answers it and the router
 judges the message; and messages behind the denied one are dropped, where nats-server still delivers what it had read.
 
-Next (step 78): the callout for leaf nodes; user JWTs with `src`, `times` and connection types; the expiry of a leaf
-node's user JWT, which is not enforced yet.
+**Step 78 (2026-12-16): the limits of user JWTs, and the auth callout for leaf nodes.**
+
+**User JWTs.** `src`, `times` with `times_location`, and the allowed connection types by kind (STANDARD, WEBSOCKET, MQTT,
+MQTT_WS, LEAFNODE, LEAFNODE_WS) are checked for clients, MQTT, WebSocket and leaf nodes, in operator mode and for the
+user JWT a callout answers with (`userlimits.cee`). The end of the window a user connected in ends the connection, as
+`exp` does. Time zones are read from the system's files (`zoneinfo.cee`); its offsets were compared with Go's for every
+zone of this machine (30,864 lines, none differing). An MQTT password that is a user JWT is the login's JWT.
+
+**Leaf nodes and the callout.** A leaf node that logs in as a server user goes to the callout unless it is an auth user;
+`allowed_accounts` does not count, as in nats-server. Its login timer (`leafnodes { authorization { timeout } }`) runs on
+meanwhile, and now also ends a leaf that sends no CONNECT, which could stay for ever. The JWT's expiry and the payload and
+subscription limits (the user's, the account's, the server's) hold for leaf nodes, which had none. A refused leaf node is
+in `/connz?state=closed`. A CONNECT's JWT is no longer in a callout request: nats-server discards it outside operator mode.
+
+**Found on the way: a link the server ends was never forgotten.** When the router ended a route, gateway or leaf (a
+permission violation, a loop), its writer ended first and cancelled the reader, whose word to the router (`Cmd.Gone`) was
+then not sent: the link and its interest stayed in the router. The link's scope now says it after its tasks
+(`linkGone`). 1.0.0 and 1.0.1 have the same code.
+
+Checked against nats-server: new probes `leafcallout.py` (46 sessions), `jwtlimits.py` (97) and `leafgone.py` (2).
+`leafcallout.py`: 35 the same; the others are the PING order, the dropped callout subjects, and two log lines
+(a late callout timeout, a websocket read error). `jwtlimits.py`: 89 the same; the other 8 are nats-server's second
+error line for a refused MQTT client. `leafgone.py`: the same. The same as before: `leafperms.py` (96), `leafpermsjwt.py`
+(8), `leafpermsraw.py` (15), `leafnkey.py` (15), `linkauth.py` (15), `proxies.py` (25), `acclimits.py` (14);
+`conntypes.py` (3 of 16 differ in the order of log lines), `leaftlsfirst.py` (1 of 10, the server ID line),
+`accreload_links.py` (step 76's 2), `callout.py` (2 of 25: the open reload case, and its first case, where the probe's
+service was late on nats-server's side). The unit tests (322), plain and under the alloc sweep, check and fmt.
+Conformance: all 16 suite runs differing 0.
+
+Kept: a leaf node in the callout's account may not publish the callout's subjects; nats-server means to deny it and does
+not (differences.md). The order of a PING's answer and an `-ERR` from the router (step 77). Open: the `AUTH.ERR` events of
+a refused leaf node; a system account JWT with JetStream limits, which nats-server refuses at startup.
 
 **1.0.1 (2026-12-16).** Step 77's leaf node permissions alone, on 1.0.0 (branch `release-1.0.1`, 45a2384, ceesafec
 v0.95.66). An empty permission list still denies everything there, so that a security release loosens nothing; the

@@ -785,13 +785,31 @@ fn traceRequest(out: borrow mut Vector<u8>, t: borrow RouterTrace) -> Result<voi
     return Ok();
 }
 
-/// The user an accepted leaf node logged in as: its permissions, for the hub's side (none for a leaf this server
-/// dialed), the tag of the connection's log lines, and whether debug lines are logged.
+/// The user an accepted leaf node logged in as (none for a leaf this server dialed), and what the hub holds it to.
 public struct LeafLink {
     public permissions: Permissions?;
+    /// The tag of the connection's log lines, the user as they name it (getAuthUserLabel), and whether debug lines are
+    /// logged.
     public tag: String;
+    public label: String;
     public debug: bool;
+    /// The most subscriptions, and the largest message, it may send; -1 for no limit.
+    public maxSubs: i64;
+    public maxPayload: i64;
+    /// How its account keeps the auth callout's subjects from it (GUARD_...).
+    public guard: u8;
+    /// When its login ends (expirySignal); 0 for never.
+    public expiry: u64;
 }
+
+/// denyAuthCalloutSubjects, for a leaf node in the callout's account: an auth user may not send requests; one the
+/// callout let in may neither send nor hear requests and replies.
+public const GUARD_NONE: u8 = 0;
+public const GUARD_REQUESTS: u8 = 1;
+public const GUARD_ALL: u8 = 2;
+
+public fn leafGuarded(guard: u8, subject: Slice<u8>) -> bool => (guard != GUARD_NONE &&
+    subject == "$SYS.REQ.USER.AUTH".bytes()) || (guard == GUARD_ALL && subject.startsWith("$SYS._INBOX.".bytes()));
 
 public enum Cmd {
     /// The connection's next publish is traced (initMsgTrace's ingress), or was refused with this ingress error.
@@ -806,6 +824,8 @@ public enum Cmd {
     /// What CONNECT set
     Options(u64, ConnOptions),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
+    /// A leaf node's login ended: its user's JWT (or the hours it allows), or, when the flag is set, its account's.
+    LeafExpired(u64, bool),
     LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool, bool, bool, LeafLink),
     /// What /leafz says of a leaf connection (its remote server, compression, websocket).
     LeafAbout(u64, LeafzAbout),
@@ -1032,6 +1052,11 @@ struct Conn {
     /// On a hub, the permissions of the user the leaf logged in as (c.opts.Export): what it may send here. The tag of
     /// its log lines, and whether debug lines are logged.
     leafUser: ConnPermissions?;
+    /// A leaf's LeafLink: its user's label, its limits, and what is kept from it.
+    leafLabel: String;
+    leafMaxSubs: i64;
+    leafMaxPayload: i64;
+    leafGuard: u8;
     leafTag: String;
     leafDebug: bool;
     /// A leaf's cluster (its CONNECT's, or the hub's INFO's), and whether a route's server reads origins (lnoc).
@@ -2314,6 +2339,7 @@ public struct Router {
                                 else movedAway(auth, cr, account);
                             if (refusal == CLOSED_AUTH_VIOLATION && !moved && cfg.authRequired && !byCallout) {
                                 let trusted = proxy.good;
+                                let from = c.ip.view();
                                 let user = cr.user.view();
                                 let pass = cr.pass.view();
                                 let token = cr.token.view();
@@ -2356,7 +2382,7 @@ public struct Router {
                                 ) else identifyThrough(
                                     auth, user, pass, token, nkey, sig, nonce, jwt, trusted, kind, cert,
                                 );
-                                who = allowedOn(auth, found, kind);
+                                who = await withinLimits(allowedOn(auth, found, kind), from);
                             }
                         }
                         null => {}
@@ -2380,6 +2406,7 @@ public struct Router {
                 continue;
             }
             var certNeeded = String.create();
+            var limited = String.create();
             match (who) {
                 Identity.NeedsProxy => {
                     refusal = CLOSED_PROXY_REQUIRED;
@@ -2389,11 +2416,21 @@ public struct Router {
                     certNeeded = certNeededLine(auth, i);
                     who = Identity.Denied;
                 }
+                Identity.BadSource => {
+                    limited = badSourceLine(this.connIp(id).view());
+                    who = Identity.Denied;
+                }
+                Identity.OutsideTimes => {
+                    limited = copyText(OUTSIDE_TIMES_TEXT);
+                    who = Identity.Denied;
+                }
                 _ => {}
             }
             let permissions: Permissions? = match (who) {
                 Identity.NeedsProxy => null,
                 Identity.NeedsCertificate(_) => null,
+                Identity.BadSource => null,
+                Identity.OutsideTimes => null,
                 Identity.Denied => {
                     // reloadAuthorization's authViolation: its error line (before what the writer sends next), the
                     // -ERR, and the close; the reload's last line waits for it (reloadClosing). A user that needs
@@ -2424,6 +2461,9 @@ public struct Router {
                                         let _ = early.append(
                                             l.get().line("[DBG] ", "proxy connection required".bytes()).view(),
                                         );
+                                    }
+                                    if (limited.view().length() > 0) {
+                                        let _ = early.append(l.get().line("[ERR] ", limited.view().bytes()).view());
                                     }
                                     let _ = early.append(l.get().line("[ERR] ", text.view()).view());
                                     l.get().setEarly(early.view());
@@ -3594,6 +3634,13 @@ public struct Router {
         if (leaf && !this.leafMayHear(id, subject.view())) {
             return this.leafViolation(id, subject.view(), false);
         }
+        // subsAtLimit, before a queue's new weight too.
+        if (leaf && match (this.conns.get(borrow id)) {
+            Some(c) => c.leafMaxSubs >= 0 && c.sids.length() as u64 >= truncate<u64>(c.leafMaxSubs),
+            null => false,
+        }) {
+            return this.leafSubsExceeded(id, account);
+        }
         let unit: i64 = if (queue.isSome() && weight > 0) weight else 1;
         var key = Vector<u8>.create();
         let ok = (origin.length == 0 || (key.extend(origin.view()).isOk() && key.push(1u8).isOk())) &&
@@ -3772,17 +3819,7 @@ public struct Router {
         var lines = String.create();
         match (this.conns.get(borrow id)) {
             Some(c) => {
-                var at = String.create();
-                let v6 = c.ip.view().contains(":");
-                let _ = at.append(if (v6) "[" else "");
-                let _ = at.append(c.ip.view());
-                let _ = at.append(if (v6) "]:" else ":");
-                let _ = at.appendNumber(c.port as u64);
-                let _ = at.append(" - ");
-                let _ = at.append(c.leafTag.view());
-                let _ = at.append(":");
-                let _ = at.appendNumber(id);
-                let _ = at.append(" - ");
+                let at = leafPrefix(c, id);
                 let _ = lines.append("[ERR] ");
                 let _ = lines.append(at.view());
                 let _ = lines.append(what);
@@ -3809,6 +3846,76 @@ public struct Router {
             return Err(RouterError.NoMemory);
         }
         return this.endClient(id, text.view(), CLOSED_PROTOCOL);
+    }
+
+    /// A line of a leaf's connection, logged with the router's others.
+    fn leafLogLine(borrow mut this, id: u64, level: StringView, text: StringView) -> Result<void, RouterError> {
+        var line = copyText(level);
+        match (this.conns.get(borrow id)) {
+            Some(c) => { let _ = line.append(leafPrefix(c, id).view()); }
+            null => { return Ok(); }
+        }
+        let _ = line.append(text);
+        let _ = line.append("\n");
+        return match (this.logLater(line)) {
+            Ok() => Ok(),
+            Err(_) => Err(RouterError.NoMemory),
+        };
+    }
+
+    /// maxPayloadViolation: a leaf's message over its limit (its user's, its account's or the server's) closes it.
+    fn leafTooLarge(borrow mut this, id: u64, size: usize) -> Result<bool, RouterError> {
+        let limit = match (this.conns.get(borrow id)) {
+            Some(c) => c.leafMaxPayload,
+            null => -1,
+        };
+        if (limit < 0 || size as u64 <= truncate<u64>(limit)) {
+            return Ok(false);
+        }
+        var text = copyText("maximum payload exceeded: ");
+        let _ = text.appendNumber(size as u64);
+        let _ = text.append(" vs ");
+        let _ = text.appendNumber(limit);
+        this.leafLogLine(id, "[ERR] ", text.view())?;
+        this.endClient(id, "-ERR 'Maximum Payload Violation'\r\n", CLOSED_MAX_PAYLOAD)?;
+        return Ok(true);
+    }
+
+    /// maxSubsExceeded for a leaf: it is told, and the subscription is not made.
+    fn leafSubsExceeded(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+        if (this.logsSubLimit(account)?) {
+            this.leafLogLine(id, "[ERR] ", "maximum subscriptions exceeded")?;
+        }
+        return this.sendLine(id, "-ERR 'maximum subscriptions exceeded'\r\n".bytes());
+    }
+
+    /// authExpired and accountAuthExpired for a leaf.
+    fn leafExpired(borrow mut this, id: u64, byAccount: bool) -> Result<void, RouterError> {
+        let what = if (byAccount) "Account Authentication Expired" else "User Authentication Expired";
+        var line = copyText(what);
+        var debug = false;
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.closing) {
+                    return Ok();
+                }
+                debug = c.leafDebug;
+                let _ = line.append(" - Account:");
+                let _ = line.append(this.names[c.account as usize].view());
+                if (c.leafLabel.view().length() > 0) {
+                    let _ = line.append(" - ");
+                    let _ = line.append(c.leafLabel.view());
+                }
+            }
+            null => { return Ok(); }
+        }
+        if (debug) {
+            this.leafLogLine(id, "[DBG] ", line.view())?;
+        }
+        var text = copyText("-ERR '");
+        let _ = text.append(what);
+        let _ = text.append("'\r\n");
+        return this.endClient(id, text.view(), CLOSED_AUTH_EXPIRED);
     }
 
     /// processLeafSub's check on a hub: interest in one subject that the leaf's user may not subscribe to.
@@ -4599,6 +4706,11 @@ public struct Router {
     fn connClosing(borrow this, id: u64) -> bool => match (this.conns.get(borrow id)) {
         Some(c) => c.closing,
         null => true,
+    };
+
+    fn connIp(borrow this, id: u64) -> String => match (this.conns.get(borrow id)) {
+        Some(c) => copyText(c.ip.view()),
+        null => String.create(),
     };
 
     fn connJwt(borrow this, id: u64) -> Vector<u8> {
@@ -5684,17 +5796,25 @@ public struct Router {
         return Ok();
     }
 
-    /// maxSubsExceeded: the error is logged at most every 2 s for an account (shouldLogMaxSubErr).
-    fn maxSubsExceeded(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+    /// shouldLogMaxSubErr: at most every 2 s for an account.
+    fn logsSubLimit(borrow mut this, account: u32) -> Result<bool, RouterError> {
         let now = nowNs();
         let last = match (this.subLimitLogged.get(borrow (account as u64))) {
             Some(t) => *t,
             null => 0,
         };
-        if (last == 0 || now - last >= 2000000000) {
-            if (!this.subLimitLogged.put(account as u64, now).isOk()) {
-                return Err(RouterError.NoMemory);
-            }
+        if (last != 0 && now - last < 2000000000) {
+            return Ok(false);
+        }
+        if (!this.subLimitLogged.put(account as u64, now).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(true);
+    }
+
+    /// maxSubsExceeded.
+    fn maxSubsExceeded(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+        if (this.logsSubLimit(account)?) {
             var line = String.create();
             match (this.conns.get(borrow id)) {
                 Some(c) => {
@@ -7332,6 +7452,10 @@ public struct Router {
                     spoke: false,
                     leafPerms: null,
                     leafUser: null,
+                    leafLabel: String.create(),
+                    leafMaxSubs: -1,
+                    leafMaxPayload: -1,
+                    leafGuard: GUARD_NONE,
                     leafTag: String.create(),
                     leafDebug: false,
                     leafCluster: Vector<u8>.create(),
@@ -7540,6 +7664,10 @@ public struct Router {
                         c.headers = linkHeaders;
                         c.leafTag = copyText(user.tag.view());
                         c.leafDebug = user.debug;
+                        c.leafLabel = copyText(user.label.view());
+                        c.leafMaxSubs = user.maxSubs;
+                        c.leafMaxPayload = user.maxPayload;
+                        c.leafGuard = user.guard;
                         match (borrow user.permissions) {
                             Some(p) => {
                                 c.leafUser = match (ConnPermissions.create(p)) {
@@ -7558,6 +7686,7 @@ public struct Router {
                 }
                 this.leafUp(id, account, spoke, perms, cluster, isolated)?;
             }
+            Cmd.LeafExpired(id, byAccount) => { this.leafExpired(id, byAccount)?; }
             Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
             Cmd.JsPublish(account, subject, body) => {
                 this.publishIn(SYSTEM_CONN, account, subject.view(), null, -1, body.view())?;
@@ -7908,6 +8037,19 @@ public struct Router {
                             Some(c) => c.closing,
                             null => true,
                         };
+                        if (leaf && !ended && this.leafTooLarge(id, message.length)?) {
+                            this.trace = null;
+                            return Ok();
+                        }
+                        // Not sent on, without a word. (nats-server adds these denies to what the hub sends the leaf,
+                        // but not to this check, so such a message gets through there.)
+                        if (leaf && !ended && match (this.conns.get(borrow id)) {
+                            Some(c) => leafGuarded(c.leafGuard, subject.view()),
+                            null => false,
+                        }) {
+                            this.trace = null;
+                            return Ok();
+                        }
                         if (ended || (leaf && !this.leafAllows(id, subject.view(), false))) {
                             this.trace = null;
                             if (!ended && !this.isSpoke(id)) {
@@ -11087,6 +11229,22 @@ fn replaceFirstField(json: Slice<u8>, key: Slice<u8>, field: Slice<u8>) -> Vecto
         null => { let _ = out.extend(json); }
     }
     return out;
+}
+
+/// `<ip>:<port> - lid:<id> - `, as a leaf's log lines start.
+fn leafPrefix(c: borrow Conn, id: u64) -> String {
+    var at = String.create();
+    let v6 = c.ip.view().contains(":");
+    let _ = at.append(if (v6) "[" else "");
+    let _ = at.append(c.ip.view());
+    let _ = at.append(if (v6) "]:" else ":");
+    let _ = at.appendNumber(c.port as u64);
+    let _ = at.append(" - ");
+    let _ = at.append(c.leafTag.view());
+    let _ = at.append(":");
+    let _ = at.appendNumber(id);
+    let _ = at.append(" - ");
+    return at;
 }
 
 /// connectionTypeAllowed's type for a connection.

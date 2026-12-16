@@ -120,7 +120,8 @@ leafnodes {
 An entry in `users` accepts only `user`, `password`, `account` and `proxy_required`. A user without an account is bound to `$G`.
 
 When `leafnodes.authorization` names a user or a list of users, only those are accepted on the leafnode port. `timeout` is
-accepted and does not change anything here. `proxy_required`, on a user or on the block, lets those leaf nodes log in
+how long a leaf node has to log in, in seconds (2 by default, or the TLS timeout and 1 with TLS); then it is told
+`-ERR 'Authentication Timeout'` and closed. `proxy_required`, on a user or on the block, lets those leaf nodes log in
 only through a [trusted proxy](/guide/security/authentication#trusted-proxies).
 
 Instead of a user, the block can name one public user nkey, with the account it binds to. The leaf node signs the hub's
