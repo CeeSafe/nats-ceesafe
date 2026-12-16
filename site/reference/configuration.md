@@ -40,7 +40,7 @@ This page lists every key the server reads from a configuration file, block by b
 | --- | --- | --- | --- |
 | `port` | integer | `4222` | The port clients connect to. Must be in the range 0 to 65535; `-1` (a random port) is refused as out of range. |
 | `client_advertise` | string | none | The `host:port` (or host, with the client port) clients are told: the `host` and `port` of their `INFO`, `/varz`'s, and the only URL of this server in `connect_urls`. Use it when clients reach the server at another address, behind NAT or a container's port mapping. A value Go cannot parse stops the server (`Error setting server INFO with ClientAdvertise value of ...`). A reload cannot change it yet. |
-| `host` / `net` | string | `0.0.0.0` | The address or host name the client listener binds to. A name is resolved at start, and its first IPv4 address (else its first) is used, as nats-server does. |
+| `host` / `net` | string | `0.0.0.0` | The address or host name the client listener binds to. `0.0.0.0` takes IPv4 and IPv6 connections, here and for the other listeners. A name is resolved at start, and its first IPv4 address (else its first) is used, as nats-server does. |
 | `listen` | string or integer | | `host:port` (IPv6 in brackets, such as `[::1]:4222`) or just a port. Sets `host` and `port` together. |
 | `server_name` | string | the server ID | The server's name, shown in monitoring and used by clustering. It may not contain spaces. Clustered JetStream and MQTT with a cluster or gateway need it. |
 | `server_tags` | string or list | none | Tags for JetStream placement. Each tag is trimmed and lower-cased, and repeats are dropped. |

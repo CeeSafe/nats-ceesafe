@@ -27,7 +27,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
-| IPv6 connections to a listener on `0.0.0.0` (the default), or to the leaf node listener on `::` | Not done: those listeners take IPv4 only. A machine's public IPv6 address is still advertised to gateways and leaf nodes; set `advertise` to an IPv4 address there |
 | any key the server does not know, such as `ocsp` | Refused: `unknown field "ocsp"` |
 | the subject match cache | Not done. `/subsz` reports its fields as 0. |
 

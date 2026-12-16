@@ -6034,10 +6034,22 @@ sweep, check and fmt. Conformance: all 16 suite runs differing 0.
 
 Kept: one event where nats-server sends two for an MQTT client the callout refuses (differences.md).
 
-Open: **listeners on 0.0.0.0 take IPv4 only.** nats-server's take IPv6 too, and both advertise the machine's IPv6 address
-when it has a public one, so gateways and leaf nodes are sent to an address that refuses them (`linkauth.py`'s two gateway
-cases, on a machine with such an address). The leaf node listener refuses IPv6 with `::` as well. Not from this step: the
-build of step 78 does the same.
+Open: listeners on 0.0.0.0 take IPv4 only, and the machine's IPv6 address is advertised (step 80).
+
+**Step 80 (2026-12-16): listeners on 0.0.0.0 take IPv6 too.** Go's listener on 0.0.0.0 is dual stack, so nats-server's
+are; ours took IPv4 only, yet advertised the machine's IPv6 address when it has a public one, as nats-server does. The
+other side of a gateway was then dialed at an address that refuses it, and messages crossed one way only. `bindHost`,
+which every listener uses, now listens on `::` for 0.0.0.0, and on 0.0.0.0 where the system has no IPv6 (this way back
+was not run). An IPv4 client is still reported with its IPv4 address. 1.0.2 has the
+IPv4-only listeners as well, but advertises no leaf node URLs.
+
+Checked against nats-server: new probe `dualstack.py`, the seven listeners over both families for five hosts, the
+addresses in `/connz` and a port in use: 8 the same (4 before). `linkauth.py` and `leafnkey.py`, which step 79 left
+differing for this: 15 and 15 the same.
+322 unit tests, plain and with the alloc sweep (0 failures in 27,300 runs), check and fmt; conformance: all 16 suite runs
+differing 0. `autherr.py` 12, `callout.py` 25 and `leafperms.py` 96 the same; `leafcallout.py` 35 and 11, `jwtlimits.py` 89
+and 8, as in step 79. `proxies.py` differs in 1 of 25. `conntypes.py` differs in 0 to 3 of 16 from run to run, in the order
+of log lines and the number of times the client reconnects; the build of step 78 does so too, in 2 to 4.
 
 ## Later phases
 
