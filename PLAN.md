@@ -6000,6 +6000,12 @@ under the alloc sweep; conformance, 16 suite runs differing 0; `leafperms.py`, 8
 lists; `leafpermsraw.py` and `leafpermsjwt.py`, which differ in the empty lists, in the PING read with the CONNECT and in
 log lines 1.0.0 does not have. CI passed on Linux and macOS.
 
+**1.0.2 (2026-12-16).** Step 78's fix for links the server ends (`linkGone`) alone, on 1.0.1 (branch `release-1.0.2`,
+d1442c3, ceesafec v0.95.66). `leafgone_many.py`: 20 violations leave 20 subscriptions on 1.0.1, none on 1.0.2 and
+nats-server. Checked on macOS: 225 unit tests, plain and under the alloc sweep; the leaf node permission probes, output
+identical to 1.0.1's; conformance, 15 of 16 suite runs differing 0, one `tlsverify` case differing once and in none of 12
+repeats. CI passed on Linux and macOS. The published linux/amd64 image, run on Linux: none left, 20 with the 1.0.1 image.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

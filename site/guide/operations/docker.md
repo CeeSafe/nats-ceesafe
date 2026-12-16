@@ -10,7 +10,7 @@ and ports, passing a configuration, Compose, and a worked example from the repos
 docker run -d --name nats \
   -p 4222:4222 -p 8222:8222 \
   -v nats-data:/data \
-  vkuttyp/nats-ceesafe:1.0.1
+  vkuttyp/nats-ceesafe:1.0.2
 ```
 
 With no arguments the image runs `nats-ceesafe -js -sd /data/jetstream -m 8222`: JetStream on, its store in the
@@ -33,7 +33,7 @@ If you bind-mount a host directory instead, it must be writable by uid 65532:
 
 ```sh
 mkdir -p /srv/nats/data && sudo chown -R 65532:65532 /srv/nats/data
-docker run -v /srv/nats/data:/data ... vkuttyp/nats-ceesafe:1.0.1
+docker run -v /srv/nats/data:/data ... vkuttyp/nats-ceesafe:1.0.2
 ```
 
 The image declares `/data` as a volume. Without `-v`, Docker creates an anonymous volume for it, which is easy to
@@ -59,7 +59,7 @@ docker run -d --name nats \
   -p 4222:4222 -p 127.0.0.1:8222:8222 \
   -v nats-data:/data \
   -v "$PWD/nats.conf:/etc/nats/nats.conf:ro" \
-  vkuttyp/nats-ceesafe:1.0.1 -c /etc/nats/nats.conf
+  vkuttyp/nats-ceesafe:1.0.2 -c /etc/nats/nats.conf
 ```
 
 The defaults no longer apply, so the file must turn on JetStream and monitoring itself:
@@ -92,7 +92,7 @@ A minimal `compose.yaml`:
 ```text
 services:
   nats:
-    image: vkuttyp/nats-ceesafe:1.0.1
+    image: vkuttyp/nats-ceesafe:1.0.2
     ports:
       - "4222:4222"
       - "127.0.0.1:8222:8222"
@@ -147,7 +147,7 @@ server with `-c /etc/nats/nats.conf` and locks the container down:
 | `stop_grace_period: 30s` | time for a clean stop and the store's final sync |
 | `logging` with `max-size` and `max-file` | Docker rotates the log |
 
-The example's file pins an image tag (`1.0.1`); change it to the release you run.
+The example's file pins an image tag (`1.0.2`); change it to the release you run.
 
 ### Setting it up
 

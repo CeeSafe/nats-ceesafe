@@ -7,15 +7,15 @@ Features that nats-ceesafe does not have at all are listed separately, in [Not s
 
 ## Version numbers
 
-nats-ceesafe has its own version, 1.0.1, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
+nats-ceesafe has its own version, 1.0.2, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
 off by the version the server reports, so the protocol version is what they see:
 
 | Where | What it shows |
 |---|---|
 | `INFO` sent to clients | `"version":"2.16.0"` |
 | `/varz` and the system account's `VARZ` and server objects | `"version": "2.16.0"` |
-| `nats-ceesafe --version` | `nats-ceesafe: v1.0.1 (NATS server 2.16.0)` |
-| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.1 (NATS server 2.16.0)`, and no `Git` line |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.2 (NATS server 2.16.0)` |
+| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.2 (NATS server 2.16.0)`, and no `Git` line |
 
 `INFO` also has no `go` or `api_lvl` field. The server id is a server nkey, `N` and 55 base32 characters, made
 afresh at each start, and `xkey` the server's curve key, as on nats-server.

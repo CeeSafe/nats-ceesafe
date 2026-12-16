@@ -5,7 +5,8 @@ Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7
 `v0.3.0`, image `vkuttyp/nats-ceesafe:0.3.0`; there is no 0.2.0), and 0.4.0, holding phase 6's steps 1 to 6, on
 2026-12-09 (tag `v0.4.0`, image `vkuttyp/nats-ceesafe:0.4.0`), and 1.0.0, holding phase 6's steps 7 and 8, on
 2026-12-10 (tag `v1.0.0`, image `vkuttyp/nats-ceesafe:1.0.0`). 1.0.1, a security fix made from 1.0.0 on the
-branch `release-1.0.1`, was released on 2026-12-16 (tag `v1.0.1`, image `vkuttyp/nats-ceesafe:1.0.1`). This plan says what each release holds, what has to change in the
+branch `release-1.0.1`, was released on 2026-12-16 (tag `v1.0.1`, image `vkuttyp/nats-ceesafe:1.0.1`), and
+1.0.2, one fix on top of it (branch `release-1.0.2`), the same day (tag `v1.0.2`, image `vkuttyp/nats-ceesafe:1.0.2`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -23,6 +24,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **0.4.0** | Phase 6's operational steps (logging, signals and lame duck mode, the memory limit) and the fixes from its fuzzing, crash and soak gates. | Phase 6 step 6 done. Decided 2026-12-09, for a first deployment that needs those fixes. |
 | **1.0.0** | Nothing new: the open items of phases 1 and 2 that a production user needs, performance, and time in service. | The 1.0 gates below pass. |
 | **1.0.1** | The permissions of a leaf node's user (PLAN.md, after 1.0, step 77), alone. | Unit tests and the alloc sweep, the single-server conformance suites once, on macOS and Linux, and the leaf node probes on macOS. The other gates were not repeated. |
+| **1.0.2** | A link the server closed is forgotten (PLAN.md, after 1.0, step 78), alone. | As for 1.0.1. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

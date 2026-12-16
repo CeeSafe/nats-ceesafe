@@ -14,11 +14,11 @@ Two version numbers are in play:
 
 | Where | Shows | Why |
 |---|---|---|
-| `nats-ceesafe --version` | `nats-ceesafe: v1.0.1 (NATS server 2.16.0)` | nats-ceesafe's own version, then the protocol version |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.2 (NATS server 2.16.0)` | nats-ceesafe's own version, then the protocol version |
 | The `INFO` line sent to clients, `/varz` | `"version":"2.16.0"` | clients decide which features to use from the server version they see |
 
 So a client, or `nats server list`, reports version 2.16.0. The startup log shows both:
-`Version:  1.0.1 (NATS server 2.16.0)`.
+`Version:  1.0.2 (NATS server 2.16.0)`.
 
 ## What is the same
 

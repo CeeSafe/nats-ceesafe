@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.2) | 2026-12-16 | Fix: a route, gateway or leaf node connection that the server closed is forgotten. Nothing else changes from 1.0.1. | `vkuttyp/nats-ceesafe:1.0.2` |
 | [1.0.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1) | 2026-12-16 | Security fix: the permissions of the user a leaf node logs in as are enforced. Nothing else changes from 1.0.0. | `vkuttyp/nats-ceesafe:1.0.1` |
 | [1.0.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.0) | 2026-12-10 | No new protocol features. Performance work, and the every-release gates run in full on macOS and Linux, with the faults they found fixed. | `vkuttyp/nats-ceesafe:1.0.0` |
 | [0.4.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.4.0) | 2026-12-09 | Operations: logging options, signals and lame duck mode, the real JetStream memory limit on Linux; and the fixes from fuzzing, crash recovery and the 24-hour soak. | `vkuttyp/nats-ceesafe:0.4.0` |
@@ -20,6 +21,13 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.2: links the server closes
+
+When the server itself closed a leaf node's connection, for example because it broke its user's permissions, 1.0.1 kept
+the connection's record and its subscriptions until a restart. A leaf node that came back and was closed again left
+another each time, and the server's memory grew. Upgrade a server that accepts leaf nodes, above all from 1.0.1. 1.0.0 has
+the same code, and so do routes and gateways. See the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.2).
 
 ## 1.0.1: security fix
 
