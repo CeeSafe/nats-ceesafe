@@ -116,6 +116,11 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   made up at start, is.
 - **An MQTT client the auth callout refuses** has one `$SYS.SERVER.<id>.CLIENT.AUTH.ERR` event. nats-server sends it
   twice, and logs the error twice: once for the callout's answer and once for the CONNECT.
+- **A reload with a `default_sentinel`** leaves the clients an account's auth callout let in as they are. nats-server asks
+  the service about each of them again, under the name the service gave it.
+- **A client refused for its account's connection limit at an auth callout** gets the same error, and one log line.
+  nats-server also logs the refused callout and sends an `AUTH.ERR` event, and asks the service even when the account of
+  the client's own user JWT is full.
 - **The index page** (`/`, or the base path) links to the endpoints nats-ceesafe serves, with nats-ceesafe's name
   and source. It has no NATS logo, and no links to `/accstatz` or `/debug/vars`, which are not served.
 - **An unreachable route** is dialed once per attempt. With a system account, nats-server also dials that

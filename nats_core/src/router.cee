@@ -472,9 +472,12 @@ public struct ConnOptions {
     maxSubscriptions: i64;
     /// The account's connection limit (an account JWT's conn), -1 for none.
     accountConnections: i64;
+    /// When the user's own JWT ends (Unix seconds, 0: never), for USER.INFO.
+    expires: i64;
     protocol: i64;
     /// The auth callout authorized it (the authCallout flag): a reload keeps it without checking it again.
     byCallout: bool;
+    calloutUser: CalloutUser?;
     /// A refused client's: what the auth callout said, its account auth error event's reason (empty: no answer). Null:
     /// the reason it closes.
     refusedWhy: String?;
@@ -620,7 +623,12 @@ fn rawAuthUser(credentials: borrow Credentials?) -> String {
     var s = String.create();
     match (credentials) {
         Some(c) => {
-            if (c.name.length > 0) {
+            // With a user JWT, what the CONNECT gave beside it goes first; the name is the JWT's key.
+            if (c.jwt.length > 0 && c.nkey.length > 0) {
+                let _ = s.append(StringView.fromUtf8(c.nkey.view()) ?? "");
+            } else if (c.jwt.length > 0 && c.user.length > 0) {
+                let _ = s.append(StringView.fromUtf8(c.user.view()) ?? "");
+            } else if (c.name.length > 0) {
                 let _ = s.append(StringView.fromUtf8(c.name.view()) ?? "");
             } else if (c.token.length > 0) {
                 let _ = s.append("[REDACTED]");
@@ -820,6 +828,9 @@ public fn leafGuarded(guard: u8, subject: Slice<u8>) -> bool => (guard != GUARD_
 /// event goes out (authViolation), and the account event's account (NO_SYSTEM: none) and reason.
 public struct LeafRefusedEvents {
     public jwt: String;
+    /// Who the JWT's login made of it before an auth callout refused it: its issuer (empty: no login), and its tags.
+    public issuer: String;
+    public tags: Vector<String>;
     public server: bool;
     public account: u32;
     public why: String;
@@ -897,6 +908,8 @@ public enum Cmd {
     LeafCount(u32, Channel<u64>),
     /// The accounts connections have used here (a JWT account nats-server has registered).
     UsedAccounts(Channel<Vector<u32>>),
+    /// Whether an account has as many connections as its limit allows, but for one (account, limit, connection).
+    AccountFull(u32, i64, u64, Channel<bool>),
     JszDetail(u64, JszExtra),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
     GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool, bool, GatewayTraceInfo),
@@ -1043,6 +1056,12 @@ struct Conn {
     /// The JWT a refused CONNECT offered, for its disconnect event.
     refusedJwt: Vector<u8>;
     byCallout: bool;
+    /// Whom the callout said it is.
+    calloutUser: CalloutUser?;
+    /// The account a refused client's user JWT had logged it in to, before an auth callout refused it.
+    loginAccount: u32?;
+    /// When the user's own JWT ends (Unix seconds, 0: never).
+    expires: i64;
     /// The trusted proxy the client came through (createProxyInfo's key), empty if none.
     proxyKey: String;
     /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's (NO_SYSTEM: a
@@ -2352,9 +2371,18 @@ public struct Router {
                                 who = Identity.Denied;
                                 byCallout = false;
                             }
-                            moved = if (byCallout || refusal != CLOSED_AUTH_VIOLATION) false
+                            // In operator mode the callout's client has no user JWT left to log in with again:
+                            // it is refused, unless there is a default_sentinel.
+                            let expelled = byCallout && auth.operatorMode() &&
+                                auth.defaultSentinel.view().length() == 0;
+                            if (expelled) {
+                                who = Identity.Denied;
+                                byCallout = false;
+                            }
+                            moved = if (byCallout || expelled || refusal != CLOSED_AUTH_VIOLATION) false
                                 else movedAway(auth, cr, account);
-                            if (refusal == CLOSED_AUTH_VIOLATION && !moved && cfg.authRequired && !byCallout) {
+                            if (refusal == CLOSED_AUTH_VIOLATION && !expelled && !moved &&
+                                cfg.authRequired && !byCallout) {
                                 let trusted = proxy.good;
                                 let from = c.ip.view();
                                 let user = cr.user.view();
@@ -2459,6 +2487,7 @@ public struct Router {
                                     let text = authErrorLine(
                                         cr.nkey.view().bytes(), cr.user.view().bytes(), cr.jwt.view().bytes(),
                                         cr.token.view().bytes(),
+                                        if (cr.nameIsNkey) StringView.fromUtf8(cr.name.view()) ?? "" else "",
                                     );
                                     var early = String.create();
                                     if (l.get().debug) {
@@ -2497,8 +2526,18 @@ public struct Router {
                     continue;
                 }
                 Identity.Unrestricted => null,
-                Identity.ListedUser(index) => permissionsOf(auth, index),
-                Identity.JwtUser(g) => g.permissions,
+                // An auth callout's own user stays out of its requests' subject (denyAuthCalloutSubjects).
+                Identity.ListedUser(index) => match (borrow auth.callout) {
+                    Some(c) => {
+                        let u = borrow auth.users[index];
+                        let name = if (u.nkey.view().length() > 0) u.nkey.view() else u.user.view();
+                        if (isAuthUser(c, name) && auth.accounts[u.account as usize].view() == c.account.view()) Some(
+                            denyCalloutSubjects(permissionsOf(auth, index), true),
+                        ) else permissionsOf(auth, index)
+                    }
+                    null => permissionsOf(auth, index),
+                },
+                Identity.JwtUser(g) => guardedByCallout(auth, g.account, g.user.view(), false, g.permissions),
             };
             // A client still mapped logs the lookup again (checkClientTLSCertSubject's debug lines, then the warning).
             var again = String.create();
@@ -3918,7 +3957,7 @@ public struct Router {
                 }
                 debug = c.leafDebug;
                 let _ = line.append(" - Account:");
-                let _ = line.append(this.names[c.account as usize].view());
+                let _ = line.append(this.accountLabel(c.account).view());
                 if (c.leafLabel.view().length() > 0) {
                     let _ = line.append(" - ");
                     let _ = line.append(c.leafLabel.view());
@@ -4610,12 +4649,12 @@ public struct Router {
         }
         // JetStream's accounts: each one's settings from its JWT.
         this.jsSendSettings(borrow update.before.get().auth.jwtAccounts, borrow auth.jwtAccounts)?;
-        // The clients, oldest first.
+        // The clients and the leaf nodes, oldest first.
         var ids = Vector<u64>.create();
         for (i in 0..this.conns.length()) {
             let id = this.conns.keyAt(i);
             let c = this.conns.valueAt(i);
-            if (id != SYSTEM_CONN && c.live && c.connected && !c.closing) {
+            if (id != SYSTEM_CONN && c.live && (c.connected || c.leaf) && !c.closing) {
                 match (ids.push(id)) {
                     Ok() => {}
                     Err(_) => { return Err(RouterError.NoMemory); }
@@ -4643,12 +4682,19 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
             var count: i64 = 0;
+            // Each said once for the account (RateLimitErrorf, RateLimitDebugf).
+            var fullNoted = false;
+            var revokedNoted = false;
             for (k in 0..ids.length) {
                 let id = ids[k];
                 if (this.connAccount(id) != account || this.connClosing(id)) {
                     continue;
                 }
                 if (limit >= 0 && count >= limit) {
+                    if (!fullNoted) {
+                        fullNoted = true;
+                        this.closingNote(id, "[ERR] ", "maximum account active connections exceeded")?;
+                    }
                     this.endClient(
                         id, "-ERR 'maximum account active connections exceeded'\r\n",
                         CLOSED_MAX_ACCOUNT_CONNECTIONS,
@@ -4657,10 +4703,21 @@ public struct Router {
                 }
                 count += 1;
                 let jwt = this.connJwt(id);
-                let verdict = jwtClientAfterUpdate(borrow before.auth, auth, account, jwt.view());
+                let verdict = match (this.calloutUserOf(id)) {
+                    Some(placed) => if (calloutUserRevoked(
+                        auth,
+                        account,
+                        borrow placed,
+                    )) UPDATE_REVOKED else UPDATE_KEEP,
+                    null => jwtClientAfterUpdate(borrow before.auth, auth, account, jwt.view()),
+                };
                 if (verdict == UPDATE_BEARER_REFUSED) {
                     this.endClient(id, "-ERR 'Authorization Violation'\r\n", CLOSED_AUTH_VIOLATION)?;
                 } else if (verdict == UPDATE_REVOKED) {
+                    if (!revokedNoted) {
+                        revokedNoted = true;
+                        this.closingNote(id, "[DBG] ", "User Authentication Revoked")?;
+                    }
                     this.endClient(id, "-ERR 'User Authentication Revoked'\r\n", CLOSED_REVOKED)?;
                 }
             }
@@ -4671,15 +4728,38 @@ public struct Router {
                     continue;
                 }
                 let jwt = this.connJwt(id);
-                if (jwtClientAfterUpdate(borrow before.auth, auth, account, jwt.view()) == UPDATE_SIGNER_GONE) {
+                let gone = match (this.calloutUserOf(id)) {
+                    Some(placed) => signerGone(borrow before.auth, auth, account, placed.signer.view()),
+                    null => jwtClientAfterUpdate(
+                        borrow before.auth, auth, account, jwt.view(),
+                    ) == UPDATE_SIGNER_GONE,
+                };
+                if (gone) {
                     this.endClient(id, "", CLOSED_AUTH_VIOLATION)?;
                 }
             }
-            // The others: their permissions as the account's JWT gives them now (its default permissions).
+            // The others: their permissions as the account's JWT gives them now (its default permissions, when they
+            // changed and the user has none of its own).
+            let defaultsChanged = !sameDefaultPermissions(borrow before.auth, auth, account);
             for (k in 0..ids.length) {
+                if (!defaultsChanged) {
+                    break;
+                }
                 let id = ids[k];
-                if (this.connAccount(id) != account || this.connClosing(id)) {
+                if (this.connAccount(id) != account || this.connClosing(id) || this.isLeafConn(id)) {
                     continue;
+                }
+                match (this.calloutUserOf(id)) {
+                    Some(placed) => {
+                        if (placed.defaulted) {
+                            let p = guardedByCallout(
+                                auth, account, placed.key.view(), true, defaultPermissionsOf(auth, account),
+                            );
+                            this.applyPermissions(id, p)?;
+                        }
+                        continue;
+                    }
+                    null => {}
                 }
                 var who = Identity.Denied;
                 match (this.conns.get(borrow id)) {
@@ -4707,7 +4787,12 @@ public struct Router {
                     null => {}
                 }
                 match (who) {
-                    Identity.JwtUser(g) => { this.applyPermissions(id, g.permissions)?; }
+                    Identity.JwtUser(g) => {
+                        if (g.defaulted) {
+                            let p = guardedByCallout(auth, account, g.user.view(), false, g.permissions);
+                            this.applyPermissions(id, p)?;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4730,12 +4815,61 @@ public struct Router {
         null => String.create(),
     };
 
+    /// Whom an auth callout let in on a connection, if one did.
+    fn calloutUserOf(borrow this, id: u64) -> CalloutUser? {
+        let c = match (this.conns.get(borrow id)) {
+            Some(c) => c,
+            null => { return null; }
+        };
+        match (borrow c.calloutUser) {
+            Some(u) => { return Some(copyCalloutUser(u)); }
+            null => {}
+        }
+        return match (borrow c.leafAbout) {
+            Some(a) => match (borrow a.login) {
+                Some(l) => match (borrow l.placed) {
+                    Some(u) => copyCalloutUser(u),
+                    null => null,
+                },
+                null => null,
+            },
+            null => null,
+        };
+    }
+
+    /// traceLabel: an account's name, with its JWT's name after it.
+    fn accountLabel(borrow this, account: u32) -> String {
+        let name = this.names[account as usize].view();
+        var label = copyText(name);
+        let tag = StringView.fromUtf8(this.tagOf(account)) ?? "";
+        if (tag != name && tag.length() > 0) {
+            let _ = label.append("/");
+            let _ = label.append(tag);
+        }
+        return label;
+    }
+
+    /// Whether a connection is a leaf node's, accepted or made here.
+    fn isLeafConn(borrow this, id: u64) -> bool => match (this.conns.get(borrow id)) {
+        Some(c) => c.leaf,
+        null => false,
+    };
+
     fn connJwt(borrow this, id: u64) -> Vector<u8> {
         var out = Vector<u8>.create();
         match (this.conns.get(borrow id)) {
             Some(c) => {
                 match (borrow c.credentials) {
                     Some(cr) => { let _ = out.extend(cr.jwt.view()); }
+                    null => {}
+                }
+                match (borrow c.leafAbout) {
+                    Some(a) => {
+                        match (borrow a.login) {
+                            Some(l) => { let _ = out.extend(l.jwt.view().bytes()); }
+                            null => {}
+                        }
+                    }
                     null => {}
                 }
             }
@@ -5490,7 +5624,8 @@ public struct Router {
         jsonText(mut out, c.ip.view().bytes())?;
         jsonKey(mut out, "id", false)?;
         jsonNumber(mut out, id)?;
-        let account = this.names[c.account as usize].view().bytes();
+        let bound = c.loginAccount ?? c.account;
+        let account = this.names[bound as usize].view().bytes();
         jsonKey(mut out, "acc", false)?;
         jsonText(mut out, account)?;
         if (user.length > 0) {
@@ -5530,7 +5665,17 @@ public struct Router {
             jsonText(mut out, c.issuerKey.view().bytes())?;
         }
         jsonKey(mut out, "name_tag", false)?;
-        jsonText(mut out, this.tagOf(c.account))?;
+        jsonText(mut out, this.tagOf(bound))?;
+        for (i in 0..c.userTags.length) {
+            if (i == 0) {
+                jsonKey(mut out, "tags", false)?;
+            }
+            out.push(if (i == 0) 91u8 else 44u8)?;
+            jsonText(mut out, c.userTags[i].view().bytes())?;
+        }
+        if (c.userTags.length > 0) {
+            out.push(93u8)?;
+        }
         jsonKey(mut out, "kind", false)?;
         jsonText(mut out, if (c.leaf) "Leafnode".bytes() else "Client".bytes())?;
         if (!c.leaf) {
@@ -5658,7 +5803,11 @@ public struct Router {
         }
         var v = Vector<u8>.create();
         match (borrow c.credentials) {
-            Some(cr) => { let _ = v.extend(cr.name.view()); }
+            Some(cr) => {
+                if (cr.name.length > 0) {
+                    let _ = v.extend(rawAuthUser(borrow c.credentials).view().bytes());
+                }
+            }
             null => {}
         }
         return v;
@@ -5811,6 +5960,18 @@ public struct Router {
         if (events.jwt.view().length() > 0) {
             ok = ok && jsonKey(mut body, "jwt", false).isOk() && jsonText(mut body, events.jwt.view().bytes()).isOk();
         }
+        if (events.issuer.view().length() > 0 && events.account != NO_SYSTEM) {
+            ok = ok && jsonKey(mut body, "issuer_key", false).isOk() &&
+                jsonText(mut body, events.issuer.view().bytes()).isOk() &&
+                jsonKey(mut body, "name_tag", false).isOk() && jsonText(mut body, this.tagOf(events.account)).isOk();
+            for (i in 0..events.tags.length) {
+                ok = ok && body.extend(if (i == 0) ",\"tags\":[".bytes() else ",".bytes()).isOk() &&
+                    jsonText(mut body, events.tags[i].view().bytes()).isOk();
+            }
+            if (events.tags.length > 0) {
+                ok = ok && body.push(93u8).isOk();
+            }
+        }
         ok = ok && body.extend(",\"kind\":\"Leafnode\"},\"sent\":".bytes()).isOk() &&
             dataStats(mut body, 0, 0, false).isOk() && body.extend(",\"received\":".bytes()).isOk() &&
             dataStats(mut body, 0, 0, false).isOk() && body.extend(",\"reason\":".bytes()).isOk() &&
@@ -5913,6 +6074,42 @@ public struct Router {
             return Err(RouterError.NoMemory);
         }
         return Ok(true);
+    }
+
+    /// sendErrAndErr's and sendErrAndDebug's line for a client the router closes, with its account and user.
+    fn closingNote(borrow mut this, id: u64, level: StringView, text: StringView) -> Result<void, RouterError> {
+        var line = String.create();
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.leaf && (level != "[DBG] " || c.leafDebug)) {
+                    line = copyText(level);
+                    let _ = line.append(leafPrefix(c, id).view());
+                    let _ = line.append(text);
+                    let _ = line.append(" - Account:");
+                    let _ = line.append(this.accountLabel(c.account).view());
+                    if (c.leafLabel.view().length() > 0) {
+                        let _ = line.append(" - ");
+                        let _ = line.append(c.leafLabel.view());
+                    }
+                    let _ = line.append("\n");
+                }
+                match (borrow c.log) {
+                    Some(l) => {
+                        if (level != "[DBG] " || l.get().debug) {
+                            var full = copyText(text);
+                            let _ = full.append(l.get().takeWho().view());
+                            line = l.get().line(level, full.view().bytes());
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (line.view().length() > 0 && !this.logLater(line).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
     }
 
     /// maxSubsExceeded.
@@ -7168,6 +7365,13 @@ public struct Router {
                     }
                     null => {}
                 }
+                // claimExpiration: whole seconds, as a time.Duration.
+                let now = Clock.now();
+                let left = c.expires - now.seconds - (if (now.nanoseconds > 0) 1 else 0);
+                if (c.expires != 0 && left != 0) {
+                    jsonKey(mut out, "expires", false)?;
+                    appendI64(mut out, left * 1000000000);
+                }
                 out.push(125u8)?;
             }
             null => { out.extend("{\"user\":\"\",\"account\":\"\"}".bytes())?; }
@@ -7543,6 +7747,9 @@ public struct Router {
                     maxSubs: -1,
                     refusedJwt: Vector<u8>.create(),
                     byCallout: false,
+                    calloutUser: null,
+                    loginAccount: null,
+                    expires: 0,
                     proxyKey: String.create(),
                     eventAccount: NO_SYSTEM,
                     refusedWhy: null,
@@ -7658,6 +7865,8 @@ public struct Router {
                         c.maxSubs = o.maxSubscriptions;
                         c.protocol = o.protocol;
                         c.byCallout = o.byCallout;
+                        c.calloutUser = o.calloutUser;
+                        c.expires = o.expires;
                         c.proxyKey = o.proxyKey;
                     }
                     null => {}
@@ -7723,6 +7932,12 @@ public struct Router {
                         c.refusedJwt = o.credentials.jwt;
                         c.eventAccount = o.account;
                         c.refusedWhy = o.refusedWhy;
+                        if (o.issuerKey.view().length() > 0) {
+                            c.loginAccount = o.account;
+                        }
+                        c.issuerKey = o.issuerKey;
+                        c.userName = o.userName;
+                        c.userTags = o.userTags;
                         c.mqttClient.clear();
                         if (!c.mqttClient.extend(o.mqttClient.view().bytes()).isOk()) {
                             return Err(RouterError.NoMemory);
@@ -7877,6 +8092,11 @@ public struct Router {
             Cmd.JszWith(q, answer) => { this.jszRequest(q, JszTo.Http(answer))?; }
             Cmd.LeafCount(account, answer) => {
                 let _ = answer.trySend(this.accountLeafs(account).length as u64);
+            }
+            Cmd.AccountFull(account, limit, id, answer) => {
+                let _ = answer.trySend(
+                    this.accountConnections(account, id) + this.remoteCount(account) >= truncate<u64>(limit),
+                );
             }
             Cmd.UsedAccounts(answer) => {
                 var used = Vector<u32>.create();

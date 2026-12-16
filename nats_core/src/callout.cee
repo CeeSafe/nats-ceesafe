@@ -262,6 +262,9 @@ public struct CalloutAsk {
     public tags: Vector<String>;
     public clientHost: String;
     public clientId: u64;
+    /// The user JWT's tags and name, when the client logged in with one.
+    public clientTags: Vector<String>;
+    public nameTag: String;
     /// getRawAuthUser: the nkey, else the user name, else "[REDACTED]" for a token.
     public rawUser: String;
     /// kindString: "Client" or "Leafnode".
@@ -378,7 +381,8 @@ fn clientInfo(w: borrow mut Vector<u8>, a: borrow CalloutAsk) -> bool {
         mut first,
         "user",
         a.rawUser.view(),
-    ) && objectField(mut w, mut first, "name", a.name.view()) &&
+    ) && objectField(mut w, mut first, "name", a.name.view()) && tagsField(mut w, borrow a.clientTags) &&
+        objectField(mut w, mut first, "name_tag", a.nameTag.view()) &&
         objectField(
             mut w,
             mut first,
@@ -411,7 +415,7 @@ fn connectOpts(w: borrow mut Vector<u8>, a: borrow CalloutAsk) -> bool {
         objectField(mut w, mut first, "name", a.name.view()) && objectField(mut w, mut first, "lang", a.lang.view()) &&
         objectField(mut w, mut first, "version", a.version.view());
     return ok && (first || w.push(44u8).isOk()) && w.extend("\"protocol\":".bytes()).isOk() &&
-        appendI64(mut w, a.protocol);
+        appendI64(mut w, if (a.clientType.view() == "mqtt") 0 else a.protocol);
 }
 
 fn appendI64(w: borrow mut Vector<u8>, n: i64) -> bool {
@@ -470,14 +474,22 @@ public struct CalloutGrant {
     public name: String;
     /// The user JWT's expiry, or the end of its connect times if that is earlier (Unix seconds, 0: none).
     public expires: i64;
+    /// The user JWT's key and what later claims updates check, and its tags.
+    public user: CalloutUser;
+    public tags: Vector<String>;
+    /// Operator mode: the account's connection limit (-1: none) and its JWT's expiry (0: none).
+    public maxConnections: i64;
+    public accountExpires: i64;
 }
 
 /// A callout request's CONNECT when the client gave no credentials: no_auth_user's name and password, or its nkey,
 /// which nats-server writes into the client's options. A CONNECT's JWT is left out, as nats-server discards it when it
-/// is not in operator mode, and a callout is refused with that.
+/// is not in operator mode.
 public fn withNoAuthUser(auth: borrow AuthConfig, o: borrow ConnectOptions) -> ConnectOptions {
     var out = o.copy();
-    out.jwt = String.create();
+    if (!auth.operatorMode()) {
+        out.jwt = String.create();
+    }
     let bare = o.user.view().length() == 0 && o.pass.view().length() == 0 && o.authToken.view().length() == 0 &&
         o.nkey.view().length() == 0;
     if (!bare || auth.noAuthUser.view().length() == 0) {
@@ -540,11 +552,27 @@ public fn calloutAnswer(
     if (aud != serverId) {
         return Err(copyText("Auth callout violation: auth callout response is not for server"));
     }
-    // An encrypted response is trusted for its key; its signer is not checked.
-    if (!encrypted && r.issuer.view() != c.issuer.view()) {
+    let nats = r.claims.get("nats");
+    let operatorMode = auth.operatorMode();
+    // An encrypted response is trusted for its key; its signer is not checked. In operator mode the account's signing
+    // keys sign it too.
+    if (!encrypted && operatorMode) {
+        let asserted = match (nats) {
+            Some(n) => responseText(n.get("issuer_account")),
+            null => "",
+        };
+        if (asserted.length() > 0 && asserted != account) {
+            var e = copyText("Auth callout response issuer account ");
+            appendGoQuoted(mut e, asserted);
+            let _ = e.append(" is not the callout account");
+            return Err(e);
+        }
+        if (r.issuer.view() != account && !signsFor(auth, account, r.issuer.view())) {
+            return Err(copyText("Auth callout signing key is unknown"));
+        }
+    } else if (!encrypted && r.issuer.view() != c.issuer.view()) {
         return Err(copyText("Auth callout signing key is unknown"));
     }
-    let nats = r.claims.get("nats");
     let failure = match (nats) {
         Some(n) => match (n.get("error")) {
             Some(v) => v.asStr() ?? "",
@@ -601,6 +629,13 @@ public fn calloutAnswer(
         }
         null => {}
     }
+    let issuerAccount = match (u.claims.get("nats")) {
+        Some(n) => responseText(n.get("issuer_account")),
+        null => "",
+    };
+    if (issuerAccount.length() > 0 && publicKeyBytes(issuerAccount.bytes(), PREFIX_ACCOUNT).isNull()) {
+        return Err(copyText("Error validating user JWT: account_id is not an account public key"));
+    }
     if (u.subject.view() != userKey) {
         var e = copyText("Expected authorized user of ");
         appendGoQuoted(mut e, userKey);
@@ -614,11 +649,10 @@ public fn calloutAnswer(
         Some(n) => n,
         null => { return Err(copyText("Not a user claim")); }
     };
+    if (operatorMode) {
+        return operatorGrant(auth, c, borrow u, un, account, issuerAccount, kind, host, at, trustedProxy);
+    }
     // getIssuerAccount: no issuer_account without an operator, and the user signed by the callout's issuer.
-    let issuerAccount = match (un.get("issuer_account")) {
-        Some(v) => v.asStr() ?? "",
-        null => "",
-    };
     if (issuerAccount.length() > 0) {
         var e = copyText("Error non operator mode account ");
         appendGoQuoted(mut e, account);
@@ -650,9 +684,166 @@ public fn calloutAnswer(
             return Err(e);
         }
     };
-    // getExpirationAndAllowedConnections.
+    let types = match (strings(un.get("allowed_connection_types"))) {
+        Ok(list) => list,
+        Err(_) => { return Err(copyText("out of memory")); }
+    };
+    let until = limitsEnd(borrow limits, borrow types, kind, account, host, at)?;
+    let permissions = match (jwtPermissions(un)) {
+        Ok(p) => p,
+        Err(_) => { return Err(copyText("out of memory")); }
+    };
+    let defaulted = permissions.isNull();
+    return Ok(CalloutGrant {
+        account: target,
+        permissions: permissions,
+        maxSubs: numberOr(un.get("subs"), -1),
+        maxPayload: numberOr(un.get("payload"), -1),
+        name: copyText(u.name.view()),
+        expires: earlierExpiry(u.expires, until),
+        user: CalloutUser {
+            key: copyText(u.subject.view()),
+            issued: u.issuedAt,
+            signer: String.create(),
+            defaulted: defaulted,
+        },
+        tags: match (strings(un.get("tags"))) {
+            Ok(list) => list,
+            Err(_) => { return Err(copyText("out of memory")); }
+        },
+        maxConnections: -1,
+        accountExpires: 0,
+    });
+}
+
+/// Whether a key is one of an account's signing keys (hasIssuer), scoped or not.
+fn signsFor(auth: borrow AuthConfig, account: StringView, key: StringView) -> bool {
+    let a = (authAccountIndex(auth, account) ?? { return false; }) as usize;
+    if (a >= auth.jwtAccounts.length) {
+        return false;
+    }
+    return match (borrow auth.jwtAccounts[a]) {
+        Some(acc) => match (signerOf(acc, account, key)) {
+            Signer.Unknown => false,
+            _ => true,
+        },
+        null => false,
+    };
+}
+
+/// The rest of a user JWT's checks in operator mode (getIssuerAccount and assignAccountAndPermissions): the account it
+/// was issued for is the callout's own or one it may place users in, and that account's key or signing key signed it;
+/// a scoped key's template gives the permissions and limits.
+fn operatorGrant(
+    auth: borrow AuthConfig,
+    c: borrow CalloutConfig,
+    u: borrow Jwt,
+    un: borrow JsonValue,
+    account: StringView,
+    issuerAccount: StringView,
+    kind: StringView,
+    host: StringView,
+    at: UnixTime,
+    trustedProxy: bool,
+) -> Result<CalloutGrant, String> {
+    let placement = if (issuerAccount.length() > 0) issuerAccount else u.issuer.view();
+    if (placement != account) {
+        var allowed = c.allowedAccounts.length == 1 && c.allowedAccounts[0].view() == "*";
+        for (i in 0..c.allowedAccounts.length) {
+            allowed = allowed || c.allowedAccounts[i].view() == placement;
+        }
+        if (!allowed) {
+            var e = copyText("Account ");
+            appendGoQuoted(mut e, u.issuer.view());
+            let _ = e.append(" not permitted as valid account option for auth callout for account ");
+            appendGoQuoted(mut e, account);
+            return Err(e);
+        }
+    }
+    let target = authAccountIndex(auth, placement);
+    let missing = match (target) {
+        Some(t) => accountProblem(auth, t as usize, at.seconds),
+        null => Some("account missing"),
+    };
+    match (missing) {
+        Some(why) => {
+            var e = copyText("No valid account ");
+            appendGoQuoted(mut e, placement);
+            let _ = e.append(" for auth callout response on account ");
+            appendGoQuoted(mut e, account);
+            let _ = e.append(": ");
+            let _ = e.append(why);
+            return Err(e);
+        }
+        null => {}
+    }
+    let index = (target ?? 0) as usize;
+    let acc = match (borrow auth.jwtAccounts[index]) {
+        Some(x) => x,
+        null => { return Err(copyText("account missing")); }
+    };
+    let scope = match (signerOf(acc, placement, u.issuer.view())) {
+        Signer.Unknown => {
+            var e = copyText("User JWT issuer ");
+            appendGoQuoted(mut e, u.issuer.view());
+            let _ = e.append(" is not known");
+            return Err(e);
+        }
+        Signer.Plain => null,
+        Signer.Scoped(k) => Some(k),
+    };
+    let terms = userTerms(u, un, auth, index, scope)?;
+    let until = limitsEnd(borrow terms.limits, borrow terms.types, kind, account, host, at)?;
+    // The scoped template may have introduced a proxy requirement.
+    if (terms.proxyRequired && !trustedProxy) {
+        return Err(copyText(PROXY_REQUIRED_TEXT));
+    }
+    return Ok(CalloutGrant {
+        account: truncate<u32>(index),
+        permissions: terms.permissions,
+        maxSubs: lowerLimit(terms.maxSubs, acc.maxSubs),
+        maxPayload: lowerLimit(terms.maxPayload, acc.maxPayload),
+        name: copyText(u.name.view()),
+        expires: earlierExpiry(u.expires, until),
+        user: CalloutUser {
+            key: copyText(u.subject.view()),
+            issued: u.issuedAt,
+            signer: if (issuerAccount.length() > 0) copyText(u.issuer.view()) else String.create(),
+            defaulted: terms.defaulted,
+        },
+        tags: match (strings(un.get("tags"))) {
+            Ok(list) => list,
+            Err(_) => { return Err(copyText("out of memory")); }
+        },
+        maxConnections: acc.maxConnections,
+        accountExpires: acc.expires,
+    });
+}
+
+/// LookupAccount's error for an account that is there but cannot be used; null when it can.
+fn accountProblem(auth: borrow AuthConfig, a: usize, now: i64) -> StringView<static>? {
+    if (a >= auth.jwtAccounts.length) {
+        return "account missing";
+    }
+    return match (borrow auth.jwtAccounts[a]) {
+        Some(acc) => if (!acc.valid || (acc.notBefore > 0 && acc.notBefore > now) ||
+            (acc.expires > 0 && now > acc.expires)) Some("account validation failed") else null,
+        null => Some("account missing"),
+    };
+}
+
+/// getExpirationAndAllowedConnections: when the user's connect times end (0: never), or why it may not connect from
+/// `host`, now, or on a connection of `kind`.
+fn limitsEnd(
+    limits: borrow UserLimits,
+    types: borrow Vector<String>,
+    kind: StringView,
+    account: StringView,
+    host: StringView,
+    at: UnixTime,
+) -> Result<i64, String> {
     var until: i64 = 0;
-    match (checkUserLimits(borrow limits, host, at)) {
+    match (checkUserLimits(limits, host, at)) {
         LimitVerdict.Until(end) => { until = end; }
         LimitVerdict.BadSource => {
             var e = copyText("Authorized user on account ");
@@ -668,26 +859,10 @@ public fn calloutAnswer(
             return Err(e);
         }
     }
-    let types = match (strings(un.get("allowed_connection_types"))) {
-        Ok(list) => list,
-        Err(_) => { return Err(copyText("out of memory")); }
+    return match (connectionTypeRefusal(types, kind, account)) {
+        Some(e) => Err(e),
+        null => Ok(until),
     };
-    match (connectionTypeRefusal(borrow types, kind, account)) {
-        Some(e) => { return Err(e); }
-        null => {}
-    }
-    let permissions = match (jwtPermissions(un)) {
-        Ok(p) => p,
-        Err(_) => { return Err(copyText("out of memory")); }
-    };
-    return Ok(CalloutGrant {
-        account: target,
-        permissions: permissions,
-        maxSubs: numberOr(un.get("subs"), -1),
-        maxPayload: numberOr(un.get("payload"), -1),
-        name: copyText(u.name.view()),
-        expires: earlierExpiry(u.expires, until),
-    });
 }
 
 const OUTSIDE_TIMES_END: StringView = " outside of valid connect times";

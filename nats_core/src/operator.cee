@@ -164,6 +164,9 @@ fn operatorToken(text: StringView) -> Result<Vector<u8>, ConfError> {
 /// (processTrustedKeys) trust accounts the same way; nothing without either.
 public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfError> {
     if (options.operatorJwts.length == 0) {
+        if (options.auth.defaultSentinel.view().length() > 0) {
+            return Err(opError("default sentinel requires operators and accounts", ""));
+        }
         return setUpTrustedKeys(mut options);
     }
     // readOperatorJWT, each in order.
@@ -190,6 +193,12 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
             ));
         }
         pushed(operators.push(op))?;
+    }
+    if (options.auth.defaultSentinel.view().length() > 0) {
+        match (sentinelProblem(options.auth.defaultSentinel.view())) {
+            Some(e) => { return Err(opError(e, "")); }
+            null => {}
+        }
     }
     // validateTrustedOperators: users and nkeys lists; a single user, password or token is allowed (and unused).
     if (options.auth.users.length > 0) {
@@ -245,6 +254,9 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
                 null => {}
             }
         }
+    }
+    if (options.auth.callout.isSome()) {
+        return Err(opError("operators do not allow authorization callouts to be configured directly", ""));
     }
     // The trust: the first operator's for claims requests; TrustedKeys and the strict signing keys from all.
     var trust = OperatorTrust {
@@ -745,6 +757,7 @@ fn buildJwtAccounts(
             maxConnections: -1,
             maxLeafs: -1,
             defaultPermissions: null,
+            callout: if (valid) accountCallout(key, nats)? else null,
             jsOn: false,
             jsTiers: Vector<JsTier>.create(),
         };
@@ -912,6 +925,7 @@ fn placeholder(
         maxConnections: -1,
         maxLeafs: -1,
         defaultPermissions: null,
+        callout: null,
         jsOn: false,
         jsTiers: Vector<JsTier>.create(),
     }))?;
@@ -1075,24 +1089,11 @@ public fn identifyJwt(
         null => { return Identity.Denied; }
     };
     // hasIssuer: the account's key, a signing key, or a scoped one, whose template the user gets.
-    var scope: usize? = null;
-    if (j.issuer.view() == accountKey && !acc.ownKeySigns) {
-        return Identity.Denied;
-    }
-    if (j.issuer.view() != accountKey) {
-        var signing = false;
-        for (k in 0..acc.signingKeys.length) {
-            signing = signing || acc.signingKeys[k].view() == j.issuer.view();
-        }
-        for (k in 0..acc.scopes.length) {
-            if (!signing && acc.scopes[k].key.view() == j.issuer.view()) {
-                scope = k;
-            }
-        }
-        if (!signing && scope.isNull()) {
-            return Identity.Denied;
-        }
-    }
+    let scope = match (signerOf(acc, accountKey, j.issuer.view())) {
+        Signer.Unknown => { return Identity.Denied; }
+        Signer.Plain => null,
+        Signer.Scoped(k) => Some(k),
+    };
     // An account whose JWT has blocking issues, or is not valid yet, cannot be looked up.
     if (!acc.valid || (acc.notBefore > 0 && acc.notBefore > now)) {
         return Identity.Denied;
@@ -1107,90 +1108,27 @@ public fn identifyJwt(
             return Identity.Denied;
         }
     }
-    // The user's permissions and limits: its JWT's, or for a scoped signer, the template's.
-    var fromUser: Permissions? = null;
-    var maxSubs: i64 = -1;
-    var maxPayload: i64 = -1;
-    var bearer = false;
-    var proxyRequired = false;
-    var limits = UserLimits.none();
-    var types = Vector<String>.create();
-    match (scope) {
-        Some(k) => {
-            let s = borrow acc.scopes[k];
-            // ValidateScopedSigner: the user sets nothing of its own.
-            if (!userSetsNoLimits(nats)) {
-                return Identity.Denied;
-            }
-            let ctx = match (templateContext(borrow j, nats, config, a)) {
-                Some(c) => c,
-                null => { return Identity.Denied; }
-            };
-            fromUser = match (templatePermissions(s, borrow ctx)) {
-                Some(p) => p,
-                null => { return Identity.Denied; }
-            };
-            maxSubs = s.maxSubs;
-            maxPayload = s.maxPayload;
-            bearer = s.bearer;
-            proxyRequired = s.proxyRequired;
-            limits = copyUserLimits(borrow s.limits);
-            for (t in 0..s.connectionTypes.length) {
-                match (types.push(copyText(s.connectionTypes[t].view()))) {
-                    Ok() => {}
-                    Err(_) => { return Identity.Denied; }
-                }
-            }
-        }
-        null => {
-            fromUser = match (jwtPermissions(nats)) {
-                Ok(p) => p,
-                Err(_) => { return Identity.Denied; }
-            };
-            maxSubs = numberOr(nats.get("subs"), -1);
-            maxPayload = numberOr(nats.get("payload"), -1);
-            bearer = match (nats.get("bearer_token")) {
-                Some(v) => v.asBool() ?? false,
-                null => false,
-            };
-            proxyRequired = match (nats.get("proxy_required")) {
-                Some(v) => v.asBool() ?? false,
-                null => false,
-            };
-            limits = userLimitsOf(nats);
-            if (limitsTextIssue(borrow limits).isSome()) {
-                return Identity.Denied; // the JWT is not valid
-            }
-            types = match (strings(nats.get("allowed_connection_types"))) {
-                Ok(list) => list,
-                Err(_) => { return Identity.Denied; }
-            };
-        }
-    }
+    let terms = match (userTerms(borrow j, nats, config, a, scope)) {
+        Ok(t) => t,
+        Err(_) => { return Identity.Denied; }
+    };
     // ErrAuthProxyRequired, unless the connection came through a trusted proxy; bearer tokens the account allows;
     // the user's connection types.
-    if (proxyRequired && !trustedProxy) {
+    if (terms.proxyRequired && !trustedProxy) {
         return Identity.NeedsProxy;
     }
-    if ((bearer && acc.disallowBearer) || (kind.length() > 0 && !jwtTypesAllow(borrow types, kind))) {
+    if ((terms.bearer && acc.disallowBearer) || (kind.length() > 0 && !jwtTypesAllow(borrow terms.types, kind))) {
         return Identity.Denied;
     }
-    if (!bearer && (sig.length == 0 || !verifyNonce(j.subject.view().bytes(), nonce, sig))) {
+    if (!terms.bearer && (sig.length == 0 || !verifyNonce(j.subject.view().bytes(), nonce, sig))) {
         return Identity.Denied;
     }
-    let limited = kind.length() > 0 && !limits.isUnlimited();
-    let permissions: Permissions? = match (fromUser) {
-        Some(p) => p,
-        null => match (borrow acc.defaultPermissions) {
-            Some(d) => copyPermissions(d),
-            null => null,
-        },
-    };
+    let limited = kind.length() > 0 && !terms.limits.isUnlimited();
     return Identity.JwtUser(JwtGrant {
         account: truncate<u32>(a),
-        permissions: permissions,
-        maxSubs: lowerLimit(maxSubs, acc.maxSubs),
-        maxPayload: lowerLimit(maxPayload, acc.maxPayload),
+        permissions: terms.permissions,
+        maxSubs: lowerLimit(terms.maxSubs, acc.maxSubs),
+        maxPayload: lowerLimit(terms.maxPayload, acc.maxPayload),
         user: ownText(j.subject.view()),
         userName: ownText(j.name.view()),
         userTags: match (strings(nats.get("tags"))) {
@@ -1201,9 +1139,291 @@ public fn identifyJwt(
         expires: j.expires,
         accountExpires: acc.expires,
         maxConnections: acc.maxConnections,
-        limits: if (limited) Some(limits) else null,
+        limits: if (limited) Some(terms.limits) else null,
         ownLimits: scope.isNull(),
+        defaulted: terms.defaulted,
     });
+}
+
+/// Account.hasIssuer: what a key is to an account, its own key `accountKey`.
+public enum Signer {
+    Unknown,
+    Plain,
+    /// A scoped signing key: its index in the account's scopes.
+    Scoped(usize),
+}
+
+public fn signerOf(acc: borrow AccountJwt, accountKey: StringView, issuer: StringView) -> Signer {
+    if (issuer == accountKey) {
+        return if (acc.ownKeySigns) Signer.Plain else Signer.Unknown;
+    }
+    for (k in 0..acc.signingKeys.length) {
+        if (acc.signingKeys[k].view() == issuer) {
+            return Signer.Plain;
+        }
+    }
+    return match (scopeIndex(acc, issuer)) {
+        Some(k) => Signer.Scoped(k),
+        null => Signer.Unknown,
+    };
+}
+
+/// What a user JWT gives its user: its own permissions and limits, or its scoped signing key's template's; without
+/// permissions, the account's default ones.
+public struct UserTerms {
+    public permissions: Permissions?;
+    public defaulted: bool;
+    public maxSubs: i64;
+    public maxPayload: i64;
+    public bearer: bool;
+    public proxyRequired: bool;
+    public limits: UserLimits;
+    public types: Vector<String>;
+}
+
+/// The terms of a user JWT `j` signed for account `a` (`scope`: by that scoped key), or why they are none.
+public fn userTerms(
+    j: borrow Jwt,
+    nats: borrow JsonValue,
+    config: borrow AuthConfig,
+    a: usize,
+    scope: usize?,
+) -> Result<UserTerms, String> {
+    let acc = match (borrow config.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return Err(copyText("account missing")); }
+    };
+    var t = UserTerms {
+        permissions: null,
+        defaulted: false,
+        maxSubs: -1,
+        maxPayload: -1,
+        bearer: false,
+        proxyRequired: false,
+        limits: UserLimits.none(),
+        types: Vector<String>.create(),
+    };
+    match (scope) {
+        Some(k) => {
+            let s = borrow acc.scopes[k];
+            // ValidateScopedSigner: the user sets nothing of its own.
+            if (!userSetsNoLimits(nats)) {
+                return Err(copyText("User JWT is not valid: scoped users require no permissions or limits set"));
+            }
+            let ctx = match (templateContext(j, nats, config, a)) {
+                Some(c) => c,
+                null => { return Err(copyText("out of memory")); }
+            };
+            t.permissions = match (templatePermissionsOr(s, borrow ctx)) {
+                Ok(p) => p,
+                Err(why) => {
+                    var e = copyText("User JWT generated invalid permissions: ");
+                    let _ = e.append(why.view());
+                    return Err(e);
+                }
+            };
+            t.maxSubs = s.maxSubs;
+            t.maxPayload = s.maxPayload;
+            t.bearer = s.bearer;
+            t.proxyRequired = s.proxyRequired;
+            t.limits = copyUserLimits(borrow s.limits);
+            for (i in 0..s.connectionTypes.length) {
+                if (!t.types.push(copyText(s.connectionTypes[i].view())).isOk()) {
+                    return Err(copyText("out of memory"));
+                }
+            }
+        }
+        null => {
+            t.permissions = match (jwtPermissions(nats)) {
+                Ok(p) => p,
+                Err(_) => { return Err(copyText("out of memory")); }
+            };
+            t.maxSubs = numberOr(nats.get("subs"), -1);
+            t.maxPayload = numberOr(nats.get("payload"), -1);
+            t.bearer = flagOf(nats, "bearer_token");
+            t.proxyRequired = flagOf(nats, "proxy_required");
+            t.limits = userLimitsOf(nats);
+            match (limitsTextIssue(borrow t.limits)) {
+                Some(why) => { return Err(why); }
+                null => {}
+            }
+            t.types = match (strings(nats.get("allowed_connection_types"))) {
+                Ok(list) => list,
+                Err(_) => { return Err(copyText("out of memory")); }
+            };
+        }
+    }
+    if (t.permissions.isNull()) {
+        t.defaulted = true;
+        t.permissions = match (borrow acc.defaultPermissions) {
+            Some(d) => copyPermissions(d),
+            null => null,
+        };
+    }
+    return Ok(t);
+}
+
+fn flagOf(nats: borrow JsonValue, name: StringView) -> bool => match (nats.get(name)) {
+    Some(v) => v.asBool() ?? false,
+    null => false,
+};
+
+/// An account JWT's ExternalAuthorization as a callout (updateAccountClaims' extAuth), when it names auth users.
+fn accountCallout(key: StringView, nats: borrow JsonValue) -> Result<CalloutConfig?, ConfError> {
+    let a = match (nats.get("authorization")) {
+        Some(a) => a,
+        null => { return Ok(null); }
+    };
+    let users = match (strings(a.get("auth_users"))) {
+        Ok(list) => list,
+        Err(_) => { return Err(opError("out of memory", "")); }
+    };
+    if (users.length == 0) {
+        return Ok(null);
+    }
+    return Ok(CalloutConfig {
+        issuer: keyText(key)?,
+        account: keyText(key)?,
+        authUsers: users,
+        xkey: match (a.get("xkey")) {
+            Some(x) => keyText(x.asStr() ?? "")?,
+            null => String.create(),
+        },
+        allowedAccounts: match (strings(a.get("allowed_accounts"))) {
+            Ok(list) => list,
+            Err(_) => { return Err(opError("out of memory", "")); }
+        },
+    });
+}
+
+/// A login its account's auth callout decides about, unless the user is one of its auth users.
+public struct Delegation {
+    public account: u32;
+    public callout: CalloutConfig;
+    public authUser: bool;
+}
+
+/// The callout's view of a login that was refused before the client was bound to its account: the request then goes to
+/// the account the client is in, $G, which answers nothing in operator mode.
+public fn unboundCallout() -> CalloutConfig => CalloutConfig {
+    issuer: copyText("$G"),
+    account: copyText("$G"),
+    authUsers: Vector<String>.create(),
+    xkey: String.create(),
+    allowedAccounts: Vector<String>.create(),
+};
+
+/// The account whose auth callout decides about a user JWT (acc.hasExternalAuth in processClientOrLeafAuthentication):
+/// the one it names, once the JWT is valid, has the proxy it requires, and the account can be looked up. Whether the
+/// account signed it, and the rest of the login, is not asked: a login refused for that goes to the callout too. Null
+/// when the login's own outcome stands.
+public fn delegatedLogin(config: borrow AuthConfig, token: Slice<u8>, trustedProxy: bool) -> Delegation? {
+    if (token.length == 0) {
+        return null;
+    }
+    let j = match (decodeJwt(token)) {
+        Ok(j) => j,
+        Err(_) => { return null; }
+    };
+    let now = nowSeconds();
+    let nats = match (j.claims.get("nats")) {
+        Some(n) => n,
+        null => { return null; }
+    };
+    if (j.kind.view() != "user" || !jwtTimesValid(borrow j, now) || (flagOf(nats, "proxy_required") && !trustedProxy) ||
+        limitsTextIssue(borrow userLimitsOf(nats)).isSome()) {
+        return null;
+    }
+    let named = match (nats.get("issuer_account")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let accountKey = if (named.length() > 0) named else j.issuer.view();
+    for (a in 0..config.jwtAccounts.length) {
+        match (borrow config.jwtAccounts[a]) {
+            Some(acc) => {
+                if (config.accounts[a].view() == accountKey) {
+                    let usable = acc.valid && (acc.notBefore <= 0 || acc.notBefore <= now) &&
+                        (acc.expires <= 0 || now <= acc.expires);
+                    let callout = copyCallout(borrow acc.callout) ?? { return null; };
+                    if (!usable) {
+                        return null;
+                    }
+                    let authUser = isAuthUser(borrow callout, j.subject.view());
+                    return Delegation { account: truncate<u32>(a), callout: callout, authUser: authUser };
+                }
+            }
+            null => {}
+        }
+    }
+    return null;
+}
+
+/// hasExternalAuth: whether an account (operator mode) has a callout.
+public fn accountHasCallout(config: borrow AuthConfig, account: u32) -> bool {
+    let a = account as usize;
+    return a < config.jwtAccounts.length && match (borrow config.jwtAccounts[a]) {
+        Some(acc) => acc.callout.isSome(),
+        null => false,
+    };
+}
+
+/// A client's deny lists in an account with a callout, after its permissions changed (updateDefaultPermissions, or a
+/// reload's new login): `user` is its key, `byCallout` whether the callout let it in.
+public fn guardedByCallout(
+    config: borrow AuthConfig,
+    account: u32,
+    user: StringView,
+    byCallout: bool,
+    p: Permissions?,
+) -> Permissions? {
+    let a = account as usize;
+    if (a >= config.jwtAccounts.length) {
+        return p;
+    }
+    let acc = match (borrow config.jwtAccounts[a]) {
+        Some(acc) => acc,
+        null => { return p; }
+    };
+    return match (borrow acc.callout) {
+        Some(c) => denyCalloutSubjects(p, !byCallout && isAuthUser(c, user)),
+        null => p,
+    };
+}
+
+/// The default sentinel: the user JWT a client in operator mode has when it gives none (or one that is none).
+public fn withSentinel(config: borrow AuthConfig, jwt: Slice<u8>) -> String? {
+    if (!config.operatorMode() || config.defaultSentinel.view().length() == 0) {
+        return null;
+    }
+    let given = match (decodeJwt(jwt)) {
+        Ok(j) => j.kind.view() == "user",
+        Err(_) => false,
+    };
+    return if (given) null else Some(copyText(config.defaultSentinel.view()));
+}
+
+/// validateTrustedOperators' checks of default_sentinel: a bearer token, or a user that looks scoped.
+fn sentinelProblem(token: StringView) -> StringView<static>? {
+    let j = match (decodeJwt(token.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return "default sentinel JWT not valid"; }
+    };
+    let nats = match (j.claims.get("nats")) {
+        Some(n) => n,
+        null => { return "default sentinel JWT not valid"; }
+    };
+    if (j.kind.view() != "user") {
+        return "default sentinel JWT not valid";
+    }
+    let scoped = match (nats.get("issuer_account")) {
+        Some(v) => (v.asStr() ?? "").length() > 0,
+        null => false,
+    };
+    if (!flagOf(nats, "bearer_token") && !(scoped && userSetsNoLimits(nats))) {
+        return "default sentinel must be a bearer token";
+    }
+    return null;
 }
 
 /// What a scoped user's template is filled from: its name, key, tags, and its account's name, key and tags. Null
@@ -1412,6 +1632,95 @@ public fn jwtClientAfterUpdate(
         known = known || fresh.signingKeys[k].view() == issuer;
     }
     return if (known) UPDATE_KEEP else UPDATE_SIGNER_GONE;
+}
+
+/// Whether a claims update revokes a user an auth callout let in: its key, or "*", at or after its JWT was issued.
+public fn calloutUserRevoked(after: borrow AuthConfig, account: u32, user: borrow CalloutUser) -> bool {
+    let fresh = match (borrow after.jwtAccounts[account as usize]) {
+        Some(x) => x,
+        null => { return false; }
+    };
+    if (user.issued <= 0) {
+        return false;
+    }
+    for (k in 0..fresh.revokedKeys.length) {
+        let key = fresh.revokedKeys[k].view();
+        if ((key == user.key.view() || key == "*") && fresh.revokedAt[k] >= user.issued) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a claims update took away, or changed the scope of, the key that signed a user's JWT (alteredScope and
+/// hasIssuer); never for a user whose JWT named no account (`signer` empty).
+public fn signerGone(before: borrow AuthConfig, after: borrow AuthConfig, account: u32, signer: StringView) -> bool {
+    let a = account as usize;
+    if (signer.length() == 0 || signer == after.accounts[a].view() || a >= before.jwtAccounts.length) {
+        return false;
+    }
+    let fresh = match (borrow after.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return false; }
+    };
+    let old = match (borrow before.jwtAccounts[a]) {
+        Some(x) => x,
+        null => { return false; }
+    };
+    if (!signersChanged(old, fresh)) {
+        return false;
+    }
+    match (scopeIndex(old, signer)) {
+        Some(w) => {
+            match (scopeIndex(fresh, signer)) {
+                Some(i) => { return !sameScope(borrow old.scopes[w], borrow fresh.scopes[i]); }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return match (signerOf(fresh, after.accounts[a].view(), signer)) {
+        Signer.Unknown => true,
+        _ => false,
+    };
+}
+
+public fn defaultPermissionsOf(config: borrow AuthConfig, account: u32) -> Permissions? {
+    let a = account as usize;
+    if (a >= config.jwtAccounts.length) {
+        return null;
+    }
+    return match (borrow config.jwtAccounts[a]) {
+        Some(acc) => match (borrow acc.defaultPermissions) {
+            Some(p) => copyPermissions(p),
+            null => null,
+        },
+        null => null,
+    };
+}
+
+public fn sameDefaultPermissions(before: borrow AuthConfig, after: borrow AuthConfig, account: u32) -> bool {
+    let old = defaultPermissionsOf(before, account);
+    let fresh = defaultPermissionsOf(after, account);
+    let x = match (borrow old) {
+        Some(p) => p,
+        null => { return fresh.isNull(); }
+    };
+    let y = match (borrow fresh) {
+        Some(p) => p,
+        null => { return false; }
+    };
+    let responses = match (borrow x.responses) {
+        Some(r) => match (borrow y.responses) {
+            Some(q) => r.maxMsgs == q.maxMsgs && r.expiresMs == q.expiresMs,
+            null => false,
+        },
+        null => y.responses.isNull(),
+    };
+    return responses && sameSubjects(borrow x.publish.allow, borrow y.publish.allow) &&
+        sameSubjects(borrow x.publish.deny, borrow y.publish.deny) &&
+        sameSubjects(borrow x.subscribe.allow, borrow y.subscribe.allow) &&
+        sameSubjects(borrow x.subscribe.deny, borrow y.subscribe.deny);
 }
 
 fn scopeIndex(acc: borrow AccountJwt, key: StringView) -> usize? {

@@ -316,10 +316,36 @@ What the server reads from an account JWT:
 
 An import's local subject may name the subject's wildcards with `$n` references, as in a configuration file. Exports
 and imports may use the [account functions](./accounts#imports), `{{account-hash()}}` and `{{account-hash-import()}}`;
-one with a function that has no value there is logged and left out. An account JWT with external authorization (auth
-callout) is not supported. With a MEMORY resolver the server refuses to start
-(`account JWT <key>: external authorizations are not supported yet`); with a directory resolver the account
-cannot be used, and a claims update is answered with `jwt validation failed`.
+one with a function that has no value there is logged and left out.
+
+## Auth callout
+
+An account whose JWT has external authorization (`nats.authorization`; `nsc edit authcallout`) hands the logins of its
+users to a service of your own, as a configured [auth callout](/guide/security/authentication#auth-callout) does. The
+service is in that account, logs in as one of its `auth_users` (named by their public keys), and answers the requests
+on `$SYS.REQ.USER.AUTH`. A system account is needed.
+
+A client gives a user JWT of that account, which need not hold any rights: usually one bearer token, the sentinel, that
+all clients share, beside a user name, password or token for the service to check. `default_sentinel: <JWT>` in the
+configuration file is used for a client that gives no user JWT; it must be a bearer token, or a user of a scoped signing
+key.
+
+- **The request** is signed by the server and addressed to the account. Its `client_info` has the name and the tags of
+  the sentinel.
+- **The answer** is signed by the account or one of its signing keys. Its user JWT is signed by the account the client
+  goes into, or by one of that account's signing keys with `issuer_account` set; a scoped signing key's role gives the
+  permissions and limits. The client may go into the callout's own account, and into those `allowed_accounts` names
+  (`*`: any).
+- The sentinel's expiry still counts: the connection ends at the earlier of its expiry and the user's.
+- With an `xkey` in the JWT, requests and answers are encrypted, and the answer's signer is not checked.
+- The sentinel's login counts against the `conn` limit of its account: when that account is full, the client is refused
+  before the service is asked.
+- A sentinel whose login fails (a missing signature where it is no bearer token, a revoked user, the wrong network) is
+  refused when the authorization time is over, as nats-server does; a leaf node is refused at once.
+- After a claims update, a client the callout let in is closed when its account revokes its user, or drops or changes
+  the signing key that signed it.
+- A configuration reload closes the clients the callout let in, as in nats-server, since they have no user JWT to log in
+  with again. With a `default_sentinel` they stay, with the rights they have.
 
 ## User JWTs
 
@@ -388,7 +414,7 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 |---|---|
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
-| account JWTs with auth callout | refused at startup (MEMORY), or the account is unusable (directory) |
+| `/connz`'s `jwt` and `name_tag` of a user, `/accountz`'s `jwt`, `decoded_jwt` and account name | not given |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |
 | a connected client's or leaf node's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |
 | imports chained beyond one hop | not followed |

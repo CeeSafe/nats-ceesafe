@@ -236,7 +236,9 @@ authorization {
   `allowed_accounts` does not count for leaf nodes, as in nats-server. The request's `client_info` has the kind
   `Leafnode`. The service then has the leaf node's login time as well (`leafnodes { authorization { timeout } }`, 2
   seconds by default). The users of `leafnodes { authorization }` never go to the callout.
-- An auth callout cannot be combined with `trusted`, `trusted_keys` or an `operator` yet.
+- With an `operator`, an `auth_callout` block is an error, as in nats-server: an account's JWT configures its callout
+  ([Operator mode](/guide/security/operator-mode#auth-callout)). With `trusted` or `trusted_keys` alone it is not
+  supported yet.
 - A reload cannot change `auth_callout`. A reload that changes the users, the single user, the token,
   `no_auth_user` or the server's tags closes the clients the callout authorized, so that they log in again.
 
@@ -350,8 +352,7 @@ These are refused at startup, with an error that names them:
 
 | Option | Error |
 |---|---|
-| `authorization { auth_callout { ... } }` with `trusted`, `trusted_keys` or an `operator` | `auth_callout with trusted operators is not supported yet` |
+| `authorization { auth_callout { ... } }` with `trusted` or `trusted_keys` | `auth_callout with trusted_keys is not supported yet` |
 | `verify_and_map` in a `tls` block other than the client one | `tls 'verify_and_map' is not supported yet` |
-| an account's `nkey` | `account 'nkey' is not supported yet` |
 
 For the complete list, see [Not supported yet](/reference/not-supported).

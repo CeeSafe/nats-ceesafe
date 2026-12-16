@@ -937,6 +937,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
 fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
     var c = AuthConfig.none();
     c.callout = copyCallout(borrow a.callout);
+    c.defaultSentinel = copyText(a.defaultSentinel.view());
     c.proxyRequired = a.proxyRequired;
     c.proxiesSet = a.proxiesSet;
     c.tlsMap = a.tlsMap;
@@ -1040,6 +1041,7 @@ fn copyAuth(a: borrow AuthConfig) -> Result<AuthConfig, ServeError> {
                     Some(p) => copyPermissions(p),
                     null => null,
                 },
+                callout: copyCallout(borrow j.callout),
                 jsOn: j.jsOn,
                 jsTiers: match (copyTiers(borrow j.jsTiers)) {
                     Ok(t) => t,
@@ -1486,12 +1488,15 @@ struct Session {
     expiry: u64;
     /// Its account's connection limit (an account JWT's conn), -1 for none.
     accountConnLimit: i64;
+    /// When the user's own JWT ends (Unix seconds, 0: never), for USER.INFO.
+    userExpires: i64;
     /// A websocket client's cookies, for the credentials its CONNECT leaves out.
     cookies: WsCookies?;
     /// An MQTT client's (its consumers' delivery subjects skip the allow list).
     mqtt: bool;
     /// The auth callout authorized it.
     byCallout: bool;
+    calloutUser: CalloutUser?;
     /// The trusted proxy the client came through (proxyCheck), empty if none.
     proxyKey: String;
     /// The client certificate's names, for verify_and_map.
@@ -1518,7 +1523,8 @@ fn quoted(out: borrow mut String, s: Slice<u8>) {
 }
 
 /// authViolation's log line: "authentication error", with the user it named (getAuthUser) when it named one.
-fn authErrorLine(nkey: Slice<u8>, user: Slice<u8>, jwt: Slice<u8>, token: Slice<u8>) -> Vector<u8> {
+/// `key`: c.pubKey, the user JWT's key when its login was accepted before the auth callout refused the client.
+fn authErrorLine(nkey: Slice<u8>, user: Slice<u8>, jwt: Slice<u8>, token: Slice<u8>, key: StringView) -> Vector<u8> {
     var t = Vector<u8>.create();
     let _ = t.extend("authentication error".bytes());
     if (nkey.length > 0) {
@@ -1529,6 +1535,10 @@ fn authErrorLine(nkey: Slice<u8>, user: Slice<u8>, jwt: Slice<u8>, token: Slice<
         goQuoteFull(mut t, user);
     } else if (jwt.length > 0) {
         // c.pubKey, which is set only once the JWT is accepted: a refused one names no one, and no token either.
+        if (key.length() > 0) {
+            let _ = t.extend(" - JWT User ".bytes());
+            goQuoteFull(mut t, key.bytes());
+        }
     } else if (token.length > 0) {
         let _ = t.extend(" - Token \"[REDACTED]\"".bytes());
     }
@@ -1717,6 +1727,12 @@ async fn handle(
                 if (session.mqtt && o.jwt.view().length() == 0 && passwordIsJwt(pass)) {
                     mqttJwt = copyText(o.pass.view());
                 }
+                if (mqttJwt.view().length() == 0) {
+                    match (withSentinel(auth, o.jwt.view().bytes())) {
+                        Some(sentinel) => { o.jwt = sentinel; }
+                        null => {}
+                    }
+                }
                 let jwt = if (mqttJwt.view().length() > 0) mqttJwt.view().bytes() else o.jwt.view().bytes();
                 let trusted = proxy.good;
                 let kind = clientKind(session);
@@ -1730,6 +1746,8 @@ async fn handle(
                 // into the client's options: a refusal names it.
                 var shownUser = copyText(o.user.view());
                 var shownNkey = copyText(o.nkey.view());
+                // c.pubKey: a user JWT's key, once its login succeeded (an auth callout may refuse the user then).
+                var shownKey = String.create();
                 let mapping = match (cert) {
                     CertUser.Off => false,
                     _ => true,
@@ -1773,13 +1791,62 @@ async fn handle(
                 var outcome = CalloutOutcome.Skipped;
                 var authUser = false;
                 var calloutAccount: u32? = null;
-                match (borrow auth.callout) {
+                // In operator mode it is the callout of the user JWT's account.
+                var service: CalloutConfig? = copyCallout(borrow auth.callout);
+                if (auth.operatorMode() && !untrusted) {
+                    let login = if (jwt.length > 0) await Async.blocking(
+                        () => delegatedLogin(auth, jwt, trusted),
+                    ) else null;
+                    match (login) {
+                        Some(d) => {
+                            calloutAccount = d.account;
+                            authUser = d.authUser;
+                            let bound = match (borrow configured) {
+                                Identity.JwtUser(_) => true,
+                                _ => false,
+                            };
+                            service = if (bound || authUser) d.callout else unboundCallout();
+                        }
+                        null => {}
+                    }
+                }
+                match (borrow configured) {
+                    Identity.JwtUser(g) => { shownKey = copyText(g.user.view()); }
+                    _ => {}
+                }
+                match (borrow service) {
                     Some(c) => {
-                        calloutAccount = authAccountIndex(auth, c.account.view());
-                        let account = configuredAccount(auth, borrow configured);
-                        let userId = configuredUserId(auth, borrow configured, user);
-                        authUser = isAuthUser(c, userId.view());
-                        if (!untrusted && calloutApplies(c, auth, account, userId.view())) {
+                        var delegated = !authUser;
+                        if (!auth.operatorMode()) {
+                            calloutAccount = authAccountIndex(auth, c.account.view());
+                            let account = configuredAccount(auth, borrow configured);
+                            let userId = configuredUserId(auth, borrow configured, user);
+                            authUser = isAuthUser(c, userId.view());
+                            delegated = calloutApplies(c, auth, account, userId.view());
+                        }
+                        // The JWT's login came first, and counts against its account's connections until the callout
+                        // places the client: an account that is full takes no one to its callout.
+                        if (!untrusted && delegated && auth.operatorMode()) {
+                            match (borrow configured) {
+                                Identity.JwtUser(g) => {
+                                    if (await accountFull(commands, g.account, g.maxConnections, session.id)) {
+                                        await connLine(
+                                            borrow shared.logger,
+                                            clog,
+                                            "[ERR] ",
+                                            "maximum account active connections exceeded".bytes(),
+                                        );
+                                        let _ = sendText(
+                                            out, pending, "-ERR 'maximum account active connections exceeded'\r\n",
+                                        );
+                                        session.closeReason = CLOSED_MAX_ACCOUNT_CONNECTIONS;
+                                        return Ok(Next.End);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if (!untrusted && delegated) {
                             let _ = connected.trySend(AUTH_TIMER_OFF);
                             var asked = withNoAuthUser(auth, borrow o);
                             if (mqttJwt.view().length() > 0) {
@@ -1799,6 +1866,7 @@ async fn handle(
                                     waitMs: cfg.authTimeoutMs,
                                 },
                                 borrow asked,
+                                borrow configured,
                                 nonce,
                                 commands,
                                 neededProxy,
@@ -1815,9 +1883,19 @@ async fn handle(
                 // (none when that account is not there).
                 // With a callout that is its account, also for a client that was not sent to it. Its reason is then the
                 // callout's word, empty when none came.
-                var eventAccount: u32 = if (auth.callout.isSome()) calloutAccount ?? NO_SYSTEM else 0;
+                var eventAccount: u32 = if (service.isSome()) calloutAccount ?? NO_SYSTEM else 0;
                 var refusedWhy: String? = null;
                 var who = configured;
+                // Who the JWT's login made of the client, for a refusal's event.
+                var knownAs = JwtShown.none();
+                var loginExpires: i64 = 0;
+                match (borrow who) {
+                    Identity.JwtUser(g) => {
+                        knownAs = shownOf(g);
+                        loginExpires = g.expires;
+                    }
+                    _ => {}
+                }
                 // setProxyAuthError: the reason is logged at debug level, and is why the connection closes; a
                 // signature no trusted proxy made is refused before the account's auth error event is set up.
                 if (untrusted) {
@@ -1894,7 +1972,7 @@ async fn handle(
                                         nonce: Vector<u8>.create(),
                                         name: Vector<u8>.create(),
                                         nameIsNkey: false,
-                                        jwt: ownBytes(o.jwt.view().bytes())?,
+                                        jwt: ownBytes(jwt)?,
                                         proxySig: Vector<u8>.create(),
                                         peer: noPeerNames(),
                                     },
@@ -1909,13 +1987,15 @@ async fn handle(
                                     responses: null,
                                     permissions: null,
                                     announce: false,
-                                    issuerKey: String.create(),
-                                    userName: String.create(),
-                                    userTags: Vector<String>.create(),
+                                    issuerKey: knownAs.issuer,
+                                    userName: knownAs.name,
+                                    userTags: knownAs.tags,
                                     maxSubscriptions: -1,
                                     accountConnections: -1,
+                                    expires: 0,
                                     protocol: o.protocol,
                                     byCallout: false,
+                                    calloutUser: null,
                                     refusedWhy: refusedWhy,
                                     mqttClient: if (session.mqtt) copyText(o.mqttClient.view()) else String.create(),
                                     proxyKey: copyText(session.proxyKey.view()),
@@ -1928,13 +2008,19 @@ async fn handle(
                             shownUser.view().bytes(),
                             o.jwt.view().bytes(),
                             token,
+                            shownKey.view(),
                         );
                         await connLine(borrow shared.logger, clog, "[ERR] ", failed.view());
                         violation(out, pending);
                         var late = String.create();
                         if (session.cookies.isSome()) {
                             // wsReadAndParse's error: readLoop logs it once the connection is closed.
-                            late = clog.line("[ERR] ", "read error: authentication error".bytes());
+                            // A callout's answer that refuses the client closes it first.
+                            late = clog.line(
+                                "[ERR] ",
+                                if (afterDelsub.view().length() > 0) "read error: connection closed".bytes()
+                                    else "read error: authentication error".bytes(),
+                            );
                         }
                         if (afterRefusal.view().length() > 0) {
                             let _ = late.append("[WRN] ");
@@ -1949,7 +2035,9 @@ async fn handle(
                         }
                         session.closeReason = refusal;
                         let _ = session.refusedUser.extend(
-                            if (shownNkey.view().length() > 0) shownNkey.view().bytes() else shownUser.view().bytes(),
+                            if (shownNkey.view().length() > 0) shownNkey.view().bytes()
+                                else if (shownUser.view().length() > 0) shownUser.view().bytes()
+                                else shownKey.view().bytes(),
                         );
                         return Ok(Next.End);
                     }
@@ -1969,6 +2057,7 @@ async fn handle(
                         session.userName = copyText(g.userName.view());
                         session.userTags = copyTags(borrow g.userTags);
                         session.expiry = expirySignal(g.expires, g.accountExpires);
+                        session.userExpires = g.expires;
                         session.accountConnLimit = g.maxConnections;
                         accountLimitsApplied(mut session, parser, cfg, auth, g.maxSubs, g.maxPayload, mut limitNotes);
                         match (borrow g.permissions) {
@@ -2009,11 +2098,16 @@ async fn handle(
                 }
                 let granted = grant.isSome();
                 match (borrow grant) {
-                    Some(g) => { calloutName = copyText(g.name.view()); }
+                    Some(g) => {
+                        calloutName = copyText(g.name.view());
+                        // The JWT is cleared, as the one that asked is not the one that let the client in; the timer of
+                        // its expiry still runs.
+                        o.jwt = String.create();
+                    }
                     null => {}
                 }
                 match (grant) {
-                    Some(g) => { applyCalloutGrant(mut session, parser, cfg, auth, g, mut limitNotes)?; }
+                    Some(g) => { applyCalloutGrant(mut session, parser, cfg, auth, g, loginExpires, mut limitNotes)?; }
                     null => {}
                 }
                 for (n in 0..limitNotes.length) {
@@ -2022,7 +2116,9 @@ async fn handle(
                 // denyAuthCalloutSubjects: in the callout account, its own users may not send requests, and those
                 // it authorized neither send nor see requests and replies.
                 let decidedByCallout = authUser || granted;
-                if (decidedByCallout && calloutAccount == Some(session.account)) {
+                let inCalloutAccount = if (auth.operatorMode()) accountHasCallout(auth, session.account)
+                    else calloutAccount == Some(session.account);
+                if (decidedByCallout && inCalloutAccount) {
                     let p = denyCalloutSubjects(replace(mut session.userPermissions, null), authUser && !granted);
                     match (ConnPermissions.create(borrow p)) {
                         Ok(cp) => { session.permissions = cp; }
@@ -2059,7 +2155,7 @@ async fn handle(
                 let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
                 if (!session.implicitConnect) {
                     nameLater = true;
-                    labelAccount = copyText(account);
+                    labelAccount = cfg.auth.labelOf(session.account);
                     labelJwtKey = copyText(jwtKey);
                     labelAuthName = copyText(authName);
                 }
@@ -2113,8 +2209,10 @@ async fn handle(
                 userTags: copyTags(borrow session.userTags),
                 maxSubscriptions: session.maxSubs,
                 accountConnections: session.accountConnLimit,
+                expires: session.userExpires,
                 protocol: o.protocol,
                 byCallout: session.byCallout,
+                calloutUser: replace(mut session.calloutUser, null),
                 refusedWhy: null,
                 mqttClient: String.create(),
                 proxyKey: copyText(session.proxyKey.view()),
@@ -2250,6 +2348,9 @@ async fn handle(
                 let _ = logged.extend(", SID ".bytes());
                 let _ = logged.extend(sid.view());
                 await connLine(borrow shared.logger, clog, "[ERR] ", logged.view());
+                if (clog.trace) {
+                    clog.dropSid(sid.view());
+                }
                 return Ok(Next.Go);
             }
             if (needsFilter && !session.denyFilterSent) {
@@ -2551,6 +2652,7 @@ async fn reader(
         userPayload: -1,
         expiry: 0,
         accountConnLimit: -1,
+        userExpires: 0,
         cookies: match (ws) {
             Some(w) => copyCookies(borrow w.cookies),
             null => null,
@@ -2559,6 +2661,7 @@ async fn reader(
         mqttWs: mqttKind == MQTT_OVER_WS,
         implicitConnect: false,
         byCallout: false,
+        calloutUser: null,
         proxyKey: String.create(),
         peer: copyPeerNames(names),
     };
@@ -3413,12 +3516,22 @@ async fn pinger(
                     Some(e) => {
                         if (at >= e) {
                             // authExpired, accountAuthExpired.
+                            let what = if (accountExpires) "Account Authentication Expired"
+                                else "User Authentication Expired";
                             let _ = sendText(
                                 out,
                                 pending,
                                 if (accountExpires) "-ERR 'Account Authentication Expired'\r\n"
                                     else "-ERR 'User Authentication Expired'\r\n",
                             );
+                            match (clog) {
+                                Some(l) => {
+                                    var line = copyText(what);
+                                    let _ = line.append(l.takeWho().view());
+                                    await connLine(borrow shared.logger, l, "[DBG] ", line.view().bytes());
+                                }
+                                null => {}
+                            }
                             endReason.get().store(CLOSED_AUTH_EXPIRED as u64);
                             out.close();
                             return await park();
@@ -6680,6 +6793,29 @@ async fn usedAccounts(commands: borrow Channel<Batch>) -> Vector<u32>? {
     };
 }
 
+/// Whether an account has as many connections as it may (`limit`, -1: any number), as registerWithAccount counts them.
+async fn accountFull(commands: borrow Channel<Batch>, account: u32, limit: i64, id: u64) -> bool {
+    if (limit < 0) {
+        return false;
+    }
+    let reply = match (Channel<bool>.create(1)) {
+        Ok(c) => c,
+        Err(_) => { return true; }
+    };
+    var cmds = Vector<Cmd>.create();
+    if (!cmds.push(Cmd.AccountFull(account, limit, id, reply.clone())).isOk()) {
+        return true;
+    }
+    match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+        Ok() => {}
+        Err(_) => { return true; }
+    }
+    return match (await reply.recvAsync()) {
+        Ok(Some(full)) => full,
+        _ => true,
+    };
+}
+
 async fn reload(
     shared: borrow Shared,
     commands: borrow Channel<Batch>,
@@ -6765,6 +6901,9 @@ async fn reload(
         reloadedLine(mut lines, "max_connections = ", numberText(next.maxConnections).view());
     }
     let _ = lines.append("[INF] Reloaded: authorization users\n[INF] Reloaded: accounts\n");
+    if (current.auth.defaultSentinel.view() != next.auth.defaultSentinel.view()) {
+        reloadedLine(mut lines, "default_sentinel = ", next.auth.defaultSentinel.view());
+    }
     if (current.auth.user.view() != next.auth.user.view()) {
         let _ = lines.append("[INF] Reloaded: authorization username\n");
     }
@@ -7094,6 +7233,22 @@ enum CalloutOutcome {
     TimedOut(String, String),
 }
 
+/// What a user JWT's login makes of a client in its events: issuerForClient (its signing key when the JWT names its
+/// account, else the account), its name and its tags.
+struct JwtShown {
+    issuer: String;
+    name: String;
+    tags: Vector<String>;
+
+    fn none() -> JwtShown => JwtShown { issuer: String.create(), name: String.create(), tags: Vector<String>.create() };
+}
+
+fn shownOf(g: borrow JwtGrant) -> JwtShown => JwtShown {
+    issuer: copyText(g.issuer.view()),
+    name: copyText(g.userName.view()),
+    tags: copyTags(borrow g.userTags),
+};
+
 /// The account the configuration placed a client in: its user's, else $G, where every client starts.
 fn configuredAccount(auth: borrow AuthConfig, who: borrow Identity) -> u32 => match (who) {
     Identity.ListedUser(i) => auth.users[i].account,
@@ -7141,6 +7296,7 @@ async fn runCallout(
     cfg: borrow Settings,
     from: CalloutFrom,
     o: borrow ConnectOptions,
+    who: borrow Identity,
     nonce: Slice<u8>,
     commands: borrow Channel<Batch>,
     proxyRequired: bool,
@@ -7156,12 +7312,33 @@ async fn runCallout(
             return Ok(CalloutOutcome.Refused(e, String.create()));
         }
     };
+    if (cfg.auth.operatorMode() && cfg.auth.system == NO_SYSTEM) {
+        // s.sys is nil: nothing to send the request from.
+        return Ok(CalloutOutcome.TimedOut(
+            copyText("Authorization callout not available, eventing shut down"), String.create(),
+        ));
+    }
     let userKey = calloutUserKey() ?? { return Err(ServeError.NoMemory); };
+    // c.pubKey, c.tags and c.nameTag, which a user JWT's login sets.
+    var jwtKey = String.create();
+    var clientTags = Vector<String>.create();
+    var nameTag = String.create();
+    match (who) {
+        Identity.JwtUser(g) => {
+            jwtKey = copyText(g.user.view());
+            clientTags = copyTags(borrow g.userTags);
+            nameTag = copyText(g.userName.view());
+        }
+        _ => {}
+    }
     let nowMs = Clock.now().seconds * 1000 + truncate<i64>(Clock.now().nanoseconds / 1000000);
     let now = nowMs / 1000;
     let expires = (nowMs + truncate<i64>(cfg.authTimeoutMs)) / 1000;
-    let rawUser = if (o.nkey.view().length() > 0) o.nkey.view() else if (o.user.view().length() > 0) o.user.view()
-        else if (o.jwt.view().length() > 0) "" else if (o.authToken.view().length() > 0) "[REDACTED]" else "";
+    let rawUser = if (o.nkey.view().length() > 0) o.nkey.view()
+        else if (o.user.view().length() > 0) o.user.view()
+        else if (o.jwt.view().length() > 0) jwtKey.view()
+        else if (o.authToken.view().length() > 0) "[REDACTED]"
+        else "";
     let ask = CalloutAsk {
         serverName: copyText(StringView.fromUtf8(shared.serverName.view()) ?? ""),
         serverHost: copyText(StringView.fromUtf8(shared.host.view()) ?? ""),
@@ -7170,6 +7347,8 @@ async fn runCallout(
         tags: copyTexts(borrow cfg.serverTags)?,
         clientHost: copyText(from.host),
         clientId: from.id,
+        clientTags: clientTags,
+        nameTag: nameTag,
         rawUser: copyText(rawUser),
         kind: copyText(if (from.leaf) "Leafnode" else "Client"),
         clientType: copyText(from.clientType),
@@ -7254,7 +7433,7 @@ async fn runCallout(
     if (!cmds.push(Cmd.MqttRequest(account, subject, reply, hdrLen, request, answer.clone())).isOk()) {
         return Err(ServeError.NoMemory);
     }
-    if (!(await commands.sendAsync(Batch { from: from.id, cmds: cmds })).isOk()) {
+    if (!(await commands.sendAsync(Batch { from: 0, cmds: cmds })).isOk()) {
         return Err(ServeError.Closed);
     }
     match (await mqttRecvWithin(borrow answer, from.waitMs)?) {
@@ -7317,7 +7496,7 @@ async fn runCallout(
     }
     var cancel = Vector<Cmd>.create();
     if (cancel.push(Cmd.MqttCancel(replyCopy)).isOk()) {
-        let _ = await commands.sendAsync(Batch { from: from.id, cmds: cancel });
+        let _ = await commands.sendAsync(Batch { from: 0, cmds: cancel });
     }
     var line = copyText("Authorization callout response not received in time on account ");
     appendGoQuoted(mut line, accountName);
@@ -7382,13 +7561,15 @@ fn accountLimitsApplied(
     }
 }
 
-/// The client as the callout placed it: its account, permissions (else none), limits, name and expiry.
+/// The client as the callout placed it: its account, permissions (else none), limits, name and expiry. The expiry of the
+/// user JWT it logged in with first (`loginExpires`, 0: none) still counts, as nats-server leaves its timer running.
 fn applyCalloutGrant(
     session: borrow mut Session,
     parser: borrow mut Parser,
     cfg: borrow Settings,
     auth: borrow AuthConfig,
     g: CalloutGrant,
+    loginExpires: i64,
     notes: borrow mut Vector<String>,
 ) -> Result<void, ServeError> {
     session.account = g.account;
@@ -7400,14 +7581,26 @@ fn applyCalloutGrant(
             return Err(ServeError.NoMemory);
         }
     }
-    session.expiry = expirySignal(g.expires, 0);
-    let limit = configLimit(auth, g.account);
-    if (limit.conns >= 0) {
-        session.accountConnLimit = limit.conns;
+    session.expiry = expirySignal(earlierExpiry(loginExpires, g.expires), g.accountExpires);
+    // c.expires is the last timer set: the callout's user's, when it ends.
+    session.userExpires = if (g.expires != 0) g.expires else loginExpires;
+    session.userName = copyText(g.name.view());
+    session.userTags = copyTags(borrow g.tags);
+    if (auth.operatorMode()) {
+        session.accountConnLimit = g.maxConnections;
+        session.issuerKey = copyText(
+            if (g.user.signer.view().length() > 0) g.user.signer.view() else auth.accounts[g.account as usize].view(),
+        );
+    } else {
+        let limit = configLimit(auth, g.account);
+        if (limit.conns >= 0) {
+            session.accountConnLimit = limit.conns;
+        }
     }
     accountLimitsApplied(session, parser, cfg, auth, g.maxSubs, g.maxPayload, notes);
     session.permissions = null;
     session.userPermissions = null;
+    session.calloutUser = g.user;
     match (g.permissions) {
         Some(p) => {
             match (ConnPermissions.create(borrow p)) {

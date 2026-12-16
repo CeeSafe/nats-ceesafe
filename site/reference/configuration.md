@@ -113,6 +113,7 @@ See [Logging](/guide/running/logging).
 | `operator` / `operators` | string or list | none | Operator mode: the operator JWT, or the path of a file holding it, or a list of them. `root_operators`, `root_operator`, `roots` and `root` are other names for it. A reload cannot change it. See [Operator mode and JWTs](/guide/security/operator-mode). |
 | `resolver` / `account_resolver` / `accounts_resolver` | string or map | none | Where account JWTs come from in operator mode. See [`resolver`](#resolver). |
 | `resolver_preload` | map | none | Account public keys mapped to their JWTs, loaded at startup. |
+| `default_sentinel` | string | none | The user JWT of a client that gives none, in operator mode: a bearer token, or a user of a scoped signing key. For an account's [auth callout](/guide/security/operator-mode#auth-callout). |
 | `trusted` / `trusted_keys` | string or list | none | Operator public keys whose account JWTs are trusted, without an operator JWT. Not with `operator`, nor with a directory resolver. A reload cannot change them. See [Trusted keys](/guide/security/operator-mode#trusted-keys). |
 | `mappings` / `maps` | map | none | Subject mappings for the global account (`$G`). See [`mappings`](#mappings). |
 | `proxies` | map | none | Trusted proxies: `trusted`, a list of `{ key }` (or `{ public_key }`), each a public nkey. A client that comes through one sends `proxy_sig`, the proxy's signature of the nonce; a signature no trusted key made is refused. A reload can change the list: clients of a proxy that is no longer trusted are closed. See [Trusted proxies](/guide/security/authentication#trusted-proxies). |
@@ -158,7 +159,7 @@ authorization {
 | `timeout` | number | `2` seconds | Seconds a client has to send `CONNECT` once it is connected. May be a fraction, such as `0.5`. With client TLS and no `timeout`, the default is the TLS timeout plus one second. |
 | `users` | list | none | Users, each a map described in [users](#users). |
 | `default_permissions` / `default_permission` / `permissions` | map | none | [Permissions](#permissions) for users that have none of their own. |
-| `auth_callout` / `auth_hook` | map | none | An [auth callout](/guide/security/authentication#auth-callout): a service that decides who logs in. Refused with `trusted`, `trusted_keys` or an `operator`. |
+| `auth_callout` / `auth_hook` | map | none | An [auth callout](/guide/security/authentication#auth-callout): a service that decides who logs in. An error with an `operator`, where an account's JWT [configures it](/guide/security/operator-mode#auth-callout); refused with `trusted` or `trusted_keys` alone. |
 | `proxy_required` | boolean | `false` | The single user, or the token, logs in only through a trusted proxy. |
 
 See [Authentication](/guide/security/authentication) and [Authorization](/guide/security/authorization).

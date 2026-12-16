@@ -6051,6 +6051,39 @@ differing 0. `autherr.py` 12, `callout.py` 25 and `leafperms.py` 96 the same; `l
 and 8, as in step 79. `proxies.py` differs in 1 of 25. `conntypes.py` differs in 0 to 3 of 16 from run to run, in the order
 of log lines and the number of times the client reconnects; the build of step 78 does so too, in 2 to 4.
 
+**Step 81 (2026-12-16): auth callout in operator mode.** An account JWT's `authorization` (`auth_users`,
+`allowed_accounts`, `xkey`) hands the logins of the account's users to its service, for clients, WebSocket, MQTT and leaf
+nodes. The client gives a sentinel user JWT, or `default_sentinel` stands in for it. The answer is signed by the
+account or a signing key of it, and the user in it by the account it goes into, with scoped keys' roles; the connection
+ends at the earlier of the two expiries. A sentinel whose login fails waits for the authorization time, as in nats-server;
+a leaf node is refused at once. `auth_callout` with `trusted_keys` and no operator is still refused at startup.
+
+**Found on the way.**
+- **A leaf node stayed connected when a claims update revoked its user**, removed its signing key, deleted its account or
+  lowered the account's connection limit: updates went over the clients only. **1.0.2 has this too** (new probe
+  `leafrevoke.py`, against a build of the tag: the client is closed, the leaf node is not). They now go over both.
+- An account's connection limit did not hold for clients a callout let in, with a configured callout as well: the
+  login's batch used the client's own id, and a later wait took its answer for another's. Not in a release, since 1.0.x
+  refuses `auth_callout`.
+- A reload dropped the auth users' denies on the callout's subjects.
+
+Checked against nats-server: new probes `opcallout.py` (34 of 43 the same) and `opcallout_updates.py` (12 of 17: claims
+updates, reloads, monitoring). What differs in the first: the trace lines of a leaf node's CONNECT and refusal and of
+internal `DELSUB`s; the account's connection limit, below; a `DELSUB` trace line after a refused subscription; and the
+late "response not received" line for a leaf node the service does not answer. In the second: which client the
+once-per-account revocation line names, when a socket is seen closed, and the gaps below. `callout.py` 25, `autherr.py` 12
+and `leafperms.py` 96 the same; `leafcallout.py` 35 and 11, `jwtlimits.py` 89 and 8, `proxies.py` 24 and 1, as in step 80.
+`conntypes.py` differed in 4 of 16 and, run again, in 2; those two are the order of log lines. 325 unit
+tests, plain and with the alloc sweep (0 failures in 28,024 runs), check and fmt; conformance: all 16 suite runs
+differing 0.
+
+Kept (differences.md): a reload with a `default_sentinel` leaves the callout's clients as they are; a client refused for
+its account's connection limit has one log line and no event, and the service is not asked when the sentinel's account is
+full.
+
+Open (not-supported.md): `jwt`, `decoded_jwt` and `name_tag` in `/connz` and `/accountz`; a claims update's payload and
+subscription limits for connected clients.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

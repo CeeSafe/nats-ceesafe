@@ -770,6 +770,7 @@ struct LeafGrant {
     /// The callout let it in, as the user `name` (empty: as the CONNECT named it).
     byCallout: bool;
     name: String;
+    placed: CalloutUser?;
 }
 
 /// Why an accepted leaf was refused.
@@ -781,6 +782,11 @@ struct LeafRefusal {
     /// asked (empty: it did not answer).
     eventAccount: u32;
     why: String?;
+    /// The user JWT's key, when its login was accepted before the callout refused the leaf (c.pubKey).
+    jwtKey: String;
+    /// Its issuer and tags then.
+    issuer: String;
+    tags: Vector<String>;
 }
 
 fn grantOf(account: u32?) -> LeafGrant? => match (account) {
@@ -797,6 +803,7 @@ fn leafGrant(account: u32, permissions: Permissions?) -> LeafGrant => LeafGrant 
     guard: GUARD_NONE,
     byCallout: false,
     name: String.create(),
+    placed: null,
 };
 
 /// A list without its queue entries, whose queue counts only for a subscription.
@@ -1053,6 +1060,51 @@ async fn leafAccount(
     }
     var authUser = false;
     var guarded = NO_SYSTEM;
+    if (auth.operatorMode()) {
+        // In operator mode it is the callout of the user JWT's account.
+        let trusted = proxy.good;
+        let given = jwt.view().bytes();
+        match (await Async.blocking(() => delegatedLogin(auth, given, trusted))) {
+            Some(d) => {
+                authUser = d.authUser;
+                refusal.eventAccount = d.account;
+                var loginExpires: i64 = 0;
+                let bound = match (borrow decided) {
+                    Identity.JwtUser(g) => {
+                        loginExpires = g.expires;
+                        refusal.jwtKey = copyText(g.user.view());
+                        refusal.issuer = copyText(g.issuer.view());
+                        refusal.tags = copyTags(borrow g.userTags);
+                        true
+                    }
+                    _ => false,
+                };
+                if (!authUser && !bound) {
+                    match (borrow decided) {
+                        Identity.BadSource => {
+                            await linkLine(logger, "[ERR] ", address, tag, id, badSourceLine(host.view()).view());
+                        }
+                        Identity.OutsideTimes => {
+                            await linkLine(logger, "[ERR] ", address, tag, id, OUTSIDE_TIMES_TEXT);
+                        }
+                        _ => {}
+                    }
+                    // c.acc is nil: the leaf is in no account the request could go to.
+                    let why = "Leafnode not mapped to a callout account";
+                    await serverLine(logger, "[WRN] ", why);
+                    refusal.why = copyText(why);
+                    return null;
+                }
+                if (!authUser) {
+                    return await leafCallout(
+                        shared, settings.get(), borrow d.callout, connect, borrow decided, loginExpires, nonce, kind, tag,
+                        id, address, startNs, commands, needsProxy, proxy.good, d.account, refusal,
+                    );
+                }
+            }
+            null => {}
+        }
+    }
     match (borrow auth.callout) {
         Some(c) => {
             guarded = authAccountIndex(auth, c.account.view()) ?? NO_SYSTEM;
@@ -1065,8 +1117,8 @@ async fn leafAccount(
             // not looked at.
             if (!authUser) {
                 return await leafCallout(
-                    shared, settings.get(), c, connect, nonce, kind, tag, id, address, startNs, commands, needsProxy,
-                    proxy.good, guarded, refusal,
+                    shared, settings.get(), c, connect, borrow decided, 0, nonce, kind, tag, id, address, startNs,
+                    commands, needsProxy, proxy.good, guarded, refusal,
                 );
             }
         }
@@ -1095,9 +1147,10 @@ async fn leafAccount(
             guard: GUARD_NONE,
             byCallout: false,
             name: String.create(),
+            placed: null,
         },
     };
-    if (authUser && grant.account == guarded) {
+    if (authUser && (grant.account == guarded || accountHasCallout(auth, grant.account))) {
         grant.guard = GUARD_REQUESTS;
     }
     return grant;
@@ -1125,6 +1178,8 @@ async fn leafCallout(
     cfg: borrow Settings,
     c: borrow CalloutConfig,
     connect: Slice<u8>,
+    who: borrow Identity,
+    loginExpires: i64,
     nonce: Slice<u8>,
     kind: StringView,
     tag: StringView,
@@ -1152,17 +1207,19 @@ async fn leafCallout(
         host: host.view(),
         waitMs: if (left < cfg.authTimeoutMs) left else cfg.authTimeoutMs,
     };
-    match (await runCallout(c, shared, cfg, from, borrow o, nonce, commands, needsProxy, trustedProxy)) {
+    match (await runCallout(c, shared, cfg, from, borrow o, who, nonce, commands, needsProxy, trustedProxy)) {
         Ok(CalloutOutcome.Granted(g)) => {
             return LeafGrant {
                 account: g.account,
                 permissions: g.permissions,
                 maxSubs: g.maxSubs,
                 maxPayload: g.maxPayload,
-                expiry: expirySignal(g.expires, 0),
-                guard: if (g.account == guarded) GUARD_ALL else GUARD_NONE,
+                expiry: expirySignal(earlierExpiry(loginExpires, g.expires), g.accountExpires),
+                guard: if (if (cfg.auth.operatorMode()) accountHasCallout(borrow cfg.auth, g.account)
+                    else g.account == guarded) GUARD_ALL else GUARD_NONE,
                 byCallout: true,
                 name: g.name,
+                placed: g.user,
             };
         }
         Ok(CalloutOutcome.Refused(text, delsub)) => {
@@ -1187,7 +1244,8 @@ async fn leafCallout(
         }
         Ok(CalloutOutcome.TimedOut(text, delsub)) => {
             refusal.why = String.create();
-            if (left < cfg.authTimeoutMs) {
+            // The leaf's own timer started first.
+            if (left <= cfg.authTimeoutMs) {
                 refusal.reason = CLOSED_AUTH_TIMEOUT;
             } else {
                 await serverLine(logger, "[DBG] ", text.view());
@@ -1197,6 +1255,26 @@ async fn leafCallout(
         _ => {}
     }
     return null;
+}
+
+/// A CONNECT's user JWT.
+fn jwtOf(connect: Slice<u8>) -> String => match (Json.parse(connect)) {
+    Ok(doc) => leafField(borrow doc, "jwt"),
+    Err(_) => String.create(),
+};
+
+/// A CONNECT with its user JWT replaced, or null when it is no object (the login then fails on it as it is).
+fn withJwt(connect: Slice<u8>, jwt: StringView) -> Vector<u8>? {
+    var doc = match (Json.parse(connect)) {
+        Ok(d) => d,
+        Err(_) => { return null; }
+    };
+    let value = match (JsonValue.string(jwt)) {
+        Ok(v) => v,
+        Err(_) => { return null; }
+    };
+    var out = Vector<u8>.create();
+    return if (doc.insert("jwt", value).isOk() && doc.write(mut out).isOk()) Some(out) else null;
 }
 
 fn leafField(doc: borrow JsonValue, name: StringView) -> String => match (doc.get(name)) {
@@ -1243,6 +1321,10 @@ fn leafLoginAs(connect: Slice<u8>, grant: borrow LeafGrant) -> LeafLogin? {
         login.issuer = String.create();
         login.userName = String.create();
         login.tags.clear();
+        login.placed = match (borrow grant.placed) {
+            Some(u) => copyCalloutUser(u),
+            null => null,
+        };
         if (grant.name.view().length() > 0) {
             login.user = copyText(grant.name.view());
         }
@@ -1264,6 +1346,7 @@ fn leafLogin(connect: Slice<u8>) -> LeafLogin? {
         issuer: String.create(),
         userName: String.create(),
         tags: Vector<String>.create(),
+        placed: null,
     };
     if (login.user.view().length() == 0) {
         login.user = leafField(borrow doc, "user");
@@ -1426,6 +1509,8 @@ async fn leafNotIn(
     var info = unregisteredInfo(id, ip.view(), port, startNs, false, true, reason);
     var events = LeafRefusedEvents {
         jwt: String.create(),
+        issuer: copyText(refusal.issuer.view()),
+        tags: copyTags(borrow refusal.tags),
         // authTimeout says nothing; authViolation does.
         server: reason != CLOSED_AUTH_TIMEOUT,
         account: refusal.eventAccount,
@@ -1701,6 +1786,9 @@ async fn leafAcceptedBody(
         late: String.create(),
         eventAccount: NO_SYSTEM,
         why: null,
+        jwtKey: String.create(),
+        issuer: String.create(),
+        tags: Vector<String>.create(),
     };
     var late = false;
     let left = leafAuthLeft(shared.get(), startNs);
@@ -1778,6 +1866,17 @@ async fn leafAcceptedBody(
             return Ok();
         }
     };
+    // default_sentinel stands in for the user JWT a CONNECT does not give, from here on as if it had.
+    let current = settingsOf(shared.get());
+    match (withSentinel(borrow current.get().auth, jwtOf(connect.view()).view().bytes())) {
+        Some(sentinel) => {
+            match (withJwt(connect.view(), sentinel.view())) {
+                Some(c) => { connect = c; }
+                null => {}
+            }
+        }
+        null => {}
+    }
     var grant = match (await leafAccount(
         shared.get(),
         connect.view(),
@@ -1815,8 +1914,9 @@ async fn leafAcceptedBody(
                     leafField(borrow doc, "user").view().bytes(),
                     leafField(borrow doc, "jwt").view().bytes(),
                     leafField(borrow doc, "auth_token").view().bytes(),
+                    refusal.jwtKey.view(),
                 ),
-                Err(_) => authErrorLine([], [], [], []),
+                Err(_) => authErrorLine([], [], [], [], ""),
             };
             await linkLine(logger, "[ERR] ", borrow address, tag, id, StringView.fromUtf8(line.view()) ?? "");
             let _ = await routeSend(mut wire, level, "-ERR 'Authorization Violation'\r\n".bytes());
@@ -2114,7 +2214,10 @@ fn leafLimit(cfg: borrow Settings, account: u32, user: i64, payload: bool) -> i6
 }
 
 fn leafEndReason(end: borrow mut LinkEnd, reason: u64) {
-    for (known in [CLOSED_SLOW_CONSUMER_WRITE, CLOSED_PROTOCOL, CLOSED_MAX_PAYLOAD, CLOSED_AUTH_EXPIRED]) {
+    for (known in [
+        CLOSED_SLOW_CONSUMER_WRITE, CLOSED_PROTOCOL, CLOSED_MAX_PAYLOAD, CLOSED_AUTH_EXPIRED, CLOSED_REVOKED,
+        CLOSED_AUTH_VIOLATION, CLOSED_MAX_ACCOUNT_CONNECTIONS,
+    ]) {
         if (reason == known as u64) {
             end.reason = copyText(closedText(known));
         }
