@@ -6084,6 +6084,30 @@ full.
 Open (not-supported.md): `jwt`, `decoded_jwt` and `name_tag` in `/connz` and `/accountz`; a claims update's payload and
 subscription limits for connected clients.
 
+**Step 82 (2026-12-16): the JWT fields of `/connz` and `/accountz`.** `/connz` with `auth` gives `jwt` (not a bearer
+token's), `name_tag` and `tags`; a closed connection has its `jwt`, its user's name and its tags without `auth` too.
+`/accountz` gives an account's `jwt`, `issuer_key`, `name_tag` (the JWT's name), `tags`, `decoded_jwt`,
+`validation_result_jwt` and `revoked_user`, and an export's `token_req` and `revoked_activations`. `decoded_jwt` is written
+as Go's jwt library and encoder write it, by `claims_json.cee`: its fields in its order, what is absent left out or with
+Go's zero value.
+
+**Found on the way**, all in `/accountz` and in 1.0.2 as well: `jetstream_enabled` was always false and
+`leafnode_connections` always 0, the leaf nodes (and the system account's routes) counted as clients; a `Stream` response
+type is `Streamed` there; `expired` was always false.
+
+Checked against nats-server: new probe `jwtmon.py`, the replies compared value by value in the order written, for open,
+closed, refused and expired connections, two accounts with every claim, an expiry and a claims update, over HTTP and
+`$SYS`: 20 of 23 the same. The other three are the two kept differences below. New unit tests, one on claims and what
+nats-server made of them (`fixtures/account_claims.txt`): 328, plain and with the alloc sweep (0 failures in 28,423 runs).
+Conformance: all 16 suite runs differing 0. `autherr.py` 12 and `leafperms.py` 96 the same; `leafcallout.py` 35 and 11,
+`opcallout.py` 34 and 9, `jwtlimits.py` 89 and 8, as in step 81. `callout.py` 25, after one run of four with 24 whose
+difference was not kept. `opcallout_updates.py` 11 to 14 of 17 from run to run: when a socket is seen closed and which
+client the revocation line names, as in step 81; its `/connz` case now differs only in the order of the connections. It
+showed that a leaf node an auth callout let in had no `issuer_key` or tags there, fixed here.
+
+Kept (differences.md): accounts no one has used yet are listed; the system account's own exports, its import of
+`$SYS.REQ.USER.INFO` and the accounts' imports of `$JS.API.>` are not.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

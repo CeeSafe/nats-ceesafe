@@ -1,0 +1,604 @@
+// Account JWTs as /accountz gives them: the JWT, its claims as the jwt library writes them back (AccountClaims and
+// encoding/json: the library's fields in its order, a field the JWT does not have left out or with Go's zero value,
+// maps by key), and the issues its Validate finds in an account in use. nats-server: `server/monitor.go`'s
+// accountInfo; the jwt library's `account_claims.go`, `exports.go`, `imports.go`, `signingkeys.go` and `types.go`.
+//
+// A JWT that an account is in use with has no blocking issues (verifyAccountClaims), so validation_result_jwt holds
+// only what does not block: the times, and the deprecated `to` of an import.
+
+import json.JsonObject;
+import json.JsonValue;
+import json.JsonWriter;
+import json.JsonWriteError;
+
+/// What /accountz gives of an account beside its name: the JWT (claimJWT; empty for a config account), who issued it,
+/// the name tag (getNameTag) and the tags.
+public struct AccountDoc {
+    public token: String;
+    public issuer: String;
+    public nameTag: String;
+    public tags: Vector<String>;
+    /// The JWT's expiry (Unix seconds, 0: none).
+    public expires: i64;
+    /// The user keys it revokes, and when.
+    public revokedKeys: Vector<String>;
+    public revokedAt: Vector<i64>;
+}
+
+fn docText(s: StringView) -> Result<String, AllocError> {
+    var t = String.create();
+    t.append(s)?;
+    return Ok(t);
+}
+
+fn docTexts(list: borrow Vector<String>) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    for (i in 0..list.length) {
+        out.push(docText(list[i].view())?)?;
+    }
+    return Ok(out);
+}
+
+/// The accounts' documents, in the order of `auth.accounts`.
+public fn accountDocs(auth: borrow AuthConfig) -> Result<Vector<AccountDoc>, AllocError> {
+    var docs = Vector<AccountDoc>.create();
+    for (a in 0..auth.accounts.length) {
+        var doc = AccountDoc {
+            token: String.create(),
+            issuer: String.create(),
+            nameTag: docText(auth.tagOf(truncate<u32>(a)))?,
+            tags: Vector<String>.create(),
+            expires: 0,
+            revokedKeys: Vector<String>.create(),
+            revokedAt: Vector<i64>.create(),
+        };
+        if (a < auth.jwtAccounts.length) {
+            match (borrow auth.jwtAccounts[a]) {
+                Some(j) => {
+                    doc.token = docText(j.token.view())?;
+                    doc.issuer = docText(j.issuer.view())?;
+                    doc.tags = docTexts(borrow j.tags)?;
+                    doc.expires = j.expires;
+                    doc.revokedKeys = docTexts(borrow j.revokedKeys)?;
+                    for (k in 0..j.revokedAt.length) {
+                        doc.revokedAt.push(j.revokedAt[k])?;
+                    }
+                }
+                null => {}
+            }
+        }
+        docs.push(doc)?;
+    }
+    return Ok(docs);
+}
+
+/// redactBearerJWT: a user's JWT, or nothing for a bearer token's, which would let anyone log in.
+public fn withoutBearer(jwt: Slice<u8>) -> String {
+    if (jwt.length == 0) {
+        return String.create();
+    }
+    match (decodeJwt(jwt)) {
+        Ok(j) => {
+            match (j.claims.get("nats")) {
+                Some(n) => {
+                    if (j.kind.view() == "user" && claimFlag(n, "bearer_token")) {
+                        return String.create();
+                    }
+                }
+                null => {}
+            }
+        }
+        Err(_) => {}
+    }
+    return copyText(StringView.fromUtf8(jwt) ?? "");
+}
+
+/// An allocation's result, as writing JSON reports it.
+public fn listed(r: Result<void, AllocError>) -> Result<void, JsonWriteError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(JsonWriteError.OutOfMemory),
+};
+
+/// The order Go's encoder gives a map's keys: where each member of `object` goes, by key.
+fn byKey(object: borrow JsonObject) -> Result<Vector<usize>, JsonWriteError> {
+    var order = Vector<usize>.create();
+    for (i in 0..object.length()) {
+        listed(order.push(i))?;
+        var k = order.length - 1;
+        while (k > 0 && bytesBefore(object.keyAt(order[k]).bytes(), object.keyAt(order[k - 1]).bytes())) {
+            order.swap(k - 1, k);
+            k -= 1;
+        }
+    }
+    return Ok(order);
+}
+
+/// An omitempty string.
+fn goText(w: borrow mut JsonWriter, v: borrow JsonValue, key: StringView) -> Result<void, JsonWriteError> {
+    let text = match (v.get(key)) {
+        Some(x) => x.asStr() ?? "",
+        null => "",
+    };
+    if (text.length() > 0) {
+        w.key(key)?;
+        w.string(text)?;
+    }
+    return Ok();
+}
+
+/// An omitempty number.
+fn goNumber(w: borrow mut JsonWriter, v: borrow JsonValue, key: StringView) -> Result<void, JsonWriteError> {
+    let n = claimInt(v, key);
+    if (n != 0) {
+        w.key(key)?;
+        w.i64(n)?;
+    }
+    return Ok();
+}
+
+/// An omitempty bool.
+fn goFlag(w: borrow mut JsonWriter, v: borrow JsonValue, key: StringView) -> Result<void, JsonWriteError> {
+    if (claimFlag(v, key)) {
+        w.key(key)?;
+        w.bool(true)?;
+    }
+    return Ok();
+}
+
+/// An omitempty list of strings.
+fn goTexts(w: borrow mut JsonWriter, v: borrow JsonValue, key: StringView) -> Result<void, JsonWriteError> {
+    match (v.get(key)) {
+        Some(list) => {
+            if (list.isArray() && list.length() > 0) {
+                w.key(key)?;
+                w.beginArray()?;
+                for (i in 0..list.length()) {
+                    match (list.at(i)) {
+                        Some(x) => { w.string(x.asStr() ?? "")?; }
+                        null => {}
+                    }
+                }
+                w.endArray()?;
+            }
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// An omitempty RevocationList: key to Unix time.
+fn goRevocations(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let object = match (v.get("revocations")) {
+        Some(r) => match (r.asObject()) {
+            Some(o) => o,
+            null => { return Ok(); }
+        },
+        null => { return Ok(); }
+    };
+    if (object.isEmpty()) {
+        return Ok();
+    }
+    w.key("revocations")?;
+    w.beginObject()?;
+    for (i in byKey(object)?.view()) {
+        w.key(object.keyAt(i))?;
+        w.i64(object.valueAt(i).asI64() ?? 0)?;
+    }
+    return w.endObject();
+}
+
+/// Permissions: pub and sub, structs that are never left out, and resp.
+fn goPermissions(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    for (key in ["pub", "sub"]) {
+        let p = v.get(key) ?? borrow none;
+        w.key(key)?;
+        w.beginObject()?;
+        goTexts(w, p, "allow")?;
+        goTexts(w, p, "deny")?;
+        w.endObject()?;
+    }
+    match (v.get("resp")) {
+        Some(r) => {
+            if (!r.isNull()) {
+                w.key("resp")?;
+                w.beginObject()?;
+                w.key("max")?;
+                w.i64(claimInt(r, "max"))?;
+                w.key("ttl")?;
+                w.i64(claimInt(r, "ttl"))?;
+                w.endObject()?;
+            }
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// JetStreamLimits' fields.
+fn goJsLimits(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    for (key in [
+        "mem_storage", "disk_storage", "streams", "consumer", "max_ack_pending", "mem_max_stream_bytes",
+        "disk_max_stream_bytes",
+    ]) {
+        goNumber(w, v, key)?;
+    }
+    return goFlag(w, v, "max_bytes_required");
+}
+
+/// OperatorLimits. With tiers, loadAccount clears the limits outside them.
+fn goLimits(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    for (key in ["subs", "data", "payload", "imports", "exports"]) {
+        goNumber(w, v, key)?;
+    }
+    goFlag(w, v, "wildcards")?;
+    goFlag(w, v, "disallow_bearer")?;
+    goNumber(w, v, "conn")?;
+    goNumber(w, v, "leaf")?;
+    match (v.get("tiered_limits")) {
+        Some(t) => {
+            match (t.asObject()) {
+                Some(tiers) => {
+                    if (!tiers.isEmpty()) {
+                        w.key("tiered_limits")?;
+                        w.beginObject()?;
+                        for (i in byKey(tiers)?.view()) {
+                            w.key(tiers.keyAt(i))?;
+                            w.beginObject()?;
+                            goJsLimits(w, tiers.valueAt(i))?;
+                            w.endObject()?;
+                        }
+                        return w.endObject();
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return goJsLimits(w, v);
+}
+
+/// ServiceLatency: the sampling a number, or "headers" for 0.
+fn goLatency(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let l = match (v.get("service_latency")) {
+        Some(l) => l,
+        null => { return Ok(); }
+    };
+    if (l.isNull()) {
+        return Ok();
+    }
+    w.key("service_latency")?;
+    w.beginObject()?;
+    w.key("sampling")?;
+    let sampling = jwtSampling(l) ?? 0;
+    if (sampling == 0) {
+        w.string("headers")?;
+    } else {
+        w.i64(sampling)?;
+    }
+    w.key("results")?;
+    w.string(latencyResults(l))?;
+    return w.endObject();
+}
+
+fn goImport(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    if (v.isNull()) {
+        return w.nullValue();
+    }
+    w.beginObject()?;
+    for (key in ["name", "subject", "account", "token", "to", "local_subject", "type"]) {
+        goText(w, v, key)?;
+    }
+    goFlag(w, v, "share")?;
+    goFlag(w, v, "allow_trace")?;
+    return w.endObject();
+}
+
+fn goExport(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    if (v.isNull()) {
+        return w.nullValue();
+    }
+    w.beginObject()?;
+    for (key in ["name", "subject", "type"]) {
+        goText(w, v, key)?;
+    }
+    goFlag(w, v, "token_req")?;
+    goRevocations(w, v)?;
+    goText(w, v, "response_type")?;
+    goNumber(w, v, "response_threshold")?;
+    goLatency(w, v)?;
+    goNumber(w, v, "account_token_position")?;
+    goFlag(w, v, "advertise")?;
+    goFlag(w, v, "allow_trace")?;
+    goText(w, v, "description")?;
+    goText(w, v, "info_url")?;
+    return w.endObject();
+}
+
+/// CIDRList: a list, or a string of them between commas, made a list in lower case without repeats.
+fn goSources(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let text = match (v.get("src")) {
+        Some(x) => match (x.asStr()) {
+            Some(s) => s,
+            null => { return goTexts(w, v, "src"); }
+        },
+        null => { return Ok(); }
+    };
+    var seen = Vector<String>.create();
+    for (part in text.split(",")) {
+        let one = asciiLower(part.trim());
+        var known = one.view().length() == 0;
+        for (i in 0..seen.length) {
+            known = known || seen[i].view() == one.view();
+        }
+        if (!known) {
+            listed(seen.push(one))?;
+        }
+    }
+    if (seen.length == 0) {
+        return Ok();
+    }
+    w.key("src")?;
+    w.beginArray()?;
+    for (i in 0..seen.length) {
+        w.string(seen[i].view())?;
+    }
+    return w.endArray();
+}
+
+/// UserScope, every field of which is written; its template is UserPermissionLimits, whose subs, data and payload are
+/// -1 when absent (NewUserScope).
+fn goScope(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    w.beginObject()?;
+    for (key in ["kind", "key", "role"]) {
+        w.key(key)?;
+        w.string(match (v.get(key)) {
+            Some(x) => x.asStr() ?? "",
+            null => "",
+        })?;
+    }
+    let t = v.get("template") ?? borrow none;
+    w.key("template")?;
+    w.beginObject()?;
+    goPermissions(w, t)?;
+    goSources(w, t)?;
+    match (t.get("times")) {
+        Some(times) => {
+            if (times.length() > 0) {
+                w.key("times")?;
+                w.beginArray()?;
+                for (i in 0..times.length()) {
+                    let range = times.at(i) ?? borrow none;
+                    w.beginObject()?;
+                    goText(w, range, "start")?;
+                    goText(w, range, "end")?;
+                    w.endObject()?;
+                }
+                w.endArray()?;
+            }
+        }
+        null => {}
+    }
+    goText(w, t, "times_location")?;
+    for (key in ["subs", "data", "payload"]) {
+        let n = match (t.get(key)) {
+            Some(x) => x.asI64() ?? -1,
+            null => -1i64,
+        };
+        if (n != 0) {
+            w.key(key)?;
+            w.i64(n)?;
+        }
+    }
+    goFlag(w, t, "bearer_token")?;
+    goFlag(w, t, "proxy_required")?;
+    goTexts(w, t, "allowed_connection_types")?;
+    w.endObject()?;
+    w.key("description")?;
+    w.string(match (v.get("description")) {
+        Some(x) => x.asStr() ?? "",
+        null => "",
+    })?;
+    return w.endObject();
+}
+
+/// A signing key's name: the key, or its scope's.
+fn signerName(v: borrow JsonValue) -> StringView => match (v.asStr()) {
+    Some(s) => s,
+    null => match (v.get("key")) {
+        Some(k) => k.asStr() ?? "",
+        null => "",
+    },
+};
+
+/// SigningKeys: a map in the library, so one entry a key (the last), by key.
+fn goSigningKeys(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    let list = v.get("signing_keys") ?? borrow none;
+    var order = Vector<usize>.create();
+    for (i in 0..list.length()) {
+        let name = signerName(list.at(i) ?? borrow none);
+        var at: usize? = null;
+        for (k in 0..order.length) {
+            if (signerName(list.at(order[k]) ?? borrow none) == name) {
+                at = k;
+            }
+        }
+        match (at) {
+            Some(k) => { order[k] = i; }
+            null => {
+                listed(order.push(i))?;
+                var k = order.length - 1;
+                while (k > 0 && bytesBefore(
+                    name.bytes(), signerName(list.at(order[k - 1]) ?? borrow none).bytes(),
+                )) {
+                    order.swap(k - 1, k);
+                    k -= 1;
+                }
+            }
+        }
+    }
+    if (order.length == 0) {
+        return Ok();
+    }
+    w.key("signing_keys")?;
+    w.beginArray()?;
+    for (i in order.view()) {
+        let item = list.at(i) ?? borrow none;
+        match (item.asStr()) {
+            Some(s) => { w.string(s)?; }
+            null => { goScope(w, item)?; }
+        }
+    }
+    return w.endArray();
+}
+
+/// Mapping: subject to its weighted destinations.
+fn goMappings(w: borrow mut JsonWriter, v: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    let object = match (v.get("mappings")) {
+        Some(m) => match (m.asObject()) {
+            Some(o) => o,
+            null => { return Ok(); }
+        },
+        null => { return Ok(); }
+    };
+    if (object.isEmpty()) {
+        return Ok();
+    }
+    w.key("mappings")?;
+    w.beginObject()?;
+    for (i in byKey(object)?.view()) {
+        w.key(object.keyAt(i))?;
+        let dests = object.valueAt(i);
+        if (!dests.isArray()) {
+            w.nullValue()?;
+            continue;
+        }
+        w.beginArray()?;
+        for (k in 0..dests.length()) {
+            let d = dests.at(k) ?? borrow none;
+            w.beginObject()?;
+            w.key("subject")?;
+            w.string(claimText(d, CK_SUBJECT))?;
+            goNumber(w, d, "weight")?;
+            goText(w, d, "cluster")?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    return w.endObject();
+}
+
+/// AccountClaims as encoding/json writes it, after Validate (which makes a trace's missing sampling 100).
+public fn writeAccountClaims(w: borrow mut JsonWriter, claims: borrow JsonValue) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    w.beginObject()?;
+    goText(w, claims, "aud")?;
+    goNumber(w, claims, "exp")?;
+    goText(w, claims, "jti")?;
+    goNumber(w, claims, "iat")?;
+    goText(w, claims, "iss")?;
+    goText(w, claims, "name")?;
+    goNumber(w, claims, "nbf")?;
+    goText(w, claims, "sub")?;
+    let nats = claims.get("nats") ?? borrow none;
+    w.key("nats")?;
+    w.beginObject()?;
+    for (key in ["imports", "exports"]) {
+        let list = nats.get(key) ?? borrow none;
+        if (list.length() > 0) {
+            w.key(key)?;
+            w.beginArray()?;
+            for (i in 0..list.length()) {
+                let item = list.at(i) ?? borrow none;
+                if (key == "imports") {
+                    goImport(w, item)?;
+                } else {
+                    goExport(w, item)?;
+                }
+            }
+            w.endArray()?;
+        }
+    }
+    w.key("limits")?;
+    w.beginObject()?;
+    goLimits(w, nats.get("limits") ?? borrow none)?;
+    w.endObject()?;
+    goSigningKeys(w, nats)?;
+    goRevocations(w, nats)?;
+    w.key("default_permissions")?;
+    w.beginObject()?;
+    goPermissions(w, nats.get("default_permissions") ?? borrow none)?;
+    w.endObject()?;
+    goMappings(w, nats)?;
+    let authorization = nats.get("authorization") ?? borrow none;
+    w.key("authorization")?;
+    w.beginObject()?;
+    goTexts(w, authorization, "auth_users")?;
+    goTexts(w, authorization, "allowed_accounts")?;
+    goText(w, authorization, "xkey")?;
+    w.endObject()?;
+    let trace = nats.get("trace") ?? borrow none;
+    if (!trace.isNull()) {
+        w.key("trace")?;
+        w.beginObject()?;
+        goText(w, trace, "dest")?;
+        let sampling = claimInt(trace, "sampling");
+        w.key("sampling")?;
+        w.i64(if (sampling == 0) 100 else sampling)?;
+        w.endObject()?;
+    }
+    goText(w, nats, "cluster_traffic")?;
+    goText(w, nats, "description")?;
+    goText(w, nats, "info_url")?;
+    goTexts(w, nats, "tags")?;
+    goText(w, nats, "type")?;
+    goNumber(w, nats, "version")?;
+    w.endObject()?;
+    return w.endObject();
+}
+
+fn writeIssue(w: borrow mut JsonWriter, description: StringView, time: bool) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("description")?;
+    w.string(description)?;
+    w.key("blocking")?;
+    w.bool(false)?;
+    w.key("time_check")?;
+    w.bool(time)?;
+    return w.endObject();
+}
+
+/// validation_result_jwt (omitempty): the issues that do not block, in Validate's order.
+public fn writeAccountIssues(w: borrow mut JsonWriter, j: borrow Jwt, now: i64) -> Result<void, JsonWriteError> {
+    let none = JsonValue.Null;
+    let expired = j.expires > 0 && now > j.expires;
+    let early = j.notBefore > 0 && j.notBefore > now;
+    let nats = j.claims.get("nats") ?? borrow none;
+    let imports = nats.get("imports") ?? borrow none;
+    var deprecated: usize = 0;
+    for (i in 0..imports.length()) {
+        if (claimText(imports.at(i) ?? borrow none, CK_TO).length() > 0) {
+            deprecated += 1;
+        }
+    }
+    if (!expired && !early && deprecated == 0) {
+        return Ok();
+    }
+    w.key("validation_result_jwt")?;
+    w.beginArray()?;
+    if (expired) {
+        writeIssue(w, "claim is expired", true)?;
+    }
+    if (early) {
+        writeIssue(w, "claim is not yet valid", true)?;
+    }
+    while (deprecated > 0) {
+        writeIssue(w, "the field to has been deprecated (use LocalSubject instead)", false)?;
+        deprecated -= 1;
+    }
+    return w.endArray();
+}

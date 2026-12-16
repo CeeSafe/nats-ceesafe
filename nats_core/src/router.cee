@@ -517,6 +517,11 @@ public struct ConnInfo {
     public account: u32;
     public user: String;
     public issuerKey: String;
+    /// The user JWT it logged in with, for /connz's auth and, without a bearer token's, for a closed connection; and a
+    /// JWT user's name and tags.
+    public jwt: String;
+    public userName: String;
+    public userTags: Vector<String>;
     /// A leaf node's connection (Leafnode), which /connz lists and /varz does not count.
     public leaf: bool;
     /// A closed connection's (saveClosedClient): when it closed (0 while open), why, and its subscriptions then.
@@ -560,6 +565,9 @@ public fn unregisteredInfo(
     account: 0,
     user: String.create(),
     issuerKey: String.create(),
+    jwt: String.create(),
+    userName: String.create(),
+    userTags: Vector<String>.create(),
     leaf: leaf,
     stopNs: nowNs(),
     reason: copyText(closedText(reason)),
@@ -611,6 +619,9 @@ fn copyConnInfo(c: borrow ConnInfo) -> ConnInfo {
         account: c.account,
         user: copyText(c.user.view()),
         issuerKey: copyText(c.issuerKey.view()),
+        jwt: copyText(c.jwt.view()),
+        userName: copyText(c.userName.view()),
+        userTags: copyTags(borrow c.userTags),
         leaf: c.leaf,
         stopNs: c.stopNs,
         reason: copyText(c.reason.view()),
@@ -651,6 +662,24 @@ fn connUser(c: borrow Conn) -> String {
         };
     }
     return rawAuthUser(borrow c.credentials);
+}
+
+/// c.opts.JWT: the JWT a client's CONNECT gave (a refused one's too), or a leaf node's login.
+fn connJwtText(c: borrow Conn) -> String {
+    if (c.refusedJwt.length > 0) {
+        return bytesText(c.refusedJwt.view());
+    }
+    match (borrow c.credentials) {
+        Some(cr) => { return bytesText(cr.jwt.view()); }
+        null => {}
+    }
+    return match (borrow c.leafAbout) {
+        Some(a) => match (borrow a.login) {
+            Some(l) => copyText(l.jwt.view()),
+            null => String.create(),
+        },
+        null => String.create(),
+    };
 }
 
 /// c.leaf.remoteServer.
@@ -716,6 +745,9 @@ public struct SpaceStats {
     public removes: u64;
     public matches: u64;
     public clients: u64;
+    public leafs: u64;
+    /// Whether the account has JetStream (a.js).
+    public jetstream: bool;
 }
 
 public struct SubsReport {
@@ -921,7 +953,7 @@ public enum Cmd {
     /// Shutdown's closeConnection(ServerShutdown): every client (false), or every route, gateway and leaf (true).
     CloseAll(bool),
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
-    Stats(Channel<Snapshot>, bool, bool),
+    Stats(Channel<Snapshot>, bool, bool, bool),
     /// conn, its subscribe deny list: from now on, nothing matching it is delivered to that connection
     /// (loadMsgDenyFilter, for a wildcard subscription that takes in a denied subject)
     DenyFilter(u64, Vector<String>),
@@ -1738,6 +1770,8 @@ public struct Router {
     internalQueue: Vector<InternalRequest>;
     /// JetStream's task (jetstream_api.cee): what its subscriptions take goes to it.
     jsWork: Channel<JsWork>?;
+    /// The accounts with JetStream, by index (for /accountz).
+    jsOn: Vector<bool>;
     /// /jsz requests waiting for JetStream's task's details, by token.
     jszWaiting: Vector<JszWait>;
     /// handleDuplicateRoute's flags for a route not yet up (1: solicited, 2: configured), by its pool key.
@@ -1805,7 +1839,15 @@ public struct Router {
                 responses.push(HashMap<Vector<u8>, Response>.create()).isOk() &&
                 replyPrefixes.push(Vector<u8>.create()).isOk() &&
                 spaceStats.push(
-                    SpaceStats { subscriptions: 0, inserts: 0, removes: 0, matches: 0, clients: 0 },
+                    SpaceStats {
+                        subscriptions: 0,
+                        inserts: 0,
+                        removes: 0,
+                        matches: 0,
+                        clients: 0,
+                        leafs: 0,
+                        jetstream: false,
+                    },
                 ).isOk() &&
                 counters.push(
                     AccountCounters { inMsgs: 0, inBytes: 0, outMsgs: 0, outBytes: 0, slowConsumers: 0 },
@@ -1955,6 +1997,7 @@ public struct Router {
             eventSeq: 0,
             internalQueue: Vector<InternalRequest>.create(),
             jsWork: null,
+            jsOn: Vector<bool>.create(),
             jszWaiting: Vector<JszWait>.create(),
             routeAdopted: HashMap<Vector<u8>, u64>.create(),
             jszNext: 1,
@@ -2227,6 +2270,15 @@ public struct Router {
         }
     }
 
+    /// Whether an account has JetStream, as the JetStream task is told.
+    public fn markJetStream(borrow mut this, account: usize, on: bool) -> Result<void, AllocError> {
+        while (this.jsOn.length <= account) {
+            this.jsOn.push(false)?;
+        }
+        this.jsOn[account] = on;
+        return Ok();
+    }
+
     public fn setTags(borrow mut this, tags: borrow Vector<String>) {
         this.tags.clear();
         for (i in 0..tags.length) {
@@ -2301,6 +2353,9 @@ public struct Router {
                     // A login refused keeps the user it tried (getRawAuthUser reads the CONNECT's).
                     user: if (c.credentials.isSome() || c.leaf) connUser(c) else bytesText(refused),
                     issuerKey: copyText(c.issuerKey.view()),
+                    jwt: withoutBearer(connJwtText(c).view().bytes()),
+                    userName: copyText(c.userName.view()),
+                    userTags: copyTags(borrow c.userTags),
                     leaf: c.leaf,
                     stopNs: nowNs(),
                     reason: copyText(closedText(why)),
@@ -7045,7 +7100,7 @@ public struct Router {
         };
         let info = monitor.get();
         if (kind == SERVER_VARZ) {
-            let snapshot = this.snapshot(false, false);
+            let snapshot = this.snapshot(false, false, false);
             return match (varzJson(info, borrow snapshot, now, false)) {
                 Ok(data) => Ok(this.wrapped("data", data.view())?),
                 Err(_) => Err(AllocError.OutOfMemory),
@@ -7122,7 +7177,7 @@ public struct Router {
                 return Ok(this.failure(500, message.view(), true)?);
             }
             let report = this.subsReport(false);
-            let built = if (kind == ACCOUNT_INFO) accountDetailJson(info, borrow report, name.view())
+            let built = if (kind == ACCOUNT_INFO) accountDetailJson(info, borrow report, name.view(), now)
                 else accountzJson(info, borrow report, name.view(), now, false);
             return match (built) {
                 Ok(data) => Ok(this.wrapped("data", data.view())?),
@@ -7903,8 +7958,8 @@ public struct Router {
                 let report = this.subsReport(withSubs);
                 let _ = reply.trySend(report);
             }
-            Cmd.Stats(reply, withSubjects, withClosed) => {
-                let snapshot = this.snapshot(withSubjects, withClosed);
+            Cmd.Stats(reply, withSubjects, withClosed, withAuth) => {
+                let snapshot = this.snapshot(withSubjects, withClosed, withAuth);
                 let _ = reply.trySend(snapshot);
             }
             Cmd.Sub(id, subject, queue, sid, verbose, valid) => {
@@ -11186,15 +11241,23 @@ public struct Router {
                 removes: st.removes,
                 matches: st.matches,
                 clients: 0,
+                leafs: 0,
+                jetstream: a < this.jsOn.length && this.jsOn[a],
             });
         }
         for (i in 0..this.conns.length()) {
             if (this.conns.keyAt(i) == SYSTEM_CONN) {
                 continue;
             }
-            let account = this.conns.valueAt(i).account as usize;
-            if (account < spaces.length) {
-                spaces[account].clients += 1;
+            // numLocalConnections and numLocalLeafNodes.
+            let c = this.conns.valueAt(i);
+            let account = c.account as usize;
+            if (account < spaces.length && !c.route && !c.gwIn && !c.gwOut) {
+                if (c.leaf) {
+                    spaces[account].leafs += 1;
+                } else {
+                    spaces[account].clients += 1;
+                }
             }
         }
         var subs = Vector<SubEntry>.create();
@@ -11250,7 +11313,7 @@ public struct Router {
         return SubsReport { subs: subs, spaces: spaces };
     }
 
-    fn snapshot(borrow this, withSubjects: bool, withClosed: bool) -> Snapshot {
+    fn snapshot(borrow this, withSubjects: bool, withClosed: bool, withAuth: bool) -> Snapshot {
         var list = Vector<ConnInfo>.create();
         var subscriptions: u64 = 0;
         for (i in 0..this.conns.length()) {
@@ -11297,6 +11360,9 @@ public struct Router {
                 account: c.account,
                 user: connUser(c),
                 issuerKey: copyText(c.issuerKey.view()),
+                jwt: if (withAuth) connJwtText(c) else String.create(),
+                userName: String.create(),
+                userTags: if (withAuth) copyTags(borrow c.userTags) else Vector<String>.create(),
                 leaf: c.leaf,
                 stopNs: 0,
                 reason: String.create(),

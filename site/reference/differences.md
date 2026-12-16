@@ -111,7 +111,11 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   `cluster.name` stays the made-up one.
 - **Order of lists.** `/accountz` lists accounts, exports and imports in configuration order; nats-server's order comes
   from Go maps and varies.
-- **JWT exports in `/accountz`** are listed without their token settings.
+- **Accounts not yet used.** In operator mode, `/accountz` lists every account the resolver has a JWT for and gives its
+  detail. nats-server lists an account, and knows it there, once something has looked it up.
+- **JetStream's and the system account's own links in `/accountz`.** nats-server also lists the system account's
+  exports (`$SYS.…` and `$JS.API.>`), its own import of `$SYS.REQ.USER.INFO`, and with JetStream each account's import
+  of `$JS.API.>`.
 - **A cluster name adopted after start** (from peers) is not in the events' server object; the name configured, or
   made up at start, is.
 - **An MQTT client the auth callout refuses** has one `$SYS.SERVER.<id>.CLIENT.AUTH.ERR` event. nats-server sends it

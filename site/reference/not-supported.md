@@ -58,7 +58,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
-| `/connz`'s `jwt` and `name_tag` of a user; `/accountz`'s `jwt` and `decoded_jwt`, and the account's name in its `name_tag` | Not given |
 | after a claims update: changed default permissions for a connected leaf node | Not done: it keeps its permissions until it reconnects |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
@@ -143,7 +142,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `/stacksz`, `/ipqueuesz`, `/accstatz`, `/debug/vars` | Not served (404) |
 | `/varz` `version` | Reports the protocol version, `2.16.0`, not nats-ceesafe's own |
 | `$SYS.REQ.SERVER.<id>.PROFILEZ`, `.EXPVARZ`, `.IPQUEUESZ` | Not served |
-| `/connz` `auth`'s `jwt`, `name_tag` and `tags` fields | Not given |
 | `/accountz`'s `responses`: the reply subjects of service requests in progress | Not given |
 | `$SYS.REQ.SERVER.*.CONNZ` and `$SYS.REQ.ACCOUNT.*.CONNZ` options other than `acc` | Ignored: the open connections, by `cid` |
 

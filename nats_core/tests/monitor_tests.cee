@@ -2,6 +2,7 @@
 // (server/monitor.go, upstream 4d4596372), whose live output the monitor comparison in PLAN.md checks.
 
 import json.Json;
+import json.JsonWriter;
 import json.JsonValue;
 
 fn owned(s: StringView) -> String {
@@ -46,6 +47,7 @@ fn info() -> MonitorInfo {
         certNotAfter: [0u64; 6],
         accountNames: names,
         accountsGone: Vector<bool>.create(),
+        accountDocs: Vector<AccountDoc>.create(),
         links: Imports.none(),
         mappings: SubjectMappings.none(),
         systemAccount: owned(""),
@@ -80,8 +82,8 @@ fn report() -> SubsReport {
     subs.push(entry(1, "a", "10", 7))!;
     subs.push(entry(0, "y.*", "9", 3))!;
     var spaces = Vector<SpaceStats>.create();
-    spaces.push(SpaceStats { subscriptions: 2, inserts: 3, removes: 1, matches: 5, clients: 1 })!;
-    spaces.push(SpaceStats { subscriptions: 2, inserts: 2, removes: 0, matches: 1, clients: 1 })!;
+    spaces.push(SpaceStats { subscriptions: 2, inserts: 3, removes: 1, matches: 5, clients: 1, leafs: 0, jetstream: false })!;
+    spaces.push(SpaceStats { subscriptions: 2, inserts: 2, removes: 0, matches: 1, clients: 1, leafs: 0, jetstream: false })!;
     return SubsReport { subs: subs, spaces: spaces };
 }
 
@@ -168,6 +170,9 @@ fn conn(cid: u64, subs: u64, account: u32, user: StringView) -> ConnInfo => Conn
     account: account,
     user: owned(user),
     issuerKey: owned(""),
+    jwt: owned(""),
+    userName: owned(""),
+    userTags: Vector<String>.create(),
     leaf: false,
     stopNs: 0,
     reason: owned(""),
@@ -444,4 +449,113 @@ fn basePathNormalized() {
         assert(normalizeBasePath(cases[i])!.view() == cases[i + 1]);
         i += 2;
     }
+}
+
+@test
+fn accountClaimsAsGoWritesThem() -> Result<void, TestFailure> {
+    // fixtures/account_claims.txt (tools' release/jwtmon.py with DUMP=1): an account JWT's claims, then what
+    // nats-server's /accountz gives as its decoded_jwt; twice.
+    let text = jwtFixture("account_claims.txt");
+    var lines = Vector<String>.create();
+    for (line in text.view().split("\n")) {
+        if (line.length() > 0) {
+            lines.push(owned(line))!;
+        }
+    }
+    Check.equalU64(4, lines.length as u64)?;
+    for (i in [0usize, 2]) {
+        let given = Json.parse(lines[i].view().bytes())!;
+        var w = JsonWriter.compact();
+        writeAccountClaims(mut w, borrow given)!;
+        let out = w.finish()!;
+        Check.equalText(lines[i + 1].view(), StringView.fromUtf8(out.view()) ?? "")?;
+    }
+    return Ok();
+}
+
+/// validation_result_jwt of claims at `now`.
+fn issuesAt(claims: StringView, expires: i64, notBefore: i64, now: i64) -> String {
+    let j = Jwt {
+        claims: Json.parse(claims.bytes())!,
+        kind: owned("account"),
+        issuer: owned(""),
+        subject: owned(""),
+        name: owned(""),
+        issuedAt: 0,
+        expires: expires,
+        notBefore: notBefore,
+    };
+    var w = JsonWriter.compact();
+    w.beginObject()!;
+    writeAccountIssues(mut w, borrow j, now)!;
+    w.endObject()!;
+    let out = w.finish()!;
+    return owned(StringView.fromUtf8(out.view()) ?? "");
+}
+
+@test
+fn accountIssuesThatDoNotBlock() -> Result<void, TestFailure> {
+    Check.equalText("{}", issuesAt("{\"nats\":{}}", 10, 5, 10).view())?;
+    Check.equalText(
+        "{\"validation_result_jwt\":[{\"description\":\"claim is expired\",\"blocking\":false,\"time_check\":true}]}",
+        issuesAt("{\"nats\":{}}", 10, 0, 11).view(),
+    )?;
+    let early = issuesAt("{\"nats\":{\"imports\":[{\"to\":\"a\"},{\"subject\":\"b\"}]}}", 0, 5, 4);
+    Check.equalText(
+        "{\"validation_result_jwt\":[{\"description\":\"claim is not yet valid\",\"blocking\":false,\"time_check\":true},{\"description\":\"the field to has been deprecated (use LocalSubject instead)\",\"blocking\":false,\"time_check\":false}]}",
+        early.view(),
+    )?;
+    return Ok();
+}
+
+@test
+fn connzJwtFields() -> Result<void, TestFailure> {
+    // A closed connection has its user's name and tags without auth, its account's tag with it; an open one only with
+    // auth. A JWT that does not decode is shown as it is.
+    var i = info();
+    for (tag in ["$G", "Acme"]) {
+        i.accountDocs.push(AccountDoc {
+            token: owned(""),
+            issuer: owned(""),
+            nameTag: owned(tag),
+            tags: Vector<String>.create(),
+            expires: 0,
+            revokedKeys: Vector<String>.create(),
+            revokedAt: Vector<i64>.create(),
+        })!;
+    }
+    var s = snapshot();
+    s.closed[0].userName = owned("bob's");
+    s.closed[0].userTags.push(owned("t:1"))!;
+    s.closed[0].jwt = owned("abc");
+    s.connections[0].jwt = owned("def");
+    let none: SubsReport? = null;
+    let cases: [StringView; 6] = [
+        "state=closed&cid=7", "abc bob's 1", "state=closed&cid=7&auth=1", "abc Acme 1", "cid=4&auth=1", "def Acme 0",
+    ];
+    var k: usize = 0;
+    while (k < cases.length) {
+        let q = connzQuery(cases[k])!;
+        let body = connzJson(borrow i, borrow s, 10000, borrow q, borrow none)!;
+        let doc = Json.parse(body.view())!;
+        let c = doc.pointer("/connections/0") ?? { return Err(TestFailure.create("no connection")); };
+        var got = String.create();
+        for (key in ["jwt", "name_tag"]) {
+            got.append(match (c.get(key)) {
+                Some(v) => v.asStr() ?? "",
+                null => "-",
+            })!;
+            got.append(" ")!;
+        }
+        got.appendNumber(match (c.get("tags")) {
+            Some(v) => v.length() as u64,
+            null => 0u64,
+        })!;
+        Check.equalText(cases[k + 1], got.view())?;
+        k += 2;
+    }
+    let open = connzQuery("cid=4")!;
+    let plain = connzJson(borrow i, borrow s, 10000, borrow open, borrow none)!;
+    Check.isTrue(!(StringView.fromUtf8(plain.view()) ?? "").contains("name_tag"), "no auth, no name_tag")?;
+    return Ok();
 }

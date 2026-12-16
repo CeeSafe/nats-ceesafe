@@ -13,12 +13,12 @@
 // - **Subscription counts.** /varz "subscriptions" counts clients' subscriptions only; nats-server's also counts its
 //   system account's internal ones.
 // - **Times are all UTC** (…Z). nats-server writes /connz's start and last_activity in the server's local zone.
-//   With auth it gives authorized_user, account and issuer_key, not the jwt, name_tag or tags.
 // - **HTTP:** one request per connection (Connection: close), GET only, 8 KiB of request at most.
 
 import ceetls_tls.TlsConfig;
 import ceetls_tls.TlsStream;
 import json.Json;
+import json.JsonValue;
 import json.JsonWriter;
 import json.JsonWriteError;
 
@@ -202,6 +202,8 @@ public struct MonitorInfo {
     public accountNames: Vector<String>;
     /// The accounts a reload removed: still named for their closed connections, but not there to ask for.
     public accountsGone: Vector<bool>;
+    /// Their JWTs, name tags and tags.
+    public accountDocs: Vector<AccountDoc>;
     public links: Imports;
     /// The accounts' subject mappings, for /accountz.
     public mappings: SubjectMappings;
@@ -393,6 +395,7 @@ public fn monitorInfoWithAccounts(old: borrow MonitorInfo, auth: borrow AuthConf
         certNotAfter: old.certNotAfter,
         accountNames: names,
         accountsGone: gone,
+        accountDocs: accountDocs(auth)?,
         links: auth.imports.copy()?,
         mappings: SubjectMappings.compile(borrow auth.mappings, borrow auth.accounts),
         systemAccount: system,
@@ -1190,8 +1193,30 @@ public fn connzJson(
             }
         }
         // saveClosedClient keeps the issuer whatever auth asks.
-        if ((q.auth || closed) && c.issuerKey.view().length() > 0) {
-            textField(mut w, "issuer_key", c.issuerKey.view())?;
+        if (q.auth || closed) {
+            // A closed connection's JWT was looked at when it closed.
+            if (closed) {
+                if (c.jwt.view().length() > 0) {
+                    textField(mut w, "jwt", c.jwt.view())?;
+                }
+            } else {
+                let jwt = withoutBearer(c.jwt.view().bytes());
+                if (jwt.view().length() > 0) {
+                    textField(mut w, "jwt", jwt.view())?;
+                }
+            }
+            if (c.issuerKey.view().length() > 0) {
+                textField(mut w, "issuer_key", c.issuerKey.view())?;
+            }
+            // The account's tag; a closed connection's is its user's name, unless auth asks and its account is not $G.
+            let byAccount = q.auth && (!closed || (accountName != "$G" && !isGoneAt(
+                borrow info.accountsGone, c.account as usize,
+            )));
+            let tag = if (byAccount) nameTagAt(info, c.account as usize) else c.userName.view();
+            if (tag.length() > 0) {
+                textField(mut w, "name_tag", tag)?;
+            }
+            tagList(mut w, borrow c.userTags)?;
         }
         if (c.mqttClient.view().length() > 0) {
             textField(mut w, "mqtt_client", c.mqttClient.view())?;
@@ -1208,6 +1233,25 @@ public fn connzJson(
     w.endArray()?;
     w.endObject()?;
     return w.finish();
+}
+
+/// getNameTag: the account JWT's name, or the account's.
+fn nameTagAt(info: borrow MonitorInfo, a: usize) -> StringView =>
+    if (a < info.accountDocs.length) info.accountDocs[a].nameTag.view()
+        else if (a < info.accountNames.length) info.accountNames[a].view()
+        else "";
+
+/// tags (omitempty).
+fn tagList(w: borrow mut JsonWriter, tags: borrow Vector<String>) -> Result<void, JsonWriteError> {
+    if (tags.length == 0) {
+        return Ok();
+    }
+    w.key("tags")?;
+    w.beginArray()?;
+    for (i in 0..tags.length) {
+        w.string(tags[i].view())?;
+    }
+    return w.endArray();
 }
 
 /// Connz's filters: the account, the cid, the user and the MQTT client.
@@ -1472,7 +1516,7 @@ public fn accountzJson(
         return w.finish();
     }
     w.key("account_detail")?;
-    writeAccountDetail(mut w, info, r, account)?;
+    writeAccountDetail(mut w, info, r, account, nowNs)?;
     w.endObject()?;
     return w.finish();
 }
@@ -1482,9 +1526,10 @@ public fn accountDetailJson(
     info: borrow MonitorInfo,
     r: borrow SubsReport,
     account: StringView,
+    nowNs: u64,
 ) -> Result<Vector<u8>, JsonWriteError> {
     var w = JsonWriter.compact();
-    writeAccountDetail(mut w, info, r, account)?;
+    writeAccountDetail(mut w, info, r, account, nowNs)?;
     return w.finish();
 }
 
@@ -1493,8 +1538,23 @@ fn writeAccountDetail(
     info: borrow MonitorInfo,
     r: borrow SubsReport,
     account: StringView,
+    nowNs: u64,
 ) -> Result<void, JsonWriteError> {
     let a = accountPlace(info, account) ?? 0;
+    let now = truncate<i64>(nowNs / NS_PER_SECOND);
+    // The account's JWT, decoded.
+    var claims: Jwt? = null;
+    var expires: i64 = 0;
+    if ((a as usize) < info.accountDocs.length) {
+        let doc = borrow info.accountDocs[a as usize];
+        expires = doc.expires;
+        if (doc.token.view().length() > 0) {
+            claims = match (decodeJwt(doc.token.view().bytes())) {
+                Ok(j) => j,
+                Err(_) => null,
+            };
+        }
+    }
     let space = borrow r.spaces[a as usize];
     w.beginObject()?;
     textField(mut w, "account_name", account)?;
@@ -1504,12 +1564,12 @@ fn writeAccountDetail(
         w.bool(true)?;
     }
     w.key("expired")?;
-    w.bool(false)?;
+    w.bool(expires > 0 && now >= expires)?;
     w.key("complete")?;
     w.bool(true)?;
     w.key("jetstream_enabled")?;
-    w.bool(false)?;
-    field(mut w, "leafnode_connections", 0)?;
+    w.bool(space.jetstream)?;
+    field(mut w, "leafnode_connections", space.leafs)?;
     field(mut w, "client_connections", space.clients)?;
     field(mut w, "subscriptions", space.subscriptions)?;
     info.mappings.writeAccountz(a, w)?;
@@ -1533,10 +1593,20 @@ fn writeAccountDetail(
                 w.beginObject()?;
                 textField(mut w, "subject", e.subject.view())?;
                 textField(mut w, "type", if (e.service) "service" else "stream")?;
+                let claimed = exportClaim(borrow claims, e);
+                match (claimed) {
+                    Some(x) => {
+                        if (claimFlag(x, "token_req")) {
+                            w.key("token_req")?;
+                            w.bool(true)?;
+                        }
+                    }
+                    null => {}
+                }
                 if (e.service) {
                     textField(mut w, "response_type", match (e.responseType) {
                         ResponseType.Singleton => "Singleton",
-                        ResponseType.Stream => "Stream",
+                        ResponseType.Stream => "Streamed",
                         ResponseType.Chunked => "Chunked",
                     })?;
                 }
@@ -1548,6 +1618,33 @@ fn writeAccountDetail(
                         w.string(e.accounts[k].view())?;
                     }
                     w.endArray()?;
+                }
+                // A stream export anyone may import has no exportAuth to hold them.
+                let guarded = e.service || match (claimed) {
+                    Some(x) => claimFlag(x, "token_req") || claimInt(x, "account_token_position") > 0,
+                    null => false,
+                };
+                match (if (guarded) claimed else null) {
+                    Some(x) => {
+                        match (x.get("revocations")) {
+                            Some(list) => {
+                                match (list.asObject()) {
+                                    Some(o) => {
+                                        var keys = Vector<String>.create();
+                                        var times = Vector<i64>.create();
+                                        for (k in 0..o.length()) {
+                                            listed(keys.push(copyText(o.keyAt(k))))?;
+                                            listed(times.push(o.valueAt(k).asI64() ?? 0))?;
+                                        }
+                                        revokedTimes(mut w, "revoked_activations", borrow keys, borrow times)?;
+                                    }
+                                    null => {}
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
                 }
                 w.endObject()?;
             }
@@ -1599,13 +1696,88 @@ fn writeAccountDetail(
         }
         w.endArray()?;
     }
-    textField(mut w, "name_tag", account)?;
+    if ((a as usize) < info.accountDocs.length) {
+        let doc = borrow info.accountDocs[a as usize];
+        if (doc.token.view().length() > 0) {
+            textField(mut w, "jwt", doc.token.view())?;
+            textField(mut w, "issuer_key", doc.issuer.view())?;
+        }
+    }
+    textField(mut w, "name_tag", nameTagAt(info, a as usize))?;
+    if ((a as usize) < info.accountDocs.length) {
+        let doc = borrow info.accountDocs[a as usize];
+        tagList(mut w, borrow doc.tags)?;
+        match (borrow claims) {
+            Some(j) => {
+                w.key("decoded_jwt")?;
+                writeAccountClaims(mut w, borrow j.claims)?;
+                writeAccountIssues(mut w, j, now)?;
+            }
+            null => {}
+        }
+        revokedTimes(mut w, "revoked_user", borrow doc.revokedKeys, borrow doc.revokedAt)?;
+    }
     w.key("sublist_stats")?;
     w.beginObject()?;
     sublistStats(mut w, space.subscriptions, space.inserts, space.removes, space.matches)?;
     w.endObject()?;
     w.endObject()?;
     return Ok();
+}
+
+/// The claim an export came from, for a JWT account's.
+fn exportClaim(claims: borrow Jwt?, e: borrow ExportInfo) -> (borrow(claims) JsonValue)? {
+    match (claims) {
+        Some(j) => {
+            match (j.claims.pointer("/nats/exports")) {
+                Some(list) => {
+                    for (i in 0..list.length()) {
+                        match (list.at(i)) {
+                            Some(x) => {
+                                if (claimText(x, CK_SUBJECT) == e.subject.view() &&
+                                    (claimText(x, CK_TYPE) == "service") == e.service) {
+                                    return Some(x);
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return null;
+}
+
+/// collectRevocations (omitempty): the revoked keys in order, each with its time in the local zone (time.Unix).
+fn revokedTimes(
+    w: borrow mut JsonWriter,
+    key: StringView,
+    keys: borrow Vector<String>,
+    times: borrow Vector<i64>,
+) -> Result<void, JsonWriteError> {
+    if (keys.length == 0) {
+        return Ok();
+    }
+    var order = Vector<usize>.create();
+    for (i in 0..keys.length) {
+        listed(order.push(i))?;
+        var k = order.length - 1;
+        while (k > 0 && bytesBefore(keys[order[k]].view().bytes(), keys[order[k - 1]].view().bytes())) {
+            order.swap(k - 1, k);
+            k -= 1;
+        }
+    }
+    w.key(key)?;
+    w.beginObject()?;
+    for (i in order.view()) {
+        w.key(keys[i].view())?;
+        let seconds = if (times[i] < 0) 0 else truncate<u64>(times[i]);
+        w.string(formatLocalTime(seconds * NS_PER_SECOND).view())?;
+    }
+    return w.endObject();
 }
 
 fn importFlags(w: borrow mut JsonWriter, share: bool) -> Result<void, JsonWriteError> {
@@ -2176,13 +2348,14 @@ async fn snapshotOf(
     commands: borrow Channel<Batch>,
     withSubjects: bool,
     withClosed: bool,
+    withAuth: bool,
 ) -> Result<Snapshot, ServeError> {
     let reply = match (Channel<Snapshot>.create(1)) {
         Ok(c) => c,
         Err(_) => { return Err(ServeError.NoMemory); }
     };
     var cmds = Vector<Cmd>.create();
-    match (cmds.push(Cmd.Stats(reply.clone(), withSubjects, withClosed))) {
+    match (cmds.push(Cmd.Stats(reply.clone(), withSubjects, withClosed, withAuth))) {
         Ok() => {}
         Err(_) => { return Err(ServeError.NoMemory); }
     }
@@ -2322,7 +2495,7 @@ async fn serveRequest(
     } else if (path == "/healthz") {
         response("200 OK", "application/json", "{\"status\":\"ok\"}".bytes())
     } else if (path == "/varz") {
-        let s = await snapshotOf(borrow commands, false, false)?;
+        let s = await snapshotOf(borrow commands, false, false, false)?;
         match (varzJson(info.get(), borrow s, now, true)) {
             Ok(body) => response("200 OK", "application/json", body.view()),
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -2330,7 +2503,7 @@ async fn serveRequest(
     } else if (path == "/connz") {
         match (connzQuery(query)) {
             Ok(q) => {
-                let s = await snapshotOf(borrow commands, q.subs, q.state != CONNZ_OPEN)?;
+                let s = await snapshotOf(borrow commands, q.subs, q.state != CONNZ_OPEN, q.auth)?;
                 let detail: SubsReport? = if (q.subsDetail) await subsOf(borrow commands, true)? else null;
                 match (connzJson(info.get(), borrow s, now, borrow q, borrow detail)) {
                     Ok(body) => response("200 OK", "application/json", body.view()),
