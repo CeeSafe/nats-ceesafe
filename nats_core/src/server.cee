@@ -1777,7 +1777,7 @@ async fn handle(
                     Some(c) => {
                         calloutAccount = authAccountIndex(auth, c.account.view());
                         let account = configuredAccount(auth, borrow configured);
-                        let userId = configuredUserId(auth, borrow configured, user, nkey, token);
+                        let userId = configuredUserId(auth, borrow configured, user);
                         authUser = isAuthUser(c, userId.view());
                         if (!untrusted && calloutApplies(c, auth, account, userId.view())) {
                             let _ = connected.trySend(AUTH_TIMER_OFF);
@@ -1813,7 +1813,10 @@ async fn handle(
                 var afterDelsub = String.create();
                 // Where the auth error event goes: the client's account ($G, where it starts), or the callout's
                 // (none when that account is not there).
-                var eventAccount: u32 = 0;
+                // With a callout that is its account, also for a client that was not sent to it. Its reason is then the
+                // callout's word, empty when none came.
+                var eventAccount: u32 = if (auth.callout.isSome()) calloutAccount ?? NO_SYSTEM else 0;
+                var refusedWhy: String? = null;
                 var who = configured;
                 // setProxyAuthError: the reason is logged at debug level, and is why the connection closes; a
                 // signature no trusted proxy made is refused before the account's auth error event is set up.
@@ -1839,7 +1842,7 @@ async fn handle(
                             Some(l) => { await connLine(borrow shared.logger, clog, "[ERR] ", l.view().bytes()); }
                             null => {}
                         }
-                        eventAccount = calloutAccount ?? NO_SYSTEM;
+                        refusedWhy = copyText(text.view());
                         if (text.view() == PROXY_REQUIRED_TEXT) {
                             refusal = CLOSED_PROXY_REQUIRED;
                         }
@@ -1854,7 +1857,7 @@ async fn handle(
                     }
                     CalloutOutcome.TimedOut(text, delsub) => {
                         who = Identity.Denied;
-                        eventAccount = calloutAccount ?? NO_SYSTEM;
+                        refusedWhy = String.create();
                         await serverLine(borrow shared.logger, "[DBG] ", text.view());
                         await logIfAny(borrow shared.logger, delsub.view());
                     }
@@ -1913,6 +1916,8 @@ async fn handle(
                                     accountConnections: -1,
                                     protocol: o.protocol,
                                     byCallout: false,
+                                    refusedWhy: refusedWhy,
+                                    mqttClient: if (session.mqtt) copyText(o.mqttClient.view()) else String.create(),
                                     proxyKey: copyText(session.proxyKey.view()),
                                 },
                             ),
@@ -2110,6 +2115,8 @@ async fn handle(
                 accountConnections: session.accountConnLimit,
                 protocol: o.protocol,
                 byCallout: session.byCallout,
+                refusedWhy: null,
+                mqttClient: String.create(),
                 proxyKey: copyText(session.proxyKey.view()),
             };
             queueCmd(session, Cmd.Options(session.id, connOptions))?;
@@ -4883,6 +4890,8 @@ public struct Server {
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
         }
+        var systemJetStream = false;
+        var globalJetStream = false;
         let jsSettings = match (jsAccountSettings(
             borrow jsNames,
             borrow options.jetstream.accounts,
@@ -4894,6 +4903,18 @@ public struct Server {
             Ok(s) => s,
             Err(_) => { return Err(ServeError.NoMemory); }
         };
+        // The system account may not have JetStream (refused below, where nats-server does). $G gets it here by default,
+        // which nats-server does after that check.
+        let system = options.auth.system as usize;
+        systemJetStream = options.jetstream.enabled && system < jsSettings.on.length && jsSettings.on[system];
+        if (systemJetStream && system == 0) {
+            var listed = false;
+            for (k in 0..options.jetstream.accounts.length) {
+                listed = listed || options.jetstream.accounts[k].view() == "$G";
+            }
+            globalJetStream = !listed;
+            systemJetStream = listed;
+        }
         var jetStream = match (JetStream.create(
             borrow jsNames,
             borrow jsSettings,
@@ -5074,6 +5095,17 @@ public struct Server {
             let _ = line.append(options.resolverDirShown.view());
             let _ = line.append("\n");
             await log(borrow shared.get().logger, line.view());
+        }
+        if (systemJetStream) {
+            await log(borrow shared.get().logger, "[FTL] Not allowed to enable JetStream on the system account\n");
+            Process.exit(1);
+        }
+        if (globalJetStream) {
+            await log(
+                borrow shared.get().logger,
+                "[FTL] Can't start JetStream: jetstream can not be enabled on the system account\n",
+            );
+            Process.exit(1);
         }
         var accountNames = Vector<String>.create();
         for (i in 0..options.auth.accounts.length) {
@@ -7075,8 +7107,6 @@ fn configuredUserId(
     auth: borrow AuthConfig,
     who: borrow Identity,
     user: Slice<u8>,
-    nkey: Slice<u8>,
-    token: Slice<u8>,
 ) -> String {
     match (who) {
         Identity.ListedUser(i) => {
@@ -7086,12 +7116,12 @@ fn configuredUserId(
         Identity.JwtUser(_) => { return String.create(); }
         _ => {}
     }
-    let _ = nkey;
     let name = StringView.fromUtf8(user) ?? "";
-    if (name.length() == 0 || token.length > 0) {
+    if (name.length() == 0) {
         return String.create();
     }
-    if (auth.user.view() == name) {
+    // The server's own token (not the client's: an MQTT client's password is one too) rules out the single user.
+    if (auth.token.view().length() == 0 && auth.user.view() == name) {
         return copyText(name);
     }
     for (i in 0..auth.users.length) {
@@ -7143,7 +7173,7 @@ async fn runCallout(
         rawUser: copyText(rawUser),
         kind: copyText(if (from.leaf) "Leafnode" else "Client"),
         clientType: copyText(from.clientType),
-        mqttId: String.create(),
+        mqttId: if (from.clientType == "mqtt") copyText(o.mqttClient.view()) else String.create(),
         nonce: if (o.sig.view().length() > 0) copyText(StringView.fromUtf8(nonce) ?? "") else String.create(),
         jwt: copyText(o.jwt.view()),
         nkey: copyText(o.nkey.view()),

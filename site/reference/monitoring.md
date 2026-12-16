@@ -127,7 +127,7 @@ Published in the system account:
 |---|---|
 | `$SYS.ACCOUNT.<account>.CONNECT` | client connected |
 | `$SYS.ACCOUNT.<account>.DISCONNECT` | client disconnected |
-| `$SYS.SERVER.<server id>.CLIENT.AUTH.ERR` | authentication failed |
+| `$SYS.SERVER.<server id>.CLIENT.AUTH.ERR` | authentication failed, for clients and leaf nodes |
 | `$SYS.ACCOUNT.<account>.SERVER.CONNS`, `$SYS.SERVER.ACCOUNT.<account>.CONNS` | account connection counts |
 | `$SYS.SERVER.<server id>.STATSZ` | periodic server statistics |
 | `$SYS.SERVER.<server id>.SHUTDOWN` | server stopping |

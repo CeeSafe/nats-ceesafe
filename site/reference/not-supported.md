@@ -27,6 +27,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
+| IPv6 connections to a listener on `0.0.0.0` (the default), or to the leaf node listener on `::` | Not done: those listeners take IPv4 only. A machine's public IPv6 address is still advertised to gateways and leaf nodes; set `advertise` to an IPv4 address there |
 | any key the server does not know, such as `ocsp` | Refused: `unknown field "ocsp"` |
 | the subject match cache | Not done. `/subsz` reports its fields as 0. |
 
@@ -58,7 +59,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
 | claims requests with the MEMORY resolver | Not served |
 | account JWTs with external authorization (auth callout) | Refused (MEMORY resolver); with the directory resolver the account cannot be used and its claims update fails |
-| a system account JWT with JetStream limits | Accepted; nats-server does not start with one |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
 | after a claims update: a connected client's payload and subscription limits, and a changed account expiry | Not done: they stay as they were until the client reconnects |
 
@@ -152,7 +152,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Item | Status |
 |---|---|
 | debug and trace lines for routes, gateways and leaf node connections | Not done |
-| the `$SYS.SERVER.<id>.CLIENT.AUTH.ERR` and `$SYS.ACCOUNT.CLIENT.AUTH.ERR` events for a refused leaf node | Not sent; the log and `/connz?state=closed` have the refusal |
 | a `ZONEINFO` that names a zip file, for a user JWT's `times_location` | Not read: the zone is looked up in the system's directories |
 | MQTT packet tracing | Not done |
 | MQTT connection log lines | Not done |

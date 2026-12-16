@@ -475,6 +475,11 @@ public struct ConnOptions {
     protocol: i64;
     /// The auth callout authorized it (the authCallout flag): a reload keeps it without checking it again.
     byCallout: bool;
+    /// A refused client's: what the auth callout said, its account auth error event's reason (empty: no answer). Null:
+    /// the reason it closes.
+    refusedWhy: String?;
+    /// A refused MQTT client's id.
+    mqttClient: String;
     /// The trusted proxy it came through (c.proxyKey), empty if none.
     proxyKey: String;
 }
@@ -811,6 +816,15 @@ public const GUARD_ALL: u8 = 2;
 public fn leafGuarded(guard: u8, subject: Slice<u8>) -> bool => (guard != GUARD_NONE &&
     subject == "$SYS.REQ.USER.AUTH".bytes()) || (guard == GUARD_ALL && subject.startsWith("$SYS._INBOX.".bytes()));
 
+/// The auth error events of a leaf node that was refused: the JWT of its CONNECT (in operator mode), whether the server's
+/// event goes out (authViolation), and the account event's account (NO_SYSTEM: none) and reason.
+public struct LeafRefusedEvents {
+    public jwt: String;
+    public server: bool;
+    public account: u32;
+    public why: String;
+}
+
 public enum Cmd {
     /// The connection's next publish is traced (initMsgTrace's ingress), or was refused with this ingress error.
     TraceNext(u64, TraceStart),
@@ -915,6 +929,8 @@ public enum Cmd {
     Finished(u64),
     /// A CONNECT refused: its name, lang, version and RTT, which the disconnect event reports
     Refused(u64, ConnOptions),
+    /// A leaf node that was refused before the router had it: its closed record, and its events.
+    LeafRefused(ConnInfo, LeafRefusedEvents),
     /// A connection that ended before it registered (its TLS handshake failed): its record for /connz's closed
     /// ring, as saveClosedClient keeps one for every client and leaf created (`unregisteredInfo`).
     Unregistered(ConnInfo),
@@ -1032,6 +1048,7 @@ struct Conn {
     /// The account a refused client's auth error event goes to: its own ($G), or an auth callout's (NO_SYSTEM: a
     /// connected client's own account, else none).
     eventAccount: u32;
+    refusedWhy: String?;
     /// A route to another server of the cluster (its sids are the remote interest it sent), and that server.
     route: bool;
     peer: RoutePeer?;
@@ -5490,7 +5507,7 @@ public struct Router {
         }
         match (stopNs) {
             Some(stop) => {
-                if (c.rttNs > 0) {
+                if (c.rttNs > 0 && !c.mqtt) {
                     jsonKey(mut out, "rtt", false)?;
                     jsonNumber(mut out, c.rttNs)?;
                 }
@@ -5514,8 +5531,17 @@ public struct Router {
         }
         jsonKey(mut out, "name_tag", false)?;
         jsonText(mut out, this.tagOf(c.account))?;
-        out.extend(",\"kind\":\"Client\",\"client_type\":\"nats\"}".bytes())?;
-        return Ok();
+        jsonKey(mut out, "kind", false)?;
+        jsonText(mut out, if (c.leaf) "Leafnode".bytes() else "Client".bytes())?;
+        if (!c.leaf) {
+            jsonKey(mut out, "client_type", false)?;
+            jsonText(mut out, if (c.mqtt) "mqtt".bytes() else if (c.ws) "websocket".bytes() else "nats".bytes())?;
+        }
+        if (c.mqttClient.length > 0) {
+            jsonKey(mut out, "client_id", false)?;
+            jsonText(mut out, c.mqttClient.view())?;
+        }
+        return out.push(125u8);
     }
 
     /// A JetStream API request's requester, as nats-server's import of $JS.API.> (shared) puts it in a
@@ -5718,6 +5744,80 @@ public struct Router {
         return this.systemPublish(subject.view(), body);
     }
 
+    /// The auth error events of a leaf node that never got in (sendAuthErrorEvent, sendAccountAuthErrorEvent): it is in no
+    /// account, and did nothing. The account's is held until the leaf's closing line.
+    fn leafRefusedEvents(
+        borrow mut this,
+        info: borrow ConnInfo,
+        events: borrow LeafRefusedEvents,
+    ) -> Result<void, RouterError> {
+        if (this.system == NO_SYSTEM) {
+            return Ok();
+        }
+        if (events.server) {
+            let body = this.leafRefusedBody(info, events, "N/A", info.reason.view());
+            var subject = Vector<u8>.create();
+            let ok = subject.extend("$SYS.SERVER.".bytes()).isOk() && match (borrow this.sysInfo) {
+                Some(s) => subject.extend(s.id.view().bytes()).isOk(),
+                null => true,
+            } && subject.extend(".CLIENT.AUTH.ERR".bytes()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.systemPublish(subject.view(), body ?? { return Err(RouterError.NoMemory); })?;
+        }
+        if ((events.account as usize) >= this.names.length) {
+            return Ok();
+        }
+        let name = copyText(this.names[events.account as usize].view());
+        let body = this.leafRefusedBody(info, events, name.view(), events.why.view());
+        var subject = Vector<u8>.create();
+        if (!subject.extend("$SYS.ACCOUNT.CLIENT.AUTH.ERR".bytes()).isOk() ||
+            !this.heldEvents.push(HeldEvent {
+                conn: info.cid,
+                subject: subject,
+                body: body ?? { return Err(RouterError.NoMemory); },
+                account: events.account,
+            }).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// One of them; null when an allocation fails.
+    fn leafRefusedBody(
+        borrow mut this,
+        info: borrow ConnInfo,
+        events: borrow LeafRefusedEvents,
+        account: StringView,
+        why: StringView,
+    ) -> Vector<u8>? {
+        var body = Vector<u8>.create();
+        var ok = this.eventHead(mut body, "io.nats.server.advisory.v1.client_disconnect", true).isOk() &&
+            body.extend(",\"client\":{\"start\":".bytes()).isOk() &&
+            jsonText(mut body, zoneTime(info.startNs, true).view().bytes()).isOk() &&
+            jsonKey(mut body, "host", false).isOk() && jsonText(mut body, info.ip.view().bytes()).isOk() &&
+            jsonKey(mut body, "id", false).isOk() && jsonNumber(mut body, info.cid).isOk() &&
+            jsonKey(mut body, "acc", false).isOk() && jsonText(mut body, account.bytes()).isOk();
+        let keys = ["user", "name", "ver"];
+        let texts = [info.user.view(), info.name.view(), info.version.view()];
+        for (i in 0..keys.length) {
+            if (texts[i].length() > 0) {
+                ok = ok && jsonKey(mut body, keys[i], false).isOk() && jsonText(mut body, texts[i].bytes()).isOk();
+            }
+        }
+        ok = ok && jsonKey(mut body, "stop", false).isOk() &&
+            jsonText(mut body, zoneTime(info.stopNs, true).view().bytes()).isOk();
+        if (events.jwt.view().length() > 0) {
+            ok = ok && jsonKey(mut body, "jwt", false).isOk() && jsonText(mut body, events.jwt.view().bytes()).isOk();
+        }
+        ok = ok && body.extend(",\"kind\":\"Leafnode\"},\"sent\":".bytes()).isOk() &&
+            dataStats(mut body, 0, 0, false).isOk() && body.extend(",\"received\":".bytes()).isOk() &&
+            dataStats(mut body, 0, 0, false).isOk() && body.extend(",\"reason\":".bytes()).isOk() &&
+            jsonText(mut body, why.bytes()).isOk() && body.push(125u8).isOk();
+        return if (ok) Some(body) else null;
+    }
+
     /// sendAccountAuthErrorEvent: $SYS.ACCOUNT.CLIENT.AUTH.ERR in the client's account (an auth callout's account
     /// when the callout refused it), traced as the account's internal client.
     fn accountAuthErrorEvent(
@@ -5760,7 +5860,10 @@ public struct Router {
             body.extend(",\"sent\":".bytes()).isOk() && dataStats(mut body, c.inMsgs, c.inBytes, false).isOk() &&
             body.extend(",\"received\":".bytes()).isOk() && dataStats(mut body, c.outMsgs, c.outBytes, false).isOk() &&
             body.extend(",\"reason\":".bytes()).isOk() &&
-            jsonText(mut body, closedText(why).bytes()).isOk() && body.push(125u8).isOk();
+            jsonText(mut body, match (borrow c.refusedWhy) {
+                Some(text) => text.view().bytes(),
+                null => closedText(why).bytes(),
+            }).isOk() && body.push(125u8).isOk();
         var subject = Vector<u8>.create();
         if (!made || !subject.extend("$SYS.ACCOUNT.CLIENT.AUTH.ERR".bytes()).isOk()) {
             return Err(RouterError.NoMemory);
@@ -7442,6 +7545,7 @@ public struct Router {
                     byCallout: false,
                     proxyKey: String.create(),
                     eventAccount: NO_SYSTEM,
+                    refusedWhy: null,
                     route: false,
                     peer: null,
                     poolIdx: 0,
@@ -7605,6 +7709,10 @@ public struct Router {
                 this.reloadGone(id)?;
             }
             Cmd.Unregistered(info) => { this.keepClosedRecord(info); }
+            Cmd.LeafRefused(info, events) => {
+                this.leafRefusedEvents(borrow info, borrow events)?;
+                this.keepClosedRecord(info);
+            }
             Cmd.Refused(id, o) => {
                 match (this.conns.getMut(borrow id)) {
                     Some(c) => {
@@ -7614,6 +7722,11 @@ public struct Router {
                         c.rttNs = o.rttNs;
                         c.refusedJwt = o.credentials.jwt;
                         c.eventAccount = o.account;
+                        c.refusedWhy = o.refusedWhy;
+                        c.mqttClient.clear();
+                        if (!c.mqttClient.extend(o.mqttClient.view().bytes()).isOk()) {
+                            return Err(RouterError.NoMemory);
+                        }
                         c.proxyKey = o.proxyKey;
                     }
                     null => {}

@@ -114,6 +114,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **JWT exports in `/accountz`** are listed without their token settings.
 - **A cluster name adopted after start** (from peers) is not in the events' server object; the name configured, or
   made up at start, is.
+- **An MQTT client the auth callout refuses** has one `$SYS.SERVER.<id>.CLIENT.AUTH.ERR` event. nats-server sends it
+  twice, and logs the error twice: once for the callout's answer and once for the CONNECT.
 - **The index page** (`/`, or the base path) links to the endpoints nats-ceesafe serves, with nats-ceesafe's name
   and source. It has no NATS logo, and no links to `/accstatz` or `/debug/vars`, which are not served.
 - **An unreachable route** is dialed once per attempt. With a system account, nats-server also dials that

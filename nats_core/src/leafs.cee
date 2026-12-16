@@ -777,6 +777,10 @@ struct LeafRefusal {
     reason: u8;
     /// Server lines that follow the closing line.
     late: String;
+    /// Its account auth error event's account (an auth callout's; NO_SYSTEM: no event), and the callout's word, if it was
+    /// asked (empty: it did not answer).
+    eventAccount: u32;
+    why: String?;
 }
 
 fn grantOf(account: u32?) -> LeafGrant? => match (account) {
@@ -1052,8 +1056,9 @@ async fn leafAccount(
     match (borrow auth.callout) {
         Some(c) => {
             guarded = authAccountIndex(auth, c.account.view()) ?? NO_SYSTEM;
+            refusal.eventAccount = guarded;
             let userId = configuredUserId(
-                auth, borrow decided, user.view().bytes(), nkey.view().bytes(), token.view().bytes(),
+                auth, borrow decided, user.view().bytes(),
             );
             authUser = isAuthUser(c, userId.view());
             // processClientOrLeafAuthentication sends every leaf but an auth user to the callout: allowed_accounts is
@@ -1165,6 +1170,7 @@ async fn leafCallout(
                 Some(l) => { await linkLine(logger, "[ERR] ", address, tag, id, l.view()); }
                 null => {}
             }
+            refusal.why = copyText(text.view());
             if (text.view() == PROXY_REQUIRED_TEXT) {
                 refusal.reason = CLOSED_PROXY_REQUIRED;
             }
@@ -1180,6 +1186,7 @@ async fn leafCallout(
             }
         }
         Ok(CalloutOutcome.TimedOut(text, delsub)) => {
+            refusal.why = String.create();
             if (left < cfg.authTimeoutMs) {
                 refusal.reason = CLOSED_AUTH_TIMEOUT;
             } else {
@@ -1408,6 +1415,8 @@ async fn leafNotIn(
     reason: u8,
     connect: Slice<u8>,
     commands: borrow Channel<Batch>,
+    operator: bool,
+    refusal: borrow mut LeafRefusal,
 ) {
     let ip = hostOf(address);
     let port = match (address) {
@@ -1415,16 +1424,26 @@ async fn leafNotIn(
         Err(_) => 0u16,
     };
     var info = unregisteredInfo(id, ip.view(), port, startNs, false, true, reason);
+    var events = LeafRefusedEvents {
+        jwt: String.create(),
+        // authTimeout says nothing; authViolation does.
+        server: reason != CLOSED_AUTH_TIMEOUT,
+        account: refusal.eventAccount,
+        why: replace(mut refusal.why, null) ?? copyText(closedText(reason)),
+    };
     match (leafLogin(connect)) {
         Some(login) => {
             info.name = login.name;
             info.version = login.version;
             info.user = login.user;
+            if (operator) {
+                events.jwt = login.jwt;
+            }
         }
         null => {}
     }
     var cmds = Vector<Cmd>.create();
-    if (cmds.push(Cmd.Unregistered(info)).isOk()) {
+    if (cmds.push(Cmd.LeafRefused(info, events)).isOk()) {
         let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
     }
 }
@@ -1637,12 +1656,18 @@ async fn leafAccepted(
     if (!announced) {
         await linkLine(borrow here.get().logger, "[INF] ", borrow kept, tag, id, "Leafnode connection created ");
     }
+    let router = commands.clone();
     var end = linkEnd("");
     let ended = await leafAcceptedBody(
         handshakeWire, address, id, nonce, configured, thresholds, startNs, shared, commands, mut end, tag,
     );
     linkStopped(here.get(), mut end);
     await linkClosed(borrow here.get().logger, borrow kept, tag, id, "Leafnode", borrow end);
+    // Its held events leave now (a refused leaf's account auth error event).
+    var done = Vector<Cmd>.create();
+    if (done.push(Cmd.Finished(id)).isOk()) {
+        let _ = await router.sendAsync(Batch { from: 0, cmds: done });
+    }
     let _ = here.get().links.fetchSub(1);
     return ended;
 }
@@ -1670,6 +1695,13 @@ async fn leafAcceptedBody(
     // The compression mode settled on (with the leaf's INFO first), else its CONNECT's (processLeafnodeConnect).
     var settled = String.create();
     var rttNs: u64 = 0;
+    let operator = settingsOf(shared.get()).get().auth.operatorMode();
+    var refusal = LeafRefusal {
+        reason: CLOSED_AUTH_VIOLATION,
+        late: String.create(),
+        eventAccount: NO_SYSTEM,
+        why: null,
+    };
     var late = false;
     let left = leafAuthLeft(shared.get(), startNs);
     var connect = match (await leafReadLogin(mut wire, mut parser, mut input, mut ops, 0, left, mut late)) {
@@ -1714,7 +1746,16 @@ async fn leafAcceptedBody(
                 _ => {
                     if (late) {
                         await leafAuthTimedOut(mut wire, level, shared.get(), borrow address, tag, id, end);
-                        await leafNotIn(borrow address, id, startNs, CLOSED_AUTH_TIMEOUT, [], borrow commands);
+                        await leafNotIn(
+                            borrow address,
+                            id,
+                            startNs,
+                            CLOSED_AUTH_TIMEOUT,
+                            [],
+                            borrow commands,
+                            false,
+                            mut refusal,
+                        );
                     }
                     return Ok();
                 }
@@ -1723,12 +1764,20 @@ async fn leafAcceptedBody(
         null => {
             if (late) {
                 await leafAuthTimedOut(mut wire, level, shared.get(), borrow address, tag, id, end);
-                await leafNotIn(borrow address, id, startNs, CLOSED_AUTH_TIMEOUT, [], borrow commands);
+                await leafNotIn(
+                    borrow address,
+                    id,
+                    startNs,
+                    CLOSED_AUTH_TIMEOUT,
+                    [],
+                    borrow commands,
+                    false,
+                    mut refusal,
+                );
             }
             return Ok();
         }
     };
-    var refusal = LeafRefusal { reason: CLOSED_AUTH_VIOLATION, late: String.create() };
     var grant = match (await leafAccount(
         shared.get(),
         connect.view(),
@@ -1747,7 +1796,16 @@ async fn leafAcceptedBody(
             end.late = replace(mut refusal.late, String.create());
             if (refusal.reason == CLOSED_AUTH_TIMEOUT) {
                 await leafAuthTimedOut(mut wire, level, shared.get(), borrow address, tag, id, end);
-                await leafNotIn(borrow address, id, startNs, refusal.reason, connect.view(), borrow commands);
+                await leafNotIn(
+                    borrow address,
+                    id,
+                    startNs,
+                    refusal.reason,
+                    connect.view(),
+                    borrow commands,
+                    operator,
+                    mut refusal,
+                );
                 return Ok();
             }
             // authViolation: the error names the user, and the reason is why the leaf closes.
@@ -1762,7 +1820,16 @@ async fn leafAcceptedBody(
             };
             await linkLine(logger, "[ERR] ", borrow address, tag, id, StringView.fromUtf8(line.view()) ?? "");
             let _ = await routeSend(mut wire, level, "-ERR 'Authorization Violation'\r\n".bytes());
-            await leafNotIn(borrow address, id, startNs, refusal.reason, connect.view(), borrow commands);
+            await leafNotIn(
+                borrow address,
+                id,
+                startNs,
+                refusal.reason,
+                connect.view(),
+                borrow commands,
+                operator,
+                mut refusal,
+            );
             return Ok();
         }
     };

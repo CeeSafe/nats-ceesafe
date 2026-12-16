@@ -6006,6 +6006,39 @@ nats-server. Checked on macOS: 225 unit tests, plain and under the alloc sweep; 
 identical to 1.0.1's; conformance, 15 of 16 suite runs differing 0, one `tlsverify` case differing once and in none of 12
 repeats. CI passed on Linux and macOS. The published linux/amd64 image, run on Linux: none left, 20 with the 1.0.1 image.
 
+**Step 79 (2026-12-16): the events of refused logins, and JetStream on the system account.**
+
+**`AUTH.ERR` events.** A refused leaf node sends `$SYS.SERVER.<id>.CLIENT.AUTH.ERR`, and with an auth callout
+`$SYS.ACCOUNT.CLIENT.AUTH.ERR` in the callout's account (`Cmd.LeafRefused`); one that timed out sends no server event.
+After a callout the account event's reason is the callout's own text, empty when no answer came. `client_type` is
+`websocket` or `mqtt` for those clients (it was always `nats`), and MQTT has its `client_id` and no `rtt`, here and in the
+callout's request.
+
+**JetStream on the system account** stops the start, from an account block, an account JWT, or with `$G` as the system
+account, with nats-server's lines.
+
+**Found on the way: an auth user's failed login could go to the callout.** A client that named one of the callout's
+`auth_users`, with a wrong password and a token, was sent to the service, which then decided; nats-server refuses it
+itself. An MQTT client's password is a token too, so every such MQTT login was. The check read the client's token where
+nats-server reads the server's configured one.
+
+**The open reload case of `callout.py`** was the probe's: it did not wait for its service, and nats-server's own order of
+lines differs from run to run (2 of 4). It now waits, and compares that case's lines without their order.
+
+Checked against nats-server: new probes `autherr.py` (12 the same; the server event of a leaf node the service does not
+answer varies on nats-server and is left out) and `sysjs.py` (11 the same). `callout.py`: all 25 the
+same. As before: `leafcallout.py` (35 of 46), `jwtlimits.py` (89 of 97), `leafperms.py` (96), `conntypes.py` (15 of 16).
+`proxies.py` (1 or 2 of 25) and `leafnkey.py` (3 of 15) differ in the order of two log lines, which step 78's build does
+too, and in the spokes' dials to the machine's IPv6 address (below). The unit tests (322), plain and under the alloc
+sweep, check and fmt. Conformance: all 16 suite runs differing 0.
+
+Kept: one event where nats-server sends two for an MQTT client the callout refuses (differences.md).
+
+Open: **listeners on 0.0.0.0 take IPv4 only.** nats-server's take IPv6 too, and both advertise the machine's IPv6 address
+when it has a public one, so gateways and leaf nodes are sent to an address that refuses them (`linkauth.py`'s two gateway
+cases, on a machine with such an address). The leaf node listener refuses IPv6 with `::` as well. Not from this step: the
+build of step 78 does the same.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
