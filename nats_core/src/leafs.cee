@@ -445,12 +445,13 @@ fn leafInfoJson(
 struct LeafGrant {
     account: u32;
     permissions: Permissions?;
-    /// The user JWT it logged in with, empty for none.
+    /// The user JWT it logged in with, empty for none, and when that login ends (expirySignal).
     jwt: String;
+    expiry: u64;
 }
 
 fn grantOf(account: u32?) -> LeafGrant? => match (account) {
-    Some(a) => LeafGrant { account: a, permissions: null, jwt: String.create() },
+    Some(a) => LeafGrant { account: a, permissions: null, jwt: String.create(), expiry: 0 },
     null => null,
 };
 
@@ -637,8 +638,14 @@ fn leafAccount(shared: borrow Shared, connect: Slice<u8>, nonce: Slice<u8>) -> L
             account: auth.users[i].account,
             permissions: permissionsOf(auth, i),
             jwt: String.create(),
+            expiry: 0,
         },
-        Identity.JwtUser(g) => LeafGrant { account: g.account, permissions: g.permissions, jwt: jwt },
+        Identity.JwtUser(g) => LeafGrant {
+            account: g.account,
+            permissions: g.permissions,
+            jwt: jwt,
+            expiry: expirySignal(g.expires, g.accountExpires),
+        },
     };
 }
 
@@ -859,6 +866,7 @@ async fn leafAccepted(
     let account = grant.account;
     let userPerms = grant.permissions;
     let userJwt = grant.jwt;
+    let loginExpiry = grant.expiry;
     let settingsNow = settingsOf(shared.get());
     let now = settingsNow.get();
     let accountName = copyText(now.auth.accounts[account as usize].view());
@@ -982,6 +990,7 @@ async fn leafAccepted(
         acceptedPerms,
         userPerms,
         userJwt,
+        loginExpiry,
         leafCluster,
         isolated,
         jsRules.mapDomain,
@@ -991,6 +1000,23 @@ async fn leafAccepted(
 
 /// A leaf connection after its handshake, accepted or made: registered with the router like a connection, then as a
 /// leaf of its account (a spoke's when this server made it), then its operations until it ends.
+/// setExpiration's timer for a leaf node: the router ends the connection when its login ends. Never returns before that.
+async fn leafExpiry(expiry: u64, id: u64, commands: borrow Channel<Batch>) -> Result<bool, ServeError> {
+    if (expiry != 0) {
+        // Whole seconds from now, as nats-server counts them.
+        let left = (truncate<i64>(expiry & (ACCOUNT_EXPIRY - 1)) - Clock.now().seconds) * 1000;
+        if (left > 0) {
+            await Timer.sleep(truncate<u64>(left))?;
+        }
+        var cmds = Vector<Cmd>.create();
+        if (!cmds.push(Cmd.LeafExpired(id, (expiry & ACCOUNT_EXPIRY) != 0)).isOk()) {
+            return Err(ServeError.NoMemory);
+        }
+        let _ = await commands.sendAsync(Batch { from: id, cmds: cmds });
+    }
+    return await park();
+}
+
 async fn leafRun(
     wire: RouteWire,
     handshakeParser: RouteParser,
@@ -1009,6 +1035,7 @@ async fn leafRun(
     perms: Permissions?,
     userPerms: Permissions?,
     userJwt: String,
+    expiry: u64,
     cluster: Vector<u8>,
     isolated: bool,
     mapDomain: bool,
@@ -1126,53 +1153,67 @@ async fn leafRun(
     match (socket) {
         Some(w) => {
             var ws = w;
-            let _ = await leafWsTasks(
-                mut ws,
-                mut parser,
-                mut input,
-                id,
-                peerName.view(),
-                shared.get(),
-                borrow commands,
-                borrow answer,
-                borrow out,
-                borrow pending,
-                borrow unanswered,
-                borrow writing,
-                borrow pingSent,
-                if (auto) Some(
-                    RouteAuto {
-                        level: writing.clone(),
-                        pingSent: pingSent.clone(),
-                        thresholds: copyU64s(borrow thresholds),
-                    },
-                ) else null,
+            let ended: Result<Raced<bool>, ServeError> = await Async.race(
+                async () => {
+                    await leafWsTasks(
+                        mut ws,
+                        mut parser,
+                        mut input,
+                        id,
+                        peerName.view(),
+                        shared.get(),
+                        borrow commands,
+                        borrow answer,
+                        borrow out,
+                        borrow pending,
+                        borrow unanswered,
+                        borrow writing,
+                        borrow pingSent,
+                        if (auto) Some(
+                            RouteAuto {
+                                level: writing.clone(),
+                                pingSent: pingSent.clone(),
+                                thresholds: copyU64s(borrow thresholds),
+                            },
+                        ) else null,
+                    )?;
+                    return Ok(false);
+                },
+                async () => await leafExpiry(expiry, id, borrow commands),
             );
+            let _ = ended;
         }
         null => {
-            let _ = await routeTasks(
-                borrow plain,
-                mut session,
-                mut parser,
-                mut input,
-                id,
-                peerName.view(),
-                shared.get(),
-                borrow commands,
-                borrow answer,
-                borrow out,
-                borrow pending,
-                borrow unanswered,
-                borrow writing,
-                borrow pingSent,
-                if (auto) Some(
-                    RouteAuto {
-                        level: writing.clone(),
-                        pingSent: pingSent.clone(),
-                        thresholds: copyU64s(borrow thresholds),
-                    },
-                ) else null,
+            let ended: Result<Raced<bool>, ServeError> = await Async.race(
+                async () => {
+                    await routeTasks(
+                        borrow plain,
+                        mut session,
+                        mut parser,
+                        mut input,
+                        id,
+                        peerName.view(),
+                        shared.get(),
+                        borrow commands,
+                        borrow answer,
+                        borrow out,
+                        borrow pending,
+                        borrow unanswered,
+                        borrow writing,
+                        borrow pingSent,
+                        if (auto) Some(
+                            RouteAuto {
+                                level: writing.clone(),
+                                pingSent: pingSent.clone(),
+                                thresholds: copyU64s(borrow thresholds),
+                            },
+                        ) else null,
+                    )?;
+                    return Ok(false);
+                },
+                async () => await leafExpiry(expiry, id, borrow commands),
             );
+            let _ = ended;
         }
     }
     match (violation.tryRecv()) {
@@ -1730,6 +1771,7 @@ async fn leafSolicited(
         perms,
         null,
         String.create(),
+        0,
         hubCluster,
         isolatedHere,
         jsRules.mapDomain,
