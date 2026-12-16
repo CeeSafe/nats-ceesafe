@@ -7,7 +7,7 @@ A [NATS](https://nats.io) server written in pure [CeeSafe](https://ceesafe.githu
 configuration files and answers the same monitoring and JetStream API requests, so existing NATS clients (nats.go and
 the others) connect to it unchanged, and it can run in one cluster with nats-server.
 
-**Status: 1.0.** [1.0.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.2) is the latest release: 1.0.1's security fix for hubs of leaf nodes, and a fix for links the server closed, which it never forgot. In 1.0.0, the performance work and the every-release gates run in full on macOS and Linux, since [0.4.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.4.0). Read its known limits (file streams held in memory, one router task) before sizing a deployment. Every feature listed as done below is checked against nats-server itself:
+**Status: 1.0.** [1.0.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.3) is the latest release: security fixes for hubs of leaf nodes (1.0.1's permissions, and account updates that now reach connected leaf nodes), and 1.0.2's fix for links the server closed, which it never forgot. In 1.0.0, the performance work and the every-release gates run in full on macOS and Linux, since [0.4.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v0.4.0). Read its known limits (file streams held in memory, one router task) before sizing a deployment. Every feature listed as done below is checked against nats-server itself:
 the same sessions are run against both servers and every reply compared. What is not done yet is refused at startup,
 not silently ignored. The release plan is in [RELEASE.md](RELEASE.md); the work, step by step and with what was run
 for each step, is in [PLAN.md](PLAN.md).
