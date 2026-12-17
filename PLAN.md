@@ -6108,6 +6108,12 @@ showed that a leaf node an auth callout let in had no `issuer_key` or tags there
 Kept (differences.md): accounts no one has used yet are listed; the system account's own exports, its import of
 `$SYS.REQ.USER.INFO` and the accounts' imports of `$JS.API.>` are not.
 
+**1.0.3 (2026-12-17).** The leaf node part of steps 78 (the end of its JWT) and 81 (claims updates) alone, on 1.0.2 (branch
+`release-1.0.3`, 6bfac34, ceesafec v0.95.66). New probe `leafrevoke_more.py`, against nats-server: five kinds of claims
+update and both expiries, and a real nats-server leaf node over TCP and WebSocket. 1.0.2 keeps the leaf node in all of
+them; 1.0.3 and this tree close it. 225 unit tests, plain and with the alloc sweep, and the conformance suites, differing
+0, on macOS and Linux (CI). The published linux/amd64 image passes `leafrevoke_image.py`. Advisory GHSA-mv4q-98r2-74ph.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

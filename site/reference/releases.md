@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.3) | 2026-12-17 | Security fix: a leaf node is closed when its JWT is revoked or expires. Nothing else changes from 1.0.2. | `vkuttyp/nats-ceesafe:1.0.3` |
 | [1.0.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.2) | 2026-12-16 | Fix: a route, gateway or leaf node connection that the server closed is forgotten. Nothing else changes from 1.0.1. | `vkuttyp/nats-ceesafe:1.0.2` |
 | [1.0.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1) | 2026-12-16 | Security fix: the permissions of the user a leaf node logs in as are enforced. Nothing else changes from 1.0.0. | `vkuttyp/nats-ceesafe:1.0.1` |
 | [1.0.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.0) | 2026-12-10 | No new protocol features. Performance work, and the every-release gates run in full on macOS and Linux, with the faults they found fixed. | `vkuttyp/nats-ceesafe:1.0.0` |
@@ -21,6 +22,13 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.3: revoked and expired leaf nodes
+
+In operator mode, 1.0.2 and earlier check a leaf node's user JWT only when it connects. A connected leaf node keeps its
+access after its user is revoked, its signing key is removed, its account is deleted or its JWT expires. Upgrade if your
+server runs in operator mode and accepts leaf nodes. Until then, restart the server after such a change. See the
+[advisory](https://github.com/CeeSafe/nats-ceesafe/security/advisories/GHSA-mv4q-98r2-74ph) and the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.3).
 
 ## 1.0.2: links the server closes
 
