@@ -37,6 +37,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `authorization { auth_callout { ... } }` with `trusted` or `trusted_keys`, without an `operator` | Refused: `auth_callout with trusted_keys is not supported yet` |
+| `accounts` in the configuration with `trusted` or `trusted_keys`, without an `operator` | Refused: `trusted_keys with accounts in the configuration is not supported yet` |
 | `verify_and_map` in the `leafnodes`, `cluster`, `gateway`, `websocket` and `mqtt` `tls` blocks (users from certificates on those listeners) | Refused |
 
 ### Accounts

@@ -6141,6 +6141,12 @@ a reload drops the callout user, the number of logins varies with the clients' j
 refused login, which it did not before. Its case of an xkey the service does not hold had an invalid key, so neither
 server started; it has a valid one now, and the two agree. 25 runs: all 25 cases the same in each.
 
+**The refusal gate brought up to date.** `release/refuse.sh` (now `refuse.py`) still listed options that steps 54 to 74
+made work, and covered few of the others. It now has 56 cases, every option not-supported.md says is refused at startup,
+and starts nats-server on each config too: 56 of 56 refused with an error that names the option, and nats-server runs
+with all but five (two limits both have, a resolver that does not answer, TPM and `cert_store` on macOS). It showed one
+refusal not-supported.md did not list, `accounts` in the configuration with `trusted_keys`; it does now.
+
 Kept (differences.md): the trace of a 503 status, and `/connz`'s name of a CONNECT with a field of the wrong type.
 
 ## Later phases

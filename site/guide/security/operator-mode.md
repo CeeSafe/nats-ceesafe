@@ -250,7 +250,8 @@ The server then runs as with an operator, and the same way as nats-server:
 - **Accounts** signed by any of the keys are trusted. A key that is not a public operator key stops the server
   (`trust key "..." required to be a valid public operator nkey`).
 - **Every client needs a user JWT.** Users, passwords and tokens in the configuration are not checked against
-  operator rules, but no one can log in with them.
+  operator rules, but no one can log in with them. `accounts` in the configuration beside the keys are not supported
+  yet and stop the server: `trusted_keys with accounts in the configuration is not supported yet`.
 - **There is no operator JWT,** so there are no `Trusted Operators` lines, no system account unless
   `system_account` names one, and no server version check.
 - **The resolver** is MEMORY, or none (then no account can be found). A directory resolver cannot start without an
