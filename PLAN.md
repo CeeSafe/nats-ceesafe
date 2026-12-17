@@ -6179,6 +6179,13 @@ nats-ceesafe and 293 on nats-server, none was lost, and the suite failed 5 runs 
 1.5 s after a step that sends a password (this suite only): 5 runs of 5 clean under the same load, and all suites
 differing 0.
 
+**A connected leaf node's default permissions after a claims update** (2026-12-18), listed in not-supported.md as not
+done: it is what nats-server does too. Its `updateDefaultPermissions` leaves leaf nodes out ("a leafnode's perms are set
+up at connect, like on config reload"), so both servers give a connected client the account's new default permissions
+and a connected leaf node keeps those it logged in with. Three cases added to `updlimits.py` (narrowed, opened, a user
+with permissions of its own; with a client, a leaf node, a WebSocket client and a callout's client, each subscribed so a
+message that still passes shows): the same on both. The row is gone; nothing in the server changed.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
