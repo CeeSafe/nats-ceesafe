@@ -6172,6 +6172,13 @@ before; all conformance suites differing 0. The earlier probes are as they were 
 Kept (differences.md): the expiry line at debug for each user JWT of one account that expires in the same second, which
 nats-server prints once; and the second log line of a WebSocket client over its `max_payload`.
 
+**The `user` conformance suite on a slow machine** (2026-12-18). Step 84's first CI run failed on macOS in "connect and
+sub in one write": nats-ceesafe's answer was missing. The suite took 150 ms of silence for the end of an answer, and a
+bcrypt check takes about 80 ms on an idle machine. With the machine loaded, all of 300 logins took longer on
+nats-ceesafe and 293 on nats-server, none was lost, and the suite failed 5 runs of 5, in that case too. It now waits
+1.5 s after a step that sends a password (this suite only): 5 runs of 5 clean under the same load, and all suites
+differing 0.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
