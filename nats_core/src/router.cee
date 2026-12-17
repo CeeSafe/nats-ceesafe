@@ -53,6 +53,8 @@ public struct PermitSlot {
     /// Violation" lines, for the reader to log, and how many wait.
     denied: Mutex<Vector<Vector<u8>>>;
     deniedCount: AtomicU64;
+    /// Set once the client's first PING was answered (firstPongSent): it takes an INFO of a later change from then on.
+    public pinged: AtomicU64;
 
     public fn create() -> Result<PermitSlot, AllocError> => Ok(PermitSlot {
         version: AtomicU64.create(0),
@@ -60,6 +62,7 @@ public struct PermitSlot {
         refused: AtomicU64.create(0),
         denied: Mutex<Vector<Vector<u8>>>.create(Vector<Vector<u8>>.create())?,
         deniedCount: AtomicU64.create(0),
+        pinged: AtomicU64.create(0),
     });
 
     fn deny(borrow this, line: Vector<u8>) {
@@ -429,6 +432,8 @@ public struct AccountsUpdate {
     public deleted: Vector<u32>;
     /// The monitoring information with the accounts as they are now, for the system account's requests.
     public monitor: Arc<MonitorInfo>?;
+    /// The INFO of the clients whose max_payload changes.
+    public info: ClientInfos;
 }
 
 public struct ClaimRequest {
@@ -470,6 +475,10 @@ public struct ConnOptions {
     userName: String;
     userTags: Vector<String>;
     maxSubscriptions: i64;
+    /// Its largest message (-1: the server's), and its user's own limits (-1: none).
+    maxPayload: i64;
+    userSubs: i64;
+    userPayload: i64;
     /// The account's connection limit (an account JWT's conn), -1 for none.
     accountConnections: i64;
     /// When the user's own JWT ends (Unix seconds, 0: never), for USER.INFO.
@@ -841,9 +850,12 @@ public struct LeafLink {
     /// The most subscriptions, and the largest message, it may send; -1 for no limit.
     public maxSubs: i64;
     public maxPayload: i64;
+    /// Its user's own limits, without its account's and the server's.
+    public userSubs: i64;
+    public userPayload: i64;
     /// How its account keeps the auth callout's subjects from it (GUARD_...).
     public guard: u8;
-    /// When its login ends (expirySignal); 0 for never.
+    /// When its user's login ends (expirySignal); 0 for never.
     public expiry: u64;
 }
 
@@ -883,8 +895,8 @@ public enum Cmd {
     /// A client that has logged in sent another CONNECT: what its first one gave it ends.
     LoginAgain(u64),
     /// A leaf connection is up, bound to the account (by index): it is told the account's interest.
-    /// A leaf node's login ended: its user's JWT (or the hours it allows), or, when the flag is set, its account's.
-    LeafExpired(u64, bool),
+    /// A leaf node's login ended: its user's JWT expired, or the hours it allows are over.
+    LeafExpired(u64),
     LeafUp(u64, u32, bool, Permissions?, Vector<u8>, bool, bool, bool, LeafLink),
     /// What /leafz says of a leaf connection (its remote server, compression, websocket).
     LeafAbout(u64, LeafzAbout),
@@ -1128,6 +1140,10 @@ struct Conn {
     leafLabel: String;
     leafMaxSubs: i64;
     leafMaxPayload: i64;
+    /// A client's largest message (-1: the server's); and a client's or leaf's user's own limits (-1: none).
+    maxPayload: i64;
+    userSubs: i64;
+    userPayload: i64;
     leafGuard: u8;
     leafTag: String;
     leafDebug: bool;
@@ -1747,6 +1763,11 @@ public struct Router {
     servers: HashMap<Vector<u8>, u64>;
     /// Each account's connection limit as its clients and its JWT last gave it (absent or -1: none).
     accountLimits: HashMap<u64, i64>;
+    /// When each account's JWT expires (Unix seconds, 0: never), the timer that ends its clients then (monotonic, 0:
+    /// not set, or over), and the earliest of those.
+    accountExpiries: Vector<i64>;
+    expiryTimers: Vector<u64>;
+    nextExpiry: u64;
     /// The accounts a reload removed (placeAccounts).
     goneAccounts: HashMap<u64, bool>;
     /// Each account's msg_trace destination, for a routed message traced by its traceparent alone.
@@ -1986,6 +2007,9 @@ public struct Router {
             remoteConns: HashMap<Vector<u8>, u64>.create(),
             servers: HashMap<Vector<u8>, u64>.create(),
             accountLimits: HashMap<u64, i64>.create(),
+            accountExpiries: Vector<i64>.create(),
+            expiryTimers: Vector<u64>.create(),
+            nextExpiry: 0,
             goneAccounts: HashMap<u64, bool>.create(),
             traceDests: HashMap<u64, Vector<u8>>.create(),
             traceRsis: HashMap<u64, TraceRsi>.create(),
@@ -2258,6 +2282,99 @@ public struct Router {
             }
         }
         return Ok();
+    }
+
+    /// checkExpiration, for each account whose claims have an expiry they did not have before: its clients end when it
+    /// comes, counted in whole seconds from now. One that is past already only refuses logins.
+    public fn setAccountExpiries(
+        borrow mut this,
+        jwtAccounts: borrow Vector<AccountJwt?>,
+    ) -> Result<void, RouterError> {
+        let seconds = Clock.now().seconds;
+        let now = Clock.monotonicNanos();
+        for (a in 0..jwtAccounts.length) {
+            let expires = match (borrow jwtAccounts[a]) {
+                Some(j) => j.expires,
+                null => 0,
+            };
+            if (a == this.accountExpiries.length &&
+                !(this.accountExpiries.push(0).isOk() && this.expiryTimers.push(0).isOk())) {
+                return Err(RouterError.NoMemory);
+            }
+            if (this.accountExpiries[a] != expires) {
+                this.accountExpiries[a] = expires;
+                this.expiryTimers[a] = if (expires > seconds) now + truncate<u64>(expires - seconds) * 1000000000
+                    else 0;
+            }
+        }
+        this.findNextExpiry();
+        return Ok();
+    }
+
+    fn findNextExpiry(borrow mut this) {
+        this.nextExpiry = 0;
+        for (a in 0..this.expiryTimers.length) {
+            let at = this.expiryTimers[a];
+            if (at != 0 && (this.nextExpiry == 0 || at < this.nextExpiry)) {
+                this.nextExpiry = at;
+            }
+        }
+    }
+
+    /// expiredTimeout: an account's clients and leaf nodes end when its JWT does.
+    fn expireAccounts(borrow mut this) -> Result<void, RouterError> {
+        let now = Clock.monotonicNanos();
+        if (this.nextExpiry == 0 || now < this.nextExpiry) {
+            return Ok();
+        }
+        let ids = this.loggedIn()?;
+        for (a in 0..this.expiryTimers.length) {
+            if (this.expiryTimers[a] == 0 || now < this.expiryTimers[a]) {
+                continue;
+            }
+            this.expiryTimers[a] = 0;
+            // Said once for the account (RateLimitDebugf).
+            var said = false;
+            for (k in 0..ids.length) {
+                if (this.connAccount(ids[k]) == truncate<u32>(a)) {
+                    this.accountAuthExpired(ids[k], !said)?;
+                    said = true;
+                }
+            }
+        }
+        this.findNextExpiry();
+        return Ok();
+    }
+
+    /// A login that was checked before its account's JWT expired, and is done after.
+    fn expiredMeanwhile(borrow mut this, id: u64) -> Result<void, RouterError> {
+        let a = this.connAccount(id) as usize;
+        if (a < this.accountExpiries.length && this.accountExpiries[a] > 0 && this.expiryTimers[a] == 0 &&
+            Clock.now().seconds >= this.accountExpiries[a]) {
+            return this.accountAuthExpired(id, true);
+        }
+        return Ok();
+    }
+
+    fn accountAuthExpired(borrow mut this, id: u64, say: bool) -> Result<void, RouterError> {
+        if (say) {
+            this.closingNote(id, "[DBG] ", "Account Authentication Expired")?;
+        }
+        return this.endClient(id, "-ERR 'Account Authentication Expired'\r\n", CLOSED_AUTH_EXPIRED);
+    }
+
+    /// The clients and the leaf nodes that logged in, oldest first.
+    fn loggedIn(borrow this) -> Result<Vector<u64>, RouterError> {
+        var ids = Vector<u64>.create();
+        for (i in 0..this.conns.length()) {
+            let id = this.conns.keyAt(i);
+            let c = this.conns.valueAt(i);
+            if (id != SYSTEM_CONN && c.live && (c.connected || c.leaf) && !c.closing && !ids.push(id).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        sortIds(mut ids);
+        return Ok(ids);
     }
 
     /// The accounts' subject mappings, and the cluster whose own destinations apply.
@@ -2619,8 +2736,12 @@ public struct Router {
             if (again.view().length() > 0 && !this.logLater(again).isOk()) {
                 return Err(RouterError.NoMemory);
             }
-            if (auth.operator.isNull() && this.overReloadedLimits(id, cfg)?) {
-                continue;
+            if (auth.operator.isNull()) {
+                if (this.overReloadedLimits(id, cfg)?) {
+                    continue;
+                }
+            } else {
+                let _ = this.limitsAgain(id, cfg, null)?; // registerWithAccount, as its login is checked again
             }
             this.applyPermissions(id, permissions)?;
         }
@@ -3478,9 +3599,20 @@ public struct Router {
         return Ok();
     }
 
-    /// A client's INFO from the parts: its client_id and client_ip between them.
+    /// A client's INFO from the parts: its max_payload, client_id and client_ip between them.
     fn clientInfoLine(borrow this, id: u64, parts: borrow InfoParts) -> Result<Vector<u8>, RouterError> {
         var line = Vector<u8>.create();
+        var payload = parts.maxPayload;
+        match (this.conns.get(borrow id)) {
+            Some(c) => {
+                if (c.maxPayload >= 0) {
+                    payload = c.maxPayload;
+                }
+            }
+            null => {}
+        }
+        var number = String.create();
+        let _ = number.appendNumber(payload);
         var middle = String.create();
         let _ = middle.append(",\"client_id\":");
         let _ = middle.appendNumber(id);
@@ -3490,7 +3622,8 @@ public struct Router {
             null => {}
         }
         let _ = middle.append("\"");
-        let ok = line.extend(parts.head.view()).isOk() && line.extend(middle.view().bytes()).isOk() &&
+        let ok = line.extend(parts.head.view()).isOk() && line.extend(number.view().bytes()).isOk() &&
+            line.extend(parts.middle.view()).isOk() && line.extend(middle.view().bytes()).isOk() &&
             line.extend(parts.tail.view()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
@@ -4004,33 +4137,13 @@ public struct Router {
         return this.sendLine(id, "-ERR 'maximum subscriptions exceeded'\r\n".bytes());
     }
 
-    /// authExpired and accountAuthExpired for a leaf.
-    fn leafExpired(borrow mut this, id: u64, byAccount: bool) -> Result<void, RouterError> {
-        let what = if (byAccount) "Account Authentication Expired" else "User Authentication Expired";
-        var line = copyText(what);
-        var debug = false;
-        match (this.conns.get(borrow id)) {
-            Some(c) => {
-                if (c.closing) {
-                    return Ok();
-                }
-                debug = c.leafDebug;
-                let _ = line.append(" - Account:");
-                let _ = line.append(this.accountLabel(c.account).view());
-                if (c.leafLabel.view().length() > 0) {
-                    let _ = line.append(" - ");
-                    let _ = line.append(c.leafLabel.view());
-                }
-            }
-            null => { return Ok(); }
+    /// authExpired for a leaf.
+    fn leafExpired(borrow mut this, id: u64) -> Result<void, RouterError> {
+        if (this.connClosing(id)) {
+            return Ok();
         }
-        if (debug) {
-            this.leafLogLine(id, "[DBG] ", line.view())?;
-        }
-        var text = copyText("-ERR '");
-        let _ = text.append(what);
-        let _ = text.append("'\r\n");
-        return this.endClient(id, text.view(), CLOSED_AUTH_EXPIRED);
+        this.closingNote(id, "[DBG] ", "User Authentication Expired")?;
+        return this.endClient(id, "-ERR 'User Authentication Expired'\r\n", CLOSED_AUTH_EXPIRED);
     }
 
     /// processLeafSub's check on a hub: interest in one subject that the leaf's user may not subscribe to.
@@ -4709,18 +4822,7 @@ public struct Router {
         // JetStream's accounts: each one's settings from its JWT.
         this.jsSendSettings(borrow update.before.get().auth.jwtAccounts, borrow auth.jwtAccounts)?;
         // The clients and the leaf nodes, oldest first.
-        var ids = Vector<u64>.create();
-        for (i in 0..this.conns.length()) {
-            let id = this.conns.keyAt(i);
-            let c = this.conns.valueAt(i);
-            if (id != SYSTEM_CONN && c.live && (c.connected || c.leaf) && !c.closing) {
-                match (ids.push(id)) {
-                    Ok() => {}
-                    Err(_) => { return Err(RouterError.NoMemory); }
-                }
-            }
-        }
-        sortIds(mut ids);
+        let ids = this.loggedIn()?;
         let before = update.before.get();
         for (d in 0..update.deleted.length) {
             // removeCb: the account's clients end as its JWT had expired.
@@ -4761,6 +4863,8 @@ public struct Router {
                     continue;
                 }
                 count += 1;
+                let info: (borrow ClientInfos)? = Some(borrow update.info);
+                let over = this.limitsAgain(id, after, info)?;
                 let jwt = this.connJwt(id);
                 let verdict = match (this.calloutUserOf(id)) {
                     Some(placed) => if (calloutUserRevoked(
@@ -4778,6 +4882,8 @@ public struct Router {
                         this.closingNote(id, "[DBG] ", "User Authentication Revoked")?;
                     }
                     this.endClient(id, "-ERR 'User Authentication Revoked'\r\n", CLOSED_REVOKED)?;
+                } else if (over) {
+                    this.endOverSubs(id, account)?;
                 }
             }
             // signersChanged: the users of a signing key gone, or whose scope changed, end without a word.
@@ -4969,6 +5075,9 @@ public struct Router {
                 c.userName = String.create();
                 c.userTags = Vector<String>.create();
                 c.maxSubs = -1;
+                c.maxPayload = -1;
+                c.userSubs = -1;
+                c.userPayload = -1;
                 c.byCallout = false;
                 c.calloutUser = null;
                 c.expires = 0;
@@ -7372,6 +7481,7 @@ public struct Router {
 
     /// The system account's timers (heartbeatStatsz, accConnsUpdate).
     fn tick(borrow mut this) -> Result<void, RouterError> {
+        this.expireAccounts()?;
         if (this.system == NO_SYSTEM) {
             return Ok();
         }
@@ -7742,7 +7852,13 @@ public struct Router {
                         this.traceEnd()?;
                     }
                     Cmd.Reload(settings, line, change) => {
-                        this.reloadAccounts(borrow settings.get().auth, change)?;
+                        var accounts = change;
+                        let payloadInfo = replace(mut accounts.payloadInfo, null);
+                        this.reloadAccounts(borrow settings.get().auth, accounts)?;
+                        match (borrow payloadInfo) {
+                            Some(info) => { this.payloadReloaded(settings.get(), info)?; }
+                            null => {}
+                        }
                         await this.reload(settings)?;
                         this.reloadDone = Some(line);
                         this.reloadGone(0)?;
@@ -7870,6 +7986,9 @@ public struct Router {
                     leafLabel: String.create(),
                     leafMaxSubs: -1,
                     leafMaxPayload: -1,
+                    maxPayload: -1,
+                    userSubs: -1,
+                    userPayload: -1,
                     leafGuard: GUARD_NONE,
                     leafTag: String.create(),
                     leafDebug: false,
@@ -7975,6 +8094,9 @@ public struct Router {
                         c.userName = o.userName;
                         c.userTags = o.userTags;
                         c.maxSubs = o.maxSubscriptions;
+                        c.maxPayload = o.maxPayload;
+                        c.userSubs = o.userSubs;
+                        c.userPayload = o.userPayload;
                         c.protocol = o.protocol;
                         c.byCallout = o.byCallout;
                         c.calloutUser = o.calloutUser;
@@ -7996,6 +8118,7 @@ public struct Router {
                         this.connectEvent(id)?;
                     }
                 }
+                this.expiredMeanwhile(id)?;
             }
             Cmd.DenyFilter(id, list) => {
                 // loadMsgDenyFilter inserts each deny entry as it is written.
@@ -8108,6 +8231,8 @@ public struct Router {
                         c.leafLabel = copyText(user.label.view());
                         c.leafMaxSubs = user.maxSubs;
                         c.leafMaxPayload = user.maxPayload;
+                        c.userSubs = user.userSubs;
+                        c.userPayload = user.userPayload;
                         c.leafGuard = user.guard;
                         match (borrow user.permissions) {
                             Some(p) => {
@@ -8126,8 +8251,9 @@ public struct Router {
                     null => {}
                 }
                 this.leafUp(id, account, spoke, perms, cluster, isolated)?;
+                this.expiredMeanwhile(id)?;
             }
-            Cmd.LeafExpired(id, byAccount) => { this.leafExpired(id, byAccount)?; }
+            Cmd.LeafExpired(id) => { this.leafExpired(id)?; }
             Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
             Cmd.JsPublish(account, subject, body) => {
                 this.publishIn(SYSTEM_CONN, account, subject.view(), null, -1, body.view())?;

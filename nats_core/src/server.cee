@@ -1274,11 +1274,12 @@ fn infoLine(
     connectInfo: bool,
     account: StringView,
     nonce: Slice<u8>,
+    maxPayload: i64,
 ) -> Result<Vector<u8>, AllocError> =>
-    infoLineWith(shared, cfg, clientId, clientIp, connectInfo, account, nonce, false);
+    infoLineWith(shared, cfg, clientId, clientIp, connectInfo, account, nonce, false, maxPayload);
 
 /// The client INFO; with `ldm`, lame duck mode's (sendLDMToClients): `"ldm":true`, and connect_urls only the other
-/// servers' (none: left out).
+/// servers' (none: left out). `maxPayload` is the client's own limit, -1 for the server's.
 fn infoLineWith(
     shared: borrow Shared,
     cfg: borrow Settings,
@@ -1288,6 +1289,7 @@ fn infoLineWith(
     account: StringView,
     nonce: Slice<u8>,
     ldm: bool,
+    maxPayload: i64,
 ) -> Result<Vector<u8>, AllocError> {
     var w = Vector<u8>.create();
     w.extend("INFO {\"server_id\":".bytes())?;
@@ -1326,7 +1328,7 @@ fn infoLineWith(
         w.extend(",\"tls_required\":true,\"tls_available\":true".bytes())?;
     }
     w.extend(",\"max_payload\":".bytes())?;
-    appendDecimal(mut w, truncate<u64>(cfg.maxPayload))?;
+    appendDecimal(mut w, truncate<u64>(if (maxPayload < 0) cfg.maxPayload else maxPayload))?;
     if (shared.jetstream) {
         w.extend(",\"jetstream\":true".bytes())?;
     }
@@ -1392,31 +1394,65 @@ fn infoDomain(w: borrow mut Vector<u8>, shared: borrow Shared) -> Result<void, A
 }
 
 /// sendAsyncInfoToClients: the INFO a connected client gets when the cluster's URLs change, around its own
-/// client_id and client_ip (which the router puts in).
+/// max_payload, client_id and client_ip (which the router puts in): what comes before the first, between it and the
+/// second, and after the third; and the server's max_payload, for a client without a limit of its own.
 public struct InfoParts {
     public head: Vector<u8>;
+    public middle: Vector<u8>;
     public tail: Vector<u8>;
+    public maxPayload: i64;
 }
 
 fn asyncInfoParts(shared: borrow Shared, cfg: borrow Settings) -> Result<InfoParts, AllocError> =>
     infoParts(shared, cfg, false);
 
+/// The INFO of a change for the clients, and a websocket client's own (its port, the websocket URLs).
+public struct ClientInfos {
+    public main: InfoParts;
+    public ws: InfoParts?;
+}
+
+fn clientInfos(shared: borrow Shared, cfg: borrow Settings) -> Result<ClientInfos, AllocError> => Ok(ClientInfos {
+    main: asyncInfoParts(shared, cfg)?,
+    ws: match (borrow cfg.ws) {
+        Some(w) => Some(asyncInfoParts(shared, w.get())?),
+        null => null,
+    },
+});
+
 fn infoParts(shared: borrow Shared, cfg: borrow Settings, ldm: bool) -> Result<InfoParts, AllocError> {
     // A placeholder client_ip, which INFO leaves out when empty, marks where each client's go.
-    var whole = infoLineWith(shared, cfg, 0, "0".bytes(), false, "$G", "".bytes(), ldm)?;
+    var whole = infoLineWith(shared, cfg, 0, "0".bytes(), false, "$G", "".bytes(), ldm, 0)?;
     let text = whole.view();
-    let marker = ",\"client_id\":0,\"client_ip\":\"0\"".bytes();
-    var at: usize = 0;
-    while (at + marker.length <= text.length && text[at..at + marker.length] != marker) {
+    let payload = ",\"max_payload\":0".bytes();
+    let ids = ",\"client_id\":0,\"client_ip\":\"0\"".bytes();
+    let first = placeOf(text, payload, 0);
+    let second = placeOf(text, ids, first);
+    var parts = InfoParts {
+        head: Vector<u8>.create(),
+        middle: Vector<u8>.create(),
+        tail: Vector<u8>.create(),
+        maxPayload: cfg.maxPayload,
+    };
+    if (second < text.length) {
+        // The head ends before max_payload's number.
+        parts.head.extend(text[0..first + payload.length - 1])?;
+        parts.middle.extend(text[first + payload.length..second])?;
+        parts.tail.extend(text[second + ids.length..text.length])?;
+    }
+    return Ok(parts);
+}
+
+/// Where `what` starts in `text`, from `from` on; its length when it is not there.
+fn placeOf(text: Slice<u8>, what: Slice<u8>, from: usize) -> usize {
+    var at = from;
+    while (at + what.length <= text.length) {
+        if (text[at..at + what.length] == what) {
+            return at;
+        }
         at += 1;
     }
-    var head = Vector<u8>.create();
-    var tail = Vector<u8>.create();
-    head.extend(text[0..at])?;
-    if (at + marker.length <= text.length) {
-        tail.extend(text[at + marker.length..text.length])?;
-    }
-    return Ok(InfoParts { head: head, tail: tail });
+    return text.length;
 }
 
 /// Queues bytes for the writer, as nats-server's enqueueProto; false when the connection is going away.
@@ -1483,10 +1519,12 @@ struct Session {
     /// And its tags.
     userTags: Vector<String>;
     maxSubs: i64;
-    /// Its user's own limits (-1: none), which a reload applies again under its account's.
+    /// Its largest message (c.mpay), -1 for the server's.
+    maxPayload: i64;
+    /// Its user's own limits (-1: none), which a reload or a claims update applies again under its account's.
     userSubs: i64;
     userPayload: i64;
-    /// When the JWT the client logged in with expires (expirySignal), 0 for never.
+    /// When the JWT the client logged in with expires (Unix seconds), 0 for never. Its account's is the router's.
     expiry: u64;
     /// Its account's connection limit (an account JWT's conn), -1 for none.
     accountConnLimit: i64;
@@ -1527,6 +1565,7 @@ fn loginAgain(session: borrow mut Session, parser: borrow mut Parser, maxPayload
     session.userName = String.create();
     session.userTags.clear();
     session.maxSubs = -1;
+    session.maxPayload = -1;
     session.userSubs = -1;
     session.userPayload = -1;
     session.expiry = 0;
@@ -2027,6 +2066,9 @@ async fn handle(
                                     userName: knownAs.name,
                                     userTags: knownAs.tags,
                                     maxSubscriptions: -1,
+                                    maxPayload: -1,
+                                    userSubs: -1,
+                                    userPayload: -1,
                                     accountConnections: -1,
                                     expires: 0,
                                     protocol: o.protocol,
@@ -2094,7 +2136,7 @@ async fn handle(
                         session.issuerKey = copyText(g.issuer.view());
                         session.userName = copyText(g.userName.view());
                         session.userTags = copyTags(borrow g.userTags);
-                        session.expiry = expirySignal(g.expires, g.accountExpires);
+                        session.expiry = expirySignal(g.expires);
                         session.userExpires = g.expires;
                         session.accountConnLimit = g.maxConnections;
                         accountLimitsApplied(mut session, parser, cfg, auth, g.maxSubs, g.maxPayload, mut limitNotes);
@@ -2246,6 +2288,9 @@ async fn handle(
                 userName: copyText(session.userName.view()),
                 userTags: copyTags(borrow session.userTags),
                 maxSubscriptions: session.maxSubs,
+                maxPayload: session.maxPayload,
+                userSubs: session.userSubs,
+                userPayload: session.userPayload,
                 accountConnections: session.accountConnLimit,
                 expires: session.userExpires,
                 protocol: o.protocol,
@@ -2338,6 +2383,7 @@ async fn handle(
             let _ = sendText(out, pending, "PONG\r\n");
             if (session.connected && !session.firstPongSent) {
                 session.firstPongSent = true;
+                permits.get().pinged.store(1);
                 if (session.protocol >= 1) {
                     match (infoLine(
                         shared,
@@ -2347,6 +2393,7 @@ async fn handle(
                         true,
                         cfg.auth.accounts[session.account as usize].view(),
                         [],
+                        session.maxPayload,
                     )) {
                         Ok(line) => { let _ = send(out, pending, line); }
                         Err(_) => { return Err(ServeError.NoMemory); }
@@ -2718,6 +2765,7 @@ async fn reader(
         userName: String.create(),
         userTags: Vector<String>.create(),
         maxSubs: -1,
+        maxPayload: -1,
         userSubs: -1,
         userPayload: -1,
         expiry: 0,
@@ -3464,23 +3512,12 @@ enum Wake {
     Connected(u64),
 }
 
-/// The bit of an expiry signal that says it is the account's JWT that expires, not the user's.
-const ACCOUNT_EXPIRY: u64 = 0x8000000000000000;
 /// What the reader sends the pinger when CONNECT came in but its check goes on (an auth callout): processConnect
 /// clears the auth timer first, and the client is not connected yet.
 const AUTH_TIMER_OFF: u64 = 0x7FFFFFFFFFFFFFFF;
 
-/// setExpiration: the earlier of the user's and the account's JWT expiry, in Unix seconds, marked when it is the
-/// account's; 0 for none.
-fn expirySignal(user: i64, account: i64) -> u64 {
-    if (user > 0 && (account <= 0 || user <= account)) {
-        return truncate<u64>(user);
-    }
-    if (account > 0) {
-        return truncate<u64>(account) | ACCOUNT_EXPIRY;
-    }
-    return 0;
-}
+/// setExpiration: when the user's JWT ends, in Unix seconds; 0 for never. The router ends an account's clients.
+fn expirySignal(user: i64) -> u64 => if (user > 0) truncate<u64>(user) else 0;
 
 async fn sleepFor(ms: u64) -> Result<Wake, ServeError> {
     await Timer.sleep(ms)?;
@@ -3529,9 +3566,8 @@ async fn pinger(
     var lastPing: u64 = 0;
     // Whether a PONG came back (c.rtt != 0): until then each firing sends a PING.
     var measured = false;
-    // The JWT's expiry: when (monotonic), and whether it is the account's.
+    // The user JWT's expiry (monotonic).
     var expireAt: u64? = null;
-    var accountExpires = false;
     loop {
         let now = Clock.monotonicNanos();
         var next = pingAt;
@@ -3575,9 +3611,7 @@ async fn pinger(
                 expireAt = null;
                 if (expiry != 0) {
                     // setExpirationTimer: now, if it is already past.
-                    accountExpires = (expiry & ACCOUNT_EXPIRY) != 0;
-                    let seconds = truncate<i64>(expiry & (ACCOUNT_EXPIRY - 1));
-                    let left = seconds - Clock.now().seconds;
+                    let left = truncate<i64>(expiry) - Clock.now().seconds;
                     expireAt = at + (if (left > 0) truncate<u64>(left) * 1000000000 else 0);
                 }
                 // setFirstPingTimer: 2 s for clients (firstClientPingInterval), plus up to 20% at random.
@@ -3592,18 +3626,11 @@ async fn pinger(
                 match (expireAt) {
                     Some(e) => {
                         if (at >= e) {
-                            // authExpired, accountAuthExpired.
-                            let what = if (accountExpires) "Account Authentication Expired"
-                                else "User Authentication Expired";
-                            let _ = sendText(
-                                out,
-                                pending,
-                                if (accountExpires) "-ERR 'Account Authentication Expired'\r\n"
-                                    else "-ERR 'User Authentication Expired'\r\n",
-                            );
+                            // authExpired
+                            let _ = sendText(out, pending, "-ERR 'User Authentication Expired'\r\n");
                             match (clog) {
                                 Some(l) => {
-                                    var line = copyText(what);
+                                    var line = copyText("User Authentication Expired");
                                     let _ = line.append(l.takeWho().view());
                                     await connLine(borrow shared.logger, l, "[DBG] ", line.view().bytes());
                                 }
@@ -4167,6 +4194,7 @@ async fn connectionBody(
         false,
         "$G",
         nonce.view(),
+        -1,
     )) {
         Ok(line) => line,
         Err(_) => { return Err(ServeError.NoMemory); }
@@ -4300,6 +4328,7 @@ async fn connectionBody(
                 false,
                 "$G",
                 nonce.view(),
+                -1,
             )) {
                 Ok(line) => line,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -5028,6 +5057,10 @@ public struct Server {
         router.keepClosed(options.maxClosedClients);
         router.setTags(borrow options.auth.accountTags);
         router.setAccountTraces(borrow options.auth.accountTraces);
+        match (router.setAccountExpiries(borrow options.auth.jwtAccounts)) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
         router.setMappings(
             SubjectMappings.compile(borrow options.auth.mappings, borrow options.auth.accounts),
             shared.get().cluster.name.view(),
@@ -6421,6 +6454,10 @@ async fn claim(
             Ok(s) => s,
             Err(_) => { return; }
         };
+        let info = match (clientInfos(shared, after.get())) {
+            Ok(p) => p,
+            Err(_) => { return; }
+        };
         let update = AccountsUpdate {
             before: before,
             after: after,
@@ -6429,6 +6466,7 @@ async fn claim(
             changed: changed,
             deleted: deleted,
             monitor: monitor,
+            info: info,
         };
         if (!cmds.push(Cmd.Accounts(update)).isOk()) {
             return;
@@ -7132,8 +7170,12 @@ async fn reload(
     if (operator && next.resolverDir.view().length() > 0) {
         let changed = accountIndexes(borrow next, borrow storedChanges(current, borrow next));
         if (accountsChanged || changed.length > 0) {
-            let update = match (copyTexts(borrow next.storedKeys), copyTexts(borrow next.storedJwts)) {
-                (Ok(keys), Ok(jwts)) => AccountsUpdate {
+            let update = match (
+                copyTexts(borrow next.storedKeys),
+                copyTexts(borrow next.storedJwts),
+                clientInfos(shared, arc.get()),
+            ) {
+                (Ok(keys), Ok(jwts), Ok(info)) => AccountsUpdate {
                     before: before,
                     after: arc.clone(),
                     storedKeys: keys,
@@ -7141,8 +7183,9 @@ async fn reload(
                     changed: changed,
                     deleted: Vector<u32>.create(),
                     monitor: shared.monitor.get().current(),
+                    info: info,
                 },
-                (_, _) => { return Err(String.create()); }
+                (_, _, _) => { return Err(String.create()); }
             };
             if (!cmds.push(Cmd.Accounts(update)).isOk()) {
                 return Err(String.create());
@@ -7153,6 +7196,10 @@ async fn reload(
         changed: accountsChanged && !operator,
         jetstream: jetstream,
         monitor: shared.monitor.get().current(),
+        payloadInfo: if (current.maxPayload == next.maxPayload) null else match (clientInfos(shared, arc.get())) {
+            Ok(p) => Some(p),
+            Err(_) => { return Err(String.create()); }
+        },
     };
     match (cmds.push(Cmd.Reload(arc, done, change))) {
         Ok() => {}
@@ -7632,21 +7679,50 @@ fn accountLimitsApplied(
 ) {
     session.userSubs = userSubs;
     session.userPayload = userPayload;
-    let l = configLimit(auth, session.account);
-    let payload = minLimit(userPayload, l.payload);
-    let subs = minLimit(userSubs, l.subs);
-    let serverPayload = if (cfg.maxPayload == 0) -1 else cfg.maxPayload;
-    let serverSubs = if (cfg.maxSubscriptions == 0) -1 else cfg.maxSubscriptions;
-    let finalPayload = minLimit(payload, serverPayload);
-    let finalSubs = minLimit(subs, serverSubs);
-    var overrides = serverLimitNotes(payload, subs, cfg);
+    let l = clientLimits(cfg, auth, session.account, userSubs, userPayload);
+    var overrides = serverLimitNotes(l.askedPayload, l.askedSubs, cfg);
     for (n in 0..overrides.length) {
         let _ = notes.push(replace(mut overrides[n], String.create()));
     }
-    session.maxSubs = finalSubs;
-    if (finalPayload >= 0 && finalPayload < cfg.maxPayload) {
-        parser.setMaxPayload(finalPayload);
+    session.maxSubs = l.subs;
+    session.maxPayload = l.payload;
+    parser.setMaxPayload(if (l.payload >= 0) l.payload else cfg.maxPayload);
+}
+
+/// What applyAccountLimits gives a client or a leaf: the lowest of its user's limits (-1: none), its account's and the
+/// server's; and without the server's.
+struct ClientLimits {
+    subs: i64;
+    payload: i64;
+    askedSubs: i64;
+    askedPayload: i64;
+}
+
+fn clientLimits(
+    cfg: borrow Settings,
+    auth: borrow AuthConfig,
+    account: u32,
+    userSubs: i64,
+    userPayload: i64,
+) -> ClientLimits {
+    let l = configLimit(auth, account);
+    var subs = minLimit(userSubs, l.subs);
+    var payload = minLimit(userPayload, l.payload);
+    if ((account as usize) < auth.jwtAccounts.length) {
+        match (borrow auth.jwtAccounts[account as usize]) {
+            Some(j) => {
+                subs = minLimit(subs, j.maxSubs);
+                payload = minLimit(payload, j.maxPayload);
+            }
+            null => {}
+        }
     }
+    return ClientLimits {
+        subs: minLimit(subs, if (cfg.maxSubscriptions == 0) -1 else cfg.maxSubscriptions),
+        payload: minLimit(payload, if (cfg.maxPayload == 0) -1 else cfg.maxPayload),
+        askedSubs: subs,
+        askedPayload: payload,
+    };
 }
 
 /// The client as the callout placed it: its account, permissions (else none), limits, name and expiry. The expiry of the
@@ -7669,7 +7745,7 @@ fn applyCalloutGrant(
             return Err(ServeError.NoMemory);
         }
     }
-    session.expiry = expirySignal(earlierExpiry(loginExpires, g.expires), g.accountExpires);
+    session.expiry = expirySignal(earlierExpiry(loginExpires, g.expires));
     // c.expires is the last timer set: the callout's user's, when it ends.
     session.userExpires = if (g.expires != 0) g.expires else loginExpires;
     session.userName = copyText(g.name.view());

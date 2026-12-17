@@ -415,9 +415,7 @@ Bob may then publish to `team.blue.x`, and a publish to `team.red.x` gets a perm
 |---|---|
 | `resolver: URL(...)` | refused at startup: `the URL account resolver is not supported yet` |
 | `resolver { type: cache }` | refused at startup: `the CACHE account resolver is not supported yet` |
-| `/connz`'s `jwt` and `name_tag` of a user, `/accountz`'s `jwt`, `decoded_jwt` and account name | not given |
 | fetching unknown accounts from other servers, periodic resolver sync | not done |
-| a connected client's or leaf node's payload and subscription limits, and a changed expiry, after a claims update | kept as they were |
 | imports chained beyond one hop | not followed |
 
 See [Not supported yet](/reference/not-supported) for the whole list.

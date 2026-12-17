@@ -125,6 +125,10 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   twice, and logs the error twice: once for the callout's answer and once for the CONNECT.
 - **A reload with a `default_sentinel`** leaves the clients an account's auth callout let in as they are. nats-server asks
   the service about each of them again, under the name the service gave it.
+- **A WebSocket client's message over its `max_payload`** has its `maximum payload exceeded: <size> vs <limit>` line.
+  nats-server writes a second one, `read error: maximum payload exceeded`.
+- **User JWTs of one account that expire in the same second** each have their `User Authentication Expired` debug line;
+  nats-server writes it once a second for an account. Each connection is closed on both.
 - **A client refused for its account's connection limit at an auth callout** gets the same error, and one log line.
   nats-server also logs the refused callout and sends an `AUTH.ERR` event, and asks the service even when the account of
   the client's own user JWT is full.

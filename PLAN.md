@@ -6149,6 +6149,29 @@ refusal not-supported.md did not list, `accounts` in the configuration with `tru
 
 Kept (differences.md): the trace of a 503 status, and `/connz`'s name of a CONNECT with a field of the wrong type.
 
+**Step 84 (2026-12-17): limits and expiry of connected clients after a claims update.** An account's new JWT changed
+the payload and subscription limits and the expiry only for later logins; connected clients and leaf nodes kept what
+they had. Now, as in nats-server, the router works out each one's limits again (its user's, its account's and the
+server's: `limitsAgain`), sends a client whose payload limit changed a new INFO, and closes one with more subscriptions
+than allowed with `maximum subscriptions exceeded`. An account's expiry is one timer for the account in the router, no
+longer part of each login, so a later JWT can move it or take it away; as in nats-server, an update whose expiry is
+already past closes nobody who is connected.
+
+**Found on the way:** INFO gave the server's `max_payload`, not the client's own lower one; an auth callout could not
+raise a payload limit that the sentinel's login had lowered; a reload that changes `max_payload` sent clients no new INFO;
+CI never ran the `updates` conformance suite (it does now); and operator-mode.md still listed `/connz` JWT fields as
+missing, which step 82 added.
+
+Checked against nats-server: new probe `updlimits.py`, 28 cases with clients, a leaf node, a WebSocket client and an auth
+callout: 25 the same in three runs, 3 on the build before. The other three are the two kept differences below. 332 unit
+tests (plain and with the alloc sweep, 0 failures in 28,827 runs). Two new `updates` cases, which differ on the build
+before; all conformance suites differing 0. The earlier probes are as they were (`opcallout_updates.py` 14 and 3).
+`reconnect.py` had 57 of 61 once, then 58 in three runs: whether "subscriptions dropped" ends with `Client Closed` or
+`Read Error` varies on both servers as the probe closes its sockets (4 of 40 runs differ on the build before, 5 of 40 now).
+
+Kept (differences.md): the expiry line at debug for each user JWT of one account that expires in the same second, which
+nats-server prints once; and the second log line of a WebSocket client over its `max_payload`.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -23,6 +23,8 @@ public struct AccountsReload {
     changed: bool;
     jetstream: Vector<JetStreamChange>;
     monitor: Arc<MonitorInfo>?;
+    /// The INFO of the clients whose max_payload changes, when the server's does.
+    payloadInfo: ClientInfos?;
 }
 
 /// The index of `old` in the new places.
@@ -328,6 +330,7 @@ impl Router {
         this.setTags(borrow auth.accountTags);
         this.setAccountTraces(borrow auth.accountTraces);
         this.setLazyAccounts(borrow auth.jwtAccounts)?;
+        this.setAccountExpiries(borrow auth.jwtAccounts)?;
         // The mappings, as updateAccountClaims adds and removes them. Leaf nodes hear of new sources only when they
         // connect, as nats-server's AddWeightedMappings does not tell them either, but for the global account's
         // (configureAccounts).
@@ -524,42 +527,109 @@ impl Router {
             )?;
             return Ok(true);
         }
-        var subs: i64 = 0;
-        match (this.conns.getMut(borrow id)) {
-            Some(c) => {
-                subs = truncate<i64>(c.sids.length());
-                if (limit.subs >= 0 || !c.byCallout) {
-                    c.maxSubs = limit.subs;
-                }
-            }
-            null => {}
-        }
-        // applyAccountLimits' notes: the server's limits are lower than the account's.
-        match (this.conns.get(borrow id)) {
-            Some(c) => {
-                match (borrow c.log) {
-                    Some(l) => {
-                        if (l.get().debug) {
-                            let notes = serverLimitNotes(limit.payload, limit.subs, cfg);
-                            for (n in 0..notes.length) {
-                                let _ = line.append(l.get().line("[DBG] ", notes[n].view().bytes()).view());
-                            }
-                        }
-                    }
-                    null => {}
-                }
-            }
-            null => {}
-        }
         if (line.view().length() > 0 && !this.logLater(line).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        if (limit.subs >= 0 && subs > limit.subs) {
-            this.maxSubsExceeded(id, account)?;
-            this.endClient(id, "", CLOSED_MAX_SUBSCRIPTIONS)?;
+        if (this.limitsAgain(id, cfg, null)?) {
+            this.endOverSubs(id, account)?;
             return Ok(true);
         }
         return Ok(false);
+    }
+
+    /// applyAccountLimits for a client or leaf node that stays: its user's limits under its account's and the server's as
+    /// they are now, and a new INFO (`info`, when there is one) for a client whose max_payload changed. Whether it has
+    /// more subscriptions than it may (endOverSubs).
+    fn limitsAgain(
+        borrow mut this,
+        id: u64,
+        cfg: borrow Settings,
+        info: (borrow ClientInfos)?,
+    ) -> Result<bool, RouterError> {
+        let account = this.connAccount(id);
+        var notes = Vector<String>.create();
+        var over = false;
+        var tell = false;
+        var leaf = false;
+        var ws = false;
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                let l = clientLimits(cfg, borrow cfg.auth, account, c.userSubs, c.userPayload);
+                leaf = c.leaf;
+                ws = c.ws;
+                let debug = if (leaf) c.leafDebug else match (borrow c.log) {
+                    Some(g) => g.get().debug,
+                    null => false,
+                };
+                if (debug) {
+                    notes = serverLimitNotes(l.askedPayload, l.askedSubs, cfg);
+                }
+                if (leaf) {
+                    c.leafMaxSubs = l.subs;
+                    c.leafMaxPayload = l.payload;
+                } else {
+                    tell = c.maxPayload != l.payload && c.protocol >= 1 && c.permits.get().pinged.load() != 0;
+                    c.maxSubs = l.subs;
+                    c.maxPayload = l.payload;
+                }
+                over = l.subs >= 0 && truncate<i64>(c.sids.length()) > l.subs;
+            }
+            null => { return Ok(false); }
+        }
+        for (n in 0..notes.length) {
+            if (leaf) {
+                this.leafLogLine(id, "[DBG] ", notes[n].view())?;
+                continue;
+            }
+            var line = String.create();
+            match (this.conns.get(borrow id)) {
+                Some(c) => {
+                    match (borrow c.log) {
+                        Some(g) => { line = g.get().line("[DBG] ", notes[n].view().bytes()); }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (!this.logLater(line).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (info) {
+            Some(infos) => {
+                if (tell) {
+                    let line = match (borrow infos.ws) {
+                        Some(w) => this.clientInfoLine(id, if (ws) w else borrow infos.main)?,
+                        null => this.clientInfoLine(id, borrow infos.main)?,
+                    };
+                    this.routeLine(id, line.view())?;
+                }
+            }
+            null => {}
+        }
+        return Ok(over);
+    }
+
+    /// maxSubsExceeded and the end of a connection whose account now allows it fewer subscriptions than it has.
+    fn endOverSubs(borrow mut this, id: u64, account: u32) -> Result<void, RouterError> {
+        if (this.isLeafConn(id)) {
+            this.leafSubsExceeded(id, account)?;
+        } else {
+            this.maxSubsExceeded(id, account)?;
+        }
+        return this.endClient(id, "", CLOSED_MAX_SUBSCRIPTIONS);
+    }
+
+    /// maxPayloadOption: the clients (not the leaf nodes) whose max_payload the server's new one changes are told.
+    fn payloadReloaded(borrow mut this, cfg: borrow Settings, info: borrow ClientInfos) -> Result<void, RouterError> {
+        let ids = this.loggedIn()?;
+        for (k in 0..ids.length) {
+            if (!this.isLeafConn(ids[k])) {
+                let parts: (borrow ClientInfos)? = Some(info);
+                let _ = this.limitsAgain(ids[k], cfg, parts)?;
+            }
+        }
+        return Ok();
     }
 }
 
