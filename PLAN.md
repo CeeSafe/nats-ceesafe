@@ -6129,8 +6129,17 @@ Checked against nats-server: new probe `reconnect.py`, what each client is told,
 two kept differences below. New unit tests (330, plain and with the alloc sweep, 0 failures in 28,449 runs) and six new
 conformance cases: all 17 suite runs differing 0. `jwtlimits.py` 89 and 8, `jwtmon.py` 20 and 3, `opcallout.py` 34 and 9
 and `autherr.py` 12, as in step 82. `callout.py` 25 in six runs, after one with 24: the same rare difference as in step 82,
-again not captured, so its cause is not known. Idle memory per connection is unchanged, and 480,000 CONNECTs on one
-connection leak nothing (macOS).
+not captured then (found since, below). Idle memory per connection is unchanged, and 480,000 CONNECTs on one connection
+leak nothing (macOS).
+
+**The rare difference of `callout.py`** (steps 82 and 83), captured since by repeating the probe: every one caught was the
+probe's or the order of nats-server's own log lines, none a fault of nats-ceesafe. nats-server sends the auth error event
+from a loop of its own, so its lines fall anywhere among the refused client's (before its closing line about 1 time in 88);
+the probe stopped the server while it was still seeing the service leave; and it dropped any line with PING in it, also
+in a random id. It now compares the events apart from the other lines, waits, and drops only PING and PONG lines. Where
+a reload drops the callout user, the number of logins varies with the clients' jitter, so it checks one event for each
+refused login, which it did not before. Its case of an xkey the service does not hold had an invalid key, so neither
+server started; it has a valid one now, and the two agree. 25 runs: all 25 cases the same in each.
 
 Kept (differences.md): the trace of a 503 status, and `/connz`'s name of a CONNECT with a field of the wrong type.
 
