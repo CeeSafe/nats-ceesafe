@@ -6114,6 +6114,26 @@ update and both expiries, and a real nats-server leaf node over TCP and WebSocke
 them; 1.0.3 and this tree close it. 225 unit tests, plain and with the alloc sweep, and the conformance suites, differing
 0, on macOS and Linux (CI). The published linux/amd64 image passes `leafrevoke_image.py`. Advisory GHSA-mv4q-98r2-74ph.
 
+**Step 83 (2026-12-17): a later CONNECT on the same connection.** nats-server reads it over the options the connection
+has, drops the connection's subscriptions and logs it in again, perhaps into another account. Here the first CONNECT's
+login stood: the second changed the options only, with Go's defaults for what it left out, its credentials were not looked
+at and the subscriptions stayed. Now (`Cmd.LoginAgain`) the subscriptions, permissions, limits and account of the first
+are dropped before the second logs in, its JWT's expiry replaces the first's, and a refusal closes the connection.
+
+**Found on the way**, on a first CONNECT too: the `[ERR]` line of a CONNECT that cannot be read, of a bad `protocol` and of
+`no_responders` without headers was missing; `/connz` gave a closed connection no user when its token was refused, and
+neither account nor user when the account was full.
+
+Checked against nats-server: new probe `reconnect.py`, what each client is told, the log lines, `/connz`, `/accountz` and
+`/varz`, with users, tokens, nkeys, user JWTs, their expiry and an auth callout: 58 of 61 the same. The other three are the
+two kept differences below. New unit tests (330, plain and with the alloc sweep, 0 failures in 28,449 runs) and six new
+conformance cases: all 17 suite runs differing 0. `jwtlimits.py` 89 and 8, `jwtmon.py` 20 and 3, `opcallout.py` 34 and 9
+and `autherr.py` 12, as in step 82. `callout.py` 25 in six runs, after one with 24: the same rare difference as in step 82,
+again not captured, so its cause is not known. Idle memory per connection is unchanged, and 480,000 CONNECTs on one
+connection leak nothing (macOS).
+
+Kept (differences.md): the trace of a 503 status, and `/connz`'s name of a CONNECT with a field of the wrong type.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -1508,6 +1508,33 @@ struct Session {
     /// The CONNECT being handled is no_auth_user's stand-in for one the client did not send: no +OK, and the
     /// client's details are not added to its log prefix.
     implicitConnect: bool;
+    /// The options of its CONNECTs so far (c.opts), once one got through: the next one's go over them.
+    options: ConnectOptions?;
+    /// The last user JWT's key that logged in (c.pubKey): a later CONNECT that is refused is named by it.
+    jwtKey: String;
+}
+
+/// What a login gave the client ends, before its next CONNECT's login (clearAccountSubs, and what registerUser sets
+/// anew). Its name in log lines stays the first one's.
+fn loginAgain(session: borrow mut Session, parser: borrow mut Parser, maxPayload: i64) {
+    session.permissions = null;
+    session.userPermissions = null;
+    session.denyFilterSent = false;
+    session.account = 0;
+    session.name.clear();
+    session.nameIsNkey = false;
+    session.issuerKey = String.create();
+    session.userName = String.create();
+    session.userTags.clear();
+    session.maxSubs = -1;
+    session.userSubs = -1;
+    session.userPayload = -1;
+    session.expiry = 0;
+    session.userExpires = 0;
+    session.accountConnLimit = -1;
+    session.byCallout = false;
+    session.calloutUser = null;
+    parser.setMaxPayload(maxPayload);
 }
 
 /// Go's %q for the ASCII subjects in permission errors.
@@ -1637,9 +1664,12 @@ async fn handle(
 ) -> Result<Next, ServeError> {
     match (op) {
         Op.Connect(json) => {
-            var o = match (parseConnect(json.view())) {
+            let again = session.connected;
+            let had = replace(mut session.options, null) ?? ConnectOptions.defaults();
+            var o = match (mergeConnect(had, json.view())) {
                 Ok(o) => o,
-                Err(ConnectError.Invalid) => {
+                Err(ConnectError.Invalid(why)) => {
+                    await connLine(borrow shared.logger, clog, "[ERR] ", why.view().bytes());
                     session.closeReason = CLOSED_PROTOCOL;
                     return Ok(Next.End);
                 }
@@ -1667,23 +1697,25 @@ async fn handle(
                 }
                 null => {}
             }
+            if (again) {
+                loginAgain(session, parser, cfg.maxPayload);
+                queueCmd(session, Cmd.LoginAgain(session.id))?;
+                await traceAllGone(borrow shared.logger, clog);
+            }
+            // The user whose name a CONNECT without credentials takes (no_auth_user), kept for the next CONNECT.
+            var stoodIn: u32? = null;
             // The name an auth callout's user JWT gives replaces the CONNECT's user (and its nkey and token).
             var calloutName = String.create();
             var mqttJwt = String.create();
             var jwtUser = false;
             // proxyCheck, which nats-server runs for every client: a proxy signature that no trusted proxy made
             // refuses it, auth or not.
-            let proxy = if (session.connected) ProxyVerdict {
-                proxied: false,
-                good: false,
-                key: String.create(),
-                badBase64: false,
-            } else proxyCheck(borrow cfg.auth, o.proxySig.view().bytes(), nonce);
+            let proxy = proxyCheck(borrow cfg.auth, o.proxySig.view().bytes(), nonce);
             let untrusted = proxy.proxied && !proxy.good;
             if (proxy.good) {
                 session.proxyKey = copyText(proxy.key.view());
             }
-            if ((cfg.authRequired || untrusted) && !session.connected) {
+            if (cfg.authRequired || untrusted) {
                 // checkAuthentication; a bcrypt secret is checked on a worker thread, as it is CPU-bound.
                 var needsBcrypt = isBcrypt(
                     cfg.auth.token.view().bytes(),
@@ -1749,7 +1781,7 @@ async fn handle(
                 var shownUser = copyText(o.user.view());
                 var shownNkey = copyText(o.nkey.view());
                 // c.pubKey: a user JWT's key, once its login succeeded (an auth callout may refuse the user then).
-                var shownKey = String.create();
+                var shownKey = copyText(session.jwtKey.view());
                 let mapping = match (cert) {
                     CertUser.Off => false,
                     _ => true,
@@ -1813,7 +1845,9 @@ async fn handle(
                     }
                 }
                 match (borrow configured) {
-                    Identity.JwtUser(g) => { shownKey = copyText(g.user.view()); }
+                    Identity.JwtUser(g) => {
+                        shownKey = copyText(g.user.view());
+                    }
                     _ => {}
                 }
                 match (borrow service) {
@@ -1849,7 +1883,7 @@ async fn handle(
                             }
                         }
                         if (!untrusted && delegated) {
-                            let _ = connected.trySend(AUTH_TIMER_OFF);
+                            let _ = await connected.sendAsync(AUTH_TIMER_OFF);
                             var asked = withNoAuthUser(auth, borrow o);
                             if (mqttJwt.view().length() > 0) {
                                 asked.jwt = copyText(mqttJwt.view());
@@ -2039,6 +2073,8 @@ async fn handle(
                         let _ = session.refusedUser.extend(
                             if (shownNkey.view().length() > 0) shownNkey.view().bytes()
                                 else if (shownUser.view().length() > 0) shownUser.view().bytes()
+                                else if (o.jwt.view().length() > 0) shownKey.view().bytes()
+                                else if (token.length > 0) "[REDACTED]".bytes()
                                 else shownKey.view().bytes(),
                         );
                         return Ok(Next.End);
@@ -2080,6 +2116,7 @@ async fn handle(
                         // A no_auth_user stands in for the client's name, as nats-server writes it into c.opts.
                         if (user.length == 0 && pass.length == 0 && token.length == 0 && nkey.length == 0) {
                             let u = borrow auth.users[index];
+                            stoodIn = truncate<u32>(index);
                             session.nameIsNkey = u.nkey.view().length() > 0;
                             session.name.clear();
                             let _ = session.name.extend(
@@ -2099,6 +2136,7 @@ async fn handle(
                     }
                 }
                 let granted = grant.isSome();
+                session.jwtKey = copyText(shownKey.view());
                 match (borrow grant) {
                     Some(g) => {
                         calloutName = copyText(g.name.view());
@@ -2143,24 +2181,22 @@ async fn handle(
             var labelAccount = String.create();
             var labelJwtKey = String.create();
             var labelAuthName = String.create();
-            if (!session.connected) {
-                // processConnect clears the auth timer and sets the first ping timer.
-                let _ = connected.trySend(session.expiry);
-                // The first CONNECT names the connection in log lines.
-                let account =
-                    if ((session.account as usize) <
-                        cfg.auth.accounts.length) cfg.auth.accounts[session.account as usize].view()
-                        else "";
-                let jwtKey = if (session.nameIsNkey) StringView.fromUtf8(session.name.view()) ?? "" else "";
-                // c.opts' user when the CONNECT gave none: a no_auth_user's (or a certificate's) name.
-                let bare = o.user.view().length() == 0 && o.nkey.view().length() == 0 && o.jwt.view().length() == 0;
-                let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
-                if (!session.implicitConnect) {
-                    nameLater = true;
-                    labelAccount = cfg.auth.labelOf(session.account);
-                    labelJwtKey = copyText(jwtKey);
-                    labelAuthName = copyText(authName);
-                }
+            // processConnect clears the auth timer (a JWT's expiry too) and sets the first ping timer.
+            // Waited for, so that no number of CONNECTs loses an expiry.
+            let _ = await connected.sendAsync(session.expiry);
+            let account =
+                if ((session.account as usize) <
+                    cfg.auth.accounts.length) cfg.auth.accounts[session.account as usize].view()
+                    else "";
+            let jwtKey = if (session.nameIsNkey) StringView.fromUtf8(session.name.view()) ?? "" else "";
+            // c.opts' user when the CONNECT gave none: a no_auth_user's (or a certificate's) name.
+            let bare = o.user.view().length() == 0 && o.nkey.view().length() == 0 && o.jwt.view().length() == 0;
+            let authName = if (bare) StringView.fromUtf8(session.name.view()) ?? "" else "";
+            if (!session.implicitConnect || again) {
+                nameLater = true;
+                labelAccount = cfg.auth.labelOf(session.account);
+                labelJwtKey = copyText(jwtKey);
+                labelAuthName = copyText(authName);
             }
             session.verbose = o.verbose;
             session.pedantic = o.pedantic;
@@ -2224,13 +2260,20 @@ async fn handle(
                 // registerWithAccount: the router counts the account's connections and refuses one too many.
                 await flush(session, commands, answer)?;
                 if (permits.get().refused.load() != 0) {
-                    // maxAccountConnExceeded's sendErrAndErr, then readLoop's c.Error of the parse error (once the
+                    var exceeded = copyText("maximum account active connections exceeded");
+                    let _ = exceeded.append(clog.takeWho().view());
+                    let _ = session.refusedUser.extend(
+                        if (session.name.length == 0 && o.authToken.view().length() > 0) "[REDACTED]".bytes()
+                            else session.name.view(),
+                    );
+                    // maxAccountConnExceeded's sendErrAndErr (RateLimitErrorf names the account and user an earlier
+                    // CONNECT logged in to), then readLoop's c.Error of the parse error (once the
                     // connection is closed).
                     await connLine(
                         borrow shared.logger,
                         clog,
                         "[ERR] ",
-                        "maximum account active connections exceeded".bytes(),
+                        exceeded.view().bytes(),
                     );
                     let _ = sendText(out, pending, "-ERR 'maximum account active connections exceeded'\r\n");
                     let late = clog.line("[ERR] ", "maximum account active connections exceeded".bytes());
@@ -2239,7 +2282,16 @@ async fn handle(
                     return Ok(Next.End);
                 }
             }
-            if (nameLater) {
+            if (nameLater && again) {
+                let _ = clog.loggedInAs(
+                    borrow o,
+                    labelAccount.view(),
+                    labelJwtKey.view(),
+                    labelAuthName.view(),
+                    session.nameIsNkey,
+                );
+            } else if (nameLater) {
+                // The first CONNECT names the connection in log lines.
                 clog.connected(
                     borrow o,
                     labelAccount.view(),
@@ -2251,12 +2303,16 @@ async fn handle(
             if (o.protocol < 0 || o.protocol > 1) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'invalid client protocol'\r\n");
+                let late = clog.line("[ERR] ", "invalid client protocol".bytes());
+                clog.setLate(late.view());
                 session.closeReason = CLOSED_BAD_PROTOCOL_VERSION;
                 return Ok(Next.End);
             }
             if (o.noResponders && !o.headers) {
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "-ERR 'no responders requires headers support'\r\n");
+                let late = clog.line("[ERR] ", "no responders requires headers support".bytes());
+                clog.setLate(late.view());
                 session.closeReason = CLOSED_NO_RESPONDERS_HEADERS;
                 return Ok(Next.End);
             }
@@ -2264,6 +2320,18 @@ async fn handle(
                 await flush(session, commands, answer)?;
                 let _ = sendText(out, pending, "+OK\r\n");
             }
+            match (stoodIn) {
+                Some(i) => {
+                    if ((i as usize) < cfg.auth.users.length) {
+                        let u = borrow cfg.auth.users[i as usize];
+                        o.user = copyText(u.user.view());
+                        o.pass = copyText(u.pass.view());
+                        o.nkey = copyText(u.nkey.view());
+                    }
+                }
+                null => {}
+            }
+            session.options = o;
         }
         Op.Ping => {
             await flush(session, commands, answer)?;
@@ -2662,6 +2730,8 @@ async fn reader(
         mqtt: mqtt,
         mqttWs: mqttKind == MQTT_OVER_WS,
         implicitConnect: false,
+        options: null,
+        jwtKey: String.create(),
         byCallout: false,
         calloutUser: null,
         proxyKey: String.create(),
@@ -3482,12 +3552,16 @@ async fn pinger(
             null => {}
         }
         let waitMs = if (next > now) (next - now + 999999) / 1000000 else 0;
-        let wake: Wake = if (isConnected) await sleepFor(waitMs)? else {
-            let raced: Result<Raced<Wake>, ServeError> = await Async.race(
-                async () => await sleepFor(waitMs),
-                async () => await waitConnected(connected),
-            );
-            raced?.value
+        // Also once connected: a later CONNECT logs in anew, with an expiry of its own.
+        let raced: Result<Raced<Wake>, ServeError> = await Async.race(
+            async () => await sleepFor(waitMs),
+            async () => await waitConnected(connected),
+        );
+        let first = raced?;
+        // A login that came as the timer fired goes first: its expiry must not be lost, and it stops the auth timer.
+        let wake = match (first.other) {
+            Some(Wake.Connected(expiry)) => Wake.Connected(expiry),
+            _ => first.value,
         };
         let at = Clock.monotonicNanos();
         match (wake) {
@@ -3498,6 +3572,7 @@ async fn pinger(
                 }
                 isConnected = true;
                 authAt = null;
+                expireAt = null;
                 if (expiry != 0) {
                     // setExpirationTimer: now, if it is already past.
                     accountExpires = (expiry & ACCOUNT_EXPIRY) != 0;
@@ -3506,12 +3581,12 @@ async fn pinger(
                     expireAt = at + (if (left > 0) truncate<u64>(left) * 1000000000 else 0);
                 }
                 // setFirstPingTimer: 2 s for clients (firstClientPingInterval), plus up to 20% at random.
-                let first = if (interval > 2000000000) 2000000000 else interval;
-                let jitter = match (Random.below(first / 5 + 1)) {
+                let firstPing = if (interval > 2000000000) 2000000000 else interval;
+                let jitter = match (Random.below(firstPing / 5 + 1)) {
                     Ok(n) => n,
                     Err(_) => 0,
                 };
-                pingAt = at + first + jitter;
+                pingAt = at + firstPing + jitter;
             }
             Wake.Timer => {
                 match (expireAt) {

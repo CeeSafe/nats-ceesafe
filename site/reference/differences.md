@@ -78,6 +78,7 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
   lines, from where nats-server writes them.
 - **DELSUB.** An `UNSUB` with a maximum gets no `DELSUB` trace line when the maximum is reached.
+- **The 503 status** a requester with `no_responders` gets is traced like any other message; nats-server does not trace it.
 - **The system account's own messages** (its events and replies, which nats-server traces as `ACCOUNT - <<- [PUB
   $SYS...]`) are not traced.
 - **Client ids start at 1.** In nats-server the internal clients take the first ids.
@@ -109,6 +110,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **`/varz`'s `gateway.gateways`** lists each remote's configured URLs; nats-server adds the URLs the remote's
   INFO gives, in an order that varies. With a made-up cluster name that a peer's name replaces, `/varz`'s
   `cluster.name` stays the made-up one.
+- **A `CONNECT` with a field of the wrong type** closes the connection on both. nats-server's `/connz` shows the fields it
+  could read of that closed connection, such as `name`; nats-ceesafe leaves them out.
 - **Order of lists.** `/accountz` lists accounts, exports and imports in configuration order; nats-server's order comes
   from Go maps and varies.
 - **Accounts not yet used.** In operator mode, `/accountz` lists every account the resolver has a JWT for and gives its
