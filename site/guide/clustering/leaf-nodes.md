@@ -209,7 +209,39 @@ A hub that sends no `INFO` within `first_info_timeout` (1 second unless set) is 
 closed: Read Error`) and dialled again. A dial that takes longer than `dial_timeout` fails (see
 [Dial timeout](#dial-timeout)).
 
-`proxy` and `jetstream_cluster_migrate` (also `js_cluster_migrate`) are refused as not supported yet.
+`jetstream_cluster_migrate` (also `js_cluster_migrate`) is refused as not supported yet.
+
+### Through an HTTP proxy
+
+A remote's `proxy` block reaches the hub through an HTTP proxy, as nats-server does: the proxy is dialled, sent
+`CONNECT <host>:<port>`, and once it answers `200` the connection to the hub goes through it.
+
+```text
+leafnodes {
+  remotes [
+    {
+      url: "nats-leaf://hub.example.com:7422"
+      proxy {
+        url: "http://proxy.example.com:3128"
+        username: "leaf"        # Basic authentication, with password
+        password: "secret"
+        timeout: "5s"           # the dial and the CONNECT exchange; the dial timeout unless set
+      }
+    }
+  ]
+}
+```
+
+- An `https://` proxy URL is reached over TLS; its `tls` map takes the client keys (`ca_file`, `cert_file`,
+  `key_file`, `insecure`, `min_version`, `timeout`...). Without one, the system's roots are trusted.
+- A failure is logged as the dial's would be, such as `Error trying to connect as leafnode to remote server
+  "hub:7422" (attempt 1): proxy CONNECT failed: 407 Proxy Authentication Required` or `failed to connect to proxy:
+  dial tcp ...`.
+- When the hub requires TLS and the remote has no TLS, the connection is closed with `TLS configuration mismatch: Hub
+  requires TLS but leafnode remote is not configured for TLS...`.
+- WebSocket remotes (`ws://`) go through the proxy too.
+- **Not yet:** TLS to the hub through an `https://` proxy (a `tls` block on the remote, a `tls://` or `wss://` URL,
+  with an `https://` proxy) is refused at startup; nats-server does it. An `http://` proxy with TLS to the hub works.
 
 ### A leaf with credentials and TLS
 

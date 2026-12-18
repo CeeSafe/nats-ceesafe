@@ -9,6 +9,7 @@
 
 import json.Json;
 import json.JsonValue;
+import encoding.Base64;
 import ceetls_tls.TlsConfig;
 import ceetls_tls.TlsError;
 import ceetls_tls.TlsErrors;
@@ -54,6 +55,39 @@ public struct LeafRemote {
     public firstInfoMs: u64;
     /// dial_timeout: how long a dial to the hub may take (0: the leafnodes block's).
     public dialMs: u64;
+    /// proxy: an HTTP proxy the hub is reached through (CONNECT); its url empty: none.
+    public proxy: LeafProxy;
+}
+
+/// A remote's `proxy` block (RemoteLeafOpts.Proxy): the proxy's URL (http or https), a user and password for its
+/// Basic authentication, how long the dial and the CONNECT exchange may take (0: the dial timeout), and for an https
+/// proxy the TLS to it (enabled when the block has a tls map).
+public struct LeafProxy {
+    public url: String;
+    public user: String;
+    public pass: String;
+    public timeoutMs: u64;
+    public tls: TlsOptions;
+}
+
+impl LeafProxy {
+    public fn none() -> LeafProxy =>
+        LeafProxy {
+            url: String.create(),
+            user: String.create(),
+            pass: String.create(),
+            timeoutMs: 0,
+            tls: TlsOptions.none(),
+        };
+
+    public fn copy(borrow this) -> LeafProxy =>
+        LeafProxy {
+            url: copyText(this.url.view()),
+            user: copyText(this.user.view()),
+            pass: copyText(this.pass.view()),
+            timeoutMs: this.timeoutMs,
+            tls: this.tls.copy(),
+        };
 }
 
 /// A leaf connection's permissions: publish, what may be sent over it; subscribe, what may be taken from it and what
@@ -349,6 +383,7 @@ public fn copyRemote(r: borrow LeafRemote) -> LeafRemote {
         ignoreDiscovered: r.ignoreDiscovered,
         firstInfoMs: r.firstInfoMs,
         dialMs: r.dialMs,
+        proxy: r.proxy.copy(),
         wsNoMasking: r.wsNoMasking,
     };
 }
@@ -2768,13 +2803,13 @@ async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>
             Some(parsed) => {
                 var url = parsed;
                 let tlsName = leafDialAuth(shared.get(), index, mut url);
-                match (await leafDial(shared.get(), url.host.view(), url.port, leafDialMs(shared.get(), index))) {
-                    Ok(stream) => {
+                match (await leafConnect(shared.get(), index, url.host.view(), url.port)) {
+                    Ok((wire, pre)) => {
                         attempts = 0;
                         connected = true;
                         let id = shared.get().nextRoute.fetchAdd(1);
                         delay = await leafSolicited(
-                            stream, id, index, url, text, tlsName, shared.clone(), commands.clone(),
+                            wire, pre, id, index, url, text, tlsName, shared.clone(), commands.clone(),
                         )?;
                     }
                     Err(e) => {
@@ -2794,7 +2829,7 @@ async fn solicitLeaf(index: usize, shared: Arc<Shared>, commands: Channel<Batch>
                             let _ = line.append("\" (attempt ");
                             let _ = line.appendNumber(attempts);
                             let _ = line.append("): ");
-                            let _ = line.append(dialError(url.host.view(), url.port, borrow e).view());
+                            let _ = line.append(e.view());
                             let _ = line.append("\n");
                             await log(borrow shared.get().logger, line.view());
                         }
@@ -2833,6 +2868,230 @@ async fn leafDial(shared: borrow Shared, host: StringView, port: u16, ms: u64) -
     return await dialHostWithin(ms, host, port);
 }
 
+/// connectToRemoteLeafNode's attempt: the hub dialed, or reached through the remote's proxy; the wire, the bytes that
+/// came with the proxy's answer (the hub's first ones), or the error's text.
+async fn leafConnect(
+    shared: borrow Shared,
+    index: usize,
+    host: StringView,
+    port: u16,
+) -> Result<(RouteWire, Vector<u8>), String> {
+    let ms = leafDialMs(shared, index);
+    if (shared.leafnodes.remotes[index].proxy.url.view().length() == 0) {
+        return match (await leafDial(shared, host, port, ms)) {
+            Ok(stream) => Ok((RouteWire.Tcp(stream), Vector<u8>.create())),
+            Err(e) => Err(dialError(host, port, borrow e)),
+        };
+    }
+    // The line as for a dial (getRandomIP resolves the hub's name all the same), then the tunnel.
+    var line = copyText("[DBG] Trying to connect as leafnode to remote server on \"");
+    let _ = line.append(host);
+    let _ = line.append(":");
+    let _ = line.appendNumber(port as u64);
+    let _ = line.append("\"");
+    if (!hostIsIp(host)) {
+        match (await randomAddress(host, port)) {
+            Ok(address) => {
+                let _ = line.append(" (");
+                let _ = line.append(addressText(address).view());
+                let _ = line.append(")");
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = line.append("\n");
+    await log(borrow shared.logger, line.view());
+    let target = joinHostPort(bareHost(host), port);
+    return await leafTunnel(borrow shared.leafnodes.remotes[index].proxy, target.view(), ms);
+}
+
+/// establishHTTPProxyTunnel: the proxy dialed (TLS to it for an https one), `CONNECT target` sent and its answer
+/// read, within the proxy's timeout (else the dial timeout); a 200 opens the tunnel.
+async fn leafTunnel(p: borrow LeafProxy, target: StringView, dialMs: u64) -> Result<(RouteWire, Vector<u8>), String> {
+    let ms = if (p.timeoutMs > 0) p.timeoutMs else dialMs;
+    let (scheme, authority) = proxyUrlParts(p.url.view());
+    let https = scheme.view() == "https";
+    // proxyDialAddress: the URL's port, else 443 or 80.
+    let a = authority.view();
+    let colon = match (a.lastIndexOf(":")) {
+        Some(c) => match (a.lastIndexOf("]")) {
+            Some(b) => if (c > b) Some(c) else null,
+            null => Some(c),
+        },
+        null => null,
+    };
+    let proxyHost = match (colon) {
+        Some(c) => a.sliceTo(c),
+        null => a,
+    };
+    let proxyPort: u16 = match (colon) {
+        Some(c) => proxyUrlPort(a.sliceFrom(c + 1)),
+        null => if (https) 443 else 80,
+    };
+    let tcp = match (await dialHostWithin(ms, proxyHost, proxyPort)) {
+        Ok(s) => s,
+        Err(e) => {
+            var text = copyText("failed to connect to proxy: ");
+            let _ = text.append(dialError(proxyHost, proxyPort, borrow e).view());
+            return Err(text);
+        }
+    };
+    let _ = tcp.setNoDelay(true);
+    let ends = socketEnds(borrow tcp);
+    var wire = if (https) {
+        let options = p.tls.copy();
+        let config = match (await Async.blocking(() => leafClientTlsConfig(borrow options))) {
+            Ok(c) => c,
+            Err(_) => { return Err(copyText("proxy TLS handshake failed: configuration")); }
+        };
+        var presented = Vector<Vector<u8>>.create();
+        match (await TlsStream.connectWithinReporting(
+            tcp,
+            borrow config,
+            bareHost(proxyHost),
+            p.tls.timeoutMs,
+            mut presented,
+        )) {
+            Ok(s) => RouteWire.Tls(s),
+            Err(e) => {
+                var text = copyText("proxy TLS handshake failed: ");
+                let _ = text.append(
+                    tlsHandshakeReason(e, borrow presented, ends.local.view(), ends.remote.view()).view(),
+                );
+                return Err(text);
+            }
+        }
+    } else RouteWire.Tcp(tcp);
+    // http.Request.Write for CONNECT: the request line, Host, User-Agent, then the other headers.
+    var request = copyText("CONNECT ");
+    let _ = request.append(target);
+    let _ = request.append(" HTTP/1.1\r\nHost: ");
+    let _ = request.append(target);
+    let _ = request.append("\r\nUser-Agent: Go-http-client/1.1\r\n");
+    if (p.user.view().length() > 0 && p.pass.view().length() > 0) {
+        var both = Vector<u8>.create();
+        let _ = both.extend(p.user.view().bytes());
+        let _ = both.push(58u8);
+        let _ = both.extend(p.pass.view().bytes());
+        var b64 = Vector<u8>.create();
+        let _ = Base64.encode(both.view(), mut b64);
+        let _ = request.append("Proxy-Authorization: Basic ");
+        let _ = request.append(StringView.fromUtf8(b64.view()) ?? "");
+        let _ = request.append("\r\n");
+    }
+    let _ = request.append("\r\n");
+    var got = Vector<u8>.create();
+    let start = Clock.monotonicNanos();
+    let answered: Result<bool, ServeError> = await Async.timeout(
+        ms,
+        ServeError.Closed,
+        async () => Ok(await tunnelExchange(mut wire, request.view().bytes(), mut got)),
+    );
+    let complete = match (answered) {
+        Ok(done) => done,
+        Err(_) => false,
+    };
+    let headEnd = headerEnd(got.view());
+    if (!complete || headEnd.isNull()) {
+        var text = copyText("failed to read proxy response: ");
+        if (Clock.monotonicNanos() - start >= ms * 1000000) {
+            let _ = text.append("read tcp ");
+            let _ = text.append(ends.local.view());
+            let _ = text.append("->");
+            let _ = text.append(ends.remote.view());
+            let _ = text.append(": i/o timeout");
+        } else {
+            // http.ReadResponse: an EOF before the whole header, even before any byte, is io.ErrUnexpectedEOF.
+            let _ = text.append("unexpected EOF");
+        }
+        return Err(text);
+    }
+    let end = headEnd ?? 0;
+    // The status line: "HTTP/1.x <code> <reason>"; resp.Status is what follows the version.
+    let head = StringView.fromUtf8(got[0..end]) ?? "";
+    let statusLine = match (head.indexOf("\r\n")) {
+        Some(i) => head.sliceTo(i),
+        null => head,
+    };
+    let status = match (statusLine.indexOf(" ")) {
+        Some(i) => if (statusLine.startsWith("HTTP/")) Some(statusLine.sliceFrom(i + 1)) else null,
+        null => null,
+    };
+    let code = match (status) {
+        Some(s) => s.sliceTo(if (s.length() < 3) s.length() else 3),
+        null => {
+            var text = copyText("failed to read proxy response: malformed HTTP response ");
+            let _ = text.append(q(statusLine).view());
+            return Err(text);
+        }
+    };
+    if (code != "200") {
+        var text = copyText("proxy CONNECT failed: ");
+        let _ = text.append(status ?? "");
+        return Err(text);
+    }
+    var pre = Vector<u8>.create();
+    let _ = pre.extend(got[end..got.length]);
+    return Ok((wire, pre));
+}
+
+/// The CONNECT request written and its answer read, up to the blank line that ends its header; false when the proxy
+/// hung up first.
+async fn tunnelExchange(wire: borrow mut RouteWire, request: Slice<u8>, got: borrow mut Vector<u8>) -> bool {
+    if (!await wire.write(request)) {
+        return false;
+    }
+    var buffer = [0u8; 4096];
+    loop {
+        if (headerEnd(got.view()).isSome()) {
+            return true;
+        }
+        let n = await wire.read(mut buffer[..]);
+        if (n == 0) {
+            return false;
+        }
+        if (!got.extend(buffer[0..n]).isOk()) {
+            return false;
+        }
+    }
+}
+
+/// A proxy URL's port; 0 when it is not a number up to 65535.
+fn proxyUrlPort(text: StringView) -> u16 {
+    var n: u64 = 0;
+    for (c in text.bytes()) {
+        if (c < 48u8 || c > 57u8 || n > 65535) {
+            return 0;
+        }
+        n = n * 10 + ((c - 48u8) as u64);
+    }
+    return checkedTruncate<u16>(n) ?? 0;
+}
+
+/// Where an HTTP header ends: just past its "\r\n\r\n".
+fn headerEnd(b: Slice<u8>) -> usize? {
+    if (b.length < 4) {
+        return null;
+    }
+    for (i in 0..b.length - 3) {
+        if (b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8) {
+            return i + 4;
+        }
+    }
+    return null;
+}
+
+/// A dialed wire's peer: the hub's address, or the proxy's for a tunnel.
+fn wirePeer(wire: borrow RouteWire) -> Result<SocketAddress, IoError> => match (wire) {
+    RouteWire.Tcp(s) => s.peerAddress(),
+    RouteWire.Tls(t) => t.tcp().peerAddress(),
+    RouteWire.Ws(_) => Err(IoError.Unsupported),
+};
+
+/// Whether a remote reaches its hub through a proxy.
+fn leafProxied(shared: borrow Shared, index: usize) -> bool =>
+    shared.leafnodes.remotes[index].proxy.url.view().length() > 0;
+
 /// The leaf dial's timeout (connectToRemoteLeafNode): the remote's dial_timeout, else the leafnodes block's, else
 /// DEFAULT_ROUTE_DIAL.
 fn leafDialMs(shared: borrow Shared, index: usize) -> u64 {
@@ -2847,7 +3106,8 @@ fn leafDialMs(shared: borrow Shared, index: usize) -> u64 {
 /// two compress, this server's INFO and the switch, then the hub's INFO again; CONNECT; the hub's INFO naming the
 /// account; then the leaf's operations until it ends. The delay before connecting again.
 async fn leafSolicited(
-    stream: AsyncTcpStream,
+    wire: RouteWire,
+    pre: Vector<u8>,
     id: u64,
     index: usize,
     url: RouteUrl,
@@ -2863,13 +3123,13 @@ async fn leafSolicited(
         return Ok(here.get().leafnodes.reconnectMs);
     }
     let _ = here.get().links.fetchAdd(1);
-    let address = stream.peerAddress();
+    let address = wirePeer(borrow wire);
     var dialed = copyText(url.host.view());
     let _ = dialed.append(":");
     let _ = dialed.appendNumber(url.port as u64);
     var end = linkEnd(dialed.view());
     let overWs = leafTag(urlText.view()) == "lid_ws";
-    let ended = await leafSolicitedBody(stream, id, index, url, urlText, tlsName, shared, commands, mut end);
+    let ended = await leafSolicitedBody(wire, pre, id, index, url, urlText, tlsName, shared, commands, mut end);
     linkStopped(here.get(), mut end);
     if (end.reason.view().length() > 0) {
         await linkClosed(
@@ -2886,7 +3146,8 @@ async fn leafSolicited(
 }
 
 async fn leafSolicitedBody(
-    stream: AsyncTcpStream,
+    dialed: RouteWire,
+    pre: Vector<u8>,
     id: u64,
     index: usize,
     url: RouteUrl,
@@ -2898,8 +3159,13 @@ async fn leafSolicitedBody(
 ) -> Result<u64, ServeError> {
     let reconnect = shared.get().leafnodes.reconnectMs;
     let overWs = leafTag(urlText.view()) == "lid_ws";
-    let _ = stream.setNoDelay(true);
-    let address = stream.peerAddress();
+    match (borrow dialed) {
+        RouteWire.Tcp(s) => { let _ = s.setNoDelay(true); }
+        _ => {}
+    }
+    let address = wirePeer(borrow dialed);
+    // Through the remote's proxy (its tunnel is the wire; through an https proxy, the TLS to it).
+    let proxied = leafProxied(shared.get(), index);
     let startNs = nowNs();
     let here = shared.get();
     let remote = copyRemote(borrow here.leafnodes.remotes[index]);
@@ -2927,40 +3193,43 @@ async fn leafSolicitedBody(
         id,
         created.view(),
     );
-    var wire = RouteWire.Tcp(stream);
+    var wire = dialed;
     // ws:// and wss:// (leafNodeSolicitWSConnection): TLS first when the remote has it, then the upgrade; the hub's
     // INFO comes framed.
     let isWs = urlText.view().startsWith("ws://") || urlText.view().startsWith("wss://");
     var wsCompressed = false;
     if (isWs) {
-        let tcp = match (wire) {
-            RouteWire.Tcp(s) => s,
-            _ => { return Ok(reconnect); }
-        };
         var plain: AsyncTcpStream? = null;
         var secure: TlsStream? = null;
-        if (remote.tls.enabled || urlText.view().startsWith("wss://")) {
-            let tlsOptions = remote.tls.copy();
-            let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
-                Ok(c) => c,
-                Err(_) => { return Ok(reconnect); }
-            };
-            secure = match (await leafDialTls(
-                tcp,
-                borrow config,
-                tlsName.view(),
-                remote.tls.timeoutMs,
-                borrow shared.get().logger,
-                borrow address,
-                if (overWs) "lid_ws" else "lid",
-                id,
-                end,
-            )) {
-                Some(s) => s,
-                null => { return Ok(reconnect); }
-            };
-        } else {
-            plain = tcp;
+        match (wire) {
+            // An https proxy's TLS: the websocket goes over it (TLS to the hub inside it is refused at start).
+            RouteWire.Tls(s) => { secure = s; }
+            RouteWire.Tcp(tcp) => {
+                if (remote.tls.enabled || urlText.view().startsWith("wss://")) {
+                    let tlsOptions = remote.tls.copy();
+                    let config = match (await Async.blocking(() => leafClientTlsConfig(borrow tlsOptions))) {
+                        Ok(c) => c,
+                        Err(_) => { return Ok(reconnect); }
+                    };
+                    secure = match (await leafDialTls(
+                        tcp,
+                        borrow config,
+                        tlsName.view(),
+                        remote.tls.timeoutMs,
+                        borrow shared.get().logger,
+                        borrow address,
+                        if (overWs) "lid_ws" else "lid",
+                        id,
+                        end,
+                    )) {
+                        Some(s) => s,
+                        null => { return Ok(reconnect); }
+                    };
+                } else {
+                    plain = tcp;
+                }
+            }
+            _ => { return Ok(reconnect); }
         }
         match (await wsSolicit(
             plain,
@@ -3018,6 +3287,10 @@ async fn leafSolicitedBody(
     // The hub's later INFOs update this remote's URLs.
     input.leafRemote = truncate<i64>(index);
     var ops = Vector<RouteOp>.create();
+    // What came with the proxy's answer: the hub's first bytes.
+    if (pre.length > 0 && !input.feed(mut parser, pre.view(), mut ops)) {
+        return Ok(reconnect);
+    }
     var level: u64 = 0;
     // The hub's INFO, within first_info_timeout (a read deadline on nats-server: its expiry closes the connection
     // as a Read Error). A websocket's INFO has no deadline there. Async.timeout cancels the read, which then ends as
@@ -3047,6 +3320,20 @@ async fn leafSolicitedBody(
     };
     if (first.get("client_id").isNull() && !jsonFlag(borrow first, "info_on_connect")) {
         await log(borrow shared.get().logger, "[ERR] Attempted to connect to a port that is not a leafnode port\n");
+        return Ok(reconnect);
+    }
+    // Through a proxy, a hub that requires TLS from a remote without TLS is a mismatch, not TLS with defaults.
+    let remoteTls = remote.tls.enabled || urlText.view().startsWith("tls://");
+    if (!isWs && !tlsFirst && proxied && !remoteTls && jsonFlag(borrow first, "tls_required")) {
+        await linkLine(
+            borrow shared.get().logger,
+            "[ERR] ",
+            borrow address,
+            "lid",
+            id,
+            "TLS configuration mismatch: Hub requires TLS but leafnode remote is not configured for TLS. When using a proxy, ensure TLS leafnode configuration matches the Hub requirements.",
+        );
+        end.reason = copyText("TLS Handshake Failure");
         return Ok(reconnect);
     }
     // TLS when the hub requires it, the remote has a tls block, or its URL is tls:// (leafClientHandshakeIfNeeded).

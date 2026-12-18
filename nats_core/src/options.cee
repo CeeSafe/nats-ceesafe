@@ -527,6 +527,7 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
             ignoreDiscovered: false,
             firstInfoMs: 1000,
             dialMs: 0,
+            proxy: LeafProxy.none(),
         };
         var disabled = false;
         for (k in 0..m.length()) {
@@ -623,12 +624,15 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
                 r.wsCompression = boolValue(value, name)?;
             } else if (name == "ws_no_masking" || name == "websocket_no_masking") {
                 r.wsNoMasking = boolValue(value, name)?;
-            } else if (name == "jetstream_cluster_migrate" || name == "js_cluster_migrate" || name == "proxy") {
+            } else if (name == "proxy") {
+                r.proxy = leafProxyOf(value)?;
+            } else if (name == "jetstream_cluster_migrate" || name == "js_cluster_migrate") {
                 return Err(configError("remote leafnode ", q(m.keyAt(k)).view(), " is not supported yet"));
             } else if (!m.usedAt(k)) {
                 return Err(configError("unknown field ", q(m.keyAt(k)).view(), ""));
             }
         }
+        validateLeafProxy(borrow r.proxy, borrow written, r.tls.enabled)?;
         let name = leafRemoteName(borrow written, borrow r, false);
         for (n in 0..names.length) {
             if (names[n].view() == name.view()) {
@@ -641,6 +645,123 @@ fn leafRemotes(v: borrow ConfValue, leaf: borrow mut LeafOptions) -> Result<void
         if (!disabled && !leaf.remotes.push(r).isOk()) {
             return Err(configError("out of memory", "", ""));
         }
+    }
+    return Ok();
+}
+
+/// A remote's `proxy` map: url, username, password, timeout, and tls (only the keys for a client's connection to a
+/// proxy).
+fn leafProxyOf(v: borrow ConfValue) -> Result<LeafProxy, ConfError> {
+    let m = match (v) {
+        ConfValue.Map(m) => m,
+        _ => { return Err(configError("Expected proxy to be a map, got ", goType(v), "")); }
+    };
+    var p = LeafProxy.none();
+    for (k in 0..m.length()) {
+        let key = m.keyAt(k);
+        let value = m.valueAt(k);
+        let lower = asciiLower(key);
+        let name = lower.view();
+        if (name == "url") {
+            p.url = textValue(value, "url")?;
+        } else if (name == "username") {
+            p.user = textValue(value, "username")?;
+        } else if (name == "password") {
+            p.pass = textValue(value, "password")?;
+        } else if (name == "timeout") {
+            var notes = Vector<String>.create();
+            p.timeoutMs = durationMs(value, "proxy timeout", mut notes)?;
+        } else if (name == "tls") {
+            match (value) {
+                ConfValue.Map(t) => {
+                    for (j in 0..t.length()) {
+                        if (!proxyTlsKey(t.keyAt(j))) {
+                            return Err(configError(q(t.keyAt(j)).view(), " is not supported for proxy TLS", ""));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let t = tlsOptionsOf(value, true)?;
+            let _ = leafClientTlsConfig(borrow t)?;
+            p.tls = t;
+        } else if (!m.usedAt(k)) {
+            return Err(configError("unknown field ", q(key).view(), ""));
+        }
+    }
+    return Ok(p);
+}
+
+/// proxyTLSSupportedKeys: the tls keys that apply to the connection to a proxy.
+fn proxyTlsKey(key: StringView) -> bool {
+    let lower = asciiLower(key);
+    let k = lower.view();
+    return k == "cert_file" || k == "key_file" || k == "ca_file" || k == "insecure" || k == "cipher_suites" ||
+        k == "allow_insecure_cipher_suites" || k == "curve_preferences" || k == "min_version" || k == "timeout" ||
+        k == "cert_store" || k == "cert_match_by" || k == "cert_match" || k == "cert_match_skip_invalid" ||
+        k == "ca_certs_match" || k == "certs" || k == "certificates";
+}
+
+/// A proxy URL's scheme (lowercase) and host (host:port, or host), as url.Parse gives them: no "://", no scheme.
+fn proxyUrlParts(url: StringView) -> (String, String) {
+    var scheme = String.create();
+    var host = String.create();
+    match (url.indexOf("://")) {
+        Some(i) => {
+            scheme = asciiLower(url.sliceTo(i));
+            let rest = url.sliceFrom(i + 3);
+            let authority = match (rest.indexOf("/")) {
+                Some(s) => rest.sliceTo(s),
+                null => rest,
+            };
+            let _ = host.append(match (authority.lastIndexOf("@")) {
+                Some(at) => authority.sliceFrom(at + 1),
+                null => authority,
+            });
+        }
+        null => {}
+    }
+    return (scheme, host);
+}
+
+/// validateLeafNodeProxyOptions, and what this server does not do yet: TLS to the hub inside TLS to an https proxy.
+fn validateLeafProxy(p: borrow LeafProxy, written: borrow Vector<String>, remoteTls: bool) -> Result<void, ConfError> {
+    if (p.url.view().length() == 0) {
+        if (p.user.view().length() > 0 || p.pass.view().length() > 0 || p.timeoutMs != 0 || p.tls.enabled) {
+            return Err(configError("proxy URL must be specified when other proxy options are set", "", ""));
+        }
+        return Ok();
+    }
+    let (scheme, host) = proxyUrlParts(p.url.view());
+    if (scheme.view() != "http" && scheme.view() != "https") {
+        return Err(configError("proxy URL scheme must be http or https, got: ", scheme.view(), ""));
+    }
+    if (host.view().length() == 0) {
+        return Err(configError("proxy URL must specify a host", "", ""));
+    }
+    if (p.tls.enabled && scheme.view() != "https") {
+        return Err(configError("proxy TLS configuration requires an https proxy URL, got: ", scheme.view(), ""));
+    }
+    if ((p.user.view().length() == 0) != (p.pass.view().length() == 0)) {
+        return Err(configError("proxy username and password must both be specified or both be empty", "", ""));
+    }
+    var tlsUrl = false;
+    for (u in 0..written.length) {
+        let w = written[u].view();
+        if (w.startsWith("wss://") && !remoteTls) {
+            var text = copyText("proxy is configured but remote URL ");
+            let _ = text.append(w);
+            let _ = text.append(
+                " requires TLS and no TLS configuration is provided. When using proxy with TLS endpoints, ensure TLS is properly configured for the leafnode remote",
+            );
+            return Err(configError(text.view(), "", ""));
+        }
+        if (w.startsWith("wss://") || w.startsWith("tls://")) {
+            tlsUrl = true;
+        }
+    }
+    if (scheme.view() == "https" && (remoteTls || tlsUrl)) {
+        return Err(configError("remote leafnode proxy over https with TLS to the remote is not supported yet", "", ""));
     }
     return Ok();
 }

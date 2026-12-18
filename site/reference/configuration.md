@@ -494,7 +494,7 @@ Each entry in `remotes` is a map.
 | `first_info_timeout` | duration | `1s` | How long the hub has to send its `INFO`; then the connection is closed (`Read Error`) and dialled again. |
 | `dial_timeout` | duration | the `leafnodes` block's | How long a dial to the hub may take before it fails (`i/o timeout`). |
 | `jetstream_cluster_migrate` / `js_cluster_migrate` | | | **Refused.** |
-| `proxy` | | | **Refused.** |
+| `proxy` | map | none | An HTTP proxy the hub is reached through: `url` (`http://` or `https://`), `username` and `password` (Basic), `timeout` (the dial and the `CONNECT` exchange; the dial timeout unless set), `tls` (for an `https://` proxy: `ca_file`, `cert_file`, `key_file`, `insecure`, `min_version`, `timeout`...). TLS to the hub through an `https://` proxy is refused. See [Through an HTTP proxy](/guide/clustering/leaf-nodes#through-an-http-proxy). |
 
 Any other key is an error. See [Leaf nodes](/guide/clustering/leaf-nodes).
 

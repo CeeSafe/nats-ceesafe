@@ -6315,6 +6315,38 @@ within what load gives; `refuse` 56 of 56). `connretry.py` was 10 and 1 once: an
 stopped server ended with another error than `connection refused` (printed `connect: connection failed`), under
 load; the same case three more times was the same each time. The route dial is as step 86 left it.
 
+**Step 90 (2026-12-19): a leaf remote's proxy.** `proxy` in a leaf remote was refused. Now, as nats-server's
+connectToRemoteLeafNode and establishHTTPProxyTunnel do:
+- **Options:** `url` (http or https), `username` and `password` (Basic), `timeout` (the dial and the CONNECT
+  exchange; else the dial timeout), `tls` (only proxyTLSSupportedKeys; another key: `"<key>" is not supported for proxy
+  TLS`). validateLeafNodeProxyOptions's errors, word for word: no URL with other options, the scheme, no host, TLS
+  with an http URL, a username without a password, a wss:// URL without TLS; `Expected proxy to be a map, got <T>`.
+- **The tunnel:** the proxy dialed (its URL's port, else 80 or 443), TLS to an https one (system roots without a
+  `tls` map), `CONNECT host:port HTTP/1.1` with Go's Host and User-Agent headers and Proxy-Authorization, the answer
+  read up to its blank line; bytes past it are the hub's first ones (fed to the parser). Errors as the attempt's:
+  `failed to connect to proxy: dial tcp ...`, `proxy TLS handshake failed: ...`, `failed to read proxy response:
+  unexpected EOF` or `read tcp L->R: i/o timeout`, `proxy CONNECT failed: <status>`.
+- **TLS mismatch:** through a proxy, a hub that requires TLS from a remote without TLS closes the connection with
+  `TLS configuration mismatch: Hub requires TLS but leafnode remote is not configured for TLS. ...` (TLS Handshake
+  Failure), where without a proxy TLS starts with the defaults.
+- ws:// remotes go through the tunnel too, over an https proxy's TLS as well.
+- **Not yet:** TLS to the hub inside TLS to an https proxy, which ceetls's TlsStream (over a TCP stream only) cannot
+  do: refused at startup (`remote leafnode proxy over https with TLS to the remote is not supported yet`). The ceetls
+  session opened PR #52 (connectThroughWithin), not merged yet; once it is, repin and lift the refusal.
+- `jetstream_cluster_migrate` stays refused.
+
+Checked against nats-server: new probe `leafproxy.py`, 22 cases. A nats-server hub, the server under test as the leaf,
+a CONNECT proxy in the probe: http, with Basic auth, auth asked and not given, a wrong password, the proxy's port
+closed, the 200 and the hub's INFO in one write, a proxy that never answers (timeout 500ms) or hangs up, a hub that
+requires TLS with and without TLS on the remote, an https proxy with its CA and with an unknown one (the reason after
+the colon is ceetls's, as differences.md says), a ws:// hub; and 9 configuration errors (without the file position).
+The proxy's request, the leaf's lines and whether the hub sees it: 22 the same. Unit test `leafProxyOptions`. Checked: `ceesafec check` and `ceesafec fmt --check` clean
+in the three packages; 335 unit tests; the allocation sweep, 0 failures in 29,297 runs; every conformance suite and
+`updates`, 0 differing; `dialtimeout.py` 8, `connretry.py` 11, `authtimer.py` 11, `gwinfo.py` 4 the same; the earlier
+probes as they were (`opcallout_updates` 9/8 under load). `callout.py` was 24 and 1 once (a silent service: the
+client's read timed out before the timeout's Authorization Violation, under load); that case four more times was the
+same each time. `refuse.py` lost its leaf proxy case, which is no longer refused: 55 of 55.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
