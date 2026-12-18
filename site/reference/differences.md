@@ -136,7 +136,10 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   and source. It has no NATS logo, and no links to `/accstatz` or `/debug/vars`, which are not served.
 - **An unreachable route** is dialed once per attempt. With a system account, nats-server also dials that
   account's own route from the start, so its log shows each failed attempt twice. nats-ceesafe opens the account's
-  route once the other server has answered.
+  route once the other server has answered. In the same way, when the server at the other end of a pooled route
+  goes away, nats-server dials each of the pool's connections and each account's route again, each with its own
+  `Attempting reconnect` line and its own attempts; nats-ceesafe dials the route once, and the others once it
+  connects. Without a pool (`pool_size: -1`) the two log the same lines.
 - **HTTP.** The monitoring listener serves one request per connection (`Connection: close`) and answers `GET` only.
 
 ## Timing

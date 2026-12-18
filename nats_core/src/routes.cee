@@ -103,7 +103,8 @@ async fn solicitRoutes(
                 url.configured = true;
                 let mine = commands.clone();
                 let sharedHere = shared.clone();
-                await set.spawnSend(async move () => await solicitRoute(url, sharedHere, mine))?;
+                let label = redactedUrl(routes[r].view());
+                await set.spawnSend(async move () => await solicitRoute(url, label, sharedHere, mine))?;
             }
             null => {}
         }
@@ -113,7 +114,12 @@ async fn solicitRoutes(
 
 /// Solicits a configured route, and again a second after it ends or cannot be reached, until it turns out to lead
 /// back to this server.
-async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
+async fn solicitRoute(
+    url: RouteUrl,
+    label: String,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
     // The server this URL reached last: while a route to it is up (it may be the one it solicited), there is no
     // need to dial it again.
     var reached = String.create();
@@ -121,6 +127,8 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
     // before the first, the 1st and every 3600th failure is an error; after it, every one).
     var attempts: u64 = 0;
     var connected = false;
+    // routeConnectDelay, doubled after each failed dial with connect_backoff; back to 1 s for each reconnect.
+    var delay: u64 = ROUTE_CONNECT_MS;
     loop {
         if (reached.view().length() > 0 && hasRoute(shared.get(), reached.view())) {
             await Timer.sleep(1000)?;
@@ -142,27 +150,74 @@ async fn solicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batc
                     Ok(RouteEnd.Itself) => { return Ok(); }
                     Ok(RouteEnd.Unneeded) => { return Ok(); }
                     Ok(RouteEnd.Closed(server)) => {
+                        await reconnectLine(shared.get(), label.view(), server.view());
                         if (server.view().length() > 0) {
                             reached = server;
                         }
                     }
-                    Err(_) => {}
+                    Err(_) => { await reconnectLine(shared.get(), label.view(), ""); }
                 }
             }
             Err(e) => {
                 attempts += 1;
                 let report = shouldReportConnectErr(shared.get(), !connected, attempts);
                 await routeDialFailed(shared.get(), borrow url, attempts, borrow e, report);
+                await Timer.sleep(delay)?;
+                delay = nextConnectDelay(delay, shared.get().cluster.connectBackoff);
+                continue;
             }
         }
         // reConnectToRoute: up to 100ms besides the delay, so that two servers that dialed each other at once (and
         // each closed the other's route as a duplicate) do not keep doing so.
-        let jitter = match (Random.below(100)) {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
-        await Timer.sleep(1000 + jitter)?;
+        delay = ROUTE_CONNECT_MS;
+        await Timer.sleep(ROUTE_CONNECT_MS + reconnectJitter())?;
     }
+}
+
+/// removeRoute's line for a route this server dialed that ended: without a pool, a server reached that has another
+/// route here is not dialed again; else the route is.
+async fn reconnectLine(shared: borrow Shared, label: StringView, server: StringView) {
+    var line = String.create();
+    if (server.length() > 0 && shared.cluster.poolSize < 1 && hasRoute(shared, server)) {
+        let _ = line.append("[DBG] Not attempting reconnect for solicited route, already connected to \"");
+        let _ = line.append(server);
+    } else {
+        let _ = line.append("[DBG] Attempting reconnect for solicited route \"");
+        let _ = line.append(label);
+    }
+    let _ = line.append("\"\n");
+    await log(borrow shared.logger, line.view());
+}
+
+/// An implicit route's URL as nats-server prints it: the gossiped `ip`, with the cluster's user and a hidden password
+/// when the server asks for them (processImplicitRoute).
+fn implicitRouteLabel(ip: StringView, auth: bool, user: StringView) -> String {
+    var out = String.create();
+    if (!auth) {
+        let _ = out.append(ip);
+        return out;
+    }
+    match (ip.indexOf("://")) {
+        Some(at) => {
+            let _ = out.append(ip.sliceTo(at + 3));
+            let _ = out.append(user);
+            let _ = out.append(":xxxxx@");
+            let _ = out.append(ip.sliceFrom(at + 3));
+        }
+        null => { let _ = out.append(ip); }
+    }
+    return out;
+}
+
+/// routeConnectDelay and routeReconnectDelay.
+const ROUTE_CONNECT_MS: u64 = 1000;
+
+/// reConnectToRoute's random part: up to 100 ms.
+fn reconnectJitter() -> u64 {
+    return match (Random.below(100)) {
+        Ok(n) => n,
+        Err(_) => 0,
+    };
 }
 
 /// Reads operations until `want` (an INFO or a CONNECT) arrives; the operations after it are kept in `rest`.
@@ -677,6 +732,19 @@ async fn routeDial(shared: borrow Shared, host: StringView, port: u16) -> Result
 /// DEFAULT_ROUTE_DIAL: how long a route's or a gateway's dial may take (natsDialTimeout), and a leaf remote's unless
 /// dial_timeout says otherwise.
 public const ROUTE_DIAL_MS: u64 = 1000;
+
+/// routeConnectMaxDelay and gatewayConnectMaxDelay: where connect_backoff stops doubling.
+const CONNECT_MAX_DELAY_MS: u64 = 30000;
+
+/// connectToRoute's and solicitGateway's delay after one more failed dial: twice as long with connect_backoff, up to
+/// 30 s.
+public fn nextConnectDelay(delay: u64, backoff: bool) -> u64 {
+    if (!backoff) {
+        return delay;
+    }
+    let doubled = delay * 2;
+    return if (doubled > CONNECT_MAX_DELAY_MS) CONNECT_MAX_DELAY_MS else doubled;
+}
 
 /// natsDialTimeout on one address: the dial given up after ms, with Go's "i/o timeout".
 async fn dialAddressWithin(ms: u64, address: SocketAddress) -> Result<AsyncTcpStream, AsyncError> {
@@ -2232,37 +2300,70 @@ async fn implicitRoutes(
             url.user = copyText(shared.get().cluster.user.view());
             url.pass = copyText(shared.get().cluster.pass.view());
         }
+        let label = implicitRouteLabel(peer.ip.view(), peer.authRequired, shared.get().cluster.user.view());
         let mine2 = commands.clone();
         let sharedHere = shared.clone();
-        await set.spawnSend(async move () => await implicitRoute(url, sharedHere, mine2))?;
+        await set.spawnSend(async move () => await implicitRoute(url, label, sharedHere, mine2))?;
     }
 }
 
-/// An implicit route: tried a few times, not solicited again once it ends.
-async fn implicitRoute(url: RouteUrl, shared: Arc<Shared>, commands: Channel<Batch>) -> Result<void, ServeError> {
-    for (attempt in 0..3) {
-        match (await routeDial(shared.get(), url.host.view(), url.port)) {
-            Ok(stream) => {
-                let id = shared.get().nextRoute.fetchAdd(1);
-                let again = RouteUrl {
-                    host: copyText(url.host.view()),
-                    port: url.port,
-                    user: copyText(url.user.view()),
-                    pass: copyText(url.pass.view()),
-                    configured: url.configured,
-                };
-                let _ = await routeConnection(stream, id, shared.clone(), commands.clone(), again, 0, String.create());
-                return Ok();
-            }
-            Err(e) => {
-                if (attempt == 0) {
-                    await routeDialFailed(shared.get(), borrow url, 1, borrow e, true);
+/// An implicit route (connectToRoute with Implicit): a failed dial is tried again connect_retries times only (none by
+/// default); once a route it made ends, it is dialed again at once (reConnectToRoute, retryImplicit) unless the server
+/// it reached has another route here.
+async fn implicitRoute(
+    url: RouteUrl,
+    label: String,
+    shared: Arc<Shared>,
+    commands: Channel<Batch>,
+) -> Result<void, ServeError> {
+    var firstConnect = true;
+    loop {
+        var attempts: u64 = 0;
+        var delay: u64 = ROUTE_CONNECT_MS;
+        var dialed: AsyncTcpStream? = null;
+        while (dialed.isNull()) {
+            match (await routeDial(shared.get(), url.host.view(), url.port)) {
+                Ok(stream) => { dialed = stream; }
+                Err(e) => {
+                    attempts += 1;
+                    let report = shouldReportConnectErr(shared.get(), firstConnect, attempts);
+                    await routeDialFailed(shared.get(), borrow url, attempts, borrow e, report);
+                    let retries = shared.get().cluster.connectRetries;
+                    if (retries <= 0 || attempts > (checkedTruncate<u64>(retries) ?? 0)) {
+                        return Ok();
+                    }
+                    await Timer.sleep(delay)?;
+                    delay = nextConnectDelay(delay, shared.get().cluster.connectBackoff);
                 }
             }
         }
-        await Timer.sleep(1000)?;
+        let stream = match (dialed) {
+            Some(s) => s,
+            null => { return Ok(); }
+        };
+        let id = shared.get().nextRoute.fetchAdd(1);
+        match (await routeConnection(
+            stream,
+            id,
+            shared.clone(),
+            commands.clone(),
+            copyUrl(borrow url),
+            0,
+            String.create(),
+        )) {
+            Ok(RouteEnd.Itself) => { return Ok(); }
+            Ok(RouteEnd.Unneeded) => { return Ok(); }
+            Ok(RouteEnd.Closed(server)) => {
+                await reconnectLine(shared.get(), label.view(), server.view());
+                if (server.view().length() > 0 && hasRoute(shared.get(), server.view())) {
+                    return Ok();
+                }
+            }
+            Err(_) => { await reconnectLine(shared.get(), label.view(), ""); }
+        }
+        firstConnect = false;
+        await Timer.sleep(reconnectJitter())?;
     }
-    return Ok();
 }
 
 /// connectToRoute's error: "Error trying to connect to route (attempt n): dial tcp ...".

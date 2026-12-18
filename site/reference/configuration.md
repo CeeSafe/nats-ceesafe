@@ -362,7 +362,8 @@ cluster {
 | `advertise` / `cluster_advertise` | string | none | The `host:port` (or host, with the route port) the other servers are told to reach this one at, instead of the address they see. |
 | `ping_interval` | duration | the server's | How often a route is pinged. At most 30 s: a longer interval is taken as 30 s, with a warning. |
 | `ping_max` | integer | the server's | How many pings to a route may go unanswered before it is closed as a stale connection. |
-| `connect_retries`, `connect_backoff` | | | **Ignored.** Routes keep nats-server's defaults. |
+| `connect_retries` | integer | `0` | How many times a route learned from another server is dialled again after a failed dial. Configured routes are dialled until they answer. |
+| `connect_backoff` | boolean | `false` | Double the delay after each failed dial, from 1 s up to 30 s. |
 | `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error. See [Clusters (routes)](/guide/clustering/routes).
@@ -415,7 +416,8 @@ gateway {
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
 | `ping_interval` | duration | the server's | How often a gateway connection is pinged. At most 15 s: a longer interval is taken as 15 s, with a warning. |
 | `ping_max` | integer | the server's | How many pings to a gateway may go unanswered before its connection is closed as a stale connection. |
-| `connect_retries`, `connect_backoff` | | | **Ignored.** |
+| `connect_retries` | integer | `0` | How many more rounds of dials an implicit gateway gets before it is given up. |
+| `connect_backoff` | boolean | `false` | Double the delay after each round of failed dials, from 1 s up to 30 s. |
 | `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error. See [Gateways](/guide/clustering/gateways).

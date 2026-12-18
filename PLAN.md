@@ -6234,6 +6234,37 @@ the alloc sweep (0 failures in 29,023 runs); all conformance suites differing 0;
 run to run (whether a leaf connection is seen closed within the probe's read, in either direction), as they do on the
 step 85 build in the same hour (12 the same), so it is the machine's load, not this change.
 
+**Step 87 (2026-12-18): connect_retries and connect_backoff.** Both were accepted with no effect in the `cluster` and
+`gateway` blocks. Now, as connectToRoute and solicitGateway do:
+- **connect_backoff:** the delay after a failed dial (a route's, or a gateway's round of URLs) is 1 s, then twice the
+  last, up to 30 s; back to 1 s once a connection was made. Without it, 1 s each time; a failed dial of a configured
+  route no longer adds reConnectToRoute's random 100 ms, which only follows a connection that ended.
+- **connect_retries** (routes): an implicit route, learned from another server's gossip, is dialed again after a
+  failed dial that many times (0: not again; it was three times here, with one line). Once a route it made ends, it
+  is dialed again at once (retryImplicit; it was not here), unless the server it reached has another route.
+- **connect_retries** (gateways): an implicit gateway is forgotten after 1 + connect_retries rounds that reached none
+  of its URLs, unless a connection from it is up (hasInbound; the inbound connections are now kept by name).
+
+**Found on the way:** a route this server dialed that ended had no `Attempting reconnect for solicited route "<url>"`
+line (the URL as configured, or the gossiped one for an implicit route, the password as xxxxx), nor, without a pool,
+`Not attempting reconnect for solicited route, already connected to "<id>"`; routes.md listed `ping_interval` and
+`ping_max` as having no effect, which step 33 gave them.
+
+Checked against nats-server: new probe `connretry.py`, 11 cases: a configured route and gateway dialing 192.0.2.1
+with and without backoff; an implicit route and an implicit gateway, learned through a helper nats-server, after the
+server they lead to stops, with connect_retries 0, 2, and 3 with backoff; a configured route without a pool whose
+server stops. The lines and the time between them: 11 the same (1 on the build before). Unit test
+`linkRetryOptions`. Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 334 unit tests;
+the allocation sweep, 0 failures in 29,100 runs; every conformance suite and `updates`, 0 differing (`links` among them);
+`dialtimeout.py` 8 the same; `memupd.py` 20 and 4 (memory), 21 and 3 (full); `updlimits.py` 28 and 3; the earlier
+probes as they were (`jwtlimits` 89/8, `jwtmon` 20/3, `opcallout` 34/9, `leafcallout` 35/11, `reconnect` 58/3, the
+rest 0 different, `refuse` 56 of 56). `opcallout_updates.py` was 10 the same once, then 12 on a rerun: the same
+revocation cases that vary with load (step 86); it runs a single server, without routes or gateways.
+
+Kept (differences.md): with a pool, when a configured route's server goes away nats-server dials each pooled
+connection and each account's route again on its own, each with its own lines; nats-ceesafe dials the route once and
+the others once it connects (the same design as the account routes at start, already listed).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

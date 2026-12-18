@@ -177,16 +177,17 @@ cluster {
 Subjects must be valid and may not name a queue group. Dynamic response permissions (`allow_responses`) are refused:
 `Cluster permissions do not support dynamic responses`.
 
-### Accepted but not acted on
-
-These keys are accepted so that nats-server configuration files load, but this server keeps nats-server's defaults
-for them:
-
-- `connect_retries`, `connect_backoff`
-- `ping_interval`, `ping_max`
+### Dialling again
 
 A route that ends is dialled again about a second later, with a small random delay so that two servers dialling
-each other do not keep colliding.
+each other do not keep colliding (`Attempting reconnect for solicited route` at debug). A dial that fails is tried
+again after a second, or with `connect_backoff: true` after twice the last delay, up to 30 seconds.
+
+A route learned from another server (an implicit route) is dialled again after a failed dial only `connect_retries`
+times (0 unless set), then given up until a server tells of it again. One that ends is dialled again at once,
+unless the server it led to has another route here.
+
+`ping_interval` (at most 30 seconds) and `ping_max` set the routes' pings, as for clients.
 
 ### Write deadline
 

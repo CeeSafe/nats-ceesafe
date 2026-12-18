@@ -123,11 +123,11 @@ gateway {
 The certificates are loaded at startup, so a bad file is a configuration error. See [TLS](/guide/security/tls) for the
 keys.
 
-### Accepted but not acted on
+### Dialling again
 
-These keys are accepted, and nats-server's defaults kept:
-
-- `connect_retries` (shown in `/varz`), `connect_backoff`
+A gateway none of whose URLs answers is dialled again after a second, or with `connect_backoff: true` after twice
+the last delay, up to 30 seconds. An implicit gateway is given up after `connect_retries` more rounds (0 unless set;
+shown in `/varz`), unless a connection from it is up.
 
 ### Write deadline
 

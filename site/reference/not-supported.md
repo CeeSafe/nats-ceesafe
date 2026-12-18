@@ -78,9 +78,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| `cluster { connect_retries, connect_backoff }` | Accepted, no effect |
 | `cluster { authorization { timeout } }` | Accepted, no effect |
-| `gateway { connect_retries, connect_backoff }` | Accepted, no effect |
 | a gateway's later INFO updates to an inbound gateway | Not done |
 | a leaf remote's `proxy`, `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
 

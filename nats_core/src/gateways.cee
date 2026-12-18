@@ -42,6 +42,8 @@ public struct GatewayOptions {
     /// authorization's timeout, in milliseconds (0: not set), and connect_retries; /varz reports them.
     public authTimeoutMs: u64;
     public connectRetries: i64;
+    /// connect_backoff: the delay between failed dials doubles, up to 30 s.
+    public connectBackoff: bool;
     /// ping_interval (ms) and ping_max for its connections (0: the server's).
     public pingIntervalMs: u64;
     public maxPingsOut: u64;
@@ -63,6 +65,7 @@ public fn noGateway() -> GatewayOptions => GatewayOptions {
     advertise: String.create(),
     authTimeoutMs: 0,
     connectRetries: 0,
+    connectBackoff: false,
     pingIntervalMs: 0,
     maxPingsOut: 0,
     writeDeadlineMs: 0,
@@ -97,6 +100,7 @@ public fn copyGateway(o: borrow GatewayOptions) -> GatewayOptions {
         writeDeadlineMs: o.writeDeadlineMs,
         writeTimeout: o.writeTimeout,
         connectRetries: o.connectRetries,
+        connectBackoff: o.connectBackoff,
     };
 }
 
@@ -252,7 +256,11 @@ async fn gatewayInbound(
         "Processing inbound gateway connection",
     );
     var end = linkEnd("");
-    let ended = await gatewayInboundBody(stream, id, shared, commands, mut end);
+    var inboundName = String.create();
+    let ended = await gatewayInboundBody(stream, id, shared, commands, mut end, mut inboundName);
+    if (inboundName.view().length() > 0) {
+        inboundGone(here.get(), inboundName.view());
+    }
     linkStopped(here.get(), mut end);
     await linkClosed(borrow here.get().logger, borrow address, "gid", id, "Gateway", borrow end);
     let _ = here.get().links.fetchSub(1);
@@ -265,6 +273,7 @@ async fn gatewayInboundBody(
     shared: Arc<Shared>,
     commands: Channel<Batch>,
     end: borrow mut LinkEnd,
+    inboundName: borrow mut String,
 ) -> Result<void, ServeError> {
     let _ = stream.setNoDelay(true);
     let address = stream.peerAddress();
@@ -402,6 +411,9 @@ async fn gatewayInboundBody(
     });
     let _ = registered.append(") registered");
     await linkLine(borrow shared.get().logger, "[INF] ", borrow address, "gid", id, registered.view());
+    // registerInboundGatewayConnection: an implicit gateway with an inbound connection is not forgotten.
+    inboundName = copyText(name.view());
+    inboundCame(shared.get(), name.view());
     let urls = gatewayUrlsOf(borrow infoDoc);
     await processImplicitGateway(shared.get(), name.view(), borrow urls);
     var forward = Vector<u8>.create();
@@ -449,6 +461,8 @@ async fn gatewayInboundBody(
 struct GatewayState {
     urls: Vector<String>;
     known: Vector<KnownGateway>;
+    /// The gateway names of the inbound connections registered, one entry each (s.gateway.in).
+    inbound: Vector<String>;
 }
 
 struct KnownGateway {
@@ -460,7 +474,11 @@ struct KnownGateway {
 
 /// The state at start: this server's gateway URL and the configured remotes.
 fn newGatewayState(o: borrow GatewayOptions) -> GatewayState {
-    var state = GatewayState { urls: Vector<String>.create(), known: Vector<KnownGateway>.create() };
+    var state = GatewayState {
+        urls: Vector<String>.create(),
+        known: Vector<KnownGateway>.create(),
+        inbound: Vector<String>.create(),
+    };
     if (o.port != 0) {
         let _ = state.urls.push(ownGatewayUrl(o));
     }
@@ -652,6 +670,34 @@ fn setGatewayConnected(shared: borrow Shared, name: StringView, connected: bool)
     }
 }
 
+fn inboundCame(shared: borrow Shared, name: StringView) {
+    var guard = lockGateways(shared);
+    let _ = guard.data().inbound.push(copyText(name));
+}
+
+fn inboundGone(shared: borrow Shared, name: StringView) {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.inbound.length) {
+        if (state.inbound[k].view() == name) {
+            let _ = state.inbound.remove(k);
+            return;
+        }
+    }
+}
+
+/// hasInbound: whether a connection from the gateway `name` is up.
+fn hasInbound(shared: borrow Shared, name: StringView) -> bool {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.inbound.length) {
+        if (state.inbound[k].view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// An implicit gateway none of whose URLs answered is forgotten.
 fn forgetGateway(shared: borrow Shared, name: StringView) {
     var guard = lockGateways(shared);
@@ -740,8 +786,12 @@ async fn solicitGateways(
     return Ok();
 }
 
-/// solicitGateway, reconnectGateway: every URL of the gateway in turn, again after each connection ends. An implicit
-/// gateway none of whose URLs answers is forgotten (no connect_retries).
+/// gatewayConnectDelay.
+const GATEWAY_CONNECT_MS: u64 = 1000;
+
+/// solicitGateway, reconnectGateway: every URL of the gateway in turn, again after each connection ends, and after a
+/// round that reached none (1 s, doubled each time up to 30 s with connect_backoff). An implicit gateway is forgotten
+/// after 1 + connect_retries such rounds, unless a connection from it is up.
 async fn solicitGateway(
     name: String,
     implicit: bool,
@@ -751,6 +801,8 @@ async fn solicitGateway(
     // solicitGateway's attempts since the last connection, and whether there was one (shouldReportConnectErr).
     var attempts: u64 = 0;
     var everConnected = false;
+    // gatewayConnectDelay, doubled after each failed round with connect_backoff.
+    var delay: u64 = GATEWAY_CONNECT_MS;
     loop {
         let urls = match (gatewayDialUrls(shared.get(), name.view())) {
             Some(u) => u,
@@ -834,16 +886,30 @@ async fn solicitGateway(
                 null => {}
             }
         }
-        if (!connected && implicit) {
-            forgetGateway(shared.get(), name.view());
-            return Ok();
+        if (connected) {
+            // reconnectGateway: up to 100ms, and the configured delay for an explicit gateway; then solicitGateway
+            // starts again with its first delay.
+            delay = GATEWAY_CONNECT_MS;
+            let jitter = match (Random.below(100)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            await Timer.sleep(jitter + if (implicit) 0 else shared.get().gateway.reconnectMs)?;
+            continue;
         }
-        // reconnectGateway: up to 100ms, and the configured delay for an explicit gateway.
-        let jitter = match (Random.below(100)) {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
-        await Timer.sleep(jitter + if (implicit) 0 else shared.get().gateway.reconnectMs)?;
+        // An implicit gateway is dialed again connect_retries times, and is forgotten after that unless a connection
+        // from it is up.
+        if (implicit) {
+            let retries = shared.get().gateway.connectRetries;
+            if (retries <= 0 || attempts > (checkedTruncate<u64>(retries) ?? 0)) {
+                if (!hasInbound(shared.get(), name.view())) {
+                    forgetGateway(shared.get(), name.view());
+                    return Ok();
+                }
+            }
+        }
+        await Timer.sleep(delay)?;
+        delay = nextConnectDelay(delay, shared.get().gateway.connectBackoff);
     }
 }
 
