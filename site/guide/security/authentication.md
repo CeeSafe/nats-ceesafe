@@ -335,8 +335,8 @@ The client port is not the only way in. Each of the other listeners has its own 
 
 | Listener | Block | What it takes |
 |---|---|---|
-| Routes | `cluster { authorization { ... } }` | one `user` and `password`; `timeout` is accepted and shown in `/varz`; `permissions` set the route permissions (deprecated). Tokens, user lists and callouts are refused. |
-| Gateways | `gateway { authorization { ... } }` | one `user` and `password`; `timeout` is accepted and shown in `/varz`. Tokens, user lists and callouts are refused. |
+| Routes | `cluster { authorization { ... } }` | one `user` and `password`; `timeout` is how long an accepted route has to send its `CONNECT` when a user is set, and is shown in `/varz`; `permissions` set the route permissions (deprecated). Tokens, user lists and callouts are refused. |
+| Gateways | `gateway { authorization { ... } }` | one `user` and `password`; `timeout` is how long an accepted gateway has to send its `CONNECT`, with or without a user, and is shown in `/varz`. Tokens, user lists and callouts are refused. |
 | Leaf nodes | `leafnodes { authorization { ... } }` | a `user`, `password` and `account`, an `nkey` and `account`, or a `users` list with an `account` each. |
 | WebSocket | `websocket { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` and the `jwt_cookie`, `user_cookie`, `pass_cookie` and `token_cookie` keys of the `websocket` block |
 | MQTT | `mqtt { authorization { ... } }` | `user`, `password`, `token` and `timeout`; also `no_auth_user` |

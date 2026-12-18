@@ -96,7 +96,9 @@ gateway {
 }
 ```
 
-A gateway accepts a single `user` (or `username`) and `password` (or `pass`). `timeout` is accepted and shown in `/varz`. A list of
+A gateway accepts a single `user` (or `username`) and `password` (or `pass`). `timeout` is the seconds an accepted
+gateway has to send its `CONNECT` (2 by default, the TLS timeout plus one with TLS), with or without a user, as in
+nats-server; one that does not gets `-ERR 'Authentication Timeout'` and is closed. A list of
 `users`, `nkeys` or a `token` is refused, as in nats-server: `Gateway authorization does not allow multiple users`
 and `Gateway authorization does not support tokens`, and an `auth_callout` gives `Gateway authorization does not
 support callouts`. `permissions`, `default_permissions` and `proxy_required` are read and have no effect on gateways,

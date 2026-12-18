@@ -267,6 +267,49 @@ async fn routeHandshakeRead(
     }
 }
 
+/// The CONNECT of an accepted route or gateway, read within its auth timer (setAuthTimer; ms 0: none): `late` when
+/// the timer ran out first. Async.timeout cancels the read, which then ends as the peer's close would: the time taken
+/// tells them apart.
+async fn linkConnectWithin(
+    wire: borrow mut RouteWire,
+    parser: borrow mut RouteParser,
+    input: borrow mut RouteIn,
+    rest: borrow mut Vector<RouteOp>,
+    ms: u64,
+    late: borrow mut bool,
+) -> Vector<u8>? {
+    if (ms == 0) {
+        return await routeHandshakeRead(wire, parser, input, rest, true, 0);
+    }
+    let start = Clock.monotonicNanos();
+    let heard: Result<Vector<u8>?, ServeError> = await Async.timeout(
+        ms,
+        ServeError.Closed,
+        async () => Ok(await routeHandshakeRead(wire, parser, input, rest, true, 0)),
+    );
+    return match (heard) {
+        Ok(Some(json)) => json,
+        _ => {
+            late = Clock.monotonicNanos() - start >= ms * 1000000;
+            null
+        }
+    };
+}
+
+/// authTimeout on an accepted route or gateway: its error, then the debug line; the link closes with that reason.
+async fn linkAuthTimedOut(
+    wire: borrow mut RouteWire,
+    logger: borrow Logger,
+    address: borrow Result<SocketAddress, IoError>,
+    tag: StringView,
+    id: u64,
+    end: borrow mut LinkEnd,
+) {
+    end.reason = copyText(closedText(CLOSED_AUTH_TIMEOUT));
+    let _ = await routeSend(wire, 0, "-ERR 'Authentication Timeout'\r\n".bytes());
+    await leafDebug(logger, address, tag, id, "Authentication Timeout");
+}
+
 /// What a route reads: as it comes, or once compression is on, an S2 stream decoded before it is parsed.
 struct RouteIn {
     s2: S2Reader;
@@ -1424,9 +1467,29 @@ async fn routeConnectionBody(
             if (!await wire.write(info.view())) {
                 return Ok(RouteEnd.Closed(String.create()));
             }
-            let connect = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut pendingOps, true, 0)) {
+            // setAuthTimer when the cluster asks for a user: the CONNECT comes within its authorization timeout.
+            let cl = borrow shared.get().cluster;
+            let authMs = if (cl.user.view().length() > 0) listenAuthTimeoutMs(
+                cl.authTimeoutMs,
+                1,
+                borrow cl.tls,
+            ) else 0;
+            var late = false;
+            let connect = match (await linkConnectWithin(
+                mut wire,
+                mut parser,
+                mut input,
+                mut pendingOps,
+                authMs,
+                mut late,
+            )) {
                 Some(j) => j,
-                null => { return Ok(RouteEnd.Closed(String.create())); }
+                null => {
+                    if (late) {
+                        await linkAuthTimedOut(mut wire, logger, borrow address, "rid", id, end);
+                    }
+                    return Ok(RouteEnd.Closed(String.create()));
+                }
             };
             if (!routeAuthorized(shared.get(), connect.view())) {
                 let _ = await wire.write("-ERR 'Authorization Violation'\r\n".bytes());

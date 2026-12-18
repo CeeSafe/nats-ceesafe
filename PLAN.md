@@ -6265,6 +6265,31 @@ Kept (differences.md): with a pool, when a configured route's server goes away n
 connection and each account's route again on its own, each with its own lines; nats-ceesafe dials the route once and
 the others once it connects (the same design as the account routes at start, already listed).
 
+After the push, two more runs of `opcallout_updates.py` on the step 85 build gave 11 the same each, with "both signing
+keys are gone" and "a reload" among the differences: its range under load is 10 to 14 on either build.
+
+**Step 88 (2026-12-18): the auth timer of accepted routes and gateways.** `cluster { authorization { timeout } }` was
+accepted with no effect, and an accepted gateway had no timer at all (not listed): a connection to either port that
+sent nothing after the INFO stayed open. Now, as createRoute and createGateway do (setAuthTimer):
+- **Routes:** when the cluster asks for a user, an accepted route has the authorization timeout to send its CONNECT;
+  without a user there is no timer.
+- **Gateways:** an accepted gateway always has it, with or without a user, counted from before the TLS handshake.
+- The timeout is `authorization { timeout }`, else getDefaultAuthTimeout's: the TLS timeout and a second with TLS,
+  else 2 s. When it runs out: `-ERR 'Authentication Timeout'`, `[DBG] <addr> - rid:N - Authentication Timeout`
+  (`gid` for a gateway), and the close line's reason is `Authentication Timeout`.
+
+**Found on the way:** configuration.md called the leafnodes block's `authorization { timeout }` ignored; it times an
+accepted leaf node's login (leafAuthLeft), and the row now says so. And an inbound gateway's ping timer starts at its CONNECT
+on nats-server, at its INFO here: a real gateway sends the two together, so nothing shows (left as it is).
+
+Checked against nats-server: new probe `authtimer.py`, 11 cases: a silent connection to the cluster port with a user
+and timeout 1, 0.5, 3 and the default, without a user (with and without a timeout), and with a CONNECT in time; to
+the gateway port without a user (the default, timeout 1), with one, and with a CONNECT in time. What it is sent, when
+it is closed and the server's lines: 11 the same (3 before). Checked: `ceesafec check` and
+`ceesafec fmt --check` clean in the three packages; 334 unit tests; the allocation sweep, 0 failures in 29,100 runs;
+every conformance suite and `updates`, 0 differing; `dialtimeout.py` 8 and `connretry.py` 11 the same; `memupd.py`
+20/4 and 21/3; `updlimits.py` 28/3; the earlier probes as they were (`opcallout_updates` 13/4, `refuse` 56 of 56).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

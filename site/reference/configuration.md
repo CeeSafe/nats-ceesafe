@@ -352,7 +352,7 @@ cluster {
 | `port` | integer | none | The route port. Without a port the server accepts no routes. |
 | `host` / `net` | string | `0.0.0.0` | The route listener's address or host name. |
 | `routes` | list | none | URLs of servers to connect to, such as `nats-route://user:pass@host:6222`. |
-| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `token` and `auth_callout` are errors. `permissions` / `default_permissions` set the route permissions (deprecated, with nats-server's warning; the block's own `permissions` win). `proxy_required` has no effect. Any other key is unknown. |
+| `authorization` | map | none | One user and password routes must present: `user` / `username` and `password` / `pass`. `timeout`: seconds an accepted route has to send its `CONNECT` (2, or the TLS timeout plus one with TLS), else `-ERR 'Authentication Timeout'`; only with a user. `users`, `token` and `auth_callout` are errors. `permissions` / `default_permissions` set the route permissions (deprecated, with nats-server's warning; the block's own `permissions` win). `proxy_required` has no effect. Any other key is unknown. |
 | `tls` | map | none | TLS for routes. See [`tls`](#tls); `insecure` is allowed here. |
 | `permissions` | map | none | What routes may exchange: `import` (or `publish`) and `export` (or `subscribe`), each a subject list or `{ allow, deny }`. Queue groups and `allow_responses` are not allowed. |
 | `no_advertise` | boolean | `false` | Do not tell clients about the other servers in the cluster. |
@@ -410,7 +410,7 @@ gateway {
 | `port` | integer | none | The gateway port. |
 | `host` / `net` | string | `0.0.0.0` | The gateway listener's address or host name. |
 | `tls` | map | none | TLS for gateway connections. See [`tls`](#tls). |
-| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout` is **ignored**. `users`, `token` and `auth_callout` are errors; `permissions`, `default_permissions` and `proxy_required` are read and have no effect, as in nats-server. Any other key is unknown. |
+| `authorization` | map | none | One user and password: `user` / `username` and `password` / `pass`. `timeout`: seconds an accepted gateway has to send its `CONNECT` (2, or the TLS timeout plus one with TLS), else `-ERR 'Authentication Timeout'`; with or without a user, as in nats-server. `users`, `token` and `auth_callout` are errors; `permissions`, `default_permissions` and `proxy_required` are read and have no effect, as in nats-server. Any other key is unknown. |
 | `gateways` | list | none | The remote gateways, each a map with `name` and `url` / `urls` (a URL or a list). Each needs a name and at least one URL. A `tls` block in an entry is **refused**. |
 | `reject_unknown` / `reject_unknown_cluster` | boolean | `false` | Refuse gateway connections from clusters not listed in `gateways`. |
 | `advertise` / `gateway_advertise` | string | none | The `host:port` (or host, with the gateway port) other clusters are told to reach this gateway at. |
@@ -466,7 +466,7 @@ The leaf node `authorization` block takes:
 | `account` | string | The account the single user's (or the nkey's) connections are bound to. It must exist, as in nats-server: `cannot find local account "X" specified in leafnode authorization`. |
 | `users` | list | Users, each `{ user, password, account, proxy_required }`; no other keys. |
 | `proxy_required` | boolean | Every leaf node logs in only through a trusted proxy. |
-| `timeout` | | **Ignored.** |
+| `timeout` | number | Seconds an accepted leaf node has to log in: 2, or the TLS timeout plus one with TLS. |
 | `nkey` | string | A single public user nkey: a leaf node logs in by signing the hub's nonce with its seed (a remote's `nkey` or credentials). A `user` takes precedence; with `users` it is an error. |
 
 ### remotes

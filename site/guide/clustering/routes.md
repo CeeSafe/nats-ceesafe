@@ -79,8 +79,9 @@ cluster {
 Routes accept a single user and password (`user` or `username`, `password` or `pass`). A list of `users`, `nkeys` or
 a `token` is refused, as nats-server refuses them: `Cluster authorization does not allow multiple users` and
 `Cluster authorization does not support tokens`; an `auth_callout` gives `Cluster authorization does not support
-callouts`. `timeout` is accepted and shown in `/varz`, but routes are not timed by it. `proxy_required` is accepted and
-has no effect on routes, as in nats-server.
+callouts`. `timeout` is the seconds an accepted route has to send its `CONNECT` (2 by default, the TLS timeout plus one
+with TLS); a route that does not gets `-ERR 'Authentication Timeout'` and is closed with that reason. Without a user
+there is no timer, as in nats-server. `proxy_required` is accepted and has no effect on routes, as in nats-server.
 
 `permissions` (or `default_permissions`) in this block sets the route permissions, as the cluster block's own
 `permissions` does (`import` or `publish`, `export` or `subscribe`), with nats-server's warning `setting
