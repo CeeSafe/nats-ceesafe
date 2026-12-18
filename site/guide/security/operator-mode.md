@@ -191,8 +191,13 @@ resolver_preload: {
 }
 ```
 
-The accounts are the ones in `resolver_preload`, each keyed by its public key. They are fixed for the life of the
-server: claims requests are not answered with a MEMORY resolver. An account JWT that does not decode, or uses a
+The accounts are the ones in `resolver_preload`, each keyed by its public key. As on nats-server, an account's new JWT
+sent to `$SYS.REQ.ACCOUNT.<key>.CLAIMS.UPDATE` (or published on `$SYS.ACCOUNT.<key>.CLAIMS.UPDATE`) is put in force
+when the account is loaded: the system account, an account a client or leaf node has logged in to, and the accounts
+they import from. The answer is `jwt updated`; for any other account it is `jwt update skipped`, and the account keeps
+its preload. An update lasts until the next reload, which starts from `resolver_preload` again. The other claims
+requests (`$SYS.REQ.CLAIMS.UPDATE`, `LOOKUP`, `LIST`, `DELETE`, `PACK`) are not answered with a MEMORY resolver, on
+either server. An account JWT that does not decode, or uses a
 feature this server does not have, stops the server at startup. One that the operator did not sign is kept, as
 nats-server keeps it, but its users cannot log in; as the system account it stops the server
 (`error resolving system account: account validation failed`).

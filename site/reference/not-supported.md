@@ -57,7 +57,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `resolver { ttl }` with `type: full` | Refused, as in nats-server |
 | `resolver { interval }`: periodic exchange of JWTs between servers | Accepted, no effect |
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
-| claims requests with the MEMORY resolver | Not served |
 | the account JWT `leaf` limit across a cluster | Each server counts its own leaf nodes only; nats-server also counts the other servers' |
 
 ### TLS

@@ -441,6 +441,8 @@ public struct ClaimRequest {
     public subject: Vector<u8>;
     public reply: Vector<u8>;
     public body: Vector<u8>;
+    /// For a MEMORY resolver's update: the accounts clients and leaf nodes have logged in to.
+    public used: Vector<String>;
 }
 
 /// statsHBInterval and the heartbeat's start (startStatszTimer): 250 ms, doubling up to 10 s; at most one statsz a
@@ -1686,6 +1688,10 @@ public struct Router {
     storedKeys: Vector<String>;
     storedJwts: Vector<String>;
     claimsServed: bool;
+    /// A MEMORY resolver's: only its two update subjects are answered.
+    claimsMemory: bool;
+    /// The accounts (by name) a client or leaf node has logged in to: nats-server's loaded ones.
+    usedAccounts: Vector<String>;
     /// Claims requests waiting to be passed on.
     claimRequests: Vector<ClaimRequest>;
     /// Subscriber counts waiting for other servers (debugSubscribers), and the last one's number.
@@ -1955,6 +1961,8 @@ public struct Router {
             storedKeys: Vector<String>.create(),
             storedJwts: Vector<String>.create(),
             claimsServed: false,
+            claimsMemory: false,
+            usedAccounts: Vector<String>.create(),
             claimRequests: Vector<ClaimRequest>.create(),
             nsubsAsks: Vector<NsubsAsk>.create(),
             latencyNode: Vector<u8>.create(),
@@ -2166,6 +2174,15 @@ public struct Router {
         if (!remote) {
             return Err(RouterError.NoMemory);
         }
+        if (this.claimsMemory) {
+            // accountClaimUpdate's subscriptions, the new subject and the old.
+            let ok = subjects.push(copyText("$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE")).isOk() &&
+                kinds.push(CLAIMS_UPDATE).isOk() && subjects.push(copyText("$SYS.ACCOUNT.*.CLAIMS.UPDATE")).isOk() &&
+                kinds.push(CLAIMS_UPDATE).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+        }
         if (this.claimsServed) {
             let claimSubjects = [
                 "$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP", "$SYS.REQ.CLAIMS.LIST", "$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE",
@@ -2253,6 +2270,28 @@ public struct Router {
                 weight: 1,
                 origin: Vector<u8>.create(),
             };
+        }
+        return Ok();
+    }
+
+    /// A MEMORY resolver's claims updates: before enableSystem.
+    public fn serveMemoryClaims(borrow mut this) {
+        this.claimsMemory = true;
+    }
+
+    /// An account a client or leaf node logged in to, kept for a MEMORY resolver's updates.
+    fn accountUsed(borrow mut this, account: u32) -> Result<void, RouterError> {
+        if (!this.claimsMemory || (account as usize) >= this.names.length) {
+            return Ok();
+        }
+        let name = this.names[account as usize].view();
+        for (u in 0..this.usedAccounts.length) {
+            if (this.usedAccounts[u].view() == name) {
+                return Ok();
+            }
+        }
+        if (!this.usedAccounts.push(copyText(name)).isOk()) {
+            return Err(RouterError.NoMemory);
         }
         return Ok();
     }
@@ -4614,6 +4653,7 @@ public struct Router {
         cluster: Vector<u8>,
         isolated: bool,
     ) -> Result<void, RouterError> {
+        this.accountUsed(account)?;
         let lds = this.ldsOf(account)?;
         var checks: ConnPermissions? = match (borrow perms) {
             Some(p) => match (ConnPermissions.create(p)) {
@@ -6416,7 +6456,10 @@ public struct Router {
                     this.nsubsAnswered(req)?;
                     continue;
                 }
-                if (req.reply.length == 0) {
+                // A claims update or delete is applied without a reply too: respondToUpdate only logs then.
+                let claimChange = req.kind == CLAIMS_UPDATE || req.kind == CLAIMS_UPDATE_ANY ||
+                    req.kind == CLAIMS_DELETE;
+                if (req.reply.length == 0 && !claimChange) {
                     continue;
                 }
                 if (req.kind == DEBUG_SUBS) {
@@ -6813,6 +6856,7 @@ public struct Router {
             subject: Vector<u8>.create(),
             reply: Vector<u8>.create(),
             body: Vector<u8>.create(),
+            used: Vector<String>.create(),
         };
         c.reply.extend(reply)?;
         c.body.extend(body)?;
@@ -6850,7 +6894,13 @@ public struct Router {
                 subject: Vector<u8>.create(),
                 reply: Vector<u8>.create(),
                 body: Vector<u8>.create(),
+                used: Vector<String>.create(),
             };
+            if (this.claimsMemory) {
+                for (u in 0..this.usedAccounts.length) {
+                    c.used.push(copyText(this.usedAccounts[u].view()))?;
+                }
+            }
             c.subject.extend(req.subject.view())?;
             c.reply.extend(req.reply.view())?;
             c.body.extend(req.body.view())?;
@@ -6872,6 +6922,10 @@ public struct Router {
             return Ok(out);
         }
         if (req.kind == CLAIMS_LIST) {
+            var line = copyText("[DBG] list request responded with ");
+            line.appendNumber(this.storedKeys.length as u64)?;
+            line.append(" account ids\n")?;
+            this.logLater(line)?;
             // handleListRequest: a map, so encoding/json writes "data" before "server".
             var out = Vector<u8>.create();
             out.extend("{\"data\":[".bytes())?;
@@ -8041,6 +8095,7 @@ public struct Router {
                 }
             }
             Cmd.Options(id, o) => {
+                this.accountUsed(o.account)?;
                 // registerWithAccount: MaxTotalConnectionsReached refuses the connection, the other servers'
                 // connections counted too.
                 if (o.accountConnections >= 0) {
@@ -8750,6 +8805,24 @@ public struct Router {
                 var body = Vector<u8>.create();
                 let built = this.claimAnswer(mut body, account.view(), message.view(), borrow failure);
                 if (!built.isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                // Its line, an error or at debug what was done, after those of the update itself.
+                var line = copyText(if (failure.isSome()) "[ERR] " else "[DBG] ");
+                let _ = line.append(message.view());
+                if (account.view().length() > 0) {
+                    let _ = line.append(" - ");
+                    let _ = line.append(account.view());
+                }
+                match (borrow failure) {
+                    Some(f) => {
+                        let _ = line.append(" - ");
+                        let _ = line.append(f.view());
+                    }
+                    null => {}
+                }
+                let _ = line.append("\n");
+                if (!this.logLater(line).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
                 if (reply.length > 0) {

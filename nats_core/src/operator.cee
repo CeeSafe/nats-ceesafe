@@ -974,7 +974,10 @@ public fn rebuildJwtAccountsKeeping(
         },
         null => { return Ok(); }
     };
-    readDirectory(mut options)?;
+    let directory = !options.resolverMemory;
+    if (directory) {
+        readDirectory(mut options)?;
+    }
     for (k in 0..keptKeys.length) {
         var at: usize? = null;
         for (s in 0..options.storedKeys.length) {
@@ -994,7 +997,7 @@ public fn rebuildJwtAccountsKeeping(
     pushed(options.auth.accounts.push(keyText("$G")?))?;
     options.auth.imports = Imports.none();
     options.auth.system = NO_SYSTEM;
-    buildJwtAccounts(mut options, borrow trust, true, borrow order)?;
+    buildJwtAccounts(mut options, borrow trust, directory, borrow order)?;
     return setUpSystemAccount(mut options);
 }
 
@@ -1817,6 +1820,8 @@ public struct ClaimOutcome {
     public failure: String?;
     public changed: Vector<String>;
     public deleted: Vector<String>;
+    /// A debug line logged before the answer's: updateAccountWithClaimJWT's, for the same claims again.
+    public note: String?;
 }
 
 fn outcome(account: StringView, message: StringView, failure: StringView?) -> ClaimOutcome {
@@ -1839,6 +1844,7 @@ fn outcome(account: StringView, message: StringView, failure: StringView?) -> Cl
         failure: f,
         changed: Vector<String>.create(),
         deleted: Vector<String>.create(),
+        note: null,
     };
 }
 
@@ -1960,7 +1966,11 @@ public fn applyClaim(
     kind: u8,
     subject: StringView,
     body: StringView,
+    used: borrow Vector<String>,
 ) -> ClaimOutcome {
+    if (options.resolverMemory) {
+        return applyMemoryClaim(options, subject, body, used);
+    }
     let dir = ownText(options.resolverDir.view());
     let trust = match (borrow options.auth.operator) {
         Some(t) => t,
@@ -1991,7 +2001,7 @@ public fn applyClaim(
         Err(e) => { return outcome("n/a", "jwt update resulted in error", e.view()); }
     };
     if (claim.kind.view() != "account") {
-        return outcome("n/a", "jwt update resulted in error", "not an account JWT");
+        return outcome("n/a", "jwt update resulted in error", "not account claim");
     }
     let account = ownText(claim.subject.view());
     if (kind == CLAIMS_UPDATE_ANY && claim.issuer.view() == operatorKey.view() && strict) {
@@ -2041,9 +2051,42 @@ public fn applyClaim(
             );
         }
     }
+    // The JWT it replaces, kept in force when the new one's issuer is not trusted.
+    var old: String? = null;
+    for (s in 0..options.storedKeys.length) {
+        if (options.storedKeys[s].view() == account.view()) {
+            old = ownText(options.storedJwts[s].view());
+        }
+    }
+    var trusted = false;
+    match (borrow options.auth.operator) {
+        Some(t) => {
+            for (k in 0..t.trusted.length) {
+                trusted = trusted || claim.issuer.view() == t.trusted[k].view();
+            }
+        }
+        null => {}
+    }
     match (saveClaim(dir.view(), account.view(), body, options.resolverLimit)) {
         Ok(changed) => {
             var done = outcome(account.view(), "jwt updated", null);
+            if (changed && !trusted && old.isSome()) {
+                // The store's change callback: updateAccountClaimsWithRefresh fails, and the account keeps the
+                // claims it had; the store keeps the new JWT.
+                var note = ownText("[ERR] DirResolver - Update for account \"");
+                let _ = note.append(account.view());
+                let _ = note.append("\" resulted in error account validation failed\n");
+                done.note = note;
+                var keys = Vector<String>.create();
+                var jwts = Vector<String>.create();
+                let _ = keys.push(ownText(account.view()));
+                let _ = jwts.push(old ?? String.create());
+                match (rebuildJwtAccountsKeeping(mut options, borrow keys, borrow jwts)) {
+                    Ok() => {}
+                    Err(e) => { return outcome(account.view(), "jwt update resulted in error", e.text()); }
+                }
+                return done;
+            }
             if (changed) {
                 match (rebuildJwtAccounts(mut options)) {
                     Ok() => { let _ = done.changed.push(ownText(account.view())); }
@@ -2054,6 +2097,158 @@ public fn applyClaim(
         }
         Err(e) => { return outcome(account.view(), "jwt update resulted in error", e.view()); }
     }
+}
+
+/// accountClaimUpdate, a MEMORY resolver's: an account's new JWT, sent on `$SYS.REQ.ACCOUNT.<key>.CLAIMS.UPDATE` (or
+/// the older `$SYS.ACCOUNT.<key>.CLAIMS.UPDATE`), put in force when the account is loaded, as nats-server keeps only
+/// those: the system account, any account a client or leaf node has logged in to (`used`), and the accounts they
+/// import from. The resolver's own JWTs stay as they are: one not loaded yet is skipped, and a reload starts from the
+/// preloads again.
+fn applyMemoryClaim(
+    options: borrow mut ServerOptions,
+    subject: StringView,
+    body: StringView,
+    used: borrow Vector<String>,
+) -> ClaimOutcome {
+    let count = jwtTokenCount(subject);
+    let pubKey = ownText(
+        if (count == 6) subjectToken(subject, 3) else if (count == 5) subjectToken(subject, 2) else "",
+    );
+    if (pubKey.view().length() == 0) {
+        var none = outcome("", "", null);
+        none.answer = false;
+        return none;
+    }
+    if (body.length() == 0) {
+        return outcome(pubKey.view(), "jwt update error", "request body is empty");
+    }
+    let claim = match (decodeJwt(body.bytes())) {
+        Ok(j) => j,
+        Err(e) => { return outcome(pubKey.view(), "jwt update resulted in error", e.view()); }
+    };
+    if (claim.kind.view() != "account") {
+        return outcome(pubKey.view(), "jwt update resulted in error", "not account claim");
+    }
+    if (claim.subject.view() != pubKey.view()) {
+        return outcome(pubKey.view(), "jwt update resulted in error", "subject does not match jwt content");
+    }
+    var at: usize? = null;
+    for (p in 0..options.preloadKeys.length) {
+        if (options.preloadKeys[p].view() == pubKey.view()) {
+            at = p;
+        }
+    }
+    let index = match (at) {
+        Some(i) => i,
+        null => { return outcome(pubKey.view(), "jwt update skipped", null); }
+    };
+    if (!memoryLoaded(options, pubKey.view(), used)) {
+        return outcome(pubKey.view(), "jwt update skipped", null);
+    }
+    if (options.preloadJwts[index].view() == body) {
+        var same = outcome(pubKey.view(), "jwt updated", null);
+        var note = ownText("[DBG] Requested account update for [");
+        let _ = note.append(pubKey.view());
+        let _ = note.append("], same claims detected\n");
+        same.note = note;
+        return same;
+    }
+    // verifyAccountClaims: a trusted issuer, and no blocking issues, the times among them.
+    var trusted = false;
+    match (borrow options.auth.operator) {
+        Some(t) => {
+            for (k in 0..t.trusted.length) {
+                trusted = trusted || claim.issuer.view() == t.trusted[k].view();
+            }
+        }
+        null => {}
+    }
+    let nats = claim.claims.get("nats");
+    let valid = match (nats) {
+        Some(n) => match (accountJwtValid(pubKey.view(), n)) {
+            Ok(v) => v,
+            Err(e) => {
+                if (e.text() == "invalid account JWT") {
+                    false
+                } else {
+                    // A feature this server does not have: the update is refused rather than half applied.
+                    return outcome(pubKey.view(), "jwt update resulted in error", e.text());
+                }
+            }
+        },
+        null => false,
+    };
+    if (!trusted || !valid || !jwtTimesValid(borrow claim, nowSeconds())) {
+        return outcome(pubKey.view(), "jwt update resulted in error", "account validation failed");
+    }
+    let before = ownText(options.preloadJwts[index].view());
+    options.preloadJwts[index] = ownText(body);
+    match (rebuildJwtAccounts(mut options)) {
+        Ok() => {}
+        Err(e) => {
+            options.preloadJwts[index] = before;
+            let _ = rebuildJwtAccounts(mut options);
+            return outcome(pubKey.view(), "jwt update resulted in error", e.text());
+        }
+    }
+    var done = outcome(pubKey.view(), "jwt updated", null);
+    let _ = done.changed.push(ownText(pubKey.view()));
+    return done;
+}
+
+/// Whether nats-server would have the account loaded: the system account, an account in `used`, or one that a loaded
+/// account's JWT imports from.
+fn memoryLoaded(options: borrow ServerOptions, key: StringView, used: borrow Vector<String>) -> bool {
+    var loaded = Vector<String>.create();
+    if (options.auth.system != NO_SYSTEM && (options.auth.system as usize) < options.auth.accounts.length) {
+        let _ = loaded.push(ownText(options.auth.accounts[options.auth.system as usize].view()));
+    }
+    for (u in 0..used.length) {
+        let _ = loaded.push(ownText(used[u].view()));
+    }
+    // Each loaded account's imports load their exporters, and theirs in turn.
+    var next: usize = 0;
+    while (next < loaded.length) {
+        if (loaded[next].view() == key) {
+            return true;
+        }
+        for (p in 0..options.preloadKeys.length) {
+            if (options.preloadKeys[p].view() != loaded[next].view()) {
+                continue;
+            }
+            let j = match (decodeJwt(options.preloadJwts[p].view().bytes())) {
+                Ok(j) => j,
+                Err(_) => { continue; }
+            };
+            let list = match (j.claims.get("nats")) {
+                Some(n) => n.get("imports"),
+                null => null,
+            };
+            match (list) {
+                Some(imports) => {
+                    for (i in 0..imports.length()) {
+                        let from = match (imports.at(i)) {
+                            Some(item) => match (item.get("account")) {
+                                Some(v) => v.asStr() ?? "",
+                                null => "",
+                            },
+                            null => "",
+                        };
+                        var known = from.length() == 0;
+                        for (l in 0..loaded.length) {
+                            known = known || loaded[l].view() == from;
+                        }
+                        if (!known) {
+                            let _ = loaded.push(ownText(from));
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        next += 1;
+    }
+    return false;
 }
 
 /// handleDeleteRequest: an operator's (self-signed) request to delete accounts.

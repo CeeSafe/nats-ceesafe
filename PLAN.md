@@ -6186,6 +6186,35 @@ and a connected leaf node keeps those it logged in with. Three cases added to `u
 with permissions of its own; with a client, a leaf node, a WebSocket client and a callout's client, each subscribed so a
 message that still passes shows): the same on both. The row is gone; nothing in the server changed.
 
+**Step 85 (2026-12-18): claims updates with the MEMORY resolver.** not-supported.md listed claims requests with
+`resolver: MEMORY` as not served. nats-server's memory resolver listens on `$SYS.REQ.ACCOUNT.*.CLAIMS.UPDATE` and the
+older `$SYS.ACCOUNT.*.CLAIMS.UPDATE` only, and applies an update to an account it has loaded; it loads accounts lazily,
+so for any other it answers `jwt update skipped`. nats-ceesafe now does the same: the loaded set is the system account,
+every account a client or leaf node logged in to, and the accounts those import from (`memoryLoaded`). An update is
+checked as nats-server checks it (empty body, decode error, `not account claim`, subject mismatch, trust and validity:
+`account validation failed`), the same JWT answers `jwt updated` after the `same claims detected` debug line, and a new
+one replaces the preload until the next reload, which puts the preloads back as nats-server's does. LIST, DELETE and the
+other claims requests are answered by neither server.
+
+**Found on the way** (full resolver too): an update without a reply subject was dropped, where nats-server applies it
+and only leaves out the answer; an account JWT signed by an account key did not decode (jwt v2 accepts an account or
+operator issuer for account claims), and now the directory resolver saves it, logs
+`DirResolver - Update for account "X" resulted in error account validation failed` and keeps the account's old claims,
+as nats-server does; the answer's log line came before the update's own lines; LIST had no
+`list request responded with N account ids` debug line; and a claim of another kind answered with other words than
+`not account claim`.
+
+Checked against nats-server: new probe `memupd.py`, 24 cases, with MEMORY 20 the same (3 on the build before) and with
+the full resolver (`RESOLVER=full`) 21 the same (15 before). 333 unit tests, one new (`memoryResolverUpdates`), plain
+and with the alloc sweep (0 failures in 29,021 runs); all conformance suites and `updates` differing 0; `updlimits.py`
+28 and 3; the earlier probes as they were. `opcallout_updates.py` had a fourth difference once ("revoked by its account":
+which of two revoked users' lines comes first), then 14 and 3 in two runs.
+
+Kept (differences.md): a refused JWT login has no debug line with its reason; an account's exports and imports are not
+logged as it loads (`Adding stream export`); with MEMORY, an account a client only tried to log in to is not loaded,
+where nats-server loads it before checking the signature, so a later update to it is skipped; and a reload with MEMORY
+gives no `same claims detected` lines.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

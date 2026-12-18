@@ -159,6 +159,15 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   deleted JWT's other claims in the tombstone too.
 - **A JWT that does not decode**: the reason given, and the list of validation issues, are not worded as Go's jwt
   library words them.
+- **A refused JWT login** has its `authentication error` line, without nats-server's debug line saying why
+  (`Signature missing`, `User JWT ...`, `Account JWT ...`, `Bearer ...`, `Connection type not allowed` and the like).
+- **An account's exports and imports** are not logged. nats-server writes `Adding stream export ...`, `Adding service
+  import ...` and the like at debug when it loads a JWT account.
+- **With a MEMORY resolver, an account a client only tried to log in to** is not loaded. nats-server loads it before it
+  checks the client's signature, so a claims update for it is applied there after a refused login, and skipped here
+  until a login succeeds.
+- **A reload with a MEMORY resolver** puts the preloads in force again, as on nats-server, without its
+  `Requested account update for [<key>], same claims detected` debug line for each loaded account it leaves as it was.
 - **A leaf node that sends a message its user may not publish** is told and closed, as by nats-server. What it sent
   after that message is dropped, where nats-server still takes what it had already read, and a `PING` read with the
   message is answered before the `-ERR`.
