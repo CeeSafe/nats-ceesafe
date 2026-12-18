@@ -167,7 +167,8 @@ super-clusters.
 - When the gateway listens on `0.0.0.0`, the URL it gives other clusters is `0.0.0.0:port`. nats-server picks one of
   the machine's addresses instead. Set `host` (or `listen` with a real address), or list every cluster in every
   server's `gateways`, so that gossip does not hand out an address nobody can reach.
-- This server does not send later INFO updates on its inbound gateway connections. What the other cluster learns
-  about this cluster's gateway URLs comes when the connection opens, and through gossip.
+- When a server joins this cluster or leaves it, the cluster's gateway URLs change, and each server sends its INFO
+  again on its inbound gateway connections, as nats-server does. The other cluster's servers then know the URLs as
+  they are now: a server that left is no longer among those they dial, nor in their `/varz`.
 - `/gatewayz` shows the gateway connections. Its `host` is the listen host as configured, `0.0.0.0` when none.
 - The log lines for gateways differ from nats-server's.

@@ -6290,6 +6290,31 @@ it is closed and the server's lines: 11 the same (3 before). Checked: `ceesafec 
 every conformance suite and `updates`, 0 differing; `dialtimeout.py` 8 and `connretry.py` 11 the same; `memupd.py`
 20/4 and 21/3; `updlimits.py` 28/3; the earlier probes as they were (`opcallout_updates` 13/4, `refuse` 56 of 56).
 
+**Step 89 (2026-12-18): a gateway's later INFOs.** When a route's server joined or left the cluster, its gateway URL
+joined this cluster's list (and never left it), and nothing was sent; the other side of a gateway did nothing with a
+later INFO. Now, as nats-server does:
+- **Sending (sendAsyncGatewayInfo):** when the first route to a server brings a gateway URL new to the cluster
+  (addGatewayURL), or the last route to it goes (removeGatewayURL, not while stopping), the gateway INFO, with the
+  cluster's gateway URLs as they are now, goes to every inbound gateway connection (router command `GatewayInfo`).
+- **Receiving (updateURLs):** on an outbound gateway connection, a later INFO with `gateway_urls` (and no
+  `gateway_cmd`) makes the gateway's URLs the configured ones and the INFO's; the ones learned before are dropped, so
+  a server that left is no longer dialed.
+
+**Found on the way:** `/varz`'s `gateway.gateways` listed only each remote's configured URLs; nats-server lists those
+it knows now (rgw.urls), learned ones too. The gateway state is now shared with the monitor (an Arc), and `/varz`
+reads it. The difference entry for it now says only that the learned URLs' order is the order they came.
+
+Checked against nats-server: new probe `gwinfo.py`, 4 cases: a raw connection to a gateway port, as gateway b, records
+the INFOs' gateway_urls as a second server joins the cluster and stops; and B1's `/varz` URLs for gateway a after the
+same, for cluster a and B1 of each kind (compared with all nats-server). 4 the same (0 on the build before: no INFO
+sent, a stopped server's URL kept, and nats-ceesafe's `/varz` without the learned URL). Checked: `ceesafec check` and `ceesafec
+fmt --check` clean in the three packages; 334 unit tests; the allocation sweep, 0 failures in 29,104 runs; every
+conformance suite and `updates`, 0 differing; `dialtimeout.py` 8, `authtimer.py` 11 the same; `memupd.py` 20/4 and
+21/3; `updlimits.py` 28/3; the earlier probes as they were (`reconnect` 57/4 this time, `opcallout_updates` 9/8, both
+within what load gives; `refuse` 56 of 56). `connretry.py` was 10 and 1 once: an implicit route's 4th dial to a
+stopped server ended with another error than `connection refused` (printed `connect: connection failed`), under
+load; the same case three more times was the same each time. The route dial is as step 86 left it.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

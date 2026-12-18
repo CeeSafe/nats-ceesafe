@@ -475,16 +475,52 @@ async fn gatewayInboundBody(
 /// What this server knows of the super-cluster (srvGateway): its cluster's gateway URLs (its own first, then those
 /// its routes' INFOs name), and every remote gateway, configured or implicit (met through a gateway or a route), with
 /// the URLs to dial it at and whether an outbound connection to it is up.
-struct GatewayState {
+public struct GatewayState {
     urls: Vector<String>;
     known: Vector<KnownGateway>;
     /// The gateway names of the inbound connections registered, one entry each (s.gateway.in).
     inbound: Vector<String>;
 }
 
+impl GatewayState {
+    /// No gateway: nothing known.
+    public fn empty() -> GatewayState =>
+        GatewayState {
+            urls: Vector<String>.create(),
+            known: Vector<KnownGateway>.create(),
+            inbound: Vector<String>.create(),
+        };
+}
+
+/// The URLs known for a gateway now (rgw.urls: the configured ones and those learned), for /varz; null when it is not
+/// known.
+fn knownGatewayUrls(state: borrow Mutex<GatewayState>, name: StringView) -> (Vector<String>)? {
+    loop {
+        match (state.tryLock()) {
+            Some(g) => {
+                var guard = g;
+                let s = guard.data();
+                for (k in 0..s.known.length) {
+                    if (s.known[k].name.view() == name) {
+                        var urls = Vector<String>.create();
+                        for (u in 0..s.known[k].urls.length) {
+                            let _ = urls.push(copyText(s.known[k].urls[u].view()));
+                        }
+                        return urls;
+                    }
+                }
+                return null;
+            }
+            null => {}
+        }
+    }
+}
+
 struct KnownGateway {
     name: String;
+    /// The configured URLs first (cfg.URLs: `configured` of them), then those learned from INFOs and gossip.
     urls: Vector<String>;
+    configured: usize;
     implicit: bool;
     connected: bool;
 }
@@ -508,9 +544,11 @@ fn newGatewayState(o: borrow GatewayOptions) -> GatewayState {
         for (u in 0..o.remotes[r].urls.length) {
             let _ = urls.push(copyText(o.remotes[r].urls[u].view()));
         }
+        let count = urls.length;
         let _ = state.known.push(KnownGateway {
             name: copyText(o.remotes[r].name.view()),
             urls: urls,
+            configured: count,
             implicit: false,
             connected: false,
         });
@@ -543,7 +581,7 @@ fn urlHost(text: StringView) -> String {
 /// The state, locked (the lock is only ever held briefly).
 fn lockGateways(shared: borrow Shared) -> MutexGuard<GatewayState> {
     loop {
-        match (shared.gatewayState.tryLock()) {
+        match (shared.gatewayState.get().tryLock()) {
             Some(g) => { return g; }
             null => {}
         }
@@ -565,19 +603,80 @@ fn gatewayUrlsJson(shared: borrow Shared, out: borrow mut Vector<u8>) -> Result<
     return Ok();
 }
 
-/// addGatewayURL: a route's server's gateway URL joins this cluster's.
-fn addGatewayUrl(shared: borrow Shared, url: StringView) {
+/// addGatewayURL: a route's server's gateway URL joins this cluster's; whether it was new.
+fn addGatewayUrl(shared: borrow Shared, url: StringView) -> bool {
     if (url.length() == 0) {
-        return;
+        return false;
     }
     var guard = lockGateways(shared);
     let state = guard.data();
     for (i in 0..state.urls.length) {
         if (state.urls[i].view() == url) {
-            return;
+            return false;
         }
     }
-    let _ = state.urls.push(copyText(url));
+    return state.urls.push(copyText(url)).isOk();
+}
+
+/// removeGatewayURL: the gateway URL of a route's server whose last route went; whether it was there. Not while the
+/// server stops.
+fn removeGatewayUrl(shared: borrow Shared, url: StringView) -> bool {
+    if (url.length() == 0 || shared.stopping.load() != 0) {
+        return false;
+    }
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (i in 0..state.urls.length) {
+        if (state.urls[i].view() == url) {
+            let _ = state.urls.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// sendAsyncGatewayInfo: this server's gateway INFO, with the cluster's gateway URLs as they are now, to every
+/// inbound gateway connection.
+async fn sendAsyncGatewayInfo(shared: borrow Shared, commands: borrow Channel<Batch>) {
+    match (gatewayInfoJson(shared)) {
+        Ok(info) => {
+            var cmds = Vector<Cmd>.create();
+            if (cmds.push(Cmd.GatewayInfo(info)).isOk()) {
+                let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// updateURLs: a later INFO on an outbound gateway connection, with gateway_urls: the gateway's URLs become the
+/// configured ones and those of the INFO (the ones learned before are dropped).
+fn updateGatewayUrls(shared: borrow Shared, name: StringView, urls: borrow Vector<String>) {
+    var guard = lockGateways(shared);
+    let state = guard.data();
+    for (k in 0..state.known.length) {
+        if (state.known[k].name.view() != name) {
+            continue;
+        }
+        let keep = state.known[k].configured;
+        while (state.known[k].urls.length > keep) {
+            let _ = state.known[k].urls.pop();
+        }
+        for (u in 0..urls.length) {
+            var present = false;
+            for (h in 0..state.known[k].urls.length) {
+                if (urlHost(state.known[k].urls[h].view()).view() == urls[u].view()) {
+                    present = true;
+                }
+            }
+            if (!present) {
+                var full = String.create();
+                let _ = full.append("nats://");
+                let _ = full.append(urls[u].view());
+                let _ = state.known[k].urls.push(full);
+            }
+        }
+    }
 }
 
 /// An INFO's "gateway_urls".
@@ -636,7 +735,7 @@ async fn processImplicitGateway(shared: borrow Shared, name: StringView, urls: b
                 let _ = list.push(full);
             }
             let _ = state.known.push(
-                KnownGateway { name: copyText(name), urls: list, implicit: true, connected: false },
+                KnownGateway { name: copyText(name), urls: list, configured: 0, implicit: true, connected: false },
             );
             dial = true;
         }
@@ -1015,6 +1114,7 @@ async fn gatewayOutboundBody(
     var parser = RouteParser.create(MAX_PAYLOAD * 64, 4096);
     var input = RouteIn.create();
     input.gateway = true;
+    input.gatewayOut = copyText(name.view());
     var ops = Vector<RouteOp>.create();
     let info = match (await routeHandshakeRead(mut wire, mut parser, mut input, mut ops, false, 0)) {
         Some(i) => i,

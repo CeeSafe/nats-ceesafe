@@ -107,8 +107,9 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   system message is therefore shorter. `/varz` has no `go`, `mem`, `gomaxprocs`, `cpu`,
   `feature_flags` or `disk_io_wait_stats`. `stalled_clients` counts the times a publisher
   was held back for a slow consumer, at this server's own threshold, which is not nats-server's.
-- **`/varz`'s `gateway.gateways`** lists each remote's configured URLs; nats-server adds the URLs the remote's
-  INFO gives, in an order that varies. With a made-up cluster name that a peer's name replaces, `/varz`'s
+- **`/varz`'s `gateway.gateways`** lists each remote's URLs, configured and learned, as nats-server does: the
+  configured ones first, then the learned ones in the order they came, where nats-server's order varies. With a
+  made-up cluster name that a peer's name replaces, `/varz`'s
   `cluster.name` stays the made-up one.
 - **A `CONNECT` with a field of the wrong type** closes the connection on both. nats-server's `/connz` shows the fields it
   could read of that closed connection, such as `name`; nats-ceesafe leaves them out.
