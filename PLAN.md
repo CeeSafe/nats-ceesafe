@@ -6215,6 +6215,25 @@ logged as it loads (`Adding stream export`); with MEMORY, an account a client on
 where nats-server loads it before checking the signature, so a later update to it is skipped; and a reload with MEMORY
 gives no `same claims detected` lines.
 
+**Step 86 (2026-12-18): dial timeouts.** `leafnodes { dial_timeout }` and a remote's `dial_timeout` were accepted
+with no effect, listed in not-supported.md. Looking at them showed more: no dial of ours had a timeout at all, so a
+route, gateway or leaf remote whose address does not answer waited for the system's own timeout (75 s on macOS) before
+it was tried again, where nats-server gives up after 1 s (`DEFAULT_ROUTE_DIAL`, natsDialTimeout). Now a route's and a
+gateway's dial take at most 1 s, and a leaf remote's its own `dial_timeout`, else the block's, else 1 s
+(connectToRemoteLeafNode, setLeafNodeNonExportedOptions); a dial that takes longer fails with
+`dial tcp <host>:<port>: i/o timeout` and is tried again as before (`dialAddressWithin`, `dialHostWithin`).
+
+Checked against nats-server: new probe `dialtimeout.py`, 8 cases dialing 192.0.2.1 (TEST-NET-1, never answers): a
+leaf remote by default, with the block's and the remote's `dial_timeout`, the remote's over the block's, `0s`, a short
+reconnect; a route (with `pool_size: -1`, without the system account's own route, a kept difference) and a gateway.
+The first two attempts' lines and how long each dial took: 8 the same (none on the build before, which logged the first
+attempt only). The delay between attempts is random on both (the reconnect delay and up to as long again), so it is
+left out. `leafRemoteOptions` covers the parsing. 333 unit tests, plain and with
+the alloc sweep (0 failures in 29,023 runs); all conformance suites differing 0; the earlier probes as they were but
+`opcallout_updates.py`, 12 to 13 the same in four runs, not 14: one or two of its revocation cases end differently from
+run to run (whether a leaf connection is seen closed within the probe's read, in either direction), as they do on the
+step 85 build in the same hour (12 the same), so it is the machine's load, not this change.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

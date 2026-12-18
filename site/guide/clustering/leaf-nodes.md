@@ -160,9 +160,11 @@ leafnodes {
 The hub sends its INFO in the clear, marked as requiring TLS, then performs the handshake. Client certificates are
 checked only with `verify`. See [TLS](/guide/security/tls).
 
-### Accepted but not acted on
+### Dial timeout
 
-`dial_timeout` is accepted; leaf connections keep nats-server's default.
+A dial to a hub that does not answer fails after `dial_timeout` (1 second unless set) with `dial tcp <host>:<port>:
+i/o timeout`, and is tried again after the reconnect delay and up to as long again. A remote's own `dial_timeout` comes before the block's.
+Routes and gateways dial with the same 1 second, which is not configurable on either server.
 
 ### Write deadline
 
@@ -204,7 +206,8 @@ dialled again after a connection ends, after the `reconnect` delay, and after a 
 to as long again. The URLs a hub lists in its INFO (`leafnode_urls`, or its WebSocket URLs for a `ws://` remote) are
 dialled first, with the configured URL's user and password, unless `ignore_discovered_servers` is `true`.
 A hub that sends no `INFO` within `first_info_timeout` (1 second unless set) is hung up on (`Leafnode connection
-closed: Read Error`) and dialled again. `dial_timeout` is accepted and has no effect.
+closed: Read Error`) and dialled again. A dial that takes longer than `dial_timeout` fails (see
+[Dial timeout](#dial-timeout)).
 
 `proxy` and `jetstream_cluster_migrate` (also `js_cluster_migrate`) are refused as not supported yet.
 

@@ -450,7 +450,7 @@ leafnodes {
 | `advertise` / `leafnode_advertise` | string | none | The `host:port` (or host, with the leafnode port) leaf nodes are told to reconnect to. |
 | `ping_interval` | duration | the server's | How often a leaf node connection is pinged. |
 | `ping_max` | integer | the server's | How many pings to a leaf node may go unanswered before its connection is closed as a stale connection. |
-| `dial_timeout` | | | **Ignored.** |
+| `dial_timeout` | duration | `1s` | How long a dial to a hub may take before it fails (`i/o timeout`) and is tried again; a remote's own `dial_timeout` comes first. |
 | `write_deadline` / `write_timeout` | duration / string | the server's / `retry` | The links' write deadline, and what a late write does: `close`, or `retry` (kept while the write moves). |
 
 Any other key is an error.
@@ -490,7 +490,7 @@ Each entry in `remotes` is a map.
 | `no_randomize` / `dont_randomize` | boolean | `false` | Dial the URLs in the order given instead of a random order. |
 | `ignore_discovered_servers` | boolean | `false` | Do not dial the URLs the hub lists in its INFO. |
 | `first_info_timeout` | duration | `1s` | How long the hub has to send its `INFO`; then the connection is closed (`Read Error`) and dialled again. |
-| `dial_timeout` | | | **Ignored.** |
+| `dial_timeout` | duration | the `leafnodes` block's | How long a dial to the hub may take before it fails (`i/o timeout`). |
 | `jetstream_cluster_migrate` / `js_cluster_migrate` | | | **Refused.** |
 | `proxy` | | | **Refused.** |
 
