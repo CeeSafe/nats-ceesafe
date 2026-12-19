@@ -6347,6 +6347,24 @@ probes as they were (`opcallout_updates` 9/8 under load). `callout.py` was 24 an
 client's read timed out before the timeout's Authorization Violation, under load); that case four more times was the
 same each time. `refuse.py` lost its leaf proxy case, which is no longer refused: 55 of 55.
 
+**Step 91 (2026-12-19): TLS to the hub through an https proxy; ceetls 4e89471.** ceetls PR #52 (merged by the ceetls
+session's owner) runs a client TLS session inside another (TlsStream.connectThroughWithin and ...Reporting, whose
+presented certificates are the inner server's). nats_core and conformance now pin ceetls at
+4e894716343e3c106aa2b057d8b7ac9471b76996 (which also brings PRs #50 and #51, additions to the core); the locks of the
+three packages follow. leafDialTls takes the wire: over TCP as before, or inside an https proxy's TLS; the remote's
+TLS, a tls:// or wss:// URL and handshake_first all go through it, and step 90's refusal is gone. With TLS first, bytes
+that came after the proxy's answer fail the connection (a server sends nothing before the ClientHello).
+
+Checked against nats-server: `leafproxy.py` has 4 more cases, 26 in all: an https proxy with TLS to a hub that requires
+it, with a tls:// URL, with handshake_first, and with the hub's certificate not trusted (TLS Handshake Failure): 26 the
+same; the hub sees the leaf in the three that connect. `leafProxyOptions` now checks that the combination is accepted.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 335 unit tests; the
+allocation sweep, 0 failures in 29,297 runs; every conformance suite (`tls`, `tlsverify` and `tlsfirst` among them)
+and `updates`, 0 differing; the step 86 to 90 probes the same in every case; the earlier probes as they were
+(`refuse` 55 of 55). For the repin, the other TLS probes on this build and on step 90's (ceetls ab2dcf2), the same
+on both: `leaftlsfirst` 10 the same, `certmap` 13, `httpsmon` 5, `linkdeadline` 12, `varzcert` 12, `writedeadline` 10
+and 1 (as before), `tlslinks.sh` identical; `tlsfirst.py`'s two lines at a TLS timeout come in either order on both.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

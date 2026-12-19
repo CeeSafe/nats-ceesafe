@@ -239,9 +239,9 @@ leafnodes {
   dial tcp ...`.
 - When the hub requires TLS and the remote has no TLS, the connection is closed with `TLS configuration mismatch: Hub
   requires TLS but leafnode remote is not configured for TLS...`.
-- WebSocket remotes (`ws://`) go through the proxy too.
-- **Not yet:** TLS to the hub through an `https://` proxy (a `tls` block on the remote, a `tls://` or `wss://` URL,
-  with an `https://` proxy) is refused at startup; nats-server does it. An `http://` proxy with TLS to the hub works.
+- WebSocket remotes (`ws://`, `wss://`) go through the proxy too.
+- TLS to the hub (a `tls` block, a `tls://` or `wss://` URL, `handshake_first`) works through either kind of proxy;
+  through an `https://` one it runs inside the TLS to the proxy.
 
 ### A leaf with credentials and TLS
 

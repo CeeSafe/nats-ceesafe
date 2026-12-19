@@ -79,7 +79,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | a leaf remote's `jetstream_cluster_migrate` (`js_cluster_migrate`) | Refused |
-| a leaf remote's `proxy` with an `https://` URL and TLS to the hub (a `tls` block, `tls://` or `wss://`) | Refused (an `http://` proxy, or an `https://` one to a hub without TLS, works) |
 
 ## JetStream
 
