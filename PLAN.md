@@ -6411,9 +6411,10 @@ reply. Now, as nats-server does (reset.cee):
 - A replicated consumer's leader proposes the reset (resetSeqOp, 18), delivers nothing until it is committed, and
   answers then. In a mixed cluster before this step, a nats-ceesafe member ignored a nats-server leader's reset.
 
-Found on the way, in replicated consumers, and fixed (1.0.3 and before have the same code):
+Found on the way, in replicated consumers, and fixed (confirmed in 1.0.3 with tools' `release/leadermove.py`, 14 cases; 1.0.4 is prepared with only the first two):
 - A consumer that starts at sequence 1 (on an empty stream) leaves its store at zero, so a new leader chose its start
-  again: with `deliver_policy: new`, the messages published before that leader change were never delivered.
+  again: with `deliver_policy: new`, the messages published before that leader change were never delivered. `last` and
+  `last_per_subject` skipped all but the last ones, and a restart of the whole cluster did the same.
 - A new leader of a `last_per_subject` consumer went through the list of each subject's last messages from its beginning,
   and delivered acknowledged messages again.
 - A no-wait pull that takes the last messages of a consumer that acks ends with `408 Request Timeout` and what was still
