@@ -54,7 +54,7 @@ impl JetStream {
             return this.jsConsumerDelete(account, reply, tokens[2], tokens[3]);
         }
         if (tokens.length == 4 && op == "PAUSE".bytes()) {
-            return this.jsFail(account, reply, "consumer_pause_response", consumerPauseRefused(), "");
+            return this.jsConsumerPause(account, reply, tokens[2], tokens[3], body, hdr);
         }
         return Ok();
     }
@@ -135,6 +135,7 @@ impl JetStream {
             jsonNumber(mut out, waiting as u64).isOk() && out.extend(",\"num_pending\":".bytes()).isOk() &&
             jsonNumber(mut out, pending).isOk();
         let bound = !c.isPull() && c.active;
+        let paused = pauseRemaining(borrow c.cfg, truncate<i64>(nowNs()));
         if (cg.isSome()) {
             ok = ok && this.jsGroupClusterInfo(mut out, cg ?? 0).isOk();
         } else if (this.jsClustered) {
@@ -146,6 +147,10 @@ impl JetStream {
         }
         if (bound) {
             ok = ok && out.extend(",\"push_bound\":true".bytes()).isOk();
+        }
+        if (paused > 0) {
+            ok = ok && out.extend(",\"paused\":true,\"pause_remaining\":".bytes()).isOk() &&
+                jsonNumber(mut out, truncate<u64>(paused)).isOk();
         }
         ok = ok && out.extend(",\"ts\":".bytes()).isOk() && jsonTime(mut out, truncate<i64>(nowNs())).isOk();
         if (!ok) {
@@ -339,6 +344,12 @@ impl JetStream {
                 null => {}
             }
         }
+        // A consumer that is there keeps its pause: only CONSUMER.PAUSE changes it.
+        let given = if (req.cfg.durable.view().length() > 0) req.cfg.durable.view() else req.cfg.name.view();
+        match (if (given.length() > 0) this.consumerIndex(stream, given.bytes()) else null) {
+            Some(i) => { req.cfg.pauseUntil = copyText(this.streams[stream].consumers[i].cfg.pauseUntil.view()); }
+            null => {}
+        }
         if (!setStaticConsumerMetadata(mut req.cfg).isOk()) {
             return Err(RouterError.NoMemory);
         }
@@ -362,14 +373,16 @@ impl JetStream {
                     if (req.action.view() == "create" && !same) {
                         return this.jsFail(account, reply, rk, jsError(400, 10148, "consumer already exists"), "");
                     }
-                    if (!same) {
+                    let utc = pauseUtc(cfg.pauseUntil.view());
+                    if (!same || utc.view() != cfg.pauseUntil.view()) {
                         match (checkConsumerUpdate(borrow this.streams[stream].consumers[i].cfg, borrow cfg)) {
                             Ok() => {}
                             Err(e) => { return this.jsFail(account, reply, rk, e, ""); }
                         }
                         this.jsConsumerUpdateTo(account, stream, i, cfg)?;
                     }
-                    return this.jsConsumerAnswerWith(account, reply, rk, stream, i, identity.view());
+                    this.jsConsumerAnswerWith(account, reply, rk, stream, i, identity.view())?;
+                    return this.jsPauseCreated(stream, i);
                 }
                 null => {}
             }
@@ -514,6 +527,9 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
+        cfg.pauseUntil = pauseUtc(cfg.pauseUntil.view());
+        let repaused = pauseUntilNs(this.streams[stream].consumers[i].cfg.pauseUntil.view()) !=
+            pauseUntilNs(cfg.pauseUntil.view());
         this.streams[stream].consumers[i].cfg = cfg;
         this.streams[stream].consumers[i].defaultThreshold = defaulted;
         this.jsConsumerDiskMeta(stream, i, false)?;
@@ -521,6 +537,11 @@ impl JetStream {
             this.jsPushStarts(stream, i);
         }
         this.jsArmDeletion(stream, i);
+        if (repaused && !this.streams[stream].consumers[i].follower) {
+            this.jsPauseAdvisory(stream, i)?;
+            // A resume delivers what waited.
+            return this.jsGather(account, stream, i);
+        }
         return Ok();
     }
 
@@ -670,6 +691,7 @@ impl JetStream {
         // The answer is the consumer as made (initialInfo); then its loop starts, and a push consumer with interest
         // delivers what is there.
         this.jsConsumerAnswerWith(account, reply, rk, stream, index, identity)?;
+        this.jsPauseCreated(stream, index)?;
         return this.jsGather(account, stream, index);
     }
 
@@ -1136,6 +1158,7 @@ impl JetStream {
     /// unless a request waits on it; a push consumer after its threshold without interest (not yet: this task does
     /// not see interest, so push consumers are kept).
     fn jsArmDeletion(borrow mut this, stream: usize, index: usize) {
+        this.jsArmPause(stream, index);
         let c = borrow mut this.streams[stream].consumers[index];
         let threshold = c.cfg.inactiveThreshold;
         if (threshold <= 0) {
@@ -1160,8 +1183,8 @@ impl JetStream {
         for (s in 0..this.streams.length) {
             for (i in 0..this.streams[s].consumers.length) {
                 let c = borrow this.streams[s].consumers[i];
-                let times = [c.deleteAt, c.ptmrAt, c.wexpAt, c.hbAt];
-                for (k in 0..4) {
+                let times = [c.deleteAt, c.ptmrAt, c.wexpAt, c.hbAt, c.pauseAt];
+                for (k in 0..5) {
                     let at = times[k];
                     if (at > 0 && (next == 0 || at < next)) {
                         next = at;
@@ -1327,6 +1350,7 @@ fn newJsConsumer(
         npc: 0,
         npf: 0,
         deleteAt: 0,
+        pauseAt: 0,
         dthresh: 0,
         pending: Vector<JsPending>.create(),
         rdc: Vector<JsCount>.create(),

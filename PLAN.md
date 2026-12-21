@@ -6446,6 +6446,36 @@ pull always had the message). Seen once each, not explained and not seen in ten 
 after a restart (this tree, with two nats-servers), and a consumer create without an answer (a run of 1.0.4; which
 cluster was not recorded).
 
+**Step 94 (2026-12-21): consumer pause.** `pause_until` in a consumer's configuration and
+`$JS.API.CONSUMER.PAUSE.<stream>.<consumer>` (`nats consumer pause`, `resume`) were refused. Now, as nats-server does
+(pause.cee):
+- A paused consumer delivers nothing until the time given and then goes on by itself; pull requests wait, acks count and
+  a push consumer's heartbeats go on. Its info has `paused` and `pause_remaining`.
+- An empty message, Go's zero time or a time past resumes it. The answer has `paused`, `pause_until` (in UTC) and
+  `pause_remaining`; a clustered one is sent when the change is proposed, before the consumer has it.
+- Only PAUSE changes a pause: a create or update of an existing consumer keeps the one it has.
+- `CONSUMER.PAUSE` advisories for a pause, a resume, one that runs out, and a consumer created paused. A new leader takes
+  the timer over without one, and a pause that ends while the server is down sends none.
+- The meta leader changes the configuration it last proposed, not the last one applied (inflightConsumerInfo): an update
+  right after a pause, or after another update, lost what came before it.
+
+Found on the way and fixed: a replicated consumer's (or stream's) create sometimes took 4 s, or got no answer within a
+client's shorter timeout. The preferred member of a new group campaigns after 50 ms; when the others had not made their
+node yet it waited 4 s to try again. nats-server's retries after 100 ms and re-sends its vote request (maybeLeader), and
+now ours does. New probe `createtime.py`, creates on new clusters: 2 of 80 took 4 s before, 0 of 320 after (slowest
+0.23 s); nats-server 0 of 80 and 0 of 160. Releases to 1.0.4 have the same code. It may be the create without an answer
+noted under 1.0.4, which was not reproduced.
+
+Checked against nats-server: new probe `cpause.py`, 97 cases, the same in all, three runs: a memory and a file stream,
+restarts, 17 request bodies, headers, times with offsets, zero, past and far; R3 consumers with leader changes while
+paused and R1 ones, on three nats-ceesafe servers and on two nats-servers with one nats-ceesafe. It leaves out two things
+that vary in nats-server: `push_bound` in a clustered create's answer (1 of 48 of its creates had it), and Go's words for
+a time that is a number. The nats CLI's `consumer pause` and `resume` work. The `js` conformance suite has a new case, and
+pause_tests.cee three tests.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 340 unit tests; the allocation sweep,
+0 failures in 29,709 runs; the conformance suites, 0 differing; `creset.py` 75 of 75, `starttime.py` 61 of 61,
+`leadermove.py` 0 different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs and ns,cs,ns, 0 differing.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

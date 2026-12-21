@@ -1,0 +1,261 @@
+// A paused consumer (pause_until, $JS.API.CONSUMER.PAUSE.<stream>.<consumer>; consumer.go's updatePauseState and
+// sendPauseAdvisoryLocked, jetstream_api.go's jsConsumerPauseRequest): it delivers nothing until the time given, then goes
+// on by itself. Requests wait and acks count meanwhile. Only the server that delivers keeps the timer.
+
+import json.Json;
+import json.JsonValue;
+
+const PAUSE_RESPONSE: StringView = "consumer_pause_response";
+/// The rest of an error's answer: Go's zero values.
+const PAUSE_NONE: StringView = ",\"paused\":false,\"pause_until\":\"0001-01-01T00:00:00Z\"";
+const FOREVER: i64 = 9223372036854775807;
+
+/// A pause_until (as goTimeText keeps it) as Unix nanoseconds: 0 for none or a time before 1970, FOREVER for one past
+/// what 64 bits hold.
+fn pauseUntilNs(text: StringView) -> i64 {
+    let t = text.bytes();
+    if (t.length < 4) {
+        return 0;
+    }
+    let year = jsDecimal(t[0..4]) ?? 0;
+    if (year < 1970) {
+        return 0;
+    }
+    if (year > 2261) {
+        return FOREVER;
+    }
+    let at = parseRfc3339(t) ?? 0;
+    return if (at < 0) 0 else at;
+}
+
+/// The time in UTC (updateConfig, and the API's answers).
+fn pauseUtc(text: StringView) -> String {
+    let at = pauseUntilNs(text);
+    if (text.endsWith("Z") || at == 0 || at == FOREVER) {
+        return copyText(text);
+    }
+    return formatTime(truncate<u64>(at));
+}
+
+/// How long a consumer with this configuration is still paused at `now`; 0 when it is not.
+fn pauseRemaining(cfg: borrow ConsumerCfg, now: i64) -> i64 {
+    let at = pauseUntilNs(cfg.pauseUntil.view());
+    return if (at <= now) 0 else if (at == FOREVER) FOREVER else at - now;
+}
+
+/// A JSApiConsumerPauseRequest's pause_until in UTC; empty to resume: none given, Go's zero time, or a message that is
+/// not JSON's object or array.
+fn pauseRequestTime(body: Slice<u8>) -> Result<String, JsError> {
+    var i: usize = 0;
+    while (i < body.length && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8)) {
+        i += 1;
+    }
+    if (i == body.length || (body[i] != 123u8 && body[i] != 91u8)) {
+        return Ok(String.create());
+    }
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return Err(jsInvalidJson(jsGoParseError(body).view())); }
+    };
+    let o = doc.asObject() ?? {
+        return Err(
+            jsInvalidJson("json: cannot unmarshal array into Go value of type server.JSApiConsumerPauseRequest"),
+        );
+    };
+    var until = String.create();
+    for (k in 0..o.length()) {
+        if (!jsLowerEq(o.keyAt(k), "pause_until")) {
+            return Err(jsUnknownField(o.keyAt(k)));
+        }
+        if (!o.valueAt(k).isNull()) {
+            until = jsTimeField(o.valueAt(k))?;
+        }
+    }
+    if (until.view() == GO_ZERO_TIME) {
+        return Ok(String.create());
+    }
+    return Ok(pauseUtc(until.view()));
+}
+
+impl JetStream {
+    /// CONSUMER.PAUSE on a single server.
+    fn jsConsumerPause(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+        hdr: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let until = match (pauseRequestTime(body)) {
+            Ok(t) => t,
+            Err(e) => { return this.jsFail(account, reply, PAUSE_RESPONSE, e, PAUSE_NONE); }
+        };
+        if (this.jsPauseRefused(account, reply, hdr)?) {
+            return Ok();
+        }
+        let stream = this.streamIndex(account, streamName) ?? {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(404, 10059, "stream not found"), PAUSE_NONE);
+        };
+        let index = this.consumerIndex(stream, name) ?? {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(404, 10014, "consumer not found"), PAUSE_NONE);
+        };
+        var cfg = match (copyConsumerCfg(borrow this.streams[stream].consumers[index].cfg)) {
+            Ok(c) => c,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        cfg.pauseUntil = copyText(until.view());
+        if (!setStaticConsumerMetadata(mut cfg).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsConsumerUpdateTo(account, stream, index, cfg)?;
+        return this.jsPauseAnswer(account, reply, until.view());
+    }
+
+    /// CONSUMER.PAUSE in a cluster: the meta leader proposes the consumer's assignment with the new time and answers at
+    /// once; the consumer's members take it as any update, with no request to answer.
+    fn jsMetaConsumerPause(
+        borrow mut this,
+        w: borrow JsWork,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let account = w.account;
+        let reply = w.reply.view();
+        // Every server answers a request that does not decode.
+        let until = match (pauseRequestTime(w.body.view())) {
+            Ok(t) => t,
+            Err(e) => { return this.jsFail(account, reply, PAUSE_RESPONSE, e, PAUSE_NONE); }
+        };
+        let (leaderless, leader) = this.jsMetaRole();
+        if (leaderless) {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(503, 10008, CLUSTER_NOT_AVAILABLE), PAUSE_NONE);
+        }
+        if (!leader || this.jsPauseRefused(account, reply, w.hdr.view())?) {
+            return Ok();
+        }
+        let accountName = copyText(this.jsNames[account as usize].view());
+        let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName) ?? {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(404, 10059, "stream not found"), PAUSE_NONE);
+        };
+        let k = this.jsAssignedConsumer(at, name) ?? {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(404, 10014, "consumer not found"), PAUSE_NONE);
+        };
+        if (this.metaStreams[at].consumers[k].removing) {
+            return this.jsFail(account, reply, PAUSE_RESPONSE, jsError(404, 10014, "consumer not found"), PAUSE_NONE);
+        }
+        let ca = borrow this.metaStreams[at].consumers[k];
+        var cfg = mcDecode(ca.latestConfig()) ?? { return Ok(); };
+        cfg.pauseUntil = copyText(until.view());
+        var cfgJson = Vector<u8>.create();
+        if (!setStaticConsumerMetadata(mut cfg).isOk() || !writeConsumerCfg(mut cfgJson, borrow cfg, "", 0).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let client = copyBytesOf(ca.rawClient.view());
+        let created = copyBytesOf(ca.createdJson());
+        let group = copyBytesOf(ca.group.view());
+        let subject = copyBytesOf(ca.subject.view());
+        if (!this.metaStreams[at].consumers[k].track(cfgJson.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsProposeConsumer(
+            META_ASSIGN_CONSUMER,
+            client.view(),
+            created.view(),
+            name,
+            streamName,
+            cfgJson.view(),
+            group.view(),
+            subject.view(),
+            "".bytes(),
+        )?;
+        return this.jsPauseAnswer(account, reply, until.view());
+    }
+
+    /// The checks both have: the API level the request needs, and JetStream for the account; true when answered.
+    fn jsPauseRefused(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+    ) -> Result<bool, RouterError> {
+        if (directLevelTooHigh(hdr)) {
+            let e = jsError(412, 10185, "JetStream minimum api level required");
+            this.jsFail(account, reply, PAUSE_RESPONSE, e, PAUSE_NONE)?;
+            return Ok(true);
+        }
+        if (!this.jsHas(account)) {
+            this.jsFail(account, reply, PAUSE_RESPONSE, jsError(503, 10039, NOT_ENABLED), PAUSE_NONE)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    fn jsPauseAnswer(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        until: StringView,
+    ) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        if (!apiHead(mut out, PAUSE_RESPONSE).isOk() ||
+            !pauseFields(mut out, until, truncate<i64>(nowNs()), true).isOk() || !out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsSend(account, reply, out, Counted.Request);
+    }
+
+    /// updatePauseState: the timer that ends the pause, on the server that delivers.
+    fn jsArmPause(borrow mut this, stream: usize, index: usize) {
+        let c = borrow mut this.streams[stream].consumers[index];
+        let at = pauseUntilNs(c.cfg.pauseUntil.view());
+        c.pauseAt = if (c.follower || at == FOREVER || at <= truncate<i64>(nowNs())) 0 else at;
+    }
+
+    /// sendPauseAdvisoryLocked.
+    fn jsPauseAdvisory(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let ok = this.jsConsumerEvent(
+            mut body,
+            mut subject,
+            stream,
+            index,
+            "io.nats.jetstream.advisory.v1.consumer_pause",
+            "$JS.EVENT.ADVISORY.CONSUMER.PAUSE",
+        ).isOk() &&
+            pauseFields(
+                mut body,
+                this.streams[stream].consumers[index].cfg.pauseUntil.view(),
+                truncate<i64>(nowNs()),
+                false,
+            ).isOk() && this.jsDomainField(mut body).isOk() && body.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(this.streams[stream].account, subject, body);
+    }
+
+    /// The advisory a create's answer is followed by, when the consumer is paused.
+    fn jsPauseCreated(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        if (pauseRemaining(borrow this.streams[stream].consumers[index].cfg, truncate<i64>(nowNs())) == 0) {
+            return Ok();
+        }
+        return this.jsPauseAdvisory(stream, index);
+    }
+}
+
+/// `,"paused":..,"pause_until":..` and, when asked for and paused, `,"pause_remaining":..`.
+fn pauseFields(out: borrow mut Vector<u8>, until: StringView, now: i64, remaining: bool) -> Result<void, AllocError> {
+    let at = pauseUntilNs(until);
+    jsonKey(mut out, "paused", false)?;
+    out.extend(if (at > now) "true".bytes() else "false".bytes())?;
+    jsonKey(mut out, "pause_until", false)?;
+    jsonText(mut out, if (until.length() == 0) GO_ZERO_TIME.bytes() else until.bytes())?;
+    if (remaining && at > now) {
+        jsonKey(mut out, "pause_remaining", false)?;
+        jsonNumber(mut out, truncate<u64>(if (at == FOREVER) FOREVER else at - now))?;
+    }
+    return Ok();
+}

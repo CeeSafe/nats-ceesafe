@@ -77,6 +77,9 @@ impl RaftNode {
             catchup: null,
             progress: Vector<RaftProgress>.create(),
             initializing: false,
+            maybeLeader: false,
+            resendAt: 0,
+            resendDelay: 0,
             managed: false,
             scaleUp: false,
             observer: false,
@@ -279,6 +282,8 @@ impl RaftNode {
 
     /// CampaignImmediately: the preferred peer of a new group campaigns after half the shortest campaign time.
     public fn campaignNow(borrow mut this, now: i64) {
+        this.maybeLeader = true;
+        this.initializing = false;
         this.resetElect(now, CAMPAIGN_MIN / 2);
     }
 
@@ -741,6 +746,7 @@ impl RaftNode {
         this.leader = rnDup(leader)?;
         if (leader.length > 0) {
             this.pleader = true;
+            this.maybeLeader = false;
         }
         if (leader != this.id.view() && !wasLeader) {
             for (i in 0..this.peers.length) {
@@ -769,6 +775,8 @@ impl RaftNode {
         var next = this.electAt;
         if (this.state == RAFT_LEADER) {
             next = if (this.hbAt < this.lqAt) this.hbAt else this.lqAt;
+        } else if (this.state == RAFT_CANDIDATE && this.resendAt != 0 && this.resendAt < next) {
+            next = this.resendAt;
         }
         for (p in this.progress.iter()) {
             if (p.deadline < next) {
@@ -808,6 +816,13 @@ impl RaftNode {
                 }
             }
             return Ok();
+        }
+        if (this.state == RAFT_CANDIDATE && this.resendAt != 0 && now >= this.resendAt && now < this.electAt) {
+            // resendVoteRequest, backing off linearly.
+            this.requestVote()?;
+            let longer = this.resendDelay + CAMPAIGN_MIN;
+            this.resendDelay = if (longer < CAMPAIGN_MAX) longer else CAMPAIGN_MAX;
+            this.resendAt = now + this.resendDelay;
         }
         if (now < this.electAt || this.state == RAFT_CLOSED) {
             return Ok();
@@ -908,7 +923,7 @@ impl RaftNode {
             } else {
                 this.updateLeader("".bytes())?;
             }
-            this.resetElect(now, ELECT_MIN);
+            this.resetElect(now, if (this.maybeLeader) CAMPAIGN_MIN else ELECT_MIN);
             return Ok();
         }
         this.term += 1;
@@ -919,9 +934,17 @@ impl RaftNode {
         // runAsCandidate: our vote first (persisted before the request goes), then the request.
         this.votes = Vector<Vector<u8>>.create();
         this.emptyVotes = Vector<Vector<u8>>.create();
-        this.selfEmpty = this.pindex == 0 && !this.initializing;
+        this.selfEmpty = this.pindex == 0 && !this.initializing && !this.maybeLeader;
         this.vote = rnDup(this.id.view())?;
         this.writeTermVote()?;
+        this.resendDelay = CAMPAIGN_MIN;
+        this.resendAt = if (this.maybeLeader) now + CAMPAIGN_MIN else 0;
+        this.requestVote()?;
+        let me = VoteResponse { term: this.term, peer: rnDup(this.id.view())?, granted: true, empty: this.selfEmpty };
+        return this.processVoteResponse(me, now);
+    }
+
+    fn requestVote(borrow mut this) -> Result<void, RaftError> {
         let vr = VoteRequest {
             term: this.term,
             lastTerm: this.pterm,
@@ -931,9 +954,7 @@ impl RaftNode {
         let body = encodeVoteRequest(borrow vr)?;
         let subj = rnDup(this.vsubj.view())?;
         let reply = rnDup(this.vreply.view())?;
-        this.send(subj.view(), reply.view(), body)?;
-        let me = VoteResponse { term: this.term, peer: rnDup(this.id.view())?, granted: true, empty: this.selfEmpty };
-        return this.processVoteResponse(me, now);
+        return this.send(subj.view(), reply.view(), body);
     }
 
     fn switchToLeader(borrow mut this, now: i64) -> Result<void, RaftError> {
@@ -1037,8 +1058,9 @@ impl RaftNode {
         if (vr.granted && vr.term == this.term) {
             this.trackPeer(vr.peer.view(), now)?;
             if (this.shouldCountVoteFromPeer(vr.peer.view())) {
-                // While a rescue is active, empty voters' grants count, if this node's log is not empty.
-                if (!vr.empty || (this.rescueUntil != 0 && this.pindex > 0)) {
+                // While a rescue is active, empty voters' grants count, if this node's log is not empty; for a
+                // new group's preferred peer always.
+                if (!vr.empty || (this.rescueUntil != 0 && this.pindex > 0) || this.maybeLeader) {
                     if (!RaftNode.hasVote(
                         borrow this.votes,
                         vr.peer.view(),

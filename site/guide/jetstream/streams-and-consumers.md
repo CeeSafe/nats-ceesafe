@@ -2,7 +2,7 @@
 
 This page lists the stream and consumer settings that nats-ceesafe accepts, what each does, and what is refused. The field names are those of the JSON API, which the client libraries and the `nats` CLI use. The examples were run with the `nats` CLI against nats-ceesafe 1.0.
 
-Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer pause_until is not supported yet` (10012). They are never silently dropped.
+Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer rate_limit_bps is not supported yet` (10012). They are never silently dropped.
 
 ## A first stream and consumer
 
@@ -197,9 +197,18 @@ A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, 
 - On an `interest` stream, messages the reset skips count as acknowledged by this consumer, and are removed when no other consumer needs them.
 - A replicated consumer is reset, and the request answered, once its group has agreed.
 
+### Pause a consumer
+
+`$JS.API.CONSUMER.PAUSE.<stream>.<consumer>` (`nats consumer pause`) with `{"pause_until": "<time>"}` stops delivery until that time. The consumer then goes on by itself. An empty body, or a time already past (`nats consumer resume`), resumes it at once. A consumer can also be created paused, with `pause_until` in its configuration.
+
+- While paused, pull requests wait, acknowledgements count, and a push consumer still sends its idle heartbeats. Nothing is delivered or redelivered.
+- The consumer's info has `paused` and `pause_remaining` (nanoseconds).
+- Only this request changes a pause: `pause_until` in an update of an existing consumer is ignored.
+- An advisory on `$JS.EVENT.ADVISORY.CONSUMER.PAUSE.<stream>.<consumer>` tells of each pause and resume. A pause that ends while the server is down sends none.
+- The pause is part of the configuration, so it outlives a restart and a change of leader.
+
 ### Not supported
 
-- **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) is answered with `consumer pause is not supported yet`.
 - **Rate limits and original replay.** `rate_limit_bps` and `replay_policy: original` are refused.
 - **Priority groups.** `priority_groups`, `priority_policy` and `priority_timeout` are refused.
 
