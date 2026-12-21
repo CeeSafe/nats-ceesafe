@@ -1,0 +1,321 @@
+// The interest in a pull request's reply subject (consumer.go's waitingRequest.interest, trackDownAccountAndInterest,
+// and HasInterest in nextWaiting and processWaiting): a request nobody listens for any more takes no messages.
+// nats-server's consumers look in the account's sublist themselves. Here the router has it: it says of each request, as
+// it hands it to JetStream, whether its reply has a listener; JetStream has it watch the replies of the requests that
+// stay waiting (Cmd.JsAwait, Cmd.JsForget); and when a subscription ends that leaves one without, JetStream hears
+// of it before anything published afterwards (JS_REPLY_GONE).
+
+/// JsWork.interest for a watched reply subject without a listener; path 1 when leaf nodes or gateways are connected.
+const JS_REPLY_GONE: i8 = -5;
+/// defaultGatewayRecentSubExpiration: with leaf nodes or gateways, how long a new request is served regardless, as its
+/// listener's interest may be on its way.
+const REPLY_GRACE: i64 = 2000000000;
+
+/// A waiting request's reply subject as JetStream knows it, and how many requests have it.
+struct AwaitedReply {
+    account: u32;
+    reply: Vector<u8>;
+    count: u32;
+}
+
+/// The subject a reply is heard on, and its account.
+struct ReplyTarget {
+    account: u32;
+    subject: Vector<u8>;
+}
+
+/// Whether a message for JetStream is a pull request: MSG.NEXT, or an ack that asks for the next message.
+fn isPullRequest(subject: Slice<u8>, body: Slice<u8>) -> bool => startsWith(subject, "$JS.API.CONSUMER.MSG.NEXT.") ||
+    (startsWith(subject, "$JS.ACK.") && body.length >= 4 && body[0..4] == "+NXT".bytes());
+
+/// A copy, or null without the memory for all of it: a part of a subject would look like one nobody listens on.
+fn wholeCopy(bytes: Slice<u8>) -> Vector<u8>? {
+    var out = Vector<u8>.create();
+    return if (out.extend(bytes).isOk()) Some(out) else null;
+}
+
+/// The key of a subject in Router.jsAwaited: the account's four bytes, then the subject.
+fn awaitedKey(account: u32, subject: Slice<u8>) -> Vector<u8>? {
+    var key = Vector<u8>.create();
+    for (i in 0..4) {
+        if (!key.push(truncate<u8>(account >> truncate<u32>(i * 8))).isOk()) {
+            return null;
+        }
+    }
+    return if (key.extend(subject).isOk()) Some(key) else null;
+}
+
+fn keepKey(keys: borrow mut Vector<Vector<u8>>, key: Slice<u8>) {
+    match (wholeCopy(key)) {
+        Some(k) => { let _ = keys.push(k); }
+        null => {}
+    }
+}
+
+impl Router {
+    /// trackDownAccountAndInterest: through the service imports' mappings to the requester's own reply subject. A
+    /// mapping another server has stays as it is: the exporting account's `_R_.` subscription hears it. Null without
+    /// the memory to say.
+    fn replyTarget(borrow this, account: u32, reply: Slice<u8>) -> ReplyTarget? {
+        let heard = if (isGatewayReply(reply)) reply[GATEWAY_REPLY_OFFSET..reply.length] else reply;
+        var t = ReplyTarget { account: account, subject: wholeCopy(heard) ?? { return null; } };
+        var hops: u32 = 0;
+        while (hops < 16 && startsWith(t.subject.view(), "_R_.")) {
+            hops += 1;
+            var next: ReplyTarget? = null;
+            match (this.responses[t.account as usize].get(borrow t.subject)) {
+                Some(e) => {
+                    next = ReplyTarget { account: e.dest, subject: wholeCopy(e.to.view()) ?? { return null; } };
+                }
+                null => {}
+            }
+            match (next) {
+                Some(n) => { t = n; }
+                null => { break; }
+            }
+        }
+        return Some(t);
+    }
+
+    /// HasInterest: any subscription here, of a client, a route, a leaf node or a gateway.
+    fn hasInterest(borrow this, account: u32, subject: Slice<u8>) -> bool {
+        var found = MatchResult.create();
+        return !this.accounts[account as usize].matchSubject(subject, mut found).isOk() || !found.isEmpty();
+    }
+
+    fn linksConnected(borrow this) -> bool => this.leafs.length > 0 || this.gwName.length > 0;
+
+    /// Whether a pull request comes with a reply subject nobody listens on.
+    fn pullReplyGone(borrow this, account: u32, reply: Slice<u8>) -> bool {
+        if (reply.length == 0 || this.linksConnected()) {
+            return false; // with links it is watched, and has its grace
+        }
+        let t = this.replyTarget(account, reply) ?? { return false; };
+        return !this.hasInterest(t.account, t.subject.view());
+    }
+
+    /// Cmd.JsAwait: the reply subject watched, or JetStream told at once that nobody listens on it.
+    fn awaitReply(borrow mut this, account: u32, reply: Vector<u8>) -> Result<void, RouterError> {
+        let t = this.replyTarget(account, reply.view()) ?? { return Err(RouterError.NoMemory); };
+        if (!this.hasInterest(t.account, t.subject.view())) {
+            this.tellReplyGone(account, reply);
+            return Ok();
+        }
+        let key = awaitedKey(t.account, t.subject.view()) ?? { return Err(RouterError.NoMemory); };
+        if (this.jsAwaited.get(borrow key).isNull()) {
+            let mine = wholeCopy(key.view()) ?? { return Err(RouterError.NoMemory); };
+            if (!this.jsAwaited.put(mine, Vector<AwaitedReply>.create()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        match (this.jsAwaited.getMut(borrow key)) {
+            Some(list) => {
+                for (i in 0..list.length) {
+                    if (list[i].account == account && list[i].reply.view() == reply.view()) {
+                        list[i].count += 1;
+                        return Ok();
+                    }
+                }
+                if (!list.push(AwaitedReply { account: account, reply: reply, count: 1 }).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Cmd.JsForget: one request with this reply subject waits no more.
+    fn forgetReply(borrow mut this, account: u32, reply: Slice<u8>) {
+        match (this.replyTarget(account, reply)) {
+            Some(t) => {
+                match (awaitedKey(t.account, t.subject.view())) {
+                    Some(key) => {
+                        if (this.forgetAwaitedKey(borrow key, account, reply)) {
+                            return;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        // Its mapping ended while it waited: found by the reply itself.
+        var keys = Vector<Vector<u8>>.create();
+        for (i in 0..this.jsAwaited.length()) {
+            for (a in this.jsAwaited.valueAt(i).iter()) {
+                if (a.account == account && a.reply.view() == reply) {
+                    keepKey(mut keys, this.jsAwaited.keyAt(i).view());
+                    break;
+                }
+            }
+        }
+        for (key in keys.iter()) {
+            if (this.forgetAwaitedKey(key, account, reply)) {
+                return;
+            }
+        }
+    }
+
+    fn forgetAwaitedKey(borrow mut this, key: borrow Vector<u8>, account: u32, reply: Slice<u8>) -> bool {
+        var found = false;
+        var empty = false;
+        match (this.jsAwaited.getMut(key)) {
+            Some(list) => {
+                for (i in 0..list.length) {
+                    if (list[i].account == account && list[i].reply.view() == reply) {
+                        found = true;
+                        list[i].count -= 1;
+                        if (list[i].count == 0) {
+                            let _ = list.remove(i);
+                        }
+                        break;
+                    }
+                }
+                empty = list.length == 0;
+            }
+            null => {}
+        }
+        if (empty) {
+            let _ = this.jsAwaited.remove(key);
+        }
+        return found;
+    }
+
+    /// A subscription ended: the watched replies it heard, and no other does, are JetStream's to know.
+    fn repliesGone(borrow mut this, account: u32, subject: Slice<u8>) {
+        var keys = Vector<Vector<u8>>.create();
+        if (hasWildcard(subject)) {
+            let prefix = awaitedKey(account, "".bytes()) ?? { return; };
+            for (i in 0..this.jsAwaited.length()) {
+                let key = this.jsAwaited.keyAt(i);
+                if (key.view()[0..4] == prefix.view() && isSubset(key.view()[4..key.length], subject)) {
+                    keepKey(mut keys, key.view());
+                }
+            }
+        } else {
+            let key = awaitedKey(account, subject) ?? { return; };
+            if (this.jsAwaited.get(borrow key).isSome()) {
+                let _ = keys.push(key);
+            }
+        }
+        for (key in keys.iter()) {
+            if (this.hasInterest(account, key.view()[4..key.length])) {
+                continue;
+            }
+            match (this.jsAwaited.remove(key)) {
+                Some(list) => {
+                    for (a in list.iter()) {
+                        match (wholeCopy(a.reply.view())) {
+                            Some(reply) => { this.tellReplyGone(a.account, reply); }
+                            null => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+
+    fn tellReplyGone(borrow mut this, account: u32, reply: Vector<u8>) {
+        let _ = this.jsRepliesGone.push(AwaitedReply { account: account, reply: reply, count: 1 });
+        this.sendRepliesGone();
+    }
+
+    /// What JetStream has yet to hear, in its queue; what a full one does not take waits for the next batch.
+    fn sendRepliesGone(borrow mut this) {
+        while (this.jsRepliesGone.length > 0) {
+            var w = jsLameDuckWork();
+            w.interest = JS_REPLY_GONE;
+            w.account = this.jsRepliesGone[0].account;
+            w.subject = wholeCopy(this.jsRepliesGone[0].reply.view()) ?? { return; };
+            w.path = if (this.linksConnected()) 1 else 0;
+            let sent = match (borrow this.jsWork) {
+                Some(c) => c.trySend(w).isOk(),
+                null => true,
+            };
+            if (!sent) {
+                return;
+            }
+            let _ = this.jsRepliesGone.remove(0);
+        }
+    }
+}
+
+impl JetStream {
+    /// JS_REPLY_GONE: the waiting requests with this reply go, without a status; with links, a new one after its grace.
+    fn jsReplyGone(borrow mut this, account: u32, reply: Slice<u8>, links: bool) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        for (s in 0..this.streams.length) {
+            if (this.streams[s].account != account) {
+                continue;
+            }
+            for (i in 0..this.streams[s].consumers.length) {
+                var found = false;
+                let c = borrow mut this.streams[s].consumers[i];
+                for (k in 0..c.waiting.length) {
+                    if (!c.waiting[k].awaited || c.waiting[k].reply.view() != reply) {
+                        continue;
+                    }
+                    found = true;
+                    c.waiting[k].awaited = false;
+                    if (links && now - c.waiting[k].received < REPLY_GRACE) {
+                        c.waiting[k].askAt = c.waiting[k].received + REPLY_GRACE;
+                    } else {
+                        c.waiting[k].gone = true;
+                    }
+                }
+                if (found) {
+                    this.streams[s].consumers[i].wexpAt = this.jsProcessWaiting(account, s, i, false)?.fexp;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// The requests of a consumer that wait and are not watched yet: watched.
+    fn jsAwaitReplies(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let c = borrow mut this.streams[stream].consumers[index];
+        for (k in 0..c.waiting.length) {
+            if (c.waiting[k].awaited || c.waiting[k].askAt != 0) {
+                continue;
+            }
+            c.waiting[k].awaited = true;
+            let reply = wholeCopy(c.waiting[k].reply.view()) ?? { return Err(RouterError.NoMemory); };
+            if (!this.out.push(Cmd.JsAwait(account, reply)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok();
+    }
+
+    /// A request that waits no more.
+    fn jsForgetReply(borrow mut this, account: u32, wr: borrow JsWaiting) -> Result<void, RouterError> {
+        if (!wr.awaited) {
+            return Ok();
+        }
+        let reply = wholeCopy(wr.reply.view()) ?? { return Err(RouterError.NoMemory); };
+        if (!this.out.push(Cmd.JsForget(account, reply)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// All of a consumer's, as it stops delivering.
+    fn jsForgetReplies(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let c = borrow mut this.streams[stream].consumers[index];
+        for (k in 0..c.waiting.length) {
+            if (!c.waiting[k].awaited) {
+                continue;
+            }
+            let reply = wholeCopy(c.waiting[k].reply.view()) ?? { return Err(RouterError.NoMemory); };
+            if (!this.out.push(Cmd.JsForget(account, reply)).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            c.waiting[k].awaited = false;
+        }
+        return Ok();
+    }
+}

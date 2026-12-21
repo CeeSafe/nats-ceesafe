@@ -32,6 +32,11 @@ struct JsWaiting {
     hbt: i64;
     noWait: bool;
     received: i64;
+    /// Its reply subject's interest (pull_interest.cee): watched by the router (awaited), without a listener (gone), or
+    /// asked about again at a time (askAt, 0 none).
+    awaited: bool;
+    gone: bool;
+    askAt: i64;
 }
 
 /// What the consumer's store holds (consumerMemStore's ConsumerState): delivered and ack floor pairs, pending and
@@ -810,6 +815,9 @@ impl JetStream {
             hbt: r.hbt,
             noWait: r.noWait,
             received: now,
+            awaited: false,
+            gone: this.jsNoListener,
+            askAt: 0,
         };
         let c3 = borrow mut this.streams[stream].consumers[index];
         if (maxWaiting > 0 && truncate<i64>(c3.waiting.length) >= maxWaiting) {
@@ -826,7 +834,8 @@ impl JetStream {
         if (c3.group && c3.prOk && !c3.stRequest(true, reply).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        return this.jsGather(account, stream, index);
+        this.jsGather(account, stream, index)?;
+        return this.jsAwaitReplies(stream, index);
     }
 
     /// processWaiting: expired requests get 408, finished no-wait ones 404; heartbeats due go; the next expiry or
@@ -843,6 +852,7 @@ impl JetStream {
             return Ok(ws);
         }
         let now = truncate<i64>(nowNs());
+        var asks = false;
         var i: usize = 0;
         while (i < this.streams[stream].consumers[index].waiting.length) {
             let c = borrow mut this.streams[stream].consumers[index];
@@ -856,6 +866,7 @@ impl JetStream {
                     if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
                         return Err(RouterError.NoMemory);
                     }
+                    this.jsForgetReply(account, borrow wr)?;
                     this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
                     continue;
                 }
@@ -867,8 +878,25 @@ impl JetStream {
                     if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
                         return Err(RouterError.NoMemory);
                     }
+                    this.jsForgetReply(account, borrow wr)?;
                     this.jsStatusText(account, wr.reply.view(), "NATS/1.0 404 No Messages\r\n\r\n")?;
                     continue;
+                }
+            }
+            if (c.waiting[i].gone) {
+                // Nobody listens on its reply subject any more.
+                let wr = c.waiting.remove(i);
+                if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                continue;
+            }
+            if (c.waiting[i].askAt != 0) {
+                if (now >= c.waiting[i].askAt) {
+                    c.waiting[i].askAt = 0;
+                    asks = true;
+                } else if (ws.fexp == 0 || c.waiting[i].askAt < ws.fexp) {
+                    ws.fexp = c.waiting[i].askAt;
                 }
             }
             ws.brp += c.waiting[i].n;
@@ -891,6 +919,9 @@ impl JetStream {
                 ws.fexp = c3.waiting[i].expires;
             }
             i += 1;
+        }
+        if (asks) {
+            this.jsAwaitReplies(stream, index)?;
         }
         ws.count = this.streams[stream].consumers[index].waiting.length;
         return Ok(ws);
@@ -944,6 +975,7 @@ impl JetStream {
                         if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
                             return Err(RouterError.NoMemory);
                         }
+                        this.jsForgetReply(account, borrow wr)?;
                         this.jsStatusPending(
                             account,
                             wr.reply.view(),
@@ -953,6 +985,14 @@ impl JetStream {
                         )?;
                         continue;
                     }
+                }
+                if (c.waiting[0].gone) {
+                    // Its client has gone: not served, and told nothing.
+                    let wr = c.waiting.remove(0);
+                    if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    continue;
                 }
                 // pop: the request gives one, and goes to the back while it wants more and others wait.
                 c.waiting[0].d += 1;
@@ -977,6 +1017,7 @@ impl JetStream {
                     if (c.group && c.prOk && !c.stRequest(false, done.reply.view()).isOk()) {
                         return Err(RouterError.NoMemory);
                     }
+                    this.jsForgetReply(account, borrow done)?;
                 }
                 return Ok(target);
             }
@@ -987,6 +1028,7 @@ impl JetStream {
             if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
                 return Err(RouterError.NoMemory);
             }
+            this.jsForgetReply(account, borrow wr)?;
             this.jsStatusPending(account, wr.reply.view(), "408 Request Timeout", wr.n, wr.b)?;
         }
         return Ok(null);
@@ -1898,6 +1940,7 @@ impl JetStream {
             this.jcDropGroup(stream, index)?;
         }
         let account = this.streams[stream].account;
+        this.jsForgetReplies(stream, index)?;
         let waiting = replace(mut this.streams[stream].consumers[index].waiting, Vector<JsWaiting>.create());
         for (i in 0..waiting.length) {
             this.jsStatusText(account, waiting[i].reply.view(), "NATS/1.0 409 Consumer Deleted\r\n\r\n")?;
