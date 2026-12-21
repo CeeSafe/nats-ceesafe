@@ -307,6 +307,14 @@ struct JsConsumer {
     fcid: Vector<u8>;
     fcsz: i64;
     hbAt: i64;
+    /// A message taken that waits for its time (pacing.cee); whether its loop still replays at the original pace (up to
+    /// the stream sequence replayTo), the last message's time (lts), and when the last held one was due; its rate limit.
+    held: JsHeld?;
+    replay: bool;
+    replayTo: u64;
+    lts: i64;
+    paceFrom: i64;
+    rlimit: RateLimiter?;
     /// Whether the inactive threshold is the ephemeral default (it takes jitter for push consumers too).
     defaultThreshold: bool;
     /// Whether its store's state changed since o.dat was last written (a file stream's consumer).
@@ -367,6 +375,9 @@ public struct JetStream {
     jsCrypt: StoreCrypt?;
     /// The server's max_pending: a direct get's bytes when it names none.
     jsMaxPending: i64;
+    /// The server's settings now (a rate limit's burst: max_payload, the accounts' too), and their generation.
+    jsLive: Arc<Settings>?;
+    jsLiveSeen: u64;
     /// Lame duck mode: the leaders handed over, and every node (and every one made after) an observer.
     jsLameDuck: bool;
     /// File changes the work so far made, for the task to run on a worker thread.
@@ -493,6 +504,8 @@ async fn jetStreamTask(
     // enableJetStream's banner: the start now, the limits once they are known, then how long it took.
     let started = Clock.monotonicNanos();
     state.metaRateBase = truncate<i64>(nowNs());
+    state.jsLiveSeen = shared.get().generation.load();
+    state.jsLive = settingsOf(shared.get());
     await log(borrow shared.get().logger, "[INF] Starting JetStream\n");
     // The file streams written before: read back (on a worker thread), and their subjects subscribed before any
     // work is taken.
@@ -700,6 +713,11 @@ async fn jetStreamTask(
                 }
                 Err(_) => {}
             }
+        }
+        let generation = shared.get().generation.load();
+        if (generation != state.jsLiveSeen) {
+            state.jsLiveSeen = generation;
+            state.jsLive = settingsOf(shared.get());
         }
         // A push consumer's create: its deliver subject's interest, asked of the router first and watched from then
         // on (registerNotification answers at once).
@@ -1174,6 +1192,8 @@ impl JetStream {
             jsNames: Vector<String>.create(),
             jsCrypt: crypt,
             jsMaxPending: 67108864,
+            jsLive: null,
+            jsLiveSeen: 0,
             jsLameDuck: false,
             diskOps: Vector<DiskOp>.create(),
             out: Vector<Cmd>.create(),
@@ -2121,6 +2141,7 @@ impl JetStream {
                 }
             }
             this.jsRecount(index, i)?;
+            this.jsLoopStarts(index, i);
             this.jsPushStarts(index, i);
             this.jsArmDeletion(index, i);
             this.jsAckSubs(index, i, true)?;
@@ -2249,8 +2270,15 @@ impl JetStream {
         this.streams[index].itr = itr;
         this.streams[index].rtr = rtr;
         let ttlsOn = checked.allowMsgTtl && !old.allowMsgTtl;
+        let sized = checked.maxMsgSize != old.maxMsgSize;
         this.streams[index].cfg = checked;
         this.jsWriteMeta(index)?;
+        if (sized) {
+            // Rate limited consumers use the max msg size as their burst.
+            for (i in 0..this.streams[index].consumers.length) {
+                this.jsSetRateLimit(index, i);
+            }
+        }
         match (this.streams[index].store.updateConfig(storeCfg)) {
             Ok() => {}
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -3728,6 +3756,8 @@ impl JetStream {
             this.jsConsumerDiskMeta(stream, index, false)?;
         }
         this.jsRecount(stream, index)?;
+        this.jsSetRateLimit(stream, index);
+        this.jsLoopStarts(stream, index);
         this.jsPushStarts(stream, index);
         this.jsArmDeletion(stream, index);
         return this.jsAckSubs(stream, index, true);

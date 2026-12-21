@@ -1,0 +1,221 @@
+// The pace of a consumer's deliveries (consumer.go's loopAndGatherMsgs and setRateLimit): replay_policy original waits
+// between two messages as long as was between them when they came, and rate_limit_bps bounds a push consumer's bytes with
+// a token bucket. nats-server's loop sleeps with the message it has taken; here one task serves every consumer, so the
+// message is held on the consumer until its time and the consumer delivers nothing else meanwhile.
+
+/// How far back a held message's time may be to count as the start of the next wait: this task wakes up to a
+/// millisecond late, which would add up over a replay.
+const PACE_SLACK: i64 = 2000000;
+
+/// A message taken from the stream (and its pull request's target), on its way to jsDeliver.
+struct JsHeld {
+    /// When it goes.
+    at: i64;
+    /// Whether the replay's wait and the rate limit's were taken.
+    replayed: bool;
+    rated: bool;
+    /// Its size, for the rate limit.
+    size: i64;
+    reply: Vector<u8>;
+    n: i64;
+    b: i64;
+    ack: Vector<u8>;
+    subject: Vector<u8>;
+    hdr: Vector<u8>;
+    body: Vector<u8>;
+    seq: u64;
+    ts: i64;
+    dc: u64;
+}
+
+/// golang.org/x/time/rate's Limiter: `limit` bytes a second, at most `burst` at once; the tokens at `last`.
+struct RateLimiter {
+    limit: f64;
+    burst: f64;
+    tokens: f64;
+    last: i64;
+}
+
+impl RateLimiter {
+    /// NewLimiter: a full bucket.
+    fn full(bps: u64, burst: i64, now: i64) -> RateLimiter {
+        return RateLimiter {
+            limit: round<f64>(bps) / 8.0,
+            burst: round<f64>(burst),
+            tokens: round<f64>(burst),
+            last: now,
+        };
+    }
+
+    /// advance: the tokens that came since.
+    fn advance(borrow mut this, now: i64) {
+        if (now > this.last) {
+            this.tokens += round<f64>(now - this.last) / 1000000000.0 * this.limit;
+        }
+        if (this.tokens > this.burst) {
+            this.tokens = this.burst;
+        }
+        this.last = now;
+    }
+
+    /// SetLimitAt and SetBurstAt: the tokens there are stay.
+    fn change(borrow mut this, bps: u64, burst: i64, now: i64) {
+        this.advance(now);
+        this.limit = round<f64>(bps) / 8.0;
+        this.burst = round<f64>(burst);
+    }
+
+    /// ReserveN and DelayFrom: `n` bytes taken, and how long (ns) until they may go. More than the burst is taken too;
+    /// what it owes is paid before the next.
+    fn reserve(borrow mut this, n: i64, now: i64) -> i64 {
+        this.advance(now);
+        this.tokens -= round<f64>(n);
+        if (this.tokens >= 0.0) {
+            return 0;
+        }
+        return saturatingTruncate<i64>((0.0 - this.tokens) / this.limit * 1000000000.0);
+    }
+}
+
+impl JsConsumer {
+    /// When its held message goes, 0 for none.
+    fn heldAt(borrow this) -> i64 => match (borrow this.held) {
+        Some(h) => h.at,
+        null => 0,
+    };
+
+    /// Whether `m`, about to go, has to wait first (m.at then says until when): the replay's wait counts from `from`,
+    /// then the rate limit's from `now`.
+    fn paces(borrow mut this, m: borrow mut JsHeld, from: i64, now: i64) -> bool {
+        if (!m.replayed) {
+            m.replayed = true;
+            let gap = if (this.replay && this.lts > 0) m.ts - this.lts else 0;
+            this.lts = m.ts;
+            if (gap > 1000000) {
+                m.at = laterBy(from, gap);
+                if (m.at > now) {
+                    return true;
+                }
+            }
+        }
+        if (!m.rated) {
+            m.rated = true;
+            let wait = match (borrow mut this.rlimit) {
+                Some(l) => l.reserve(m.size, now),
+                null => 0,
+            };
+            if (wait > 0) {
+                m.at = laterBy(now, wait);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The loop's end of a round (waitForMsgs): a replay past what the stream had when it began is over.
+    fn replayRound(borrow mut this) {
+        if (this.replay && this.sseq > this.replayTo) {
+            this.replay = false;
+        }
+    }
+}
+
+fn laterBy(from: i64, wait: i64) -> i64 {
+    let most: i64 = 9223372036854775807;
+    return if (wait > most - from) most else from + wait;
+}
+
+impl JetStream {
+    /// setLeader's and loopAndGatherMsgs' start: a consumer that begins to deliver here holds nothing, and replays up to
+    /// the stream's last message now when its policy is original.
+    fn jsLoopStarts(borrow mut this, stream: usize, index: usize) {
+        let last = this.streams[stream].store.lastSeqNow();
+        let c = borrow mut this.streams[stream].consumers[index];
+        c.held = null;
+        c.lts = 0;
+        c.replay = c.cfg.replayOriginal;
+        c.replayTo = last;
+    }
+
+    /// setRateLimit, as a consumer is made and when its limit or its stream's max_msg_size changes: the burst is that
+    /// size, else the account's max_payload, else the server's.
+    fn jsSetRateLimit(borrow mut this, stream: usize, index: usize) {
+        let bps = this.streams[stream].consumers[index].cfg.rateLimit;
+        if (bps == 0) {
+            this.streams[stream].consumers[index].rlimit = null;
+            return;
+        }
+        var burst = truncate<i64>(this.streams[stream].cfg.maxMsgSize);
+        if (burst <= 0) {
+            burst = match (borrow this.jsLive) {
+                Some(s) => accountPayload(s.get(), this.streams[stream].account),
+                null => 0,
+            };
+        }
+        if (burst <= 0) {
+            burst = MAX_PAYLOAD;
+        }
+        let now = truncate<i64>(nowNs());
+        let c = borrow mut this.streams[stream].consumers[index];
+        match (borrow mut c.rlimit) {
+            Some(l) => {
+                l.change(bps, burst, now);
+                return;
+            }
+            null => {}
+        }
+        c.rlimit = RateLimiter.full(bps, burst, now);
+    }
+
+    /// The consumer's held message sent when its time has come: true while one is still held.
+    fn jsHeldDue(borrow mut this, account: u32, stream: usize, index: usize) -> Result<bool, RouterError> {
+        let at = this.streams[stream].consumers[index].heldAt();
+        if (at == 0) {
+            return Ok(false);
+        }
+        let now = truncate<i64>(nowNs());
+        if (at > now) {
+            return Ok(true);
+        }
+        let taken = replace(mut this.streams[stream].consumers[index].held, null);
+        match (taken) {
+            Some(m) => {
+                return this.jsPaced(account, stream, index, m, now);
+            }
+            null => { return Ok(false); }
+        }
+    }
+
+    /// A message taken, sent now or held until its time (true).
+    fn jsPaced(
+        borrow mut this,
+        account: u32,
+        stream: usize,
+        index: usize,
+        taken: JsHeld,
+        now: i64,
+    ) -> Result<bool, RouterError> {
+        var m = taken;
+        {
+            let c = borrow mut this.streams[stream].consumers[index];
+            let from = if (c.paceFrom > now - PACE_SLACK) c.paceFrom else now;
+            c.paceFrom = 0;
+            if (c.paces(mut m, from, now)) {
+                c.held = m;
+                return Ok(true);
+            }
+            c.paceFrom = m.at;
+        }
+        this.jsDeliver(account, stream, index, m.reply.view(), m.ack, m.subject, m.hdr, m.body, m.seq, m.ts, m.dc)?;
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.isPull()) {
+            if (m.n <= 0 && m.b > 0) {
+                this.jsStatusPending(account, m.reply.view(), "409 Batch Completed", m.n, m.b)?;
+            }
+        } else if (c.cfg.heartbeat > 0) {
+            // The idle heartbeat's timer starts again.
+            c.hbAt = truncate<i64>(nowNs()) + c.cfg.heartbeat;
+        }
+        return Ok(false);
+    }
+}

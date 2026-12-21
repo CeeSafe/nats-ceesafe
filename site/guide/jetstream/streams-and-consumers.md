@@ -2,7 +2,7 @@
 
 This page lists the stream and consumer settings that nats-ceesafe accepts, what each does, and what is refused. The field names are those of the JSON API, which the client libraries and the `nats` CLI use. The examples were run with the `nats` CLI against nats-ceesafe 1.0.
 
-Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer rate_limit_bps is not supported yet` (10012). They are never silently dropped.
+Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer pedantic is not supported yet` (10012). They are never silently dropped.
 
 ## A first stream and consumer
 
@@ -172,8 +172,8 @@ A published message can carry these headers, checked in the same order as nats-s
 | `idle_heartbeat` | Send a heartbeat status after this long without messages. At least 100 ms. |
 | `flow_control` | Send flow-control messages that the client must answer. |
 | `headers_only` | Deliver the headers and a `Nats-Msg-Size` header, without the payload. |
-| `rate_limit_bps` | Refused on a push consumer: `consumer rate_limit_bps is not supported yet`. A pull consumer gets nats-server's own error. |
-| `replay_policy` | `instant`. `original` is refused: `consumer replay_policy original is not supported yet`. |
+| `rate_limit_bps` | Push consumers only: the most bits a second it delivers. See [pace](#rate-limits-and-original-replay). |
+| `replay_policy` | `instant` (default), or `original`: with the time between messages that was between them when they came. |
 
 ```sh
 nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
@@ -225,9 +225,13 @@ With `pinned_client`, the first request served is pinned, and its messages carry
 
 The consumer's info shows the pinned client in `priority_groups`. Advisories on `$JS.EVENT.ADVISORY.CONSUMER.PINNED.<stream>.<consumer>` and `UNPINNED` tell of the changes, except of a pin lost with the leader. As in nats-server, a consumer has one pinned client, however many groups it has.
 
-### Not supported
+### Rate limits and original replay
 
-- **Rate limits and original replay.** `rate_limit_bps` and `replay_policy: original` are refused.
+`rate_limit_bps` limits a push consumer to that many bits a second, counting each message's subject, ack reply, headers and payload. The stream's `max_msg_size` may go at once (without one, the account's or the server's `max_payload`). An update changes the limit from the next message on.
+
+With `replay_policy: original`, a push or pull consumer waits between two messages as long as was between them when they were stored. That holds for the messages in the stream when the consumer starts to deliver; later ones go at once. A restart or a new leader starts the replay from the next message to deliver, without a wait before it. A pull request can expire while the next message waits for its time; the consumer answers it when that message has gone.
+
+Both waits hold up everything else the consumer delivers, idle heartbeats included, as in nats-server.
 
 ## Reading messages directly
 

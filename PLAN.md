@@ -6565,6 +6565,41 @@ alloc sweep, and the conformance suites, differing 0, on macOS and Linux (CI); k
 macOS; `leadermove.py` 0 different on both. In a cluster of 1.0.6 with a 1.0.5 server, a consumer that one leads still
 has the first problem. The arm64 image was not run.
 
+### Step 97: a consumer's rate limit and original replay (2026-12-21)
+
+`rate_limit_bps` and `replay_policy: original`, which were refused. `pacing.cee`.
+
+- nats-server's delivery loop (loopAndGatherMsgs) sleeps with the message it has taken. Here one task serves every
+  consumer, so the message is held on the consumer until its time, one more of the consumer's timers. Until then the
+  consumer delivers nothing else, sends no idle heartbeat and ends no pull request. A new leader, a restart or a delete
+  drops it.
+- **rate limit:** golang.org/x/time/rate's token bucket, bits a second over 8. The burst is the stream's
+  `max_msg_size`, else the account's `max_payload`, else the server's; a larger message is sent and its debt paid before
+  the next. An update of the limit or of `max_msg_size` keeps the bucket. A reload of `max_payload` counts for consumers
+  made after it.
+- **replay:** the wait between two messages is the one between their times, when over 1 ms, up to the stream's last
+  message as the consumer began to deliver here.
+
+**Fixed on the way, in every release so far:** a push consumer whose `deliver_subject` is updated got nothing of what
+waited (a single server) or nothing at all (a cluster, where the new subject's interest was not asked for). New probe
+`pushmove.py`: nats-server and this step deliver 3 of 3, 1.0.6 none. A request with `pedantic` before `config` had it
+ignored; it is refused. `rate_limit_bps` and `opt_start_seq` take all of a uint64, and refuse a negative number.
+
+**Found, not fixed, in the docs now:** other updates of a consumer (`updates_seen.py`): a new filter leaves `num_pending`
+as it was, `deliver_group` and `num_replicas` cannot be changed, and a deliver subject somebody listens on can. The next
+step.
+
+Checked against nats-server: new probe `pace.py`, 117 cases, contents, infos and times (within 90 ms) the same: a memory
+and a file stream, a restart, a reload, three servers (all nats-ceesafe, and with two nats-servers), with leader changes,
+resets, pauses, deletes and updates during a wait. Its cluster part runs four consumers at a time: with 25 made at once
+on three nats-ceesafe servers on one Mac, deliveries came up to a second late, which was not looked into.
+The `js` conformance suite has a new case, and pacing_tests.cee three tests.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 349 unit tests; the allocation sweep, 0
+failures in 30,166 runs; the conformance suites of `tools/conf/run.sh`, 0 differing; `cpause.py` 97 of 97, `creset.py`
+75 of 75, `starttime.py` 61 of 61, `prio.py` 70 of 70, `pullgone.py` 101 of 101, `leadermove.py` 0 different,
+`refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs, 0 differing. Throughput (`nats bench js`: sync publishes, an ordered
+consumer, fetches of 100) is as before within the noise.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -1,0 +1,114 @@
+// Tests of the pace of a consumer's deliveries (src/pacing.cee): the rate limit's arithmetic, as golang.org/x/time/rate
+// does it, and when a taken message waits. The deliveries' times run against nats-server's in the probes.
+
+const PACE_SECOND: i64 = 1000000000;
+const PACE_T0: i64 = 1000000000000000000;
+
+fn near(want: i64, got: i64, what: StringView) -> Result<void, TestFailure> =>
+    Check.isTrue(got - want < 1000 && want - got < 1000, what);
+
+fn message(ts: i64, size: i64) -> JsHeld => JsHeld {
+    at: 0,
+    replayed: false,
+    rated: false,
+    size: size,
+    reply: Vector<u8>.create(),
+    n: 1,
+    b: 0,
+    ack: Vector<u8>.create(),
+    subject: Vector<u8>.create(),
+    hdr: Vector<u8>.create(),
+    body: Vector<u8>.create(),
+    seq: 1,
+    ts: ts,
+    dc: 1,
+};
+
+fn consumer() -> JsConsumer => newJsConsumer(
+    String.create(),
+    emptyConsumerCfg(),
+    PACE_T0,
+    1,
+    Vector<u64>.create(),
+    0,
+    false,
+);
+
+@test
+fn rateLimitsAreGos() -> Result<void, TestFailure> {
+    // 8000 bits are 1000 bytes a second; the bucket starts full.
+    var l = RateLimiter.full(8000, 500, PACE_T0);
+    Check.isTrue(l.reserve(500, PACE_T0) == 0, "the burst")?;
+    near(PACE_SECOND / 10, l.reserve(100, PACE_T0), "past it")?;
+    near(PACE_SECOND / 5, l.reserve(100, PACE_T0), "and its debt")?;
+    near(PACE_SECOND / 10, l.reserve(100, PACE_T0 + PACE_SECOND / 5), "paid by the time that passed")?;
+    Check.isTrue(l.reserve(500, PACE_T0 + 100 * PACE_SECOND) == 0, "full again")?;
+    near(PACE_SECOND / 100, l.reserve(10, PACE_T0 + 100 * PACE_SECOND), "but no fuller")?;
+    // A message larger than the burst is taken, and owed.
+    l = RateLimiter.full(8000, 100, PACE_T0);
+    near(9 * PACE_SECOND / 10, l.reserve(1000, PACE_T0), "larger than the burst")?;
+    near(PACE_SECOND, l.reserve(100, PACE_T0), "the next one")?;
+    // A changed limit keeps the bucket.
+    l = RateLimiter.full(8000, 1000, PACE_T0);
+    Check.isTrue(l.reserve(1000, PACE_T0) == 0, "emptied")?;
+    l.change(80000, 2000, PACE_T0 + PACE_SECOND / 10);
+    near(PACE_SECOND / 10, l.reserve(1100, PACE_T0 + PACE_SECOND / 10), "what it had, at the new rate")?;
+    l.change(8000, 50, PACE_T0 + 10 * PACE_SECOND);
+    near(PACE_SECOND / 20, l.reserve(100, PACE_T0 + 10 * PACE_SECOND), "a smaller burst")?;
+    // One bit a second, and the slowest wait there is.
+    l = RateLimiter.full(1, 1, PACE_T0);
+    near(PACE_SECOND * 80, l.reserve(11, PACE_T0), "one bit a second")?;
+    Check.isTrue(l.reserve(9223372036854775807, PACE_T0) == 9223372036854775807, "for ever")?;
+    Check.isTrue(laterBy(PACE_T0, 9223372036854775807) == 9223372036854775807, "and no overflow")?;
+    return Ok();
+}
+
+@test
+fn replaysWaitAsLongAsWasBetween() -> Result<void, TestFailure> {
+    var c = consumer();
+    c.replay = true;
+    c.replayTo = 3;
+    var a = message(100 * PACE_SECOND, 10);
+    Check.isTrue(!c.paces(mut a, PACE_T0, PACE_T0), "the first goes at once")?;
+    var b = message(102 * PACE_SECOND, 10);
+    Check.isTrue(c.paces(mut b, PACE_T0, PACE_T0), "the second waits")?;
+    Check.isTrue(b.at == PACE_T0 + 2 * PACE_SECOND, "as long as was between them")?;
+    Check.isTrue(!c.paces(mut b, b.at, b.at), "once")?;
+    var close = message(102 * PACE_SECOND + 1000000, 10);
+    Check.isTrue(!c.paces(mut close, PACE_T0, PACE_T0), "a millisecond is no wait")?;
+    var before = message(50 * PACE_SECOND, 10);
+    Check.isTrue(!c.paces(mut before, PACE_T0, PACE_T0), "nor is an earlier message's (a redelivery)")?;
+    var after = message(103 * PACE_SECOND, 10);
+    Check.isTrue(c.paces(mut after, PACE_T0, PACE_T0) && after.at == PACE_T0 + 53 * PACE_SECOND, "the next counts from it")?;
+    // Both: the replay's wait, then the rate limit's from there.
+    c.rlimit = RateLimiter.full(8000, 100, PACE_T0);
+    var large = message(104 * PACE_SECOND, 1100);
+    Check.isTrue(c.paces(mut large, PACE_T0, PACE_T0) && large.at == PACE_T0 + PACE_SECOND, "the replay's wait")?;
+    Check.isTrue(c.paces(mut large, large.at, PACE_T0 + PACE_SECOND), "the rate limit's")?;
+    near(PACE_T0 + 2 * PACE_SECOND, large.at, "from then")?;
+    Check.isTrue(!c.paces(mut large, large.at, large.at), "then it goes")?;
+    // Past what the stream had when it began, it is over.
+    c.rlimit = null;
+    c.sseq = 3;
+    c.replayRound();
+    Check.isTrue(c.replay, "not at the last message")?;
+    c.sseq = 4;
+    c.replayRound();
+    Check.isTrue(!c.replay, "past it")?;
+    var late = message(500 * PACE_SECOND, 10);
+    Check.isTrue(!c.paces(mut late, PACE_T0, PACE_T0), "live messages go at once")?;
+    return Ok();
+}
+
+@test
+fn heldMessagesAreTheNextTimer() -> Result<void, TestFailure> {
+    var c = consumer();
+    Check.isTrue(c.heldAt() == 0, "none held")?;
+    var m = message(1, 1);
+    m.at = PACE_T0;
+    c.held = m;
+    Check.isTrue(c.heldAt() == PACE_T0, "held")?;
+    jcForget(mut c);
+    Check.isTrue(c.heldAt() == 0, "a consumer that stops leading drops it")?;
+    return Ok();
+}
