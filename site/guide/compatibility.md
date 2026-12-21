@@ -50,7 +50,7 @@ So a client, or `nats server list`, reports version 2.16.0. The startup log show
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server | done |
 | **Message tracing:** `Nats-Trace-Dest` and `traceparent` (with the accounts' `msg_trace` and sampling), across routes, gateways and leaf nodes, into streams, through imports with `allow_trace` | done |
-| **Not yet:** MQTT's `js_domain` and priority groups | |
+| **Not yet:** MQTT's `js_domain` | |
 
 ## What is refused
 

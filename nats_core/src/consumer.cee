@@ -56,11 +56,15 @@ public struct ConsumerCfg {
     /// A mirror's or a source's consumer (Sourcing).
     public sourcing: bool;
     public meta: Vector<MetaEntry>;
-    /// A field this server does not implement yet (priority groups).
+    /// A setting this server does not implement yet (pedantic, rate_limit_bps, replay_policy original).
     public unsupported: String;
     /// pause_until as Go writes it back (goTimeText); empty when not set. Go's zero time, as the nats CLI sends it, is
     /// not a pause, but is kept and echoed back as nats-server does (its PauseUntil is a pointer).
     public pauseUntil: String;
+    /// Priority groups (priority.cee): their names, the policy, and how long a pin lasts (priority_timeout).
+    public priorityGroups: Vector<String>;
+    public priorityPolicy: PriorityPolicy;
+    public pinnedTtl: i64;
 }
 
 public fn emptyConsumerCfg() -> ConsumerCfg => ConsumerCfg {
@@ -97,6 +101,9 @@ public fn emptyConsumerCfg() -> ConsumerCfg => ConsumerCfg {
     meta: Vector<MetaEntry>.create(),
     unsupported: String.create(),
     pauseUntil: String.create(),
+    priorityGroups: Vector<String>.create(),
+    priorityPolicy: PriorityPolicy.None,
+    pinnedTtl: 0,
 };
 
 public fn copyConsumerCfg(c: borrow ConsumerCfg) -> Result<ConsumerCfg, AllocError> {
@@ -107,6 +114,10 @@ public fn copyConsumerCfg(c: borrow ConsumerCfg) -> Result<ConsumerCfg, AllocErr
     var filters = Vector<String>.create();
     for (i in 0..c.filterSubjects.length) {
         filters.push(jsDup(c.filterSubjects[i].view())?)?;
+    }
+    var groups = Vector<String>.create();
+    for (i in 0..c.priorityGroups.length) {
+        groups.push(jsDup(c.priorityGroups[i].view())?)?;
     }
     var meta = Vector<MetaEntry>.create();
     for (i in 0..c.meta.length) {
@@ -146,6 +157,9 @@ public fn copyConsumerCfg(c: borrow ConsumerCfg) -> Result<ConsumerCfg, AllocErr
         meta: meta,
         unsupported: jsDup(c.unsupported.view())?,
         pauseUntil: jsDup(c.pauseUntil.view())?,
+        priorityGroups: groups,
+        priorityPolicy: c.priorityPolicy,
+        pinnedTtl: c.pinnedTtl,
     });
 }
 
@@ -339,17 +353,25 @@ fn decodeConsumerCfg(v: borrow JsonValue) -> Result<ConsumerCfg, JsError> {
             }
         } else if (jsLowerEq(k, "pause_until")) {
             cfg.pauseUntil = jsTimeField(x)?;
-        } else if (jsLowerEq(
-            k,
-            "priority_groups",
-        ) || jsLowerEq(k, "priority_policy") || jsLowerEq(k, "priority_timeout")) {
-            if (!x.isNull() && !(x.isArray() && x.length() == 0) && !(x.asBool() == Some(false)) &&
-                !(x.asStr() == Some("none")) && !(x.asI64() == Some(0))) {
-                match (jsDup(k)) {
-                    Ok(u) => { cfg.unsupported = u; }
-                    Err(_) => { return Err(jsNoMemory()); }
+        } else if (jsLowerEq(k, "priority_groups")) {
+            cfg.priorityGroups.clear();
+            if (!x.isArray() && !x.isNull()) {
+                return Err(ccField(x, "priority_groups", "[]string"));
+            }
+            for (j in 0..(if (x.isArray()) x.length() else 0)) {
+                match (x.at(j)) {
+                    Some(g) => {
+                        if (!cfg.priorityGroups.push(ccText(g, "priority_groups")?).isOk()) {
+                            return Err(jsNoMemory());
+                        }
+                    }
+                    null => {}
                 }
             }
+        } else if (jsLowerEq(k, "priority_policy")) {
+            cfg.priorityPolicy = decodePriorityPolicy(x)?;
+        } else if (jsLowerEq(k, "priority_timeout")) {
+            cfg.pinnedTtl = ccInt(x, "priority_timeout", "time.Duration")?;
         } else {
             return Err(jsUnknownField(k));
         }
@@ -448,7 +470,8 @@ public fn setStaticConsumerMetadata(cfg: borrow mut ConsumerCfg) -> Result<void,
     let pauses = cfg.pauseUntil.view().length() > 0 && cfg.pauseUntil.view() != GO_ZERO_TIME;
     let level: u64 = match (cfg.ackPolicy) {
         AckPolicy.FlowControl => 4,
-        _ => if (pauses) 1 else 0,
+        _ => if (pauses || hasPriority(cfg.priorityPolicy) || cfg.pinnedTtl != 0 ||
+            cfg.priorityGroups.length > 0) 1 else 0,
     };
     var n = String.create();
     n.appendNumber(level)?;
@@ -488,6 +511,12 @@ public fn setConsumerDefaults(cfg: borrow mut ConsumerCfg, stream: borrow Stream
     }
     if (cfg.inactiveThreshold < 0) {
         cfg.inactiveThreshold = 0;
+    }
+    if (cfg.pinnedTtl < 0) {
+        cfg.pinnedTtl = 0;
+    }
+    if (isPinned(cfg.priorityPolicy) && cfg.pinnedTtl == 0) {
+        cfg.pinnedTtl = PINNED_TTL;
     }
     if (!isPush(cfg) && cfg.maxWaiting == 0) {
         cfg.maxWaiting = 512;
@@ -769,7 +798,7 @@ public fn checkConsumerCfg(
             }
         }
     }
-    return Ok();
+    return checkPriority(cfg);
 }
 
 /// isReservedDestination: subjects in $JS, $JSC, $NRG, $SYS and _INBOX's are kept for the server... nats-server
@@ -1056,6 +1085,25 @@ public fn writeConsumerCfg(
     if (c.pauseUntil.view().length() > 0) {
         jsonKey(mut out, "pause_until", false)?;
         jsonText(mut out, c.pauseUntil.view().bytes())?;
+    }
+    if (c.priorityGroups.length > 0) {
+        jsonKey(mut out, "priority_groups", false)?;
+        out.push(91u8)?;
+        for (i in 0..c.priorityGroups.length) {
+            if (i > 0) {
+                out.push(44u8)?;
+            }
+            jsonText(mut out, c.priorityGroups[i].view().bytes())?;
+        }
+        out.push(93u8)?;
+    }
+    if (hasPriority(c.priorityPolicy)) {
+        jsonKey(mut out, "priority_policy", false)?;
+        jsonText(mut out, priorityText(c.priorityPolicy).bytes())?;
+    }
+    if (c.pinnedTtl != 0) {
+        jsonKey(mut out, "priority_timeout", false)?;
+        jsInt(mut out, c.pinnedTtl)?;
     }
     out.push(125u8)?;
     return Ok();

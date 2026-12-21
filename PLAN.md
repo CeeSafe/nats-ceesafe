@@ -6484,6 +6484,41 @@ R3, 277 lines, differing 0, and `leadermove.py` 0 different, on macOS. The publi
 different; 480 creates, slowest 0.08 s. The delay was not reproduced on the Linux box, with 1.0.4's image either (480
 creates, half of them with its CPUs busy), so the fix itself is shown on macOS only. The arm64 image was not run.
 
+### Step 95: priority groups (2026-12-21)
+
+`priority_groups`, `priority_policy` (`overflow`, `pinned_client`, `prioritized`) and `priority_timeout` in consumer
+configurations, `group`, `min_pending`, `min_ack_pending`, `id` and `priority` in pull requests, and
+`$JS.API.CONSUMER.UNPIN` (`nats consumer unpin`). They were refused. `priority.cee`; the queue itself is in `pull.cee`
+(`jsNextWaiting`).
+
+- **overflow:** a request with a minimum is passed over until as many messages are pending, or unacknowledged.
+- **prioritized:** the waiting requests are kept in the order of their priority, first come first within one; a request
+  that says nothing of it (an empty body, a number) comes last.
+- **pinned_client:** the first request served gets a pin, sent as `Nats-Pin-Id` with each message. Requests without it
+  wait; one with another is answered 423. The pin ends after `priority_timeout` without a request that carries it, by
+  UNPIN, or with the leader. A request closed by max bytes just as it got the pin gives it up.
+- As in nats-server a consumer has one pin whatever its groups, the info lists the first group only, and a pin outlives a
+  change of policy until its timer runs out.
+- UNPIN in a cluster: every server answers for a stream or consumer that is not assigned, else the consumer's leader.
+- `CONSUMER.PINNED` and `UNPINNED` advisories (`admin`, `timeout`); none when the leader changes.
+
+**A gap this showed, in every release so far, not fixed here:** a waiting pull request whose client has gone keeps taking
+messages until its batch is full or it expires. nats-server drops it (HasInterest in nextWaiting and processWaiting). New
+probe `pullgone.py`: a client with a request for 10 disconnects, three messages come, another client pulls. From
+nats-server it gets all three; from nats-ceesafe none. With an ack policy they come again after `ack_wait`, with
+`ack_policy: none` they are lost to the consumer. Phase 4's step 3b noted the check as missing, but the user docs did not
+say so; `not-supported.md` does now. It is the next step.
+
+Checked against nats-server: new probe `prio.py`, 70 cases: a memory and a file stream, a restart, 39 configurations,
+100 pull requests, 22 UNPIN requests, R3 (with a leader change) and R1 consumers on three nats-ceesafe servers and on two
+nats-servers with one nats-ceesafe. 62 are the same; the other 8 are the pinned client that leaves (the gap above) and its
+advisories. It leaves out Go's words for a JSON value of the wrong type. The nats CLI's `consumer add`, `info` and `unpin`
+print the same with both. The `js` conformance suite has a new case, and priority_tests.cee three tests.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 343 unit tests; the allocation sweep,
+0 failures in 29,949 runs; the conformance suites of `tools/conf/run.sh`, 0 differing; `cpause.py` 97 of 97, `creset.py`
+75 of 75, `starttime.py` 61 of 61, `leadermove.py` 0 different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs and
+ns,cs,ns, 0 differing.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

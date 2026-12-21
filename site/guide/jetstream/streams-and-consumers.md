@@ -187,7 +187,7 @@ nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
 | `max_waiting` | Most pull requests waiting at once. Default 512. |
 | `max_batch`, `max_expires`, `max_bytes` | Upper bounds on what one pull request may ask for. |
 
-A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, `expires`, `max_bytes`, `no_wait` and `idle_heartbeat`. A request that names a priority group (`group`, `min_pending`, `min_ack_pending`, `id`, `priority`) is answered with `400 Bad Request - Priority Group missing`.
+A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, `expires`, `max_bytes`, `no_wait` and `idle_heartbeat`. A consumer with [priority groups](#priority-groups) also takes `group`, `min_pending`, `min_ack_pending`, `id` and `priority`.
 
 ### Resetting a consumer
 
@@ -207,15 +207,27 @@ A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, 
 - An advisory on `$JS.EVENT.ADVISORY.CONSUMER.PAUSE.<stream>.<consumer>` tells of each pause and resume. A pause that ends while the server is down sends none.
 - The pause is part of the configuration, so it outlives a restart and a change of leader.
 
+### Priority groups
+
+A pull consumer with a `priority_policy` chooses which of the waiting pull requests gets the next message. It needs at least one name in `priority_groups` (1 to 16 of `A-Z a-z 0-9 - _ / =`), and each request names one of them in `group`.
+
+| `priority_policy` | Which request is served |
+|---|---|
+| `overflow` | A request with `min_pending` or `min_ack_pending` waits until the consumer has that many messages pending, or that many unacknowledged. The others are served in turn. |
+| `prioritized` | The request with the lowest `priority` (0 to 9, default 0), and in turn among equals. |
+| `pinned_client` | One client gets every message. The others wait until it is unpinned. |
+
+With `pinned_client`, the first request served is pinned, and its messages carry the header `Nats-Pin-Id`. The client sends that value as `id` in its next requests. A request with another `id` is answered with status 423. The client stays pinned until:
+
+- it sends no request with its `id` for `priority_timeout` (default 2 minutes);
+- `$JS.API.CONSUMER.UNPIN.<stream>.<consumer>` (`nats consumer unpin`) with `{"group": "<name>"}` unpins it;
+- the consumer's leader changes, or the server restarts.
+
+The consumer's info shows the pinned client in `priority_groups`. Advisories on `$JS.EVENT.ADVISORY.CONSUMER.PINNED.<stream>.<consumer>` and `UNPINNED` tell of the changes, except of a pin lost with the leader. As in nats-server, a consumer has one pinned client, however many groups it has.
+
 ### Not supported
 
 - **Rate limits and original replay.** `rate_limit_bps` and `replay_policy: original` are refused.
-- **Priority groups.** `priority_groups`, `priority_policy` and `priority_timeout` are refused.
-
-```text
-$ nats consumer add ORDERS P1 --pull --prioritized-groups g1 --defaults
-nats: error: Consumer creation failed: consumer priority_policy is not supported yet (10012)
-```
 
 ## Reading messages directly
 

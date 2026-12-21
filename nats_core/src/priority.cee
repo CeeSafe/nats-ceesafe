@@ -1,0 +1,469 @@
+// A pull consumer's priority groups (priority_groups, priority_policy, priority_timeout; consumer.go's PriorityGroup,
+// nextWaiting, setPinnedTimer, assignNewPinId and unassignPinId, and jetstream_api.go's jsConsumerUnpinRequest): which of
+// the waiting requests the next message goes to. `overflow` passes over a request until enough messages are pending,
+// `pinned_client` gives all to one client until it stops asking for priority_timeout or is unpinned
+// ($JS.API.CONSUMER.UNPIN.<stream>.<consumer>), and `prioritized` keeps the requests in the order of their priority.
+// As in nats-server, a consumer has one pin whatever its groups.
+
+import json.Json;
+import json.JsonValue;
+
+const UNPIN_RESPONSE: StringView = "consumer_unpin_response";
+/// JsDefaultPinnedTTL.
+const PINNED_TTL: i64 = 120000000000;
+
+public enum PriorityPolicy {
+    None,
+    Overflow,
+    PinnedClient,
+    Prioritized,
+}
+
+/// What a request says of its priority (PriorityGroup).
+struct JsPriority {
+    group: String;
+    minPending: i64;
+    minAckPending: i64;
+    id: String;
+    priority: i64;
+}
+
+fn emptyPriority() -> JsPriority => JsPriority {
+    group: String.create(),
+    minPending: 0,
+    minAckPending: 0,
+    id: String.create(),
+    priority: 0,
+};
+
+fn priorityText(p: PriorityPolicy) -> StringView => match (p) {
+    PriorityPolicy.None => "none",
+    PriorityPolicy.Overflow => "overflow",
+    PriorityPolicy.PinnedClient => "pinned_client",
+    PriorityPolicy.Prioritized => "prioritized",
+};
+
+fn hasPriority(p: PriorityPolicy) -> bool => match (p) {
+    PriorityPolicy.None => false,
+    _ => true,
+};
+
+fn isPinned(p: PriorityPolicy) -> bool => match (p) {
+    PriorityPolicy.PinnedClient => true,
+    _ => false,
+};
+
+fn isOverflow(p: PriorityPolicy) -> bool => match (p) {
+    PriorityPolicy.Overflow => true,
+    _ => false,
+};
+
+fn isPrioritized(p: PriorityPolicy) -> bool => match (p) {
+    PriorityPolicy.Prioritized => true,
+    _ => false,
+};
+
+/// PriorityPolicy's UnmarshalJSON.
+fn decodePriorityPolicy(v: borrow JsonValue) -> Result<PriorityPolicy, JsError> {
+    match (v.asStr() ?? "") {
+        "none" => { return Ok(PriorityPolicy.None); }
+        "overflow" => { return Ok(PriorityPolicy.Overflow); }
+        "pinned_client" => { return Ok(PriorityPolicy.PinnedClient); }
+        "prioritized" => { return Ok(PriorityPolicy.Prioritized); }
+        _ => {}
+    }
+    var raw = Vector<u8>.create();
+    match (v.asStr()) {
+        Some(s) => { let _ = jsonText(mut raw, s.bytes()); }
+        null => {
+            match (v.asI64()) {
+                Some(n) => { let _ = jsI64Text(mut raw, n); }
+                null => {
+                    let _ = raw.extend(
+                        if (v.isNull()) "null".bytes()
+                            else if (v.asBool() == Some(true)) "true".bytes()
+                            else if (v.asBool() == Some(false)) "false".bytes()
+                            else jsGoKind(v).bytes(),
+                    );
+                }
+            }
+        }
+    }
+    var d = String.create();
+    let _ = d.append("unknown priority policy: ");
+    let _ = d.append(StringView.fromUtf8(raw.view()) ?? "");
+    return Err(jsInvalidJson(d.view()));
+}
+
+/// validGroupName: 1 to 16 of A-Z, a-z, 0-9, `/`, `_`, `=` and `-`.
+fn validGroupName(name: Slice<u8>) -> bool {
+    if (name.length == 0 || name.length > 16) {
+        return false;
+    }
+    for (b in name.iter()) {
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 47u8 && b <= 57u8);
+        if (!letter && b != 95u8 && b != 61u8 && b != 45u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn badGroupName() -> JsError => jsError(
+    400,
+    10162,
+    "Valid priority group name must match A-Z, a-z, 0-9, -_/=)+ and may not exceed 16 characters",
+);
+
+/// checkConsumerCfg's part for the groups.
+fn checkPriority(cfg: borrow ConsumerCfg) -> Result<void, JsError> {
+    if (!hasPriority(cfg.priorityPolicy)) {
+        if (cfg.priorityGroups.length > 0) {
+            return Err(jsError(400, 10196, "consumer can not have priority groups when policy is none"));
+        }
+        if (cfg.pinnedTtl > 0) {
+            return Err(jsError(400, 10197, "PinnedTTL cannot be set when PriorityPolicy is none"));
+        }
+        return Ok();
+    }
+    if (cfg.deliverSubject.view().length() > 0) {
+        return Err(jsError(400, 10178, "priority groups can not be used with push consumers"));
+    }
+    if (cfg.priorityGroups.length == 0) {
+        return Err(jsError(400, 10159, "Setting PriorityPolicy requires at least one PriorityGroup to be set"));
+    }
+    for (i in 0..cfg.priorityGroups.length) {
+        if (cfg.priorityGroups[i].view().length() == 0) {
+            return Err(jsError(400, 10161, "Group name cannot be an empty string"));
+        }
+        if (!validGroupName(cfg.priorityGroups[i].view().bytes())) {
+            return Err(badGroupName());
+        }
+    }
+    return Ok();
+}
+
+fn hasGroup(cfg: borrow ConsumerCfg, group: StringView) -> bool {
+    for (i in 0..cfg.priorityGroups.length) {
+        if (cfg.priorityGroups[i].view() == group) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The group a CONSUMER.UNPIN request names.
+fn unpinGroup(body: Slice<u8>) -> Result<String, JsError> {
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return Err(jsInvalidJson(goJsonError(body, "unexpected end of JSON input").view())); }
+    };
+    var group = String.create();
+    match (doc.asObject()) {
+        Some(o) => {
+            for (i in 0..o.length()) {
+                let v = o.valueAt(i);
+                if (!jsLowerEq(o.keyAt(i), "group") || v.isNull()) {
+                    continue;
+                }
+                match (v.asStr()) {
+                    Some(s) => { group = copyText(s); }
+                    null => {
+                        var d = String.create();
+                        let _ = d.append("json: cannot unmarshal ");
+                        let _ = d.append(jsGoKind(v));
+                        let _ = d.append(" into Go struct field JSApiConsumerUnpinRequest.group of type string");
+                        return Err(jsInvalidJson(d.view()));
+                    }
+                }
+            }
+        }
+        null => {
+            if (!doc.isNull()) {
+                var d = String.create();
+                let _ = d.append("json: cannot unmarshal ");
+                let _ = d.append(jsGoKind(borrow doc));
+                let _ = d.append(" into Go value of type server.JSApiConsumerUnpinRequest");
+                return Err(jsInvalidJson(d.view()));
+            }
+        }
+    }
+    if (group.view().length() == 0) {
+        return Err(jsInvalidJson("consumer group not specified"));
+    }
+    if (!validGroupName(group.view().bytes())) {
+        return Err(badGroupName());
+    }
+    return Ok(group);
+}
+
+/// A request's place among the prioritized ones: one that says nothing of it comes last.
+fn waitingPriority(wr: borrow JsWaiting) -> i64 => match (borrow wr.priority) {
+    Some(p) => p.priority,
+    null => 2147483647,
+};
+
+impl JsConsumer {
+    /// insertAtPosition: after the requests of the same priority.
+    fn insertPrioritized(borrow mut this, wr: JsWaiting) -> Result<void, AllocError> {
+        let mine = waitingPriority(borrow wr);
+        var at: usize = 0;
+        while (at < this.waiting.length && waitingPriority(borrow this.waiting[at]) <= mine) {
+            at += 1;
+        }
+        this.waiting.push(wr)?;
+        var k = this.waiting.length - 1;
+        while (k > at) {
+            this.waiting.swap(k, k - 1);
+            k -= 1;
+        }
+        return Ok();
+    }
+
+    /// The first request to the back of the queue (cycle).
+    fn cycleWaiting(borrow mut this) -> Result<void, AllocError> {
+        let wr = this.waiting.remove(0);
+        this.wlast = wr.received;
+        return this.waiting.push(wr);
+    }
+
+    /// Whether the first request has a pin id.
+    fn headHasPin(borrow this) -> bool => match (borrow this.waiting[0].priority) {
+        Some(p) => p.id.view().length() > 0,
+        null => false,
+    };
+
+    /// Whether the first request's pin id is the consumer's.
+    fn headIsPinned(borrow this) -> bool => match (borrow this.waiting[0].priority) {
+        Some(p) => p.id.view().bytes() == this.pin.view(),
+        null => false,
+    };
+
+    /// Whether an overflow group's first request is still to wait: it asks for a minimum of messages pending, or of
+    /// acks, and there are not as many (npc is one less already, for the message at hand).
+    fn headBelowMinimum(borrow this) -> bool {
+        return match (borrow this.waiting[0].priority) {
+            Some(p) => (p.minPending > 0 || p.minAckPending > 0) &&
+                !((p.minPending > 0 && p.minPending <= this.npc + 1) ||
+                    (p.minAckPending > 0 && p.minAckPending <= truncate<i64>(this.pending.length))),
+            null => false,
+        };
+    }
+
+    /// setPinnedTimer: the timer keeps the group it was first set for.
+    fn setPinTimer(borrow mut this, group: StringView, now: i64) {
+        if (this.pinAt == 0) {
+            this.pinGroup = copyText(group);
+        }
+        this.pinAt = now.checkedAdd(this.cfg.pinnedTtl) ?? jsTimeEnd(1);
+    }
+
+    /// unassignPinId.
+    fn unpin(borrow mut this) {
+        this.pin.clear();
+        this.pinTs = 0;
+        this.pinAt = 0;
+    }
+}
+
+/// `,"priority_groups":[..]` of a consumer's info: its first group, with the pin.
+fn priorityInfo(out: borrow mut Vector<u8>, c: borrow JsConsumer) -> Result<void, AllocError> {
+    if (c.cfg.priorityGroups.length == 0) {
+        return Ok();
+    }
+    out.extend(",\"priority_groups\":[{\"group\":".bytes())?;
+    jsonText(mut out, c.cfg.priorityGroups[0].view().bytes())?;
+    if (c.pin.length > 0) {
+        out.extend(",\"pinned_client_id\":".bytes())?;
+        jsonText(mut out, c.pin.view())?;
+    }
+    out.extend(",\"pinned_ts\":".bytes())?;
+    jsonTime(mut out, c.pinTs)?;
+    return out.extend("}]".bytes());
+}
+
+impl JetStream {
+    /// What processNextMsgRequest checks of a request's priority; the status it is refused with, or null.
+    fn jsPriorityRefusal(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        asked: borrow JsPriority?,
+        now: i64,
+    ) -> StringView? {
+        let p = match (asked) {
+            Some(p) => p,
+            null => { return null; }
+        };
+        let c = borrow mut this.streams[stream].consumers[index];
+        let policy = c.cfg.priorityPolicy;
+        if ((p.minPending != 0 || p.minAckPending != 0) && !isOverflow(policy)) {
+            return Some("NATS/1.0 400 Bad Request - Not a Overflow Priority consumer\r\n\r\n");
+        }
+        if (p.id.view().length() > 0 && !isPinned(policy)) {
+            return Some("NATS/1.0 400 Bad Request - Not a Pinned Client Priority consumer\r\n\r\n");
+        }
+        if (p.priority < 0 || p.priority > 9) {
+            return Some("NATS/1.0 400 Bad Request - Priority must be between 0 and 9\r\n\r\n");
+        }
+        if (!hasPriority(policy)) {
+            return null;
+        }
+        if (p.group.view().length() == 0) {
+            return Some("NATS/1.0 400 Bad Request - Priority Group missing\r\n\r\n");
+        }
+        if (!hasGroup(borrow c.cfg, p.group.view())) {
+            return Some("NATS/1.0 400 Bad Request - Invalid Priority Group\r\n\r\n");
+        }
+        if (c.pin.length > 0) {
+            if (p.id.view().bytes() == c.pin.view()) {
+                c.setPinTimer(p.group.view(), now);
+            } else if (p.id.view().length() > 0) {
+                return Some("NATS/1.0 423 Nats-Pin-Id mismatch\r\n\r\n");
+            }
+        }
+        return null;
+    }
+
+    /// assignNewPinId: the first waiting request's client is the pinned one; none when it names no group.
+    fn jsAssignPin(borrow mut this, stream: usize, index: usize, now: i64) -> Result<void, RouterError> {
+        let id = match (mgNuid()) {
+            Ok(v) => v,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let c = borrow mut this.streams[stream].consumers[index];
+        var group = String.create();
+        match (borrow mut c.waiting[0].priority) {
+            Some(p) => {
+                if (p.group.view().length() == 0) {
+                    return Ok();
+                }
+                group = copyText(p.group.view());
+                p.id = copyText(StringView.fromUtf8(id.view()) ?? "");
+            }
+            null => { return Ok(); }
+        }
+        c.pin = id;
+        c.pinTs = now;
+        c.setPinTimer(group.view(), now);
+        return this.jsPinAdvisory(stream, index, group.view(), null);
+    }
+
+    /// A request with another pin than the consumer's: told so, and gone.
+    fn jsWrongPin(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
+        let c = borrow mut this.streams[stream].consumers[index];
+        let wr = c.waiting.remove(0);
+        if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        var hdr = Vector<u8>.create();
+        if (!jsPendingHeader(mut hdr, "423 Nats-Wrong-Pin-Id", wr.n, wr.b).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStatusNow(account, wr.reply.view(), hdr);
+    }
+
+    /// The pin's timer: its client has not asked for priority_timeout, and another may have it.
+    fn jsPinTimeout(borrow mut this, account: u32, stream: usize, index: usize) -> Result<void, RouterError> {
+        let c = borrow mut this.streams[stream].consumers[index];
+        let group = copyText(c.pinGroup.view());
+        c.unpin();
+        this.jsPinAdvisory(stream, index, group.view(), Some("timeout"))?;
+        return this.jsGather(account, stream, index);
+    }
+
+    /// sendPinnedAdvisoryLocked, or with a reason sendUnpinnedAdvisoryLocked.
+    fn jsPinAdvisory(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        group: StringView,
+        reason: StringView?,
+    ) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let kind = if (reason.isSome()) "io.nats.jetstream.advisory.v1.consumer_group_unpinned"
+            else "io.nats.jetstream.advisory.v1.consumer_group_pinned";
+        let prefix = if (reason.isSome()) "$JS.EVENT.ADVISORY.CONSUMER.UNPINNED."
+            else "$JS.EVENT.ADVISORY.CONSUMER.PINNED.";
+        var body = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        let s = this.streams[stream].cfg.name.view().bytes();
+        let c = borrow this.streams[stream].consumers[index];
+        var ok = JetStream.jsEventHead(mut body, kind).isOk() && jsonKey(mut body, "account", false).isOk() &&
+            jsonText(mut body, this.jsNames[account as usize].view().bytes()).isOk() &&
+            jsonKey(mut body, "stream", false).isOk() && jsonText(mut body, s).isOk() &&
+            jsonKey(mut body, "consumer", false).isOk() && jsonText(mut body, c.name.view().bytes()).isOk() &&
+            this.jsDomainField(mut body).isOk() && jsonKey(mut body, "group", false).isOk() &&
+            jsonText(mut body, group.bytes()).isOk();
+        match (reason) {
+            Some(why) => {
+                ok = ok && jsonKey(mut body, "reason", false).isOk() && jsonText(mut body, why.bytes()).isOk();
+            }
+            null => {
+                ok = ok && jsonKey(mut body, "pinned_id", false).isOk() && jsonText(mut body, c.pin.view()).isOk();
+            }
+        }
+        ok = ok && body.push(125u8).isOk() && subject.extend(prefix.bytes()).isOk() && subject.extend(s).isOk() &&
+            subject.push(46u8).isOk() && subject.extend(c.name.view().bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsAdvise(account, subject, body);
+    }
+
+    /// CONSUMER.UNPIN. In a cluster every server answers for a stream or consumer that is not assigned, and the
+    /// consumer's leader for one that is.
+    fn jsConsumerUnpin(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+        body: Slice<u8>,
+        hdr: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (this.jsClustered) {
+            let accountName = copyText(this.jsNames[account as usize].view());
+            let at = metaStreamAt(borrow this.metaStreams, accountName.view().bytes(), streamName) ?? {
+                return this.jsFail(account, reply, UNPIN_RESPONSE, jsError(404, 10059, "stream not found"), "");
+            };
+            if (this.jsAssignedConsumer(at, name).isNull()) {
+                return this.jsFail(account, reply, UNPIN_RESPONSE, jsError(404, 10014, "consumer not found"), "");
+            }
+            let s = this.streamIndex(account, streamName) ?? { return Ok(); };
+            let i = this.consumerIndex(s, name) ?? { return Ok(); };
+            if (this.streams[s].consumers[i].follower) {
+                return Ok();
+            }
+        }
+        if (directLevelTooHigh(hdr)) {
+            let e = jsError(412, 10185, "JetStream minimum api level required");
+            return this.jsFail(account, reply, UNPIN_RESPONSE, e, "");
+        }
+        let group = match (unpinGroup(body)) {
+            Ok(g) => g,
+            Err(e) => { return this.jsFail(account, reply, UNPIN_RESPONSE, e, ""); }
+        };
+        if (!this.jsHas(account)) {
+            return this.jsFail(account, reply, UNPIN_RESPONSE, jsError(503, 10039, NOT_ENABLED), "");
+        }
+        let stream = this.streamIndex(account, streamName) ?? {
+            return this.jsFail(account, reply, UNPIN_RESPONSE, jsError(404, 10059, "stream not found"), "");
+        };
+        let index = this.consumerIndex(stream, name) ?? {
+            return this.jsFail(account, reply, UNPIN_RESPONSE, jsError(404, 10014, "consumer not found"), "");
+        };
+        if (!hasGroup(borrow this.streams[stream].consumers[index].cfg, group.view())) {
+            let e = jsError(400, 10160, "Provided priority group does not exist for this consumer");
+            return this.jsFail(account, reply, UNPIN_RESPONSE, e, "");
+        }
+        this.streams[stream].consumers[index].unpin();
+        this.jsPinAdvisory(stream, index, group.view(), Some("admin"))?;
+        var out = Vector<u8>.create();
+        if (!apiHead(mut out, UNPIN_RESPONSE).isOk() || !out.push(125u8).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsSend(account, reply, out, Counted.Request)?;
+        return this.jsGather(account, stream, index);
+    }
+}

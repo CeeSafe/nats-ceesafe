@@ -32,6 +32,7 @@ struct JsWaiting {
     hbt: i64;
     noWait: bool;
     received: i64;
+    priority: JsPriority?;
 }
 
 /// What the consumer's store holds (consumerMemStore's ConsumerState): delivered and ack floor pairs, pending and
@@ -188,7 +189,18 @@ struct JsPullRequest {
     noWait: bool;
     hb: i64;
     hbt: i64;
-    priority: bool;
+    /// What a JSON request says of its priority; null for the other forms.
+    priority: JsPriority?;
+}
+
+fn jsPendingHeader(out: borrow mut Vector<u8>, status: StringView, n: i64, b: i64) -> Result<void, AllocError> {
+    out.extend("NATS/1.0 ".bytes())?;
+    out.extend(status.bytes())?;
+    out.extend("\r\nNats-Pending-Messages: ".bytes())?;
+    jsI64Text(mut out, n)?;
+    out.extend("\r\nNats-Pending-Bytes: ".bytes())?;
+    jsI64Text(mut out, b)?;
+    return out.extend("\r\n\r\n".bytes());
 }
 
 fn jsPullField(v: borrow JsonValue, field: StringView, goType: StringView) -> Result<i64, String> {
@@ -209,11 +221,27 @@ fn jsPullField(v: borrow JsonValue, field: StringView, goType: StringView) -> Re
     return Err(d);
 }
 
+fn jsPullText(v: borrow JsonValue, field: StringView) -> Result<String, String> {
+    match (v.asStr()) {
+        Some(s) => { return Ok(copyText(s)); }
+        null => {}
+    }
+    if (v.isNull()) {
+        return Ok(String.create());
+    }
+    let _ = jsPullField(v, field, "string")?;
+    var d = String.create();
+    let _ = d.append("json: cannot unmarshal number into Go struct field .");
+    let _ = d.append(field);
+    let _ = d.append(" of type string");
+    return Err(d);
+}
+
 /// Where a time past the ends of i64 nanoseconds stops, going by the sign of the duration added.
 fn jsTimeEnd(d: i64) -> i64 => if (d < 0) -9223372036854775807 - 1 else 9223372036854775807;
 
 fn jsPullRequest(msg: Slice<u8>, now: i64) -> Result<JsPullRequest, String> {
-    var r = JsPullRequest { expires: 0, batch: 1, maxBytes: 0, noWait: false, hb: 0, hbt: 0, priority: false };
+    var r = JsPullRequest { expires: 0, batch: 1, maxBytes: 0, noWait: false, hb: 0, hbt: 0, priority: null };
     var a: usize = 0;
     var e = msg.length;
     while (a < e && (msg[a] == 32u8 || msg[a] == 9u8 || msg[a] == 10u8 || msg[a] == 13u8)) {
@@ -260,6 +288,7 @@ fn jsPullRequest(msg: Slice<u8>, now: i64) -> Result<JsPullRequest, String> {
     };
     r.batch = 0;
     var expires: i64 = 0;
+    var p = emptyPriority();
     match (doc.asObject()) {
         Some(o) => {
             for (i in 0..o.length()) {
@@ -286,9 +315,16 @@ fn jsPullRequest(msg: Slice<u8>, now: i64) -> Result<JsPullRequest, String> {
                     }
                 } else if (jsLowerEq(k, "idle_heartbeat")) {
                     r.hb = jsPullField(v, "idle_heartbeat", "time.Duration")?;
-                } else if (jsLowerEq(k, "group") || jsLowerEq(k, "min_pending") || jsLowerEq(k, "min_ack_pending") ||
-                    jsLowerEq(k, "id") || jsLowerEq(k, "priority")) {
-                    r.priority = true;
+                } else if (jsLowerEq(k, "group")) {
+                    p.group = jsPullText(v, "group")?;
+                } else if (jsLowerEq(k, "min_pending")) {
+                    p.minPending = jsPullField(v, "min_pending", "int64")?;
+                } else if (jsLowerEq(k, "min_ack_pending")) {
+                    p.minAckPending = jsPullField(v, "min_ack_pending", "int64")?;
+                } else if (jsLowerEq(k, "id")) {
+                    p.id = jsPullText(v, "id")?;
+                } else if (jsLowerEq(k, "priority")) {
+                    p.priority = jsPullField(v, "priority", "int")?;
                 }
             }
         }
@@ -300,6 +336,7 @@ fn jsPullRequest(msg: Slice<u8>, now: i64) -> Result<JsPullRequest, String> {
             return Err(d);
         }
     }
+    r.priority = Some(p);
     if (r.hb > 0) {
         // Go's int64 product, which wraps.
         if (r.hb.wrappingMul(2) > expires) {
@@ -642,6 +679,11 @@ impl JetStream {
         if (this.jcDeferStatus(account, reply, borrow hdr)?) {
             return Ok();
         }
+        return this.jsStatusNow(account, reply, hdr);
+    }
+
+    /// A status that waits for no delivery (outq.send).
+    fn jsStatusNow(borrow mut this, account: u32, reply: Slice<u8>, hdr: Vector<u8>) -> Result<void, RouterError> {
         var to = Vector<u8>.create();
         if (!to.extend(reply).isOk()) {
             return Err(RouterError.NoMemory);
@@ -672,11 +714,7 @@ impl JetStream {
         b: i64,
     ) -> Result<void, RouterError> {
         var hdr = Vector<u8>.create();
-        let ok = hdr.extend("NATS/1.0 ".bytes()).isOk() && hdr.extend(status.bytes()).isOk() &&
-            hdr.extend("\r\nNats-Pending-Messages: ".bytes()).isOk() && jsI64Text(mut hdr, n).isOk() &&
-            hdr.extend("\r\nNats-Pending-Bytes: ".bytes()).isOk() && jsI64Text(mut hdr, b).isOk() &&
-            hdr.extend("\r\n\r\n".bytes()).isOk();
-        if (!ok) {
+        if (!jsPendingHeader(mut hdr, status, n, b).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return this.jsStatus(account, reply, hdr);
@@ -773,9 +811,13 @@ impl JetStream {
             }
             return this.jsStatus(account, reply, h);
         }
-        if (r.priority) {
-            // No priority policy here (configurations with one are refused).
-            return this.jsStatusText(account, reply, "NATS/1.0 400 Bad Request - Priority Group missing\r\n\r\n");
+        let refused: String? = match (this.jsPriorityRefusal(stream, index, borrow r.priority, now)) {
+            Some(status) => Some(copyText(status)),
+            null => null,
+        };
+        match (refused) {
+            Some(status) => { return this.jsStatusText(account, reply, status.view()); }
+            null => {}
         }
         let maxWaiting = this.streams[stream].consumers[index].cfg.maxWaiting;
         if (maxWaiting > 0 && truncate<i64>(this.streams[stream].consumers[index].waiting.length) >= maxWaiting) {
@@ -810,6 +852,7 @@ impl JetStream {
             hbt: r.hbt,
             noWait: r.noWait,
             received: now,
+            priority: r.priority,
         };
         let c3 = borrow mut this.streams[stream].consumers[index];
         if (maxWaiting > 0 && truncate<i64>(c3.waiting.length) >= maxWaiting) {
@@ -818,7 +861,8 @@ impl JetStream {
             }
             return Ok();
         }
-        if (!c3.waiting.push(wr).isOk()) {
+        let added = if (isPrioritized(c3.cfg.priorityPolicy)) c3.insertPrioritized(wr) else c3.waiting.push(wr);
+        if (!added.isOk()) {
             return Err(RouterError.NoMemory);
         }
         c3.wlast = now;
@@ -935,9 +979,41 @@ impl JetStream {
         sz: i64,
     ) -> Result<JsTarget?, RouterError> {
         let now = truncate<i64>(nowNs());
+        let policy = this.streams[stream].consumers[index].cfg.priorityPolicy;
+        let needPin = isPinned(policy) && this.streams[stream].consumers[index].pin.length == 0;
+        var cycled: usize = 0;
         while (this.streams[stream].consumers[index].waiting.length > 0) {
-            let c = borrow mut this.streams[stream].consumers[index];
-            if (c.waiting[0].expires == 0 || now < c.waiting[0].expires) {
+            if (this.streams[stream].consumers[index].waiting[0].expires == 0 ||
+                now < this.streams[stream].consumers[index].waiting[0].expires) {
+                var pinnedNow = false;
+                let hasPin = this.streams[stream].consumers[index].headHasPin();
+                let samePin = this.streams[stream].consumers[index].headIsPinned();
+                var pass = false;
+                if (needPin) {
+                    if (hasPin) {
+                        this.jsWrongPin(account, stream, index)?;
+                        continue;
+                    }
+                    this.jsAssignPin(stream, index, now)?;
+                    pinnedNow = true;
+                } else if (this.streams[stream].consumers[index].pin.length > 0 && !samePin) {
+                    if (hasPin) {
+                        this.jsWrongPin(account, stream, index)?;
+                        continue;
+                    }
+                    pass = true;
+                }
+                let c = borrow mut this.streams[stream].consumers[index];
+                if (pass || (isOverflow(policy) && c.headBelowMinimum())) {
+                    if (!c.cycleWaiting().isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    cycled += 1;
+                    if (cycled >= c.waiting.length) {
+                        return Ok(null);
+                    }
+                    continue;
+                }
                 if (c.waiting[0].b > 0) {
                     if (sz <= c.waiting[0].b) {
                         c.waiting[0].b -= sz;
@@ -946,6 +1022,9 @@ impl JetStream {
                         }
                     } else {
                         let wr = c.waiting.remove(0);
+                        if (pinnedNow) {
+                            c.unpin();
+                        }
                         if (c.group && c.prOk && !c.stRequest(false, wr.reply.view()).isOk()) {
                             return Err(RouterError.NoMemory);
                         }
@@ -971,9 +1050,10 @@ impl JetStream {
                         c.waiting[0].hbt = now + c.waiting[0].hb;
                     }
                     if (c.waiting.length > 1) {
-                        let wr = c.waiting.remove(0);
-                        c.wlast = wr.received;
-                        if (!c.waiting.push(wr).isOk()) {
+                        let ok = if (isPrioritized(policy)) c.insertPrioritized(
+                            c.waiting.remove(0),
+                        ).isOk() else c.cycleWaiting().isOk();
+                        if (!ok) {
                             return Err(RouterError.NoMemory);
                         }
                     }
@@ -985,6 +1065,7 @@ impl JetStream {
                 }
                 return Ok(target);
             }
+            let c = borrow mut this.streams[stream].consumers[index];
             let wr = c.waiting.remove(0);
             if (wr.expires > c.wlast) {
                 c.wlast = wr.expires;
@@ -1231,6 +1312,20 @@ impl JetStream {
                     break;
                 }
             };
+            if (!push && isPinned(this.streams[stream].consumers[index].cfg.priorityPolicy)) {
+                // genHeader: the pin's id after the message's own headers.
+                var h = Vector<u8>.create();
+                let ok = h.extend(
+                    if (hdr.length > 2) hdr.view()[0..hdr.length - 2] else "NATS/1.0\r\n".bytes(),
+                ).isOk() &&
+                    h.extend("Nats-Pin-Id: ".bytes()).isOk() &&
+                    h.extend(this.streams[stream].consumers[index].pin.view()).isOk() &&
+                    h.extend("\r\n\r\n".bytes()).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                hdr = h;
+            }
             this.jsDeliver(
                 account,
                 stream,
@@ -1875,6 +1970,10 @@ impl JetStream {
             this.streams[stream].consumers[index].pauseAt = 0;
             this.jsPauseAdvisory(stream, index)?;
             this.jsGather(account, stream, index)?;
+        }
+        let pin = this.streams[stream].consumers[index].pinAt;
+        if (pin != 0 && pin <= now) {
+            this.jsPinTimeout(account, stream, index)?;
         }
         let p = this.streams[stream].consumers[index].ptmrAt;
         if (p != 0 && p <= now) {

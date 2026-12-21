@@ -26,7 +26,7 @@ for each step, is in [PLAN.md](PLAN.md).
 | **WebSocket:** clients over `ws://` and `wss://` (cookies, browser detection, permessage-deflate), leaf nodes over WebSocket both ways | done |
 | **MQTT 3.1.1:** QoS 0, 1 and 2, clean and persistent sessions, wills, retained messages, permissions, over TCP, TLS and WebSocket, in clusters mixed with nats-server (sessions taken over across servers) | done |
 | **Message tracing:** `Nats-Trace-Dest` and `traceparent`, across servers, into streams and through imports | done |
-| **Not yet:** MQTT's `js_domain` and priority groups | |
+| **Not yet:** MQTT's `js_domain` | |
 
 RELEASE.md lists every known gap and kept difference.
 
