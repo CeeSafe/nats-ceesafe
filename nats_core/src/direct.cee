@@ -37,28 +37,130 @@ fn emptyDirectReq() -> DirectReq => DirectReq {
     noHdr: false,
 };
 
-/// A time as Go's time.Time decodes it from JSON: RFC 3339 with "Z" or an offset, as Unix nanoseconds.
-public fn parseRfc3339(text: Slice<u8>) -> i64? {
-    if (text.length < 20) {
+/// A number of exactly `text.length` digits, from `low` to `high`.
+fn rfc3339Part(text: Slice<u8>, low: u64, high: u64) -> bool {
+    for (i in 0..text.length) {
+        if (text[i] < 48u8 || text[i] > 57u8) {
+            return false;
+        }
+    }
+    let n = jsDecimal(text) ?? { return false; };
+    return n >= low && n <= high;
+}
+
+/// Where the zone ("Z" or "+hh:mm") of an RFC 3339 time starts; null when the text is not one.
+fn rfc3339Zone(text: Slice<u8>) -> usize? {
+    if (text.length < 20 || text[4] != 45u8 || text[7] != 45u8 || text[10] != 84u8 || text[13] != 58u8 ||
+        text[16] != 58u8) {
         return null;
     }
-    let last = text[text.length - 1];
-    if (last == 90u8 || last == 122u8) {
+    if (!rfc3339Part(text[0..4], 0, 9999) || !rfc3339Part(text[5..7], 1, 12) || !rfc3339Part(text[11..13], 0, 23) ||
+        !rfc3339Part(text[14..16], 0, 59) || !rfc3339Part(text[17..19], 0, 59)) {
+        return null;
+    }
+    let y = jsDecimal(text[0..4]) ?? 0;
+    let mo = jsDecimal(text[5..7]) ?? 0;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days: u64 = if (mo == 2) (if (leap) 29 else 28) else if (mo == 4 || mo == 6 || mo == 9 || mo == 11) 30 else 31;
+    if (!rfc3339Part(text[8..10], 1, days)) {
+        return null;
+    }
+    var at: usize = 19;
+    if (text[at] == 46u8) {
+        at += 1;
+        let from = at;
+        while (at < text.length && text[at] >= 48u8 && text[at] <= 57u8) {
+            at += 1;
+        }
+        if (at == from) {
+            return null;
+        }
+    }
+    if (at + 1 == text.length && text[at] == 90u8) {
+        return at;
+    }
+    if (at + 6 != text.length || (text[at] != 43u8 && text[at] != 45u8) || text[at + 3] != 58u8 ||
+        !rfc3339Part(text[at + 1..at + 3], 0, 23) || !rfc3339Part(text[at + 4..at + 6], 0, 59)) {
+        return null;
+    }
+    return at;
+}
+
+/// The text with the two liberties Go's decoder takes written plainly: an hour of one digit gets its zero, and a comma
+/// before the fraction becomes a point.
+fn rfc3339Plain(text: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    for (i in 0..text.length) {
+        if (i == 11 && text.length > 12 && text[12] == 58u8) {
+            out.push(48u8)?;
+        }
+        out.push(if (out.length == 19 && text[i] == 44u8) 46u8 else text[i])?;
+    }
+    return Ok(out);
+}
+
+/// The text Go's time.Time writes back to JSON for one it read from it (RFC3339Nano in the time's own offset): at
+/// most nine digits of the second, none of them trailing zeros, and "Z" for a zero offset. Null for a text it refuses.
+fn goTimeText(given: Slice<u8>) -> Result<String?, AllocError> {
+    let plain = rfc3339Plain(given)?;
+    let text = plain.view();
+    let zone = rfc3339Zone(text) ?? { return Ok(null); };
+    var end = if (zone > 29) 29 else zone;
+    if (end > 19) {
+        while (text[end - 1] == 48u8) {
+            end -= 1;
+        }
+        if (text[end - 1] == 46u8) {
+            end -= 1;
+        }
+    }
+    let offset = text[zone..text.length];
+    let utc = offset.length == 1 || offset[1..] == "00:00".bytes();
+    var out = String.create();
+    out.append(StringView.fromUtf8(text[0..end]) ?? "")?;
+    out.append(if (utc) "Z" else StringView.fromUtf8(offset) ?? "")?;
+    return Ok(out);
+}
+
+/// Go's error for a text that is not a time.
+fn jsTimeError(text: StringView) -> JsError {
+    var d = String.create();
+    let _ = d.append("parsing time \"");
+    let _ = d.append(text);
+    let _ = d.append("\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"");
+    let _ = d.append(text);
+    let _ = d.append("\" as \"2006\"");
+    return jsInvalidJson(d.view());
+}
+
+/// A field of type *time.Time, as goTimeText keeps it; empty for null (not set).
+fn jsTimeField(v: borrow JsonValue) -> Result<String, JsError> {
+    if (v.isNull()) {
+        return Ok(String.create());
+    }
+    let text = v.asStr() ?? { return Err(jsInvalidJson("Time.UnmarshalJSON: input is not a JSON string")); };
+    match (goTimeText(text.bytes())) {
+        Ok(Some(t)) => { return Ok(t); }
+        Ok(null) => { return Err(jsTimeError(text)); }
+        Err(_) => { return Err(jsNoMemory()); }
+    }
+}
+
+/// A time as Go's time.Time decodes it from JSON: RFC 3339 with "Z" or an offset, as Unix nanoseconds.
+public fn parseRfc3339(given: Slice<u8>) -> i64? {
+    let plain = match (rfc3339Plain(given)) {
+        Ok(p) => p,
+        Err(_) => { return null; }
+    };
+    let text = plain.view();
+    let zone = rfc3339Zone(text) ?? { return null; };
+    if (text[zone] == 90u8) {
         return parseGoTime(text);
     }
-    if (text.length < 25) {
-        return null;
-    }
-    let at = text.length - 6;
+    let at = zone;
     let sign = text[at];
-    if ((sign != 43u8 && sign != 45u8) || text[at + 3] != 58u8) {
-        return null;
-    }
-    let hh = truncate<i64>(jsDecimal(text[at + 1..at + 3]) ?? 99);
-    let mm = truncate<i64>(jsDecimal(text[at + 4..at + 6]) ?? 99);
-    if (hh > 23 || mm > 59) {
-        return null;
-    }
+    let hh = truncate<i64>(jsDecimal(text[at + 1..at + 3]) ?? 0);
+    let mm = truncate<i64>(jsDecimal(text[at + 4..at + 6]) ?? 0);
     var utc = Vector<u8>.create();
     if (!utc.extend(text[0..at]).isOk() || !utc.push(90u8).isOk()) {
         return null;

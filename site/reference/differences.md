@@ -157,6 +157,13 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   The event is the same, `js` event included; a store failure while applying, which nats-server would report in it,
   is not.
 
+## JetStream
+
+- **The first update of a consumer after a restart.** nats-server applies it but answers with the configuration from
+  before it; nats-ceesafe answers with the new one.
+- **A start time with an offset of 24 hours or 60 minutes** (`+24:00`, `-01:60`) is refused as not a time. Go reads
+  both: nats-server takes the second as `-02:00`, and fails on the first with `error creating store for consumer`.
+
 ## Accounts and JWTs
 
 - **Deleted account tombstones** keep only the account's key and the time of the delete. nats-server keeps the

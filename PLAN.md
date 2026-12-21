@@ -6365,6 +6365,39 @@ and `updates`, 0 differing; the step 86 to 90 probes the same in every case; the
 on both: `leaftlsfirst` 10 the same, `certmap` 13, `httpsmon` 5, `linkdeadline` 12, `varzcert` 12, `writedeadline` 10
 and 1 (as before), `tlslinks.sh` identical; `tlsfirst.py`'s two lines at a TLS timeout come in either order on both.
 
+**Step 92 (2026-12-21): opt_start_time, for consumers, mirrors and sources.** `deliver_policy: by_start_time` was
+refused, and so was `opt_start_time` in a mirror or a source. Now, as nats-server does:
+- The time is kept as Go writes it back (`goTimeText` in direct.cee): its own offset, at most nine digits of the second
+  without trailing zeros, `Z` for a zero offset. Go's decoder also takes an hour of one digit and a comma before the
+  fraction, so both are read. The direct and message gets' `start_time` go through the same check; they took a month 13
+  or a lower-case `z` before.
+- checkConsumerCfg's errors for a time beside another policy, a missing time, and a time with a start sequence
+  (nats-server's own `optional start start sequence` included); an update may give the same instant in another offset,
+  and no other time.
+- selectStartingSeqNo: the first message at or after the time, moved on to a filter's first message when that comes
+  later. A replicated consumer's leader chooses it, as for the other policies.
+- setupMirrorConsumer: an empty mirror starts at its `opt_start_time`, unless it has an `opt_start_seq`.
+  trySetupSourceConsumer: a source starts at its time, or at the stream's last message's time when that is later; and
+  a source without a start, in a stream that has been purged, starts at that last message's time (it started from the
+  origin's first message before this step).
+
+Differences kept (differences.md): an offset of 24 hours or 60 minutes is refused as not a time; nats-server's answer
+to the first update of a consumer after a restart shows the configuration from before it (the update itself is
+applied). Found on the way, and now in not-supported.md: `$JS.API.CONSUMER.RESET` and `.UNPIN` get no reply.
+
+Checked against nats-server: new probe `starttime.py`, 61 cases, the same in all. A memory and a file stream with a
+deleted message: 18 start times each (a message's own time, one nanosecond after it, before the first, after the last,
+offsets, filters, Go's zero time), what each consumer delivers, a push consumer, updates, purged and empty streams; the
+policies' errors, 15 bad times (without Go's words for them) and 6 good ones; 7 mirrors and sources, what they copy and
+the consumers they make; a restart; and R3 and R1 consumers on three nats-ceesafe servers and on two nats-servers with
+one nats-ceesafe. The `js` conformance suite has a new case, and jetstream_tests.cee two tests
+(`startTimesAreWrittenBackAsGoDoes`, `consumersThatStartAtATime`). The nats CLI's `consumer add --deliver 1s` starts
+where it should.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 337 unit tests; the allocation sweep,
+0 failures in 29,531 runs; the conformance suites of tools' `conf/run.sh` (`js` among them), 0 differing; kvcheck at R3
+on cs,cs,cs and ns,cs,ns, 0 differing; `f15/mir.py` (R3 mirror and source, with stepdowns) as before; `refuse.py` 55 of
+55.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

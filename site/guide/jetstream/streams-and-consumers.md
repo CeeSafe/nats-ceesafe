@@ -95,9 +95,9 @@ nats stream add AUDIT --subjects 'in.>' \
 
 ### Mirrors and sources
 
-`mirror` makes the stream a read-only copy of another stream. `sources` merges messages from one or more streams into this one. Each source takes `name`, `opt_start_seq`, `filter_subject`, `subject_transforms` and `external` (`api`, `deliver`) for a stream in another account or domain.
+`mirror` makes the stream a read-only copy of another stream. `sources` merges messages from one or more streams into this one. Each source takes `name`, `opt_start_seq` or `opt_start_time`, `filter_subject`, `subject_transforms` and `external` (`api`, `deliver`) for a stream in another account or domain.
 
-A mirror may not have subjects, sources, `first_seq`, message counters, schedules or atomic or batch publishing. `opt_start_time` and `consumer` on a mirror or source are refused as not supported yet.
+A mirror may not have subjects, sources, `first_seq`, message counters, schedules or atomic or batch publishing. `consumer` on a mirror or source is refused as not supported yet.
 
 ```sh
 nats stream add ORDERS_COPY --mirror ORDERS --defaults
@@ -150,7 +150,7 @@ A published message can carry these headers, checked in the same order as nats-s
 | `new` | The next message published. |
 | `by_start_sequence` | `opt_start_seq`. |
 | `last_per_subject` | The last message of each subject. Needs a filter. |
-| `by_start_time` | Not supported: `opt_start_time` is refused as not supported yet. |
+| `by_start_time` | The first message stored at or after `opt_start_time`, an RFC 3339 time such as `2026-12-21T09:00:00Z`. |
 
 `filter_subject` or `filter_subjects` restrict the consumer to some of the stream's subjects. The filters may not overlap.
 
@@ -194,7 +194,6 @@ A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, 
 - **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) is answered with `consumer pause is not supported yet`.
 - **Rate limits and original replay.** `rate_limit_bps` and `replay_policy: original` are refused.
 - **Priority groups.** `priority_groups`, `priority_policy` and `priority_timeout` are refused.
-- **Start by time.** `opt_start_time` is refused.
 
 ```text
 $ nats consumer add ORDERS P1 --pull --prioritized-groups g1 --defaults
