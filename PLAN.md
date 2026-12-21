@@ -6476,6 +6476,14 @@ Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages
 0 failures in 29,709 runs; the conformance suites, 0 differing; `creset.py` 75 of 75, `starttime.py` 61 of 61,
 `leadermove.py` 0 different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs and ns,cs,ns, 0 differing.
 
+**1.0.5 (2026-12-21).** Step 94's election fix alone, on 1.0.4 (branch `release-1.0.5`, 47122ab, ceesafec v0.95.66).
+`createtime.py` on macOS, 25 new clusters: 1.0.4 took over 4 s for 4 of 200 consumers and 2 of 200 streams, 1.0.5 for none
+(slowest 0.42 s), nats-server for none. Two 1.0.5 servers with a 1.0.4 one: 2 of 96 consumers; with a nats-server: none.
+225 unit tests, plain and with the alloc sweep, and the conformance suites, differing 0, on macOS and Linux (CI); kvcheck
+R3, 277 lines, differing 0, and `leadermove.py` 0 different, on macOS. The published linux/amd64 image: `leadermove.py` 0
+different; 480 creates, slowest 0.08 s. The delay was not reproduced on the Linux box, with 1.0.4's image either (480
+creates, half of them with its CPUs busy), so the fix itself is shown on macOS only. The arm64 image was not run.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
