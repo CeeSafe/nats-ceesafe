@@ -6519,6 +6519,43 @@ Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages
 75 of 75, `starttime.py` 61 of 61, `leadermove.py` 0 different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs and
 ns,cs,ns, 0 differing.
 
+### Step 96: pull requests nobody listens for (2026-12-21)
+
+A waiting pull request whose client has gone, or has unsubscribed from its reply subject, takes no more messages
+(waitingRequest.interest and HasInterest in nextWaiting and processWaiting). It was the gap step 95 found, in every
+release so far. `pull_interest.cee`.
+
+- nats-server's consumers look in the account's sublist. Here the router has it: it says with each pull request whether
+  its reply has a listener, watches the replies of the requests that stay waiting (`Cmd.JsAwait`, `JsForget`), and tells
+  JetStream when a subscription ends that leaves one without, before anything published afterwards. The request goes
+  without a status, and `num_waiting` with it.
+- A request through a service import is followed to the requester's own reply subject (trackDownAccountAndInterest).
+- With leaf nodes or gateways a request is served for its first 2 s regardless, as its listener's interest may be on its
+  way (defaultGatewayRecentSubExpiration); it is asked about again then.
+- Without the memory to look, the request counts as heard. The allocation sweep found this wanting at first: a subject
+  copied in part panicked, and could have dropped a live request.
+
+**Differences kept:** nats-server gives the 2 s when leaf nodes are configured, nats-ceesafe when one is connected. For an
+import made on another server nats-server finds the requester from `Nats-Request-Info`; here the request waits until it
+expires. nats-server's 408 `Interest Expired` is not sent.
+
+**Found on the way, in 1.0.0 to 1.0.5, not on main:** a JetStream cluster whose `gateway` block lists the cluster itself
+among its `gateways` (one configuration shared by every cluster) cannot create a stream: each server dials itself as a
+gateway. Step 4 fixed the dialing, without this consequence being known. Seen with 1.0.5: three servers, remotes A and B
+or A alone, no answer to STREAM.CREATE; with B alone, or no remotes, it works.
+
+Checked against nats-server: `pullgone.py`, 101 cases, the same: one server, imports between accounts, three servers (all
+nats-ceesafe, and with one nats-server), a leaf node, and a gateway; clients that close, unsubscribe or stay, wildcard and
+literal subjects, heartbeats, `no_wait`, `+NXT`, R1 and R3. With 1.0.5, 15 of the 17 single-server cases differ.
+`prio.py` 70 of 70 (62 before). The `js` conformance suite has a new case, and pull_interest_tests.cee three tests.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 346 unit tests; the allocation sweep, 0
+failures in 30,094 runs; the conformance suites of `tools/conf/run.sh`, 0 differing; `cpause.py` 97 of 97, `leadermove.py`
+0 different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs and ns,cs,ns, 0 differing. `creset.py` 75 of 75, but for one
+run of five on a loaded machine, where the info of a push consumer (R3, mixed servers) differed in a field the probe cut
+off; not explained.
+Pull throughput is as before within the noise (`nats bench js fetch`, batches of 1 and 100, and a request that waits for
+each message).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
