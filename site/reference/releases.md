@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.7](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.7) | 2026-12-21 | Fix: a push consumer whose deliver subject is updated goes on delivering, to the new one. Nothing else changes from 1.0.6. | `vkuttyp/nats-ceesafe:1.0.7` |
 | [1.0.6](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.6) | 2026-12-21 | Fix: a pull request whose client has gone takes no more messages, and JetStream works in a cluster whose list of gateways names the cluster itself. Nothing else changes from 1.0.5. | `vkuttyp/nats-ceesafe:1.0.6` |
 | [1.0.5](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.5) | 2026-12-21 | Fix: creating a replicated stream or consumer no longer sometimes takes over four seconds. Nothing else changes from 1.0.4. | `vkuttyp/nats-ceesafe:1.0.5` |
 | [1.0.4](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.4) | 2026-12-21 | Fix: a replicated consumer keeps its place when its leader changes. Nothing else changes from 1.0.3. | `vkuttyp/nats-ceesafe:1.0.4` |
@@ -25,6 +26,14 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.7: push consumers whose deliver subject is updated
+
+In 1.0.6 and earlier, updating a push consumer's `deliver_subject` was accepted, but when no client was listening on the
+old subject at that moment, a consumer in a cluster delivered nothing to the new one. On a single server, the messages
+that waited were delivered only once another message arrived. Messages delivered to the old subject and not acknowledged
+were not sent to the new one at once; now they are, as in nats-server, unless they have reached `max_deliver`. Pull
+consumers are not affected. See the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.7).
 
 ## 1.0.6: pull requests whose client has gone, and JetStream clusters with gateways
 

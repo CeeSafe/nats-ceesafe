@@ -10,9 +10,10 @@ branch `release-1.0.1`, was released on 2026-12-16 (tag `v1.0.1`, image `vkuttyp
 and 1.0.3, a security fix on top of that (branch `release-1.0.3`), on 2026-12-17 (tag `v1.0.3`, image
 `vkuttyp/nats-ceesafe:1.0.3`), and 1.0.4, a fix for replicated consumers on top of that (branch `release-1.0.4`), on
 2026-12-21 (tag `v1.0.4`, image `vkuttyp/nats-ceesafe:1.0.4`), and 1.0.5, a fix for the creation of replicated streams
-and consumers (branch `release-1.0.5`), the same day (tag `v1.0.5`, image `vkuttyp/nats-ceesafe:1.0.5`), and 1.0.6, a fix
+and consumers (branch `release-1.0.5`), the same day (tag `v1.0.5`, image `vkuttyp/nats-ceesafe:1.0.5`), 1.0.6, a fix
 for pull requests whose client has gone and for JetStream clusters with gateways (branch `release-1.0.6`), the same day
-(tag `v1.0.6`, image `vkuttyp/nats-ceesafe:1.0.6`). This plan says what each release holds, what has to change in the
+(tag `v1.0.6`, image `vkuttyp/nats-ceesafe:1.0.6`), and 1.0.7, a fix for push consumers whose deliver subject is updated
+(branch `release-1.0.7`), the same day (tag `v1.0.7`, image `vkuttyp/nats-ceesafe:1.0.7`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -35,6 +36,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.4** | Replicated consumers keep their place when their leader changes (PLAN.md, after 1.0, step 93), alone. | Unit tests, the alloc sweep and the conformance suites on macOS and Linux; the leader-change cases and a replicated key-value session on macOS; the published image. The other gates were not repeated. |
 | **1.0.5** | Replicated streams and consumers are created without a four-second delay (PLAN.md, after 1.0, step 94), alone. | As for 1.0.4, with the time of 400 creates on new clusters. |
 | **1.0.6** | Pull requests nobody listens for take no more messages (PLAN.md, after 1.0, step 96), and a server does not dial its own cluster as a gateway (step 4), alone. | As for 1.0.4, with the pull request and gateway cases, on macOS and with the published image. |
+| **1.0.7** | A push consumer goes on delivering when its deliver subject is updated (PLAN.md, after 1.0, step 97), alone. | As for 1.0.4, with the deliver subject cases, on macOS and with the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

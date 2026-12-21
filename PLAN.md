@@ -6602,6 +6602,15 @@ failures in 30,166 runs; the conformance suites of `tools/conf/run.sh`, 0 differ
 `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs, 0 differing. Throughput (`nats bench js`: sync publishes, an ordered
 consumer, fetches of 100) is as before within the noise.
 
+**1.0.7 (2026-12-21).** Step 97's fix of an updated deliver subject, alone, on 1.0.6 (branch `release-1.0.7`, 00ab053,
+ceesafec v0.95.66). `pushmove.py`: its 18 cases as nats-server, on macOS and with the published linux/amd64 image, as
+containers and as the binary in it; 1.0.6 in none. `pullgone.py`: 95 of the 96 cases that 1.0.x can run with the image's
+binary, 94 on macOS; the rest is 404 for 408 at the end of a no-wait request. `leadermove.py` 0 different on both. 228 unit
+tests, plain and with the alloc sweep, on macOS and Linux (CI); kvcheck R3, 277 lines, differing 0, on macOS. The
+conformance suites differ in 0, but `user: good credentials, verbose` differed in the first of two CI runs on macOS:
+nats-server's `+OK` after a bcrypt password came later than the suite waits (1f7108f, which waits longer, is on main
+only). The arm64 image was not run.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

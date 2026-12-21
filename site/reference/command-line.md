@@ -39,7 +39,7 @@ the [configuration reference](/reference/configuration).
 
 ```sh
 $ nats-ceesafe -v
-nats-ceesafe: v1.0.6 (NATS server 2.16.0)
+nats-ceesafe: v1.0.7 (NATS server 2.16.0)
 ```
 
 The version in brackets is the nats-server version this server follows and advertises to clients.
