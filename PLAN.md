@@ -6580,10 +6580,12 @@ has the first problem. The arm64 image was not run.
 - **replay:** the wait between two messages is the one between their times, when over 1 ms, up to the stream's last
   message as the consumer began to deliver here.
 
-**Fixed on the way, in every release so far:** a push consumer whose `deliver_subject` is updated got nothing of what
-waited (a single server) or nothing at all (a cluster, where the new subject's interest was not asked for). New probe
-`pushmove.py`: nats-server and this step deliver 3 of 3, 1.0.6 none. A request with `pedantic` before `config` had it
-ignored; it is refused. `rate_limit_bps` and `opt_start_seq` take all of a uint64, and refuse a negative number.
+**Fixed on the way, in every release so far:** a push consumer whose `deliver_subject` is updated while nobody listens
+on the old one got nothing of what waited until the next message (a single server) or nothing at all (a cluster, where
+the new subject's interest was not asked for). New probe `pushmove.py`, 18 cases on one server and three: as
+nats-server, 1.0.6 in none. What was not acknowledged on the old subject now comes again on the new one at once
+(forceExpirePending); 0e0d25b did not do that yet. A request with `pedantic` before `config` had it ignored; it is
+refused. `rate_limit_bps` and `opt_start_seq` take all of a uint64, and refuse a negative number.
 
 **Found, not fixed, in the docs now:** other updates of a consumer (`updates_seen.py`): a new filter leaves `num_pending`
 as it was, `deliver_group` and `num_replicas` cannot be changed, and a deliver subject somebody listens on can. The next
