@@ -6611,6 +6611,43 @@ conformance suites differ in 0, but `user: good credentials, verbose` differed i
 nats-server's `+OK` after a bcrypt password came later than the suite waits (1f7108f, which waits longer, is on main
 only). The arm64 image was not run.
 
+### Step 98: updates of a consumer (2026-12-21)
+
+What an update of a consumer did differently from nats-server (`updateConfig`, `checkNewConsumerConfig`), listed in
+`not-supported.md` after step 97. `consumer_update.cee`.
+
+- **Filters.** After a change of its filters a consumer's `num_pending` is counted again (it kept the old filters'
+  count until the consumer had read to the stream's end), and an interest stream drops the messages no consumer wants
+  any more. On a work queue, an update to filters that another consumer's overlap is refused (10100) on a single server;
+  like nats-server, a cluster does not check that, and no filters at all are taken.
+- **`deliver_group`** is taken (it was refused). As in nats-server, the consumer goes on watching the interest of the
+  group it was started with (the notification is registered once, with the group of that time): `watchGroup`, which
+  follows the configuration when the deliver subject moves, at a restart and when another server takes the lead.
+- **A deliver subject someone listens on** is not left: `consumer name already in use` (10013). nats-server asks the
+  account's sublist (`HasInterest`: wildcards and queue groups count). Here the task asks the router before it handles
+  the request (`Cmd.JsHeard`), as it does for a new push consumer's interest; the meta leader asks its own router, as
+  nats-server's meta leader asks its own sublist.
+- **`num_replicas`.** An update that changes a consumer's replicas is proposed with a desired group (`withDesired`:
+  the stream's peers shuffled and added, or all kept with `scale_down`), which the consumer's leader then moves to as it
+  does after a stream is scaled (step 7n). It was not answered. On a single server the same number, or 0 for 1, is taken.
+- A reserved deliver subject (`$JS.API.>`, `$JS.FC.>`, a service's or a gateway's reply) is refused (10112); only
+  `$JS.ACK.`, `$JSC.` and `$NRG.` were.
+
+Checked against nats-server: new probe `updates.py`, a single server with a restart and three servers at R1 and R3 (all
+nats-ceesafe, and mixed both ways) with leader changes: 341 comparisons (44 and 297), all the same. With 72 servers
+running at once on this Mac, two of about 75 runs of its filter cases in a mixed cluster differed in one `num_pending`
+each (an update answered 0 where the info after it said 3; an info right after a publish one short). Neither was
+reproduced in 24 more such runs, so which server answered is not known; the probe now prints it for a difference. A
+count taken from a stream replica that is still catching up would explain the first, in either server.
+The `js` conformance suite has a new case, and consumer_update_tests.cee four tests.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 353 unit tests; the allocation sweep, 0
+failures in 30,213 runs; the conformance suites of `tools/conf/run.sh`, 0 differing (`js` 47 cases); `cpause.py` 97 of
+97, `creset.py` 75 of 75, `starttime.py` 61 of 61, `prio.py` 70 of 70, `pushmove.py` as nats-server, `leadermove.py` 0
+different, `refuse.py` 55 of 55; kvcheck at R3 on cs,cs,cs, 0 differing. `pullgone.py` 101 of 101 twice on a quiet
+machine; while the sweep and the `js` suite ran, three of six runs differed in one case of its mixed cluster (`auto
+unsubscribe`, `same reply twice`), and none of 15 runs after they ended, nor of 10 with the build before this step.
+This step does not touch pull requests; the cases wait 0.3 s for a subscription to cross a route.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

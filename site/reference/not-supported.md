@@ -107,8 +107,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `consumer` in a stream's sources or mirror | Refused (API) |
 | `pedantic` in stream and consumer create requests | Refused (API) |
 | a stream `placement` on a single server | Refused (API); a cluster places by it |
-| updates of a consumer | `deliver_group`, and `num_replicas` when it changes, are refused; nats-server takes them. After an update of its filters, a consumer's `num_pending` stays the old filters' count until it has read to the stream's end |
-| an update of the deliver subject of a push consumer that a client listens on | Taken; nats-server refuses it: `consumer name already in use` |
 | a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_atomic is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused |
 | a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |
 | message scheduling | Not done |
@@ -122,7 +120,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | stream moves (changing a stream's placement), cancelling a move | Not done |
 | interest and work-queue retention for replicated consumers | Not done: their stream acks run on the leader at once |
-| scaling a consumer on its own | Not done |
 
 ## Monitoring and system requests
 

@@ -175,6 +175,11 @@ A published message can carry these headers, checked in the same order as nats-s
 | `rate_limit_bps` | Push consumers only: the most bits a second it delivers. See [pace](#rate-limits-and-original-replay). |
 | `replay_policy` | `instant` (default), or `original`: with the time between messages that was between them when they came. |
 
+A push consumer's `deliver_subject` can be updated only while no client listens on the old one; otherwise the update is
+refused with `consumer name already in use`. An update of only its `deliver_group` is taken, but as in nats-server the
+consumer goes on starting and stopping with the clients of the old group, until its server restarts, another server
+leads it or its `deliver_subject` is updated. To move clients to another group at once, update both.
+
 ```sh
 nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
   --ack none --heartbeat 5s --flow-control --defaults

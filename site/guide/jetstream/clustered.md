@@ -182,7 +182,6 @@ A store directory written by one server can also be read by the other.
 
 - **Moving a stream:** a placement change of an existing stream, and cancelling a move.
 - **Changing a stream's retention** policy after it is created.
-- **Scaling a consumer on its own:** an update that changes only a consumer's replicas is not answered.
 - **Interest and work-queue streams with replicated consumers:** the stream removes acknowledged messages on its
   leader at once, instead of through the consumer's replicated acknowledgements as nats-server does.
 - **Ephemeral consumers that lose all their peers** are not cleaned up as nats-server does.

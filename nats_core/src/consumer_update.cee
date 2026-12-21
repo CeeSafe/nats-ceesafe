@@ -1,0 +1,246 @@
+// What an update of a consumer needs of the rest of the server (PLAN.md, after 1.0, step 98; consumer.go's
+// checkNewConsumerConfig and updateConfig, stream.go's partitionUnique, jsClusteredConsumerRequest's change of
+// replicas): whether anyone listens on the deliver subject it would leave, which the router is asked before the
+// request is handled; the deliver group whose interest is watched, which an update of the group alone leaves as it was;
+// the filters' effects; and the group of a consumer whose replicas change, for its leader to move to
+// (consumer_scale.cee).
+
+/// subjectSliceEqual: the same filters, in any order.
+fn sameFilters(a: borrow Vector<String>, b: borrow Vector<String>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (x in a.iter()) {
+        var found = false;
+        for (y in b.iter()) {
+            if (x.view() == y.view()) {
+                found = true;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The peers of a consumer that grows to `want` replicas: its own, then some of the stream's others, taken in the
+/// order of `streamPeers`.
+fn grownPeers(
+    mine: borrow Vector<Vector<u8>>,
+    streamPeers: borrow Vector<Vector<u8>>,
+    want: usize,
+) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = ssCopy(mine)?;
+    for (p in streamPeers.iter()) {
+        if (out.length >= want) {
+            break;
+        }
+        if (!ssHas(borrow out, p.view())) {
+            out.push(copyBytesOf(p.view()))?;
+        }
+    }
+    return Ok(out);
+}
+
+impl Router {
+    /// Sublist.HasInterest: whether any subscription here takes `subject`, a remote gateway's aside (nats-server keeps
+    /// it apart from the account's sublist).
+    fn subjectHeard(borrow this, account: u32, subject: Slice<u8>) -> Result<bool, RouterError> {
+        var found = MatchResult.create();
+        if (!this.accounts[account as usize].matchSubject(subject, mut found).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let plain = found.psubs();
+        for (i in 0..plain.length) {
+            if (!this.jsGatewayConn(this.subs[plain[i] as usize].conn)) {
+                return Ok(true);
+            }
+        }
+        for (g in 0..found.queueCount()) {
+            let members = found.queueMembers(g);
+            for (k in 0..members.length) {
+                if (!this.jsGatewayConn(this.subs[members[k] as usize].conn)) {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+}
+
+impl JetStream {
+    /// The deliver subject that a create request for a consumer already there would change, null when it changes none.
+    fn jsLeftDeliver(borrow this, w: borrow JsWork, target: borrow JsPushTarget) -> Vector<u8>? {
+        let s = w.subject.view();
+        let a = "$JS.API.CONSUMER.CREATE.".bytes();
+        let b = "$JS.API.CONSUMER.DURABLE.CREATE.".bytes();
+        let at: usize = if (startsWith(s, "$JS.API.CONSUMER.CREATE.")) a.length
+            else if (startsWith(s, "$JS.API.CONSUMER.DURABLE.CREATE.")) b.length
+            else 0;
+        if (at == 0 || (w.account as usize) >= this.jsNames.length) {
+            return null;
+        }
+        let stream = jsToken(s, at);
+        let next = at + stream.length + 1;
+        let name = if (next < s.length) jsToken(s, next) else target.name.view();
+        var old: Vector<u8>? = null;
+        match (metaStreamAt(borrow this.metaStreams, this.jsNames[w.account as usize].view().bytes(), stream)) {
+            Some(m) => {
+                match (this.jsAssignedConsumer(m, name)) {
+                    Some(k) => {
+                        match (mcDecode(this.metaStreams[m].consumers[k].latestConfig())) {
+                            Some(c) => { old = Some(copyBytesOf(c.deliverSubject.view().bytes())); }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {
+                match (this.streamIndex(w.account, stream)) {
+                    Some(i) => {
+                        match (this.consumerIndex(i, name)) {
+                            Some(k) => {
+                                let c = borrow this.streams[i].consumers[k].cfg;
+                                old = Some(copyBytesOf(c.deliverSubject.view().bytes()));
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        let left = old ?? { return null; };
+        return if (left.length == 0 || left.view() == target.subject.view()) null else Some(left);
+    }
+
+    /// Whether the router said that someone listens on `subject`, the one the request at hand would leave.
+    fn jsDeliverHeard(borrow this, subject: StringView) -> bool =>
+        this.deliverHeard.length > 0 && this.deliverHeard.view() == subject.bytes();
+
+    /// The watch of a consumer's deliver subject given up.
+    fn jsUnwatchDeliver(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let account = this.streams[stream].account;
+        let c = borrow this.streams[stream].consumers[index];
+        let subject = copyBytesOf(c.cfg.deliverSubject.view().bytes());
+        let queue = copyBytesOf(c.watchGroup.view().bytes());
+        if (!this.out.push(Cmd.JsUnwatch(account, subject, queue)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// setLeader's registerNotification, for the group configured now: a watch left on an earlier one moves.
+    fn jsWatchConfigured(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        if (c.isPull() || c.watchGroup.view() == c.cfg.deliverGroup.view()) {
+            return Ok();
+        }
+        this.jsUnwatchDeliver(stream, index)?;
+        let d = borrow mut this.streams[stream].consumers[index];
+        d.watchGroup = copyText(d.cfg.deliverGroup.view());
+        d.active = false;
+        return this.jsWatchDeliver(stream, index);
+    }
+
+    /// partitionUnique, for an update of the consumer at `index` of a work queue: whether its new filters leave the
+    /// other consumers' alone. No filters collide with none, as in nats-server.
+    fn jsFiltersUnique(borrow this, stream: usize, index: usize, cfg: borrow ConsumerCfg) -> Result<bool, RouterError> {
+        let wq = match (this.streams[stream].cfg.retention) {
+            Retention.WorkQueue => true,
+            _ => false,
+        };
+        if (!wq) {
+            return Ok(true);
+        }
+        let mine = match (consumerFilters(cfg)) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (mine.length == 0) {
+            return Ok(true);
+        }
+        for (i in 0..this.streams[stream].consumers.length) {
+            let other = borrow this.streams[stream].consumers[i].cfg;
+            if (i == index || other.direct || other.sourcing) {
+                continue;
+            }
+            let theirs = match (consumerFilters(other)) {
+                Ok(f) => f,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (theirs.length == 0) {
+                return Ok(false);
+            }
+            for (a in mine.iter()) {
+                for (b in theirs.iter()) {
+                    if (subjectsCollide(a.view().bytes(), b.view().bytes())) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    /// updateConfig's end after a change of the filters: an interest stream's messages no consumer wants now go, and
+    /// what is pending is counted again.
+    fn jsFiltersChanged(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        let floor = if (c.follower) c.st.afStream else c.asflr;
+        this.jsCleanupNoInterest(stream, floor)?;
+        if (this.streams[stream].consumers[index].follower) {
+            return Ok();
+        }
+        return this.jsRecount(stream, index);
+    }
+
+    /// jsClusteredConsumerRequest's change of replicas, from `before` to `after`: the consumer assignment (at, k)'s
+    /// group with the peers to have as its desired ones, or all of them to scale down from. Null when the stream has
+    /// not as many peers.
+    fn jsConsumerRescaled(
+        borrow this,
+        at: usize,
+        k: usize,
+        before: i64,
+        after: i64,
+    ) -> Result<Vector<u8>?, AllocError> {
+        let og = mgDecode(this.metaStreams[at].consumers[k].group.view())? ?? { return Ok(null); };
+        let cluster = copyBytesOf(og.cluster.view());
+        let preferred = copyBytesOf(og.preferred.view());
+        let now = truncate<i64>(nowNs());
+        var name = copyBytesOf(og.name.view());
+        if (after < before) {
+            let peers = ssCopy(borrow og.peers)?;
+            var ng = mgWithDesired(borrow og, name.view(), peers, cluster.view(), preferred.view(), now)?;
+            match (borrow mut ng.desired) {
+                Some(d) => { d.scaleDown = true; }
+                null => {}
+            }
+            return Ok(Some(mgEncode(borrow ng)?));
+        }
+        let want = truncate<usize>(after);
+        var streamPeers = msPeers(this.metaStreams[at].group.view())?;
+        if (streamPeers.length < want) {
+            return Ok(null);
+        }
+        var i = want;
+        while (i > 1) {
+            let j = match (Random.below(i as u64)) {
+                Ok(x) => truncate<usize>(x),
+                Err(_) => 0,
+            };
+            i -= 1;
+            streamPeers.swap(i, j);
+        }
+        let peers = grownPeers(borrow og.peers, borrow streamPeers, want)?;
+        // A single replica's group is not the Raft layer's yet, so it is renamed.
+        if (og.peers.length == 1 && og.desired.isNull()) {
+            name = mgConsumerName(peers.length, og.store.view() == "\"memory\"".bytes())?;
+        }
+        let ng = mgWithDesired(borrow og, name.view(), peers, cluster.view(), preferred.view(), now)?;
+        return Ok(Some(mgEncode(borrow ng)?));
+    }
+}

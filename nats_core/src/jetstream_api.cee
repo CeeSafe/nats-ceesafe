@@ -227,29 +227,29 @@ fn jsStreamTransforms(cfg: borrow StreamCfg) -> (SubjectTransform?, SubjectTrans
 }
 
 /// IsValidPublishSubject and not isReservedDestination: a subject a stream may republish to.
-fn jsRepublishable(subject: Slice<u8>) -> bool {
-    if (!isValidLiteralSubject(subject)) {
-        return false;
-    }
+fn jsRepublishable(subject: Slice<u8>) -> bool => isValidLiteralSubject(subject) && !isReservedDestination(subject);
+
+/// isReservedDestination: a service's or a gateway's reply, or a subject of JetStream's own.
+fn isReservedDestination(subject: Slice<u8>) -> bool {
     let prefixes = ["_R_.", "_GR_.", "$GR."];
     for (k in 0..prefixes.length) {
         let p = prefixes[k].bytes();
         if (subject.length > p.length && subject[0..p.length] == p) {
-            return false;
+            return true;
         }
     }
     if (subject.length > 4 && subject[0..4] == "$JS.".bytes()) {
         let second = jsToken(subject, 4);
         if (second == "API".bytes() || second == "ACK".bytes() || second == "FC".bytes() ||
             second == "SNAPSHOT".bytes() || second == "EVENT".bytes()) {
-            return false;
+            return true;
         }
         let third = if (5 + second.length <= subject.length) jsToken(subject, 5 + second.length) else "".bytes();
         if (third == "API".bytes()) {
-            return false;
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
 /// A consumer: its name, checked configuration and creation time; the next stream sequence to look at (sseq) and
@@ -257,6 +257,8 @@ fn jsRepublishable(subject: Slice<u8>) -> bool {
 struct JsConsumer {
     name: String;
     cfg: ConsumerCfg;
+    /// The deliver group whose interest is watched: an update of the group alone leaves it (updateConfig).
+    watchGroup: String;
     created: i64;
     sseq: u64;
     dseq: u64;
@@ -368,6 +370,8 @@ public struct JetStream {
     jsDomain: String;
     /// The interest asked of the router for the push consumer the request at hand may create; taken by it.
     pushHint: JsPushHint?;
+    /// The deliver subject the request at hand would leave, when someone listens on it (consumer_update.cee).
+    deliverHeard: Vector<u8>;
     /// The store directory's root (the store_dir option, or $TMPDIR/nats) and the account names, for file streams.
     jsStoreRoot: String;
     jsNames: Vector<String>;
@@ -567,7 +571,7 @@ async fn jetStreamTask(
             };
             let account = state.streams[s].account;
             let subject = copyBytesOf(c.cfg.deliverSubject.view().bytes());
-            let queue = copyBytesOf(c.cfg.deliverGroup.view().bytes());
+            let queue = copyBytesOf(c.watchGroup.view().bytes());
             let subjectAgain = copyBytesOf(subject.view());
             let queueAgain = copyBytesOf(queue.view());
             var cmds = replace(mut state.out, Vector<Cmd>.create());
@@ -725,6 +729,28 @@ async fn jetStreamTask(
             Some(w) => {
                 match (jsPushTarget(w)) {
                     Some(target) => {
+                        match (state.jsLeftDeliver(w, borrow target)) {
+                            Some(left) => {
+                                let heard = match (Channel<bool>.create(1)) {
+                                    Ok(c) => c,
+                                    Err(_) => { return Err(ServeError.NoMemory); }
+                                };
+                                var ask = Vector<Cmd>.create();
+                                let subject = copyBytesOf(left.view());
+                                if (!ask.push(Cmd.JsHeard(w.account, subject, heard.clone())).isOk()) {
+                                    return Err(ServeError.NoMemory);
+                                }
+                                match (await commands.sendAsync(Batch { from: 0, cmds: ask })) {
+                                    Ok() => {}
+                                    Err(_) => { return Ok(); }
+                                }
+                                match (await heard.recvAsync()) {
+                                    Ok(Some(true)) => { state.deliverHeard = left; }
+                                    _ => {}
+                                }
+                            }
+                            null => {}
+                        }
                         let answer = match (Channel<bool>.create(1)) {
                             Ok(c) => c,
                             Err(_) => { return Err(ServeError.NoMemory); }
@@ -891,6 +917,7 @@ async fn jetStreamTask(
                     Ok() => {}
                     Err(_) => { return Err(ServeError.NoMemory); }
                 }
+                state.deliverHeard.clear();
                 // A watch no consumer took ends.
                 match (replace(mut state.pushHint, null)) {
                     Some(h) => {
@@ -1188,6 +1215,7 @@ impl JetStream {
             jsUsageAt: 0,
             jsDomain: jsDup(if (domain.length() == 0) "_" else domain)?,
             pushHint: null,
+            deliverHeard: Vector<u8>.create(),
             jsStoreRoot: jsDup(storeRoot)?,
             jsNames: Vector<String>.create(),
             jsCrypt: crypt,
