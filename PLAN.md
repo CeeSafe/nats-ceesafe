@@ -6556,6 +6556,15 @@ off; not explained.
 Pull throughput is as before within the noise (`nats bench js fetch`, batches of 1 and 100, and a request that waits for
 each message).
 
+**1.0.6 (2026-12-21).** Step 96's fix and step 4's (a server does not dial its own cluster as a gateway), alone, on 1.0.5
+(branch `release-1.0.6`, 95d85e2, ceesafec v0.95.66). `pullgone.py`: 95 of its 96 cases that 1.0.x can run, on macOS, and
+94 with the published linux/amd64 image's binary; the rest is 404 for 408 at the end of a no-wait request (step 93). Its
+import cases do not run, as 1.0.x refuses the configuration. Three servers that list their own cluster among the gateways
+create streams, on macOS and as three containers of the image; 1.0.4 and 1.0.5 do not. 228 unit tests, plain and with the
+alloc sweep, and the conformance suites, differing 0, on macOS and Linux (CI); kvcheck R3, 277 lines, differing 0, on
+macOS; `leadermove.py` 0 different on both. In a cluster of 1.0.6 with a 1.0.5 server, a consumer that one leads still
+has the first problem. The arm64 image was not run.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.6](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.6) | 2026-12-21 | Fix: a pull request whose client has gone takes no more messages, and JetStream works in a cluster whose list of gateways names the cluster itself. Nothing else changes from 1.0.5. | `vkuttyp/nats-ceesafe:1.0.6` |
 | [1.0.5](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.5) | 2026-12-21 | Fix: creating a replicated stream or consumer no longer sometimes takes over four seconds. Nothing else changes from 1.0.4. | `vkuttyp/nats-ceesafe:1.0.5` |
 | [1.0.4](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.4) | 2026-12-21 | Fix: a replicated consumer keeps its place when its leader changes. Nothing else changes from 1.0.3. | `vkuttyp/nats-ceesafe:1.0.4` |
 | [1.0.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.3) | 2026-12-17 | Security fix: a leaf node is closed when its JWT is revoked or expires. Nothing else changes from 1.0.2. | `vkuttyp/nats-ceesafe:1.0.3` |
@@ -24,6 +25,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.6: pull requests whose client has gone, and JetStream clusters with gateways
+
+In 1.0.5 and earlier, a pull request that waits for messages stays when its client disconnects or stops listening for
+the answer. It takes messages until its batch is full or it expires, though nobody receives them. With an ack policy they
+are delivered again after `ack_wait`; with `ack_policy: none` they are lost to that consumer. Servers can be upgraded one
+at a time; a consumer led by a server not yet upgraded still has the problem.
+
+Also in 1.0.5 and earlier, a server whose `gateway` block lists its own cluster among the `gateways` connects to itself,
+and in a JetStream cluster set up like this, creating a stream gets no answer. Clusters that list only the others are not
+affected. See the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.6).
 
 ## 1.0.5: slow creation of replicated streams and consumers
 

@@ -14,7 +14,7 @@ nats-ceesafe -js -sd ./nats-data -m 8222
 Or with Docker, whose default arguments are the same flags:
 
 ```sh
-docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe:1.0.5
+docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe:1.0.6
 ```
 
 The flags mean:
