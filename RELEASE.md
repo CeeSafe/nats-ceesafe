@@ -8,7 +8,8 @@ Written 2026-12-04, during phase 4 step 7 (clustered JetStream is done through 7
 branch `release-1.0.1`, was released on 2026-12-16 (tag `v1.0.1`, image `vkuttyp/nats-ceesafe:1.0.1`), and
 1.0.2, one fix on top of it (branch `release-1.0.2`), the same day (tag `v1.0.2`, image `vkuttyp/nats-ceesafe:1.0.2`),
 and 1.0.3, a security fix on top of that (branch `release-1.0.3`), on 2026-12-17 (tag `v1.0.3`, image
-`vkuttyp/nats-ceesafe:1.0.3`). This plan says what each release holds, what has to change in the
+`vkuttyp/nats-ceesafe:1.0.3`), and 1.0.4, a fix for replicated consumers on top of that (branch `release-1.0.4`), on
+2026-12-21 (tag `v1.0.4`, image `vkuttyp/nats-ceesafe:1.0.4`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -28,6 +29,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.1** | The permissions of a leaf node's user (PLAN.md, after 1.0, step 77), alone. | Unit tests and the alloc sweep, the single-server conformance suites once, on macOS and Linux, and the leaf node probes on macOS. The other gates were not repeated. |
 | **1.0.2** | A link the server closed is forgotten (PLAN.md, after 1.0, step 78), alone. | As for 1.0.1. |
 | **1.0.3** | Leaf nodes are closed when their JWT is revoked or expires (PLAN.md, after 1.0, steps 78 and 81), alone. | As for 1.0.1. |
+| **1.0.4** | Replicated consumers keep their place when their leader changes (PLAN.md, after 1.0, step 93), alone. | Unit tests, the alloc sweep and the conformance suites on macOS and Linux; the leader-change cases and a replicated key-value session on macOS; the published image. The other gates were not repeated. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

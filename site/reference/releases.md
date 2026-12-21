@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.4](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.4) | 2026-12-21 | Fix: a replicated consumer keeps its place when its leader changes. Nothing else changes from 1.0.3. | `vkuttyp/nats-ceesafe:1.0.4` |
 | [1.0.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.3) | 2026-12-17 | Security fix: a leaf node is closed when its JWT is revoked or expires. Nothing else changes from 1.0.2. | `vkuttyp/nats-ceesafe:1.0.3` |
 | [1.0.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.2) | 2026-12-16 | Fix: a route, gateway or leaf node connection that the server closed is forgotten. Nothing else changes from 1.0.1. | `vkuttyp/nats-ceesafe:1.0.2` |
 | [1.0.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.1) | 2026-12-16 | Security fix: the permissions of the user a leaf node logs in as are enforced. Nothing else changes from 1.0.0. | `vkuttyp/nats-ceesafe:1.0.1` |
@@ -22,6 +23,14 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.4: replicated consumers whose leader changes
+
+In a JetStream cluster, 1.0.3 and earlier can lose a replicated consumer's place when another server becomes its leader,
+or when the whole cluster restarts. A consumer created on an empty stream that has delivered nothing yet skips messages:
+with deliver policy `new` all that were published before the change, with `last` and `last_per_subject` all but the last
+ones. A `last_per_subject` consumer also delivers acknowledged messages again. Upgrade a cluster with replicated
+consumers. Single servers and consumers with one replica are not affected. See the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.4).
 
 ## 1.0.3: revoked and expired leaf nodes
 

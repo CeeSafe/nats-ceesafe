@@ -6411,7 +6411,8 @@ reply. Now, as nats-server does (reset.cee):
 - A replicated consumer's leader proposes the reset (resetSeqOp, 18), delivers nothing until it is committed, and
   answers then. In a mixed cluster before this step, a nats-ceesafe member ignored a nats-server leader's reset.
 
-Found on the way, in replicated consumers, and fixed (confirmed in 1.0.3 with tools' `release/leadermove.py`, 14 cases; 1.0.4 is prepared with only the first two):
+Found on the way, in replicated consumers, and fixed (confirmed in 1.0.3 with tools' `release/leadermove.py`, 14 cases;
+1.0.4 has only the first two):
 - A consumer that starts at sequence 1 (on an empty stream) leaves its store at zero, so a new leader chose its start
   again: with `deliver_policy: new`, the messages published before that leader change were never delivered. `last` and
   `last_per_subject` skipped all but the last ones, and a restart of the whole cluster did the same.
@@ -6433,6 +6434,17 @@ Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages
 CI's conformance jobs failed on step 92's commit: its new case had no entry in the suite's `caseModes`, so the last
 `tlsfirst` case read past the list's end. Fixed in a commit of its own, and the program now checks that its four lists
 agree in length.
+
+**1.0.4 (2026-12-21).** Step 93's two leader-change fixes alone, on 1.0.3 (branch `release-1.0.4`, a8c7ab8, ceesafec
+v0.95.66). New probe `leadermove.py`, against nats-server: 14 cases of leader changes and a cluster restart, on three
+servers of one kind and on one with two nats-servers. Three 1.0.3 servers differ in 10; 1.0.4 and this tree in none. 225
+unit tests, plain and with the alloc sweep, and the conformance suites, differing 0, on macOS and Linux (CI); kvcheck R3,
+277 lines, differing 0, on macOS. The
+published linux/amd64 image differs in none, six runs; the 1.0.3 image in 10. A no-wait pull right after a publish can be
+empty when the consumer's leader is not the stream's, in nats-server too (`pullrace.py`: 30 of 8,100 pulls there; the next
+pull always had the message). Seen once each, not explained and not seen in ten more runs: an empty pull
+after a restart (this tree, with two nats-servers), and a consumer create without an answer (a run of 1.0.4; which
+cluster was not recorded).
 
 ## Later phases
 
