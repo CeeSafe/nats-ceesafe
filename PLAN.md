@@ -6398,6 +6398,41 @@ Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages
 on cs,cs,cs and ns,cs,ns, 0 differing; `f15/mir.py` (R3 mirror and source, with stepdowns) as before; `refuse.py` 55 of
 55.
 
+**Step 93 (2026-12-21): CONSUMER.RESET.** `$JS.API.CONSUMER.RESET.<stream>.<consumer>` (`nats consumer reset`) got no
+reply. Now, as nats-server does (reset.cee):
+- The consumer takes the request on a subscription of its own, beside its pull requests' one (processResetReq): an
+  empty message, or `{"seq":0}`, goes back to its ack floor; a sequence is allowed for `all`, and for
+  `by_start_sequence` and `by_start_time` when not below their start; else error 10204, with nats-server's words.
+- Its pending acks, redeliveries and counts are forgotten, `last_per_subject`'s list is made again without what is below
+  the sequence, and an interest stream drops what only this consumer still held.
+- The answer is the consumer's info with `reset_seq`. It is sent as nats-server's consumers send theirs: with an empty
+  reply (two spaces in its MSG line), not counted among the API's requests, and with the stream's identity when the
+  request has that header.
+- A replicated consumer's leader proposes the reset (resetSeqOp, 18), delivers nothing until it is committed, and
+  answers then. In a mixed cluster before this step, a nats-ceesafe member ignored a nats-server leader's reset.
+
+Found on the way, in replicated consumers, and fixed (1.0.3 and before have the same code):
+- A consumer that starts at sequence 1 (on an empty stream) leaves its store at zero, so a new leader chose its start
+  again: with `deliver_policy: new`, the messages published before that leader change were never delivered.
+- A new leader of a `last_per_subject` consumer went through the list of each subject's last messages from its beginning,
+  and delivered acknowledged messages again.
+- A no-wait pull that takes the last messages of a consumer that acks ends with `408 Request Timeout` and what was still
+  asked for, not `404 No Messages`.
+
+Checked against nats-server: new probe `creset.py`, 75 cases, the same in all: a memory and a file stream, the ack
+policies, holes, redeliveries, the deliver policies, a push consumer, a waiting pull, 22 request bodies and 6 headers,
+interest and work-queue streams, a restart; and R3 and R1 consumers on three nats-ceesafe servers and on two
+nats-servers with one nats-ceesafe, with leader changes after the resets. The step 92 build differs in the leader-change
+cases above. The `js` conformance suite has a new case, and consumer_groups_tests.cee a test and the entry's bytes. The
+nats CLI's `consumer reset`, with and without `--sequence`, works.
+Checked: `ceesafec check` and `ceesafec fmt --check` clean in the three packages; 338 unit tests; the allocation sweep,
+0 failures in 29,568 runs; the conformance suites of tools' `conf/run.sh`, which now has CI's `tlsfirst` and `updates` too,
+0 differing; `starttime.py` 61 of 61; kvcheck at R3 on cs,cs,cs and ns,cs,ns, 0 differing; `f15/mir.py`; `refuse.py` 55 of 55.
+
+CI's conformance jobs failed on step 92's commit: its new case had no entry in the suite's `caseModes`, so the last
+`tlsfirst` case read past the list's end. Fixed in a commit of its own, and the program now checks that its four lists
+agree in length.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

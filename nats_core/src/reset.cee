@@ -1,0 +1,361 @@
+// A consumer's reset ($JS.API.CONSUMER.RESET.<stream>.<consumer>; consumer.go's processResetReq, resetStartingSeq and
+// resetLocalStartingSeq): it delivers again from a sequence the request names, or from its ack floor. The consumer takes
+// the request on a subscription of its own, as it takes pull requests. A replicated consumer's leader proposes the
+// reset, delivers nothing until it is committed, and answers then; every member applies it.
+
+import json.Json;
+import json.JsonValue;
+
+/// The prefixes of the consumer's own API subjects (JSApiRequestNextT, JSApiConsumerResetT).
+const CONSUMER_NEXT: StringView = "$JS.API.CONSUMER.MSG.NEXT.";
+const CONSUMER_RESET: StringView = "$JS.API.CONSUMER.RESET.";
+
+const RESET_RESPONSE: StringView = "consumer_reset_response";
+
+/// A reset proposed by this server's request: where its answer goes, and whether with the stream's identity.
+struct JcReset {
+    account: u32;
+    reply: Vector<u8>;
+    identity: bool;
+}
+
+/// JSConsumerInvalidResetErr.
+fn jsInvalidReset(why: StringView) -> JsError => jsErrorWith(400, 10204, "invalid reset: ", why);
+
+/// The number a valid JSON object has for its last `seq` member, as written.
+fn resetSeqText(body: Slice<u8>) -> Slice<u8> {
+    var from: usize = 0;
+    var to: usize = 0;
+    var i: usize = 0;
+    while (i + 5 <= body.length) {
+        if (!jsLowerEq(StringView.fromUtf8(body[i..i + 5]) ?? "", "\"seq\"")) {
+            i += 1;
+            continue;
+        }
+        i += 5;
+        while (i < body.length && (body[i] == 58u8 || body[i] <= 32u8)) {
+            i += 1;
+        }
+        from = i;
+        while (i < body.length && body[i] > 32u8 && body[i] != 44u8 && body[i] != 125u8) {
+            i += 1;
+        }
+        to = i;
+    }
+    return body[from..to];
+}
+
+/// A JSApiConsumerResetRequest's seq (0 when it has none, or the message is empty); the error is Go's decoder's.
+fn resetRequestSeq(body: Slice<u8>) -> Result<u64, JsError> {
+    if (body.length == 0) {
+        return Ok(0);
+    }
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => {
+            let why = goJsonError(body, "unexpected end of JSON input");
+            return Err(
+                jsInvalidJson(if (why.view().length() == 0) "unexpected end of JSON input" else why.view()),
+            );
+        }
+    };
+    if (doc.isNull()) {
+        return Ok(0);
+    }
+    var seq: u64 = 0;
+    match (doc.asObject()) {
+        Some(o) => {
+            for (i in 0..o.length()) {
+                if (!jsLowerEq(o.keyAt(i), "seq")) {
+                    continue;
+                }
+                let v = o.valueAt(i);
+                if (v.isNull()) {
+                    continue;
+                }
+                match (v.asU64()) {
+                    Some(n) => { seq = n; }
+                    null => {
+                        var d = String.create();
+                        let _ = d.append("json: cannot unmarshal ");
+                        let _ = d.append(jsGoKind(v));
+                        if (v.isNumber()) {
+                            let _ = d.append(" ");
+                            let _ = d.append(StringView.fromUtf8(resetSeqText(body)) ?? "");
+                        }
+                        let _ = d.append(" into Go struct field JSApiConsumerResetRequest.seq of type uint64");
+                        return Err(jsInvalidJson(d.view()));
+                    }
+                }
+            }
+        }
+        null => {
+            var d = String.create();
+            let _ = d.append("json: cannot unmarshal ");
+            let _ = d.append(jsGoKind(borrow doc));
+            let _ = d.append(" into Go value of type server.JSApiConsumerResetRequest");
+            return Err(jsInvalidJson(d.view()));
+        }
+    }
+    return Ok(seq);
+}
+
+impl JetStream {
+    /// processResetReq.
+    fn jsResetRequest(
+        borrow mut this,
+        account: u32,
+        streamName: Slice<u8>,
+        name: Slice<u8>,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        if (reply.length == 0 || !this.jsHas(account)) {
+            return Ok();
+        }
+        let stream = this.streamIndex(account, streamName) ?? { return Ok(); };
+        let index = this.consumerIndex(stream, name) ?? { return Ok(); };
+        if (directLevelTooHigh(hdr)) {
+            return this.jsResetFailed(account, reply, jsError(412, 10185, "JetStream minimum api level required"));
+        }
+        let identity = sliceHeader("Nats-Stream-Identity".bytes(), hdr).isSome();
+        let asked = match (resetRequestSeq(msg)) {
+            Ok(n) => n,
+            Err(e) => { return this.jsResetFailed(account, reply, e); }
+        };
+        let seq = match (this.jsResetSeq(stream, index, asked)) {
+            Ok(n) => n,
+            Err(why) => { return this.jsResetFailed(account, reply, jsInvalidReset(why)); }
+        };
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (c.group) {
+            // The reset takes effect, and is answered, once the group has it.
+            if (c.follower) {
+                return Ok();
+            }
+            let entry = match (jcResetEntry(seq, reply)) {
+                Ok(e) => e,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (i in 0..c.resets.length) {
+                if (c.resets[i].reply.view() == reply) {
+                    let _ = c.resets.remove(i);
+                    break;
+                }
+            }
+            let mine = JcReset { account: account, reply: copyBytesOf(reply), identity: identity };
+            if (!c.resets.push(mine).isOk() || !c.proposals.push(entry).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return Ok();
+        }
+        this.jsResetLocal(stream, index, seq, true)?;
+        this.jsResetAnswer(account, reply, stream, index, seq, identity)?;
+        return this.jsGather(this.streams[stream].account, stream, index);
+    }
+
+    /// resetStartingSeq's choice: the sequence asked for when the deliver policy allows it, or the one after the ack
+    /// floor (0); why not else.
+    fn jsResetSeq(borrow mut this, stream: usize, index: usize, asked: u64) -> Result<u64, StringView> {
+        let c = borrow this.streams[stream].consumers[index];
+        if (asked == 0) {
+            return Ok(c.asflr + 1);
+        }
+        match (c.cfg.deliverPolicy) {
+            DeliverPolicy.All => {}
+            DeliverPolicy.ByStartSequence => {
+                if (asked < c.cfg.optStartSeq) {
+                    return Err("below start seq");
+                }
+            }
+            DeliverPolicy.ByStartTime => {
+                let from = parseRfc3339(c.cfg.optStartTime.view().bytes()) ?? 0;
+                if (asked < this.streams[stream].store.getSeqFromTime(from)) {
+                    return Err("below start time");
+                }
+            }
+            _ => { return Err("not allowed"); }
+        }
+        return Ok(asked);
+    }
+
+    /// resetLocalStartingSeq and the store's Reset: the consumer goes on from `seq` with nothing delivered, pending or
+    /// redelivered. The one that delivers (`leads`) also counts its pending messages again, and an interest stream
+    /// drops what only this consumer still held.
+    fn jsResetLocal(
+        borrow mut this,
+        stream: usize,
+        index: usize,
+        seq: u64,
+        leads: bool,
+    ) -> Result<void, RouterError> {
+        let lastPer = match (this.streams[stream].consumers[index].cfg.deliverPolicy) {
+            DeliverPolicy.LastPerSubject => true,
+            _ => false,
+        };
+        var recount = false;
+        var lss = Vector<u64>.create();
+        if (lastPer) {
+            // The last message of each subject now, but none below the reset.
+            var fs = Vector<Vector<u8>>.create();
+            let filters = match (consumerFilters(borrow this.streams[stream].consumers[index].cfg)) {
+                Ok(f) => f,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (f in filters.iter()) {
+                if (!fs.push(copyBytesOf(f.view().bytes())).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            let seqs = match (this.streams[stream].store.multiLastSeqs(borrow fs, 0, 0)) {
+                Ok(s) => s,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            for (s in 0..seqs.length) {
+                if (seqs[s] >= seq && !lss.push(seqs[s]).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            recount = true;
+        }
+        let c = borrow mut this.streams[stream].consumers[index];
+        if (!lastPer && (c.sseq != seq || c.pending.length > 0)) {
+            if (leads && c.ackAll() && seq == c.asflr + 1) {
+                // Acks in order: what was pending is what comes again.
+                c.npc += truncate<i64>(c.pending.length);
+            } else {
+                recount = true;
+            }
+        }
+        if (lastPer) {
+            c.lssResume = if (lss.length == 0) 0 else lss[lss.length - 1];
+            c.lss = lss;
+        }
+        c.pending.clear();
+        c.rdc.clear();
+        c.rdq.clear();
+        c.sseq = seq;
+        c.dseq = 1;
+        c.adflr = 0;
+        c.asflr = seq - 1;
+        c.ldt = 0;
+        c.lat = 0;
+        c.st = emptyConsumerStore();
+        c.st.dStream = seq - 1;
+        c.st.afStream = seq - 1;
+        c.started = true;
+        c.dirty = true;
+        if (!leads) {
+            return Ok();
+        }
+        this.jsResetInterest(stream, index, seq - 1)?;
+        if (recount) {
+            this.jsRecount(stream, index)?;
+        }
+        return Ok();
+    }
+
+    /// checkStateForInterestStream after a reset: the consumer's messages up to its new ack floor count as acked.
+    fn jsResetInterest(borrow mut this, stream: usize, index: usize, floor: u64) -> Result<void, RouterError> {
+        let interest = match (this.streams[stream].cfg.retention) {
+            Retention.Interest => true,
+            _ => false,
+        };
+        if (!interest) {
+            return Ok();
+        }
+        let st = match (this.streams[stream].store.state()) {
+            Ok(s) => s,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        if (floor > st.lastSeq) {
+            return Ok();
+        }
+        for (seq in st.firstSeq..floor + 1) {
+            let mine = match (this.streams[stream].store.subjectForSeq(seq)) {
+                Ok(s) => jsConsumerMatches(borrow this.streams[stream].consumers[index].cfg, s.view()),
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => false,
+            };
+            if (mine) {
+                let _ = this.jsAckStreamMsg(stream, null, seq)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// A committed reset (resetSeqOp) on a member; the leader answers the request when it was its own, and delivers.
+    fn jcApplyReset(
+        borrow mut this,
+        at: JcAt,
+        leader: bool,
+        asked: u64,
+        reply: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        let seq = if (asked == 0) 1 else asked;
+        this.jsResetLocal(at.stream, at.index, seq, leader)?;
+        if (!leader) {
+            return Ok();
+        }
+        let c = borrow mut this.streams[at.stream].consumers[at.index];
+        var mine: JcReset? = null;
+        for (i in 0..c.resets.length) {
+            if (reply.length > 0 && c.resets[i].reply.view() == reply) {
+                mine = Some(c.resets.remove(i));
+                break;
+            }
+        }
+        match (mine) {
+            Some(r) => { this.jsResetAnswer(r.account, r.reply.view(), at.stream, at.index, seq, r.identity)?; }
+            null => {}
+        }
+        return this.jsGather(this.streams[at.stream].account, at.stream, at.index);
+    }
+
+    fn jsResetFailed(borrow mut this, account: u32, reply: Slice<u8>, e: JsError) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        let err: JsError? = e;
+        if (!apiStart(mut out, RESET_RESPONSE, borrow err).isOk() ||
+            !out.extend(",\"reset_seq\":0}".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!this.out.push(Cmd.JsOwnAnswer(account, copyBytesOf(reply), -1, out)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// The answer: the consumer as reset (resetInfo) and the sequence. The consumer's own, so not one of the API's
+    /// counted requests.
+    fn jsResetAnswer(
+        borrow mut this,
+        account: u32,
+        reply: Slice<u8>,
+        stream: usize,
+        index: usize,
+        seq: u64,
+        identity: bool,
+    ) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        var hl: i64 = -1;
+        if (identity) {
+            let id = jsStreamIdentity(this.streams[stream].created)?;
+            if (!out.extend("NATS/1.0\r\nNats-Stream-Identity: ".bytes()).isOk() || !out.extend(id.view()).isOk() ||
+                !out.extend("\r\n\r\n".bytes()).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            hl = truncate<i64>(out.length);
+        }
+        if (!apiHead(mut out, RESET_RESPONSE).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        this.jsConsumerInfoBody(mut out, stream, index, false)?;
+        if (!out.extend(",\"reset_seq\":".bytes()).isOk() || !appendDecimal(mut out, seq).isOk() ||
+            !out.push(125u8).isOk() ||
+            !this.out.push(Cmd.JsOwnAnswer(account, copyBytesOf(reply), hl, out)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+}

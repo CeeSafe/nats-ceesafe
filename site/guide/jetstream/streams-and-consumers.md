@@ -189,6 +189,14 @@ nats consumer add ORDERS MONITOR --target monitor.orders --deliver new \
 
 A pull request (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`) takes `batch`, `expires`, `max_bytes`, `no_wait` and `idle_heartbeat`. A request that names a priority group (`group`, `min_pending`, `min_ack_pending`, `id`, `priority`) is answered with `400 Bad Request - Priority Group missing`.
 
+### Resetting a consumer
+
+`nats consumer reset ORDERS P1` (`$JS.API.CONSUMER.RESET.<stream>.<consumer>`) makes a consumer deliver again from its ack floor: whatever it has delivered and not had acknowledged comes again. With `--sequence` (`{"seq": 42}`) it goes on from that stream sequence instead, back or forward. Pending acks and redelivery counts are forgotten, and its delivered count starts again at zero.
+
+- A sequence is allowed for deliver policy `all`, and for `by_start_sequence` and `by_start_time` when it is not below the configured start. Another policy takes only the reset to the ack floor (`invalid reset: not allowed`, error code 10204).
+- On an `interest` stream, messages the reset skips count as acknowledged by this consumer, and are removed when no other consumer needs them.
+- A replicated consumer is reset, and the request answered, once its group has agreed.
+
 ### Not supported
 
 - **Pause.** `pause_until` is refused at creation, and `$JS.API.CONSUMER.PAUSE` (`nats consumer pause`) is answered with `consumer pause is not supported yet`.

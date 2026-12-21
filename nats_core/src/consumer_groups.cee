@@ -10,12 +10,13 @@ import json.Json;
 // deliveries (sendPullStatus), an ack's reply once the ack is (addAckReply). The groups are the streams' (JsGroup,
 // with the consumer's name).
 
-/// entryOp: updateDeliveredOp, updateAcksOp, updateSkipOp, addPendingRequest, removePendingRequest.
+/// entryOp: updateDeliveredOp, updateAcksOp, updateSkipOp, addPendingRequest, removePendingRequest, resetSeqOp.
 const OP_UPDATE_DELIVERED: u8 = 7;
 const OP_UPDATE_ACKS: u8 = 8;
 const OP_UPDATE_SKIP: u8 = 10;
 const OP_ADD_PENDING_REQUEST: u8 = 12;
 const OP_REMOVE_PENDING_REQUEST: u8 = 13;
+const OP_RESET_SEQ: u8 = 18;
 /// monitorConsumer's snapshots: every 2 minutes (and up to one more, spread), or once 1,024 entries or 64 KiB were
 /// applied since the last, but not within 10 seconds of it unless forced.
 const JC_COMPACT_INTERVAL: i64 = 120000000000;
@@ -69,13 +70,31 @@ fn jcAcksEntry(dseq: u64, sseq: u64, explicit: bool) -> Result<Vector<u8>, Alloc
 }
 
 /// updateSkipped's entry: the op and the sequence, little endian.
-fn jcSkipEntry(sseq: u64) -> Result<Vector<u8>, AllocError> {
+fn jcSkipEntry(sseq: u64) -> Result<Vector<u8>, AllocError> => jcSeqEntry(OP_UPDATE_SKIP, sseq);
+
+/// The reset's entry: the op, the sequence, little endian, and the request's reply subject.
+fn jcResetEntry(sseq: u64, reply: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var e = jcSeqEntry(OP_RESET_SEQ, sseq)?;
+    e.extend(reply)?;
+    return Ok(e);
+}
+
+fn jcSeqEntry(op: u8, sseq: u64) -> Result<Vector<u8>, AllocError> {
     var e = Vector<u8>.create();
-    e.push(OP_UPDATE_SKIP)?;
+    e.push(op)?;
     for (i in 0..8) {
         e.push(truncate<u8>(sseq >> (8 * truncate<u64>(i))))?;
     }
     return Ok(e);
+}
+
+/// The sequence of a skip's or a reset's entry (decodeSkipUpdate, decodeResetUpdate), of 9 bytes at least.
+fn jcEntrySeq(data: Slice<u8>) -> u64 {
+    var sseq: u64 = 0;
+    for (i in 0..8) {
+        sseq |= (data[1 + i] as u64) << (8 * truncate<u64>(i));
+    }
+    return sseq;
 }
 
 impl JetStream {
@@ -473,6 +492,20 @@ impl JetStream {
         return Ok();
     }
 
+    /// Whether deliveries of the consumer to `reply` wait for their entries (waitingDeliveries).
+    fn jcHolds(borrow this, stream: usize, index: usize, reply: Slice<u8>) -> bool {
+        if (!this.streams[stream].consumers[index].group) {
+            return false;
+        }
+        let k = this.jcGroupFor(stream, index) ?? { return false; };
+        for (h in this.jsGroups[k].jcHeld.iter()) {
+            if (h.sseq > 0 && h.to.view() == reply) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// sendPullStatus: a status to a reply that deliveries wait for goes after them (true: kept).
     fn jcDeferStatus(
         borrow mut this,
@@ -636,10 +669,7 @@ impl JetStream {
             if (data.length < 9) {
                 return Ok();
             }
-            var sseq: u64 = 0;
-            for (i in 0..8) {
-                sseq |= (data[1 + i] as u64) << (8 * truncate<u64>(i));
-            }
+            let sseq = jcEntrySeq(data);
             let c = borrow mut this.streams[at.stream].consumers[at.index];
             if (!leader && sseq > c.sseq) {
                 c.sseq = sseq;
@@ -647,6 +677,7 @@ impl JetStream {
             if (c.dseq == 0) {
                 c.dseq = 1;
             }
+            c.started = true;
             // UpdateStarting.
             if (sseq > 0 && sseq - 1 > c.st.dStream) {
                 c.st.dStream = sseq - 1;
@@ -656,6 +687,12 @@ impl JetStream {
                 c.dirty = true;
             }
             return Ok();
+        }
+        if (op == OP_RESET_SEQ) {
+            if (data.length < 9) {
+                return Ok();
+            }
+            return this.jcApplyReset(at, leader, jcEntrySeq(data), data[9..data.length]);
         }
         if (op == OP_ADD_PENDING_REQUEST || op == OP_REMOVE_PENDING_REQUEST) {
             if (leader) {
@@ -690,6 +727,7 @@ impl JetStream {
             return;
         }
         c.st = st;
+        c.started = true;
         c.dirty = true;
     }
 
@@ -852,11 +890,18 @@ impl JetStream {
             c.proposals.clear();
             c.prOk = true;
         }
-        let hasState = this.streams[at.stream].consumers[at.index].st.dCons != 0 ||
+        // A start or a reset at sequence 1 leaves the store at zero: applied, it is a state too.
+        let hasState = this.streams[at.stream].consumers[at.index].started ||
+            this.streams[at.stream].consumers[at.index].st.dCons != 0 ||
             this.streams[at.stream].consumers[at.index].st.dStream != 0;
         if (hasState) {
             if (!jcReadStored(mut this.streams[at.stream].consumers[at.index]).isOk()) {
                 return Err(RouterError.NoMemory);
+            }
+            // The deliver last per subject's list from where the group is.
+            let c = borrow mut this.streams[at.stream].consumers[at.index];
+            while (c.lss.length > 0 && c.lss[0] < c.sseq) {
+                let _ = c.lss.remove(0);
             }
         } else {
             // selectStartingSeqNo, then the start proposed.
@@ -964,6 +1009,7 @@ fn jcForget(c: borrow mut JsConsumer) {
     c.rdq.clear();
     c.waiting.clear();
     c.proposals.clear();
+    c.resets.clear();
     c.npc = 0;
     c.npf = 0;
     c.pbytes = 0;
