@@ -6743,6 +6743,48 @@ down, consumers, /jsz, and the same without the setting; 15 comparisons in each 
 differing 0. 361 unit tests, the alloc sweep with 0 failures in 31,047 runs; the conformance suites differing 0. No
 conformance case: the suites run one server. On macOS.
 
+### Step 102: max_ha_assets (2026-12-22)
+
+`jetstream { limits { max_ha_assets } }` (JSLimitOpts.MaxHAAssets) was refused by name. It is taken now: the replicated
+streams and consumers (more than one replica) a server may hold, counted by the meta leader per peer as nats-server's
+`peerAssets` are.
+
+- **The counts (`ha_assets.cee`).** nats-server adjusts a map at every proposal (trackStreamAssets,
+  trackConsumerAssets) and rebuilds it when it becomes leader. Here `haCount` counts from the assignments when a request
+  needs the numbers, which gives the same ones: a stream on its target peers (its desired ones unless scaling down), a
+  replicated stream as one asset, and each consumer whose target replicas are above one as one asset on its group's
+  target peers, or on its stream's for interest and work queue retention (consumerHAPeers).
+- **What is proposed and not applied.** The meta leader now remembers each stream and consumer assignment as it last
+  proposed it (`metaInflight`: `haTrack` in the two proposal functions, `haSettled` when an entry is applied, cleared with
+  the leadership), and counts that in place of the applied one. Six streams asked for at once, with room for three, give
+  three, as on nats-server.
+- **Where it is checked.** Peer selection discards a peer that `haCost` more assets would take past the limit
+  (`miscellaneous issue`); the cost is 1 for a new replicated stream and, for a scale up, the stream and each consumer
+  that would be replicated (streamHACost); a repair's placement does not check. A stream scaled up from one replica needs
+  that room on its own peer, a new consumer on the peers it counts on, and a consumer scaled up on the peers that did
+  not count it: `insufficient resources` (503, 10023) otherwise.
+- **The order of candidates.** For a replicated stream, peers with the fewest replicated assets now come first, before
+  the most room (selectPeerGroup's second sort), with or without the limit. A peer's streams are counted on target
+  peers, with what is proposed.
+- **Log lines.** The four warnings of the limit, and `Peer selection: discard ... (Max Bytes: n) exceeds available ...
+  storage of n bytes`, which was missing.
+- **Reported and reloaded** with the rest of the block: `limits.max_ha_assets` in `/jsz` and `/varz`.
+
+Not done, as before: a stream's move (a changed placement) and a change of retention in a cluster, where nats-server
+has two more checks of the limit. Found on the way and left for a step of its own: nats-server refuses a body on
+requests that take none (`expected an empty request payload`, 10038: STREAM.DELETE, CONSUMER.INFO and CONSUMER.DELETE); this server ignores
+the body.
+
+Checked: `tools/release/haassets.py`, against nats-server, all nats-ceesafe and mixed both ways: a cluster of three with
+a limit of 4 (streams, consumers, both scaled up and down, an interest stream, deletes, a reload of the limit, /jsz and
+the warnings in the logs), a cluster of five with a limit of 3 (five streams of three replicas fit only when balanced),
+and requests sent at once; 27 comparisons in each layout, 81 in all, the same.
+`uniquetag.py` 45, `updates.py` 341, `pedantic.py` 371 and `srvlimits.py` 257, all the same; `starttime.py` 61,
+`cpause.py` 97, `prio.py` 70, `creset.py` 75, `pullgone.py` 101, all the same; `leadermove.py` 0 different; `refuse.py`
+54 of 54; kvcheck R3 differing 0. 367 unit tests (`ha_assets_tests.cee`: the counts, proposals, target peers, costs),
+the alloc sweep with 0 failures in 31,813 runs; the conformance suites differing 0. No conformance case: the suites run
+one server. On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

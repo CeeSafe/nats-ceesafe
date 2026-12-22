@@ -1,0 +1,492 @@
+import json.Json;
+
+// `jetstream { limits { max_ha_assets } }` (PLAN.md, after 1.0, step 102): the replicated streams and consumers one
+// server may hold. The meta leader counts them per peer (jetstream_cluster.go's peerAssets: countStreamAssets,
+// consumerHAPeers, streamHACost, exceedsMaxHAAssets), with what it proposed and has not applied yet
+// (trackInflightStreamProposal, trackInflightConsumerProposal). nats-server keeps the counts up to date at each
+// proposal; here they are counted from the assignments when a request needs them, which gives the same numbers.
+
+/// peerAssets: the streams on a peer, and its replicated streams and consumers.
+struct PeerAssets {
+    id: Vector<u8>;
+    streams: i64;
+    ha: i64;
+}
+
+/// A stream's or consumer's assignment as the meta leader last proposed it, while proposals of it are not applied
+/// (inflightStreamInfo, inflightConsumerInfo); `consumer` is empty for a stream, `deleted` for a removal.
+struct MetaInflight {
+    account: Vector<u8>;
+    stream: Vector<u8>;
+    consumer: Vector<u8>;
+    config: Vector<u8>;
+    group: Vector<u8>;
+    deleted: bool;
+    ops: u32;
+}
+
+/// What the counts need of a stream's configuration: its replicas, and whether its retention is limits.
+struct HaStream {
+    replicas: i64;
+    limits: bool;
+}
+
+fn haStreamOf(config: Slice<u8>) -> HaStream {
+    let doc = match (Json.parse(config)) {
+        Ok(d) => d,
+        Err(_) => { return HaStream { replicas: 1, limits: true }; }
+    };
+    let replicas = match (doc.get("num_replicas")) {
+        Some(v) => v.asI64() ?? 1,
+        null => 1,
+    };
+    let limits = match (doc.get("retention")) {
+        Some(v) => (v.asStr() ?? "limits") == "limits",
+        null => true,
+    };
+    return HaStream { replicas: replicas, limits: limits };
+}
+
+/// adjustPeerAssets.
+fn haAdd(
+    out: borrow mut Vector<PeerAssets>,
+    peers: borrow Vector<Vector<u8>>,
+    streams: i64,
+    ha: i64,
+) -> Result<void, AllocError> {
+    for (p in peers.iter()) {
+        var found = false;
+        for (i in 0..out.length) {
+            if (out[i].id.view() == p.view()) {
+                out[i].streams += streams;
+                out[i].ha += ha;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            out.push(PeerAssets { id: jzDup(p.view())?, streams: streams, ha: ha })?;
+        }
+    }
+    return Ok();
+}
+
+/// A peer's replicated assets.
+fn haOf(assets: borrow Vector<PeerAssets>, peer: Slice<u8>) -> i64 {
+    for (a in assets.iter()) {
+        if (a.id.view() == peer) {
+            return a.ha;
+        }
+    }
+    return 0;
+}
+
+/// A peer's streams.
+fn haStreamsOf(assets: borrow Vector<PeerAssets>, peer: Slice<u8>) -> i64 {
+    for (a in assets.iter()) {
+        if (a.id.view() == peer) {
+            return a.streams;
+        }
+    }
+    return 0;
+}
+
+/// raftGroup.targetPeers: the peers the group must end on, its desired ones unless it is scaling down.
+fn haGroupTarget(group: Slice<u8>) -> Result<Vector<Vector<u8>>, AllocError> {
+    let g = mgDecode(group)? ?? { return Ok(Vector<Vector<u8>>.create()); };
+    match (borrow g.desired) {
+        Some(d) => {
+            if (!d.scaleDown) {
+                return ssCopy(borrow d.peers);
+            }
+        }
+        null => {}
+    }
+    return ssCopy(borrow g.peers);
+}
+
+/// streamAssignment.targetPeers: as the group's; a stream moving without desired state ends on its last peers.
+fn haStreamTarget(group: Slice<u8>, replicas: i64) -> Result<Vector<Vector<u8>>, AllocError> {
+    let g = mgDecode(group)? ?? { return Ok(Vector<Vector<u8>>.create()); };
+    match (borrow g.desired) {
+        Some(d) => {
+            return if (d.scaleDown) ssCopy(borrow g.peers) else ssCopy(borrow d.peers);
+        }
+        null => {}
+    }
+    var peers = ssCopy(borrow g.peers)?;
+    let r: usize = if (replicas > 1) truncate<usize>(replicas) else 1;
+    while (peers.length > r) {
+        let _ = peers.remove(0);
+    }
+    return Ok(peers);
+}
+
+/// consumerHAPeers: the peers a consumer of `target` replicas counts on, none unless replicated. A consumer of an
+/// interest or work queue stream counts on the stream's peers, where it is remapped to; else on its group's.
+fn haConsumerPeers(
+    target: i64,
+    limits: bool,
+    streamPeers: borrow Vector<Vector<u8>>,
+    group: Slice<u8>,
+) -> Result<Vector<Vector<u8>>, AllocError> {
+    if (target <= 1) {
+        return Ok(Vector<Vector<u8>>.create());
+    }
+    if (!limits) {
+        return ssCopy(streamPeers);
+    }
+    return haGroupTarget(group);
+}
+
+/// consumerAssignment.targetReplicas, from the consumer's configuration as JSON.
+fn haTargetReplicas(st: borrow HaStream, config: Slice<u8>) -> i64 =>
+    if (st.limits) consumerReplicas(config, st.replicas, true) else st.replicas;
+
+/// `peers` without those in `counted`.
+fn haWithout(
+    peers: borrow Vector<Vector<u8>>,
+    counted: borrow Vector<Vector<u8>>,
+) -> Result<Vector<Vector<u8>>, AllocError> {
+    var out = Vector<Vector<u8>>.create();
+    for (p in peers.iter()) {
+        if (!ssHas(counted, p.view())) {
+            out.push(jzDup(p.view())?)?;
+        }
+    }
+    return Ok(out);
+}
+
+fn haInflightAt(
+    inflight: borrow Vector<MetaInflight>,
+    account: Slice<u8>,
+    stream: Slice<u8>,
+    consumer: Slice<u8>,
+) -> usize? {
+    for (i in 0..inflight.length) {
+        let f = borrow inflight[i];
+        if (f.account.view() == account && f.stream.view() == stream && f.consumer.view() == consumer) {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// trackInflightStreamProposal and trackInflightConsumerProposal: the assignment as now proposed replaces the one
+/// before it in the counts, until as many entries are applied as were proposed.
+fn haTrack(
+    inflight: borrow mut Vector<MetaInflight>,
+    deleted: bool,
+    account: Slice<u8>,
+    stream: Slice<u8>,
+    consumer: Slice<u8>,
+    config: Slice<u8>,
+    group: Slice<u8>,
+) -> Result<void, AllocError> {
+    match (haInflightAt(inflight, account, stream, consumer)) {
+        Some(i) => {
+            inflight[i].config = jzDup(config)?;
+            inflight[i].group = jzDup(group)?;
+            inflight[i].deleted = deleted;
+            inflight[i].ops += 1;
+        }
+        null => {
+            inflight.push(
+                MetaInflight {
+                    account: jzDup(account)?,
+                    stream: jzDup(stream)?,
+                    consumer: jzDup(consumer)?,
+                    config: jzDup(config)?,
+                    group: jzDup(group)?,
+                    deleted: deleted,
+                    ops: 1,
+                },
+            )?;
+        }
+    }
+    return Ok();
+}
+
+/// removeInflightStreamProposal and removeInflightConsumerProposal: one of its entries was applied.
+fn haSettled(inflight: borrow mut Vector<MetaInflight>, account: Slice<u8>, stream: Slice<u8>, consumer: Slice<u8>) {
+    match (haInflightAt(inflight, account, stream, consumer)) {
+        Some(i) => {
+            if (inflight[i].ops > 1) {
+                inflight[i].ops -= 1;
+            } else {
+                let _ = inflight.remove(i);
+            }
+        }
+        null => {}
+    }
+}
+
+/// The counts of every peer (rebuildAssetCounts, each assignment as last proposed): a stream on its target peers,
+/// replicated or not, and each replicated stream and consumer as one replicated asset.
+fn haCount(
+    streams: borrow Vector<MetaStream>,
+    inflight: borrow Vector<MetaInflight>,
+) -> Result<Vector<PeerAssets>, AllocError> {
+    var out = Vector<PeerAssets>.create();
+    for (i in 0..streams.length) {
+        let sa = borrow streams[i];
+        var config = jzDup(sa.config.view())?;
+        var group = jzDup(sa.group.view())?;
+        match (haInflightAt(inflight, sa.account.view(), sa.name.view(), "".bytes())) {
+            Some(f) => {
+                if (inflight[f].deleted) {
+                    continue;
+                }
+                config = jzDup(inflight[f].config.view())?;
+                group = jzDup(inflight[f].group.view())?;
+            }
+            null => {}
+        }
+        let st = haStreamOf(config.view());
+        let peers = haStreamTarget(group.view(), st.replicas)?;
+        haAdd(mut out, borrow peers, 1, if (st.replicas > 1) 1 else 0)?;
+        if (st.replicas <= 1) {
+            // Its consumers have one replica too.
+            continue;
+        }
+        for (k in 0..sa.consumers.length) {
+            let ca = borrow sa.consumers[k];
+            let counted = match (haInflightAt(inflight, sa.account.view(), sa.name.view(), ca.name.view())) {
+                Some(f) => {
+                    if (inflight[f].deleted) {
+                        continue;
+                    }
+                    let p = borrow inflight[f];
+                    haConsumerPeers(
+                        haTargetReplicas(borrow st, p.config.view()),
+                        st.limits,
+                        borrow peers,
+                        p.group.view(),
+                    )?
+                }
+                null => haConsumerPeers(
+                    haTargetReplicas(borrow st, ca.config.view()),
+                    st.limits,
+                    borrow peers,
+                    ca.group.view(),
+                )?,
+            };
+            haAdd(mut out, borrow counted, 0, 1)?;
+        }
+        // The consumers proposed and not assigned yet.
+        for (p in inflight.iter()) {
+            if (p.consumer.length == 0 || p.deleted || p.account.view() != sa.account.view() ||
+                p.stream.view() != sa.name.view() || msConsumerAt(sa, p.consumer.view()).isSome()) {
+                continue;
+            }
+            let counted = haConsumerPeers(
+                haTargetReplicas(borrow st, p.config.view()),
+                st.limits,
+                borrow peers,
+                p.group.view(),
+            )?;
+            haAdd(mut out, borrow counted, 0, 1)?;
+        }
+    }
+    // The streams proposed and not assigned yet.
+    for (p in inflight.iter()) {
+        if (p.consumer.length > 0 || p.deleted || msStreamAt(streams, p.account.view(), p.stream.view()).isSome()) {
+            continue;
+        }
+        let st = haStreamOf(p.config.view());
+        let peers = haStreamTarget(p.group.view(), st.replicas)?;
+        haAdd(mut out, borrow peers, 1, if (st.replicas > 1) 1 else 0)?;
+    }
+    return Ok(out);
+}
+
+/// streamHACost: the replicated assets a stream of `replicas` adds to each of its peers: itself and, as an upper
+/// bound, each of its consumers that would be replicated. `at` is its assignment, when it has one.
+fn haStreamCost(
+    streams: borrow Vector<MetaStream>,
+    inflight: borrow Vector<MetaInflight>,
+    at: usize?,
+    replicas: i64,
+    limits: bool,
+) -> i64 {
+    if (replicas <= 1) {
+        return 0;
+    }
+    var cost: i64 = 1;
+    let i = at ?? { return cost; };
+    let sa = borrow streams[i];
+    let st = HaStream { replicas: replicas, limits: limits };
+    for (k in 0..sa.consumers.length) {
+        let ca = borrow sa.consumers[k];
+        match (haInflightAt(inflight, sa.account.view(), sa.name.view(), ca.name.view())) {
+            Some(f) => {
+                if (!inflight[f].deleted && haTargetReplicas(borrow st, inflight[f].config.view()) > 1) {
+                    cost += 1;
+                }
+            }
+            null => {
+                if (haTargetReplicas(borrow st, ca.config.view()) > 1) {
+                    cost += 1;
+                }
+            }
+        }
+    }
+    for (p in inflight.iter()) {
+        if (p.consumer.length == 0 || p.deleted || p.account.view() != sa.account.view() ||
+            p.stream.view() != sa.name.view() || msConsumerAt(sa, p.consumer.view()).isSome()) {
+            continue;
+        }
+        if (haTargetReplicas(borrow st, p.config.view()) > 1) {
+            cost += 1;
+        }
+    }
+    return cost;
+}
+
+/// exceedsMaxHAAssets: the first of `peers` that `cost` more replicated assets would take past `most` (0: no limit).
+fn haExceeded(assets: borrow Vector<PeerAssets>, peers: borrow Vector<Vector<u8>>, cost: i64, most: i64) -> usize? {
+    if (most <= 0 || cost <= 0) {
+        return null;
+    }
+    for (i in 0..peers.length) {
+        if (haOf(assets, peers[i].view()) + cost > most) {
+            return i;
+        }
+    }
+    return null;
+}
+
+impl JetStream {
+    /// The group of the stream assigned at `at`, as last proposed (streamAssignmentOrInflight).
+    fn haStreamGroup(borrow this, at: usize) -> Result<Vector<u8>, AllocError> {
+        let sa = borrow this.metaStreams[at];
+        return match (haInflightAt(borrow this.metaInflight, sa.account.view(), sa.name.view(), "".bytes())) {
+            Some(f) => jzDup(this.metaInflight[f].group.view()),
+            null => jzDup(sa.group.view()),
+        };
+    }
+
+    /// The peers the stream assigned at `at` must end on.
+    fn haStreamPeers(borrow this, at: usize, replicas: i64) -> Result<Vector<Vector<u8>>, AllocError> {
+        let group = this.haStreamGroup(at)?;
+        return haStreamTarget(group.view(), replicas);
+    }
+
+    fn jsPeerAssets(borrow this) -> Result<Vector<PeerAssets>, AllocError> =>
+        haCount(borrow this.metaStreams, borrow this.metaInflight);
+
+    fn jsStreamHaCost(borrow this, at: usize?, replicas: i64, limits: bool) -> i64 =>
+        haStreamCost(borrow this.metaStreams, borrow this.metaInflight, at, replicas, limits);
+
+    fn jsHaExceeded(
+        borrow this,
+        assets: borrow Vector<PeerAssets>,
+        peers: borrow Vector<Vector<u8>>,
+        cost: i64,
+    ) -> usize? => haExceeded(assets, peers, cost, this.srvLimits.maxHaAssets);
+
+    /// consumerHAPeers for a consumer of the stream assigned at `at`: of `target` replicas, with this group.
+    fn jsHaConsumerPeers(
+        borrow this,
+        at: usize,
+        target: i64,
+        limits: bool,
+        replicas: i64,
+        group: Slice<u8>,
+    ) -> Result<Vector<Vector<u8>>, AllocError> {
+        if (target <= 1) {
+            return Ok(Vector<Vector<u8>>.create());
+        }
+        let streamPeers = if (limits) Vector<Vector<u8>>.create() else this.haStreamPeers(at, replicas)?;
+        return haConsumerPeers(target, limits, borrow streamPeers, group);
+    }
+
+    /// Whether each of `peers` has room for one more replicated asset; if not, the warning is written: "<server> (HA
+    /// Asset Count: n) exceeds max ha asset limit for consumer <name> <how> on stream <stream>".
+    fn jsHaConsumerFits(
+        borrow mut this,
+        peers: borrow Vector<Vector<u8>>,
+        name: Slice<u8>,
+        how: StringView,
+        stream: Slice<u8>,
+    ) -> Result<bool, AllocError> {
+        let assets = this.jsPeerAssets()?;
+        let i = this.jsHaExceeded(borrow assets, peers, 1) ?? { return Ok(true); };
+        var what = copyText("for consumer ");
+        what.append(StringView.fromUtf8(name) ?? "")?;
+        what.append(" ")?;
+        what.append(how)?;
+        what.append(" on stream ")?;
+        what.append(StringView.fromUtf8(stream) ?? "")?;
+        this.jsHaWarn(peers[i].view(), haOf(borrow assets, peers[i].view()), what.view())?;
+        return Ok(false);
+    }
+
+    /// jsClusteredConsumerRequest's check of a new consumer: the peers it would count on (the stream's desired ones
+    /// when it is scaling up or moving) have room for it.
+    fn jsHaNewConsumerFits(
+        borrow mut this,
+        at: usize,
+        target: i64,
+        limits: bool,
+        replicas: i64,
+        group: Slice<u8>,
+        name: Slice<u8>,
+        stream: Slice<u8>,
+    ) -> Result<bool, AllocError> {
+        if (this.srvLimits.maxHaAssets <= 0) {
+            return Ok(true);
+        }
+        let peers = this.jsHaConsumerPeers(at, target, limits, replicas, group)?;
+        return this.jsHaConsumerFits(borrow peers, name, "placement", stream);
+    }
+
+    /// jsClusteredConsumerRequest's check of a consumer scaled up to `group`: the peers that do not count it yet
+    /// gain a replicated asset, all of its peers if it was not counted as replicated (`oldTarget` replicas).
+    fn jsHaScaledConsumerFits(
+        borrow mut this,
+        at: usize,
+        k: usize,
+        oldTarget: i64,
+        limits: bool,
+        replicas: i64,
+        group: Slice<u8>,
+        name: Slice<u8>,
+        stream: Slice<u8>,
+    ) -> Result<bool, AllocError> {
+        if (this.srvLimits.maxHaAssets <= 0) {
+            return Ok(true);
+        }
+        let grown = haGroupTarget(group)?;
+        let oldGroup = jzDup(this.metaStreams[at].consumers[k].group.view())?;
+        let counted = this.jsHaConsumerPeers(at, oldTarget, limits, replicas, oldGroup.view())?;
+        let peers = if (counted.length > 0) haWithout(borrow grown, borrow counted)? else grown;
+        return this.jsHaConsumerFits(borrow peers, name, "scale up", stream);
+    }
+
+    /// serverNameForNode: the name of the server with this node id, empty when it was never heard from.
+    fn jsNodeName(borrow this, peer: Slice<u8>) -> Result<String, AllocError> {
+        let me = hashSize(this.jsServerName.view().bytes(), 8);
+        if (me.view() == peer) {
+            return jsDup(this.jsServerName.view());
+        }
+        return match (this.jsNodeAt(peer)) {
+            Some(i) => jsDup(this.jsNodes[i].name.view()),
+            null => Ok(String.create()),
+        };
+    }
+
+    /// The warning of a request refused for the limit: "<server> (HA Asset Count: n) exceeds max ha asset limit
+    /// <what>".
+    fn jsHaWarn(borrow mut this, peer: Slice<u8>, ha: i64, what: StringView) -> Result<void, AllocError> {
+        let name = this.jsNodeName(peer)?;
+        this.jsLogs.append("[WRN] ")?;
+        this.jsLogs.append(name.view())?;
+        this.jsLogs.append(" (HA Asset Count: ")?;
+        this.jsLogs.appendNumber(truncate<u64>(if (ha > 0) ha else 0))?;
+        this.jsLogs.append(") exceeds max ha asset limit ")?;
+        this.jsLogs.append(what)?;
+        this.jsLogs.append("\n")?;
+        return Ok();
+    }
+}

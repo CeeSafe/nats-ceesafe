@@ -134,12 +134,14 @@ fn plUnique(
     return Ok(false);
 }
 
-/// A candidate peer (selectPeerGroup's wn): its id, available bytes, whether offline, and its streams.
+/// A candidate peer (selectPeerGroup's wn): its id, available bytes, whether offline, its replicated assets and its
+/// streams.
 struct PeerCandidate {
     id: Vector<u8>;
     avail: u64;
     off: bool;
-    streams: u64;
+    ha: i64;
+    streams: i64;
 }
 
 /// syncSubject's suffix and getHash(nuid.Next())'s stand-in: `count` random base-62 characters.
@@ -291,32 +293,20 @@ impl JetStream {
         });
     }
 
-    /// The streams assigned to `peer` (peerAssets' streams).
-    fn jsPeerStreams(borrow this, peer: Slice<u8>) -> Result<u64, AllocError> {
-        var n: u64 = 0;
-        for (i in 0..this.metaStreams.length) {
-            let peers = this.metaStreams[i].peers()?;
-            for (k in 0..peers.length) {
-                if (peers[k].view() == peer) {
-                    n += 1;
-                }
-            }
-        }
-        return Ok(n);
-    }
-
     /// selectPeerGroup for a new group of `r` peers in `cluster`: the meta group's peers in a random order, those of
-    /// the cluster, heard from (selectable), not excluded, with the placement's tags and room for max_bytes; online
-    /// ones first, then the most room, then the fewest streams.
+    /// the cluster, heard from (selectable), not excluded, with the placement's tags, room for max_bytes and, under
+    /// max_ha_assets, for `haCost` more replicated assets (0: not checked); online ones first, then (for a replicated
+    /// stream) the fewest replicated assets, then the most room, then the fewest streams.
     fn jsSelectPeers(
         borrow mut this,
         r: usize,
         cluster: StringView,
         cfg: borrow StreamCfg,
         existing: borrow Vector<Vector<u8>>,
+        haCost: i64,
     ) -> Result<Result<Vector<Vector<u8>>, PeerError>, AllocError> {
         let none = Vector<Vector<u8>>.create();
-        return this.jsSelectPeersSkipping(r, cluster, cfg, existing, borrow none);
+        return this.jsSelectPeersSkipping(r, cluster, cfg, existing, borrow none, haCost);
     }
 
     /// selectPeerGroup with peers to ignore (`skip`): those are never picked.
@@ -327,6 +317,7 @@ impl JetStream {
         cfg: borrow StreamCfg,
         existing: borrow Vector<Vector<u8>>,
         skip: borrow Vector<Vector<u8>>,
+        haCost: i64,
     ) -> Result<Result<Vector<Vector<u8>>, PeerError>, AllocError> {
         var err = PeerError {
             excludeTag: false,
@@ -399,6 +390,8 @@ impl JetStream {
             ids.swap(k, j);
         }
         let maxBytes: u64 = if (cfg.maxBytes > 0) truncate<u64>(cfg.maxBytes) else 0;
+        let maxHa = this.srvLimits.maxHaAssets;
+        let assets = this.jsPeerAssets()?;
         var nodes = Vector<PeerCandidate>.create();
         var online: usize = 0;
         for (p in 0..ids.length) {
@@ -478,16 +471,54 @@ impl JetStream {
                 }
             }
             if (maxBytes > 0 && maxBytes > available) {
+                var line = copyText("[WRN] Peer selection: discard ");
+                line.append(ni.name.view())?;
+                line.append("@")?;
+                line.append(ni.cluster.view())?;
+                line.append(" (Max Bytes: ")?;
+                line.appendNumber(maxBytes)?;
+                line.append(") exceeds available ")?;
+                line.append(
+                    match (cfg.storage) {
+                        Storage.Memory => "Memory",
+                        Storage.File => "File",
+                    },
+                )?;
+                line.append(" storage of ")?;
+                line.appendNumber(available)?;
+                line.append(" bytes\n")?;
+                this.jsLogs.append(line.view())?;
                 err.noStorage = true;
+                continue;
+            }
+            // Only replicated assets count towards max_ha_assets.
+            let ha = haOf(borrow assets, ids[p].view());
+            if (maxHa > 0 && haCost > 0 && ha + haCost > maxHa) {
+                var line = copyText("[WRN] Peer selection: discard ");
+                line.append(ni.name.view())?;
+                line.append("@")?;
+                line.append(ni.cluster.view())?;
+                line.append(" (HA Asset Count: ")?;
+                line.appendNumber(truncate<u64>(ha))?;
+                line.append(") exceeds max ha asset limit of ")?;
+                line.appendNumber(truncate<u64>(maxHa))?;
+                line.append(" for stream placement\n")?;
+                this.jsLogs.append(line.view())?;
+                err.misc = true;
                 continue;
             }
             if (uniquePrefix.view().length() > 0 && !plUnique(borrow ni.tags, uniquePrefix.view(), mut ownedTags)?) {
                 err.uniqueTag = true;
                 continue;
             }
-            let streams = this.jsPeerStreams(ids[p].view())?;
             nodes.push(
-                PeerCandidate { id: jzDup(ids[p].view())?, avail: available, off: ni.offline, streams: streams },
+                PeerCandidate {
+                    id: jzDup(ids[p].view())?,
+                    avail: available,
+                    off: ni.offline,
+                    ha: ha,
+                    streams: haStreamsOf(borrow assets, ids[p].view()),
+                },
             )?;
             if (!ni.offline) {
                 online += 1;
@@ -503,13 +534,14 @@ impl JetStream {
             }
             return Ok(Err(err));
         }
-        // Online first, then the most available, then the fewest streams (an insertion sort keeps the shuffled
-        // order among equals).
+        // Online first, then (a replicated stream: balancing those matters more) the fewest replicated assets, then
+        // the most available, then the fewest streams (an insertion sort keeps the shuffled order among equals).
+        let replicated = cfg.replicas > 1;
         var sorted = Vector<PeerCandidate>.create();
         while (nodes.length > 0) {
             let c = nodes.remove(0);
             var at: usize = 0;
-            while (at < sorted.length && !plBefore(borrow c, borrow sorted[at])) {
+            while (at < sorted.length && !plBefore(borrow c, borrow sorted[at], replicated)) {
                 at += 1;
             }
             sorted.insert(at, c)?;
@@ -595,9 +627,12 @@ impl JetStream {
 }
 
 /// Whether `a` sorts before `b`: online (rank) first, then the most available, then the fewest streams.
-fn plBefore(a: borrow PeerCandidate, b: borrow PeerCandidate) -> bool {
+fn plBefore(a: borrow PeerCandidate, b: borrow PeerCandidate, replicated: bool) -> bool {
     if (a.off != b.off) {
         return !a.off;
+    }
+    if (replicated && a.ha != b.ha) {
+        return a.ha < b.ha;
     }
     if (a.avail != b.avail) {
         return a.avail > b.avail;

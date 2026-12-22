@@ -30,6 +30,7 @@ jetstream {
     max_request_batch: 500
     default_max_consumers: 2000
     duplicate_window: "1m"
+    max_ha_assets: 200
   }
 }
 ```
@@ -40,10 +41,32 @@ jetstream {
 | `max_request_batch` | The highest `max_batch` a pull consumer may have, and its default. A higher one is refused: `consumer max request batch exceeds server limit of 500` (400, 10125). |
 | `default_max_consumers` | How many consumers a stream may have when neither the stream nor the account sets a maximum. The default is 1000; `-1` is no limit. |
 | `duplicate_window` | The longest `duplicate_window` a stream may have, and the default when it is below two minutes. A longer one is refused: `duplicates window can not be larger then server limit of 1m0s` (500, 10052). |
+| `max_ha_assets` | In a cluster, how many replicated streams and consumers (more than one replica) each server may hold. Streams and consumers of one replica are not counted. See below. |
 
 Streams and consumers keep the values they were created with. A configuration reload may change the block (`Reloaded: JetStream limits`); the new limits apply to what is created or updated afterwards. `/jsz` and `/varz` show the block as `limits`.
 
-`max_ha_assets` and the `batch` limits are refused at start-up: `jetstream limits 'max_ha_assets' is not supported yet`.
+The `batch` limits are refused at start-up: `jetstream limits 'batch' is not supported yet`.
+
+### max_ha_assets
+
+Each replicated stream and each replicated consumer runs a Raft group on every server that holds it. `max_ha_assets`
+bounds how many of them a server takes, as in nats-server. The meta leader keeps the count for every server, and it is
+the meta leader's setting that counts, so give every server the same one.
+
+- A new replicated stream is placed only on servers with room for it. When too few have room, the request fails:
+  `no suitable peers for placement, miscellaneous issue` (400, 10005).
+- A new replicated consumer needs room on each of its servers, and so does a consumer scaled up, on the servers it is
+  added to. Without room the request fails: `insufficient resources` (503, 10023).
+- A stream scaled up from one replica needs room, on the server it is on, for itself and for each of its consumers that
+  would become replicated; the servers it is added to need the same. Without room: `insufficient resources`, or the
+  placement error above.
+- A consumer of an interest or work queue stream always has its stream's replicas, and counts on the stream's servers.
+
+A refused request leaves a warning in the meta leader's log, such as `s2 (HA Asset Count: 200) exceeds max ha asset
+limit for consumer orders placement on stream ORDERS`. A deleted stream or consumer, or one scaled down to one replica,
+frees its place at once. Lowering the limit does not move what is already placed.
+
+Replicated streams are placed on the servers with the fewest replicated assets first, with or without the limit.
 
 Remember that file streams are also held in memory in nats-ceesafe 1.0. `max_file_store` does not protect the server's memory. See [memory use of file streams](/guide/jetstream/enabling#memory-use-of-file-streams).
 
