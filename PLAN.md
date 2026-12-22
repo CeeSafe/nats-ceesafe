@@ -6785,6 +6785,29 @@ and requests sent at once; 27 comparisons in each layout, 81 in all, the same.
 the alloc sweep with 0 failures in 31,813 runs; the conformance suites differing 0. No conformance case: the suites run
 one server. On macOS.
 
+### Step 103: requests that take no body (2026-12-22)
+
+Found in step 102: nats-server refuses a body on `STREAM.DELETE`, `CONSUMER.INFO` and `CONSUMER.DELETE`
+(`!isEmptyRequest(msg)`: 400, 10038 `expected an empty request payload`); this server ignored the body and carried the
+request out. The released 1.0.x does the same.
+
+- **The three requests** now refuse a body, single server and cluster, where nats-server checks it: a consumer info
+  before anything else (before the account's JetStream, the stream and the consumer; in a cluster by whichever server
+  the request reaches, not only a leader), the two deletes after `JetStream not enabled for account` and before the
+  stream is looked up. A refused delete deletes nothing.
+- **`jsEmptyRequest`** is now isEmptyRequest exactly: no bytes, or a JSON object without members (`{}`, ` { } `). White
+  space alone is a body, which it was not; so are `null`, `[]`, other JSON and what does not parse. The requests that
+  need a body (peer removal, message get and delete, snapshot, restore) use the same test.
+
+Checked: `tools/release/emptybody.py`, against nats-server, a single server and clusters of three (all nats-ceesafe and
+mixed both ways): 14 bodies on the three requests, for what exists and what does not, deletes that must and must not
+happen, an account without JetStream, and how many answers a cluster gives; 47 comparisons in each, 188 in all, the
+same (the build before this step: 64 of 94 different).
+`haassets.py` 81, `uniquetag.py` 45, `updates.py` 341, `pedantic.py` 371 and `srvlimits.py` 257, all the same;
+`starttime.py` 61, `cpause.py` 97, `prio.py` 70, `creset.py` 75, `pullgone.py` 101, all the same; `leadermove.py` 0
+different; `refuse.py` 54 of 54; kvcheck R3 differing 0. 368 unit tests, the alloc sweep with 0 failures in 31,823
+runs; the conformance suites differing 0, with a new case, "js: requests that take no body" (49 cases in js). On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
