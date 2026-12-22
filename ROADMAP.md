@@ -1,6 +1,6 @@
 # Roadmap: what is left for parity with nats-server
 
-Written 2026-12-22, after step 104 of [PLAN.md](PLAN.md) (`main` at 2bce754; the last release is 1.0.8). It orders
+Written 2026-12-22, after step 104 of [PLAN.md](PLAN.md) (`main` at 2bce754; the last release was 1.0.8). It orders
 the remaining work. PLAN.md stays the record of each step and what was run to check it;
 [not-supported.md](site/reference/not-supported.md) stays the user's list of gaps.
 
@@ -23,7 +23,7 @@ on. So there are two targets: the gaps against the pinned commit (R1 to R6), and
 
 | Milestone | Holds | Release |
 |---|---|---|
-| R1 | Safety, and options that are accepted but do nothing | 1.0.9 for the fixes 1.0.x needs, then 1.1.0 from `main` |
+| R1 | Safety, and options that are accepted but do nothing | 1.0.9 (R1.1), then 1.1.0 from `main` |
 | R2 | The JetStream features that are still refused | 1.2.0 |
 | R3 | Clustered JetStream: the rest | 1.3.0 |
 | R4 | Security: resolvers, TLS, OCSP | 1.4.0 |
@@ -40,7 +40,7 @@ Done when no accepted option is without its effect unless the start says so, and
 
 | # | Work | Why now | Size |
 |---|---|---|---|
-| R1.1 | Claims updates: nats-server's later ordering rules (`cd876be`, `e9da75b`), for the full and MEMORY resolvers | A fix nats-server made after the pinned commit. Also for 1.0.9 | S |
+| R1.1 | **Done** (step 105, and 1.0.9): claims updates follow nats-server's later rules (`cd876be`, `e9da75b`, `5385374`) for the full and MEMORY resolvers | A fix nats-server made after the pinned commit | S |
 | R1.2 | `sync` and `sync_interval`: sync file stores, their directories, Raft logs, and the term and vote. Every 2 minutes by default, on each write with `always` | They are accepted with no effect, and nothing in `nats_core` syncs a file explicitly. nats-server syncs in the background by default. Until it is done, refuse `sync: always` | M |
 | R1.3 | The gaps no document names (below): carry out the simple ones, list the others | The documents are what users decide by | S |
 | R1.4 | MQTT: a user's `subscribe` deny list applied to deliveries and to retained messages | A permission that is not enforced | S |
@@ -139,7 +139,7 @@ starting.
 
 | # | Work | Size |
 |---|---|---|
-| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Done as a list in PLAN.md | S |
+| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Done as a list in PLAN.md. Read nats-server's security advisories with them | S |
 | R7.2 | The fixes that apply, each with a case that shows it | M |
 | R7.3 | `feature_flags` (`js_ack_fc_v2`, `js_api_reply_v2`, `js_snapshot_sources`), which matter when servers of different versions share a cluster | M |
 | R7.4 | Post-quantum authentication (ML-DSA and X-Wing nkeys and JWTs, `allowed_algorithms`), new after the pinned commit. ceetls has neither ML-DSA nor ML-KEM | L |

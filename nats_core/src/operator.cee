@@ -1875,8 +1875,52 @@ fn countFiles(dir: StringView) -> u64 {
     return n;
 }
 
-/// DirJWTStore.save: the JWT stored (unless a tombstone covers it), whether that changed the store, or why not.
-fn saveClaim(dir: StringView, key: StringView, text: StringView, limit: i64) -> Result<bool, String> {
+/// Whether an account's JWT is one a trusted key signed, without blocking issues, whatever its times
+/// (verifyAccountClaimsForStore). One that needs what this server does not have still counts.
+fn claimStands(text: StringView, trusted: borrow Vector<String>) -> bool {
+    let claim = match (decodeJwt(text.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return false; }
+    };
+    if (claim.kind.view() != "account" || !holdsKey(trusted, claim.issuer.view())) {
+        return false;
+    }
+    return match (claim.claims.get("nats")) {
+        Some(n) => match (accountJwtValid(claim.subject.view(), n)) {
+            Ok(valid) => valid,
+            Err(e) => e.text() != "invalid account JWT",
+        },
+        null => false,
+    };
+}
+
+fn holdsKey(keys: borrow Vector<String>, key: StringView) -> bool {
+    for (k in 0..keys.length) {
+        if (keys[k].view() == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// errJWTOlderThanStored: a claims update with a JWT issued before the one it would replace, which would bring back
+/// the signing keys and drop the revocations of its time. One issued in the same second is taken, and so is any when
+/// the one there does not stand under the operator's keys of now.
+const JWT_OLDER: StringView = "jwt is older than the stored jwt, it must be re-issued";
+
+fn olderThan(text: StringView, stored: StringView, trusted: borrow Vector<String>) -> bool =>
+    decodeUnverified(stored.bytes()).issuedAt > decodeUnverified(text.bytes()).issuedAt &&
+        claimStands(stored, trusted);
+
+/// DirJWTStore.saveUpdate: the JWT stored (unless the one there was issued later or a tombstone covers it), whether
+/// that changed the store, or why not.
+fn saveClaim(
+    dir: StringView,
+    key: StringView,
+    text: StringView,
+    limit: i64,
+    trusted: borrow Vector<String>,
+) -> Result<bool, String> {
     if (key.length() < 2 || anyKeyBytes(key.bytes()).isNull()) {
         return Err(ownText("invalid public key"));
     }
@@ -1884,12 +1928,21 @@ fn saveClaim(dir: StringView, key: StringView, text: StringView, limit: i64) -> 
         Ok(p) => p,
         Err(_) => { return Err(ownText("out of memory")); }
     };
+    let stored = readFileText(path.view());
+    match (borrow stored) {
+        Some(bytes) => {
+            if (olderThan(text, StringView.fromUtf8(bytes.view()) ?? "", trusted)) {
+                return Err(ownText(JWT_OLDER));
+            }
+        }
+        null => {}
+    }
     var tomb = ownText(path.view());
     let _ = tomb.append(".deleted");
     if (coveredByTombstone(tomb.view(), decodeUnverified(text.bytes()).issuedAt)) {
         return Err(ownText("jwt was deleted, it must be re-issued"));
     }
-    match (readFileText(path.view())) {
+    match (borrow stored) {
         Some(bytes) => {
             if (bytes.view() == text.bytes()) {
                 return Ok(false);
@@ -1982,6 +2035,11 @@ public fn applyClaim(
     };
     let strict = trust.strict;
     let operatorKey = ownText(trust.key.view());
+    // The keys that may sign an account (isTrustedIssuer).
+    var trusted = Vector<String>.create();
+    for (k in 0..trust.trusted.length) {
+        let _ = trusted.push(ownText(trust.trusted[k].view()));
+    }
     if (kind == CLAIMS_DELETE) {
         return applyDelete(options, body);
     }
@@ -2006,6 +2064,14 @@ public fn applyClaim(
     let account = ownText(claim.subject.view());
     if (kind == CLAIMS_UPDATE_ANY && claim.issuer.view() == operatorKey.view() && strict) {
         return outcome(account.view(), "jwt update resulted in error", "operator requires issuer to be a signing key");
+    }
+    // The operator's own key, when only its signing keys may sign, has an error of its own below.
+    if (!holdsKey(borrow trusted, claim.issuer.view()) && !(strict && claim.issuer.view() == operatorKey.view())) {
+        return outcome(
+            if (kind == CLAIMS_UPDATE) "n/a" else account.view(),
+            "jwt update resulted in error",
+            "account JWT issuer is not trusted",
+        );
     }
     // claimValidate: the blocking issues, without the times.
     let nats = match (claim.claims.get("nats")) {
@@ -2051,42 +2117,9 @@ public fn applyClaim(
             );
         }
     }
-    // The JWT it replaces, kept in force when the new one's issuer is not trusted.
-    var old: String? = null;
-    for (s in 0..options.storedKeys.length) {
-        if (options.storedKeys[s].view() == account.view()) {
-            old = ownText(options.storedJwts[s].view());
-        }
-    }
-    var trusted = false;
-    match (borrow options.auth.operator) {
-        Some(t) => {
-            for (k in 0..t.trusted.length) {
-                trusted = trusted || claim.issuer.view() == t.trusted[k].view();
-            }
-        }
-        null => {}
-    }
-    match (saveClaim(dir.view(), account.view(), body, options.resolverLimit)) {
+    match (saveClaim(dir.view(), account.view(), body, options.resolverLimit, borrow trusted)) {
         Ok(changed) => {
             var done = outcome(account.view(), "jwt updated", null);
-            if (changed && !trusted && old.isSome()) {
-                // The store's change callback: updateAccountClaimsWithRefresh fails, and the account keeps the
-                // claims it had; the store keeps the new JWT.
-                var note = ownText("[ERR] DirResolver - Update for account \"");
-                let _ = note.append(account.view());
-                let _ = note.append("\" resulted in error account validation failed\n");
-                done.note = note;
-                var keys = Vector<String>.create();
-                var jwts = Vector<String>.create();
-                let _ = keys.push(ownText(account.view()));
-                let _ = jwts.push(old ?? String.create());
-                match (rebuildJwtAccountsKeeping(mut options, borrow keys, borrow jwts)) {
-                    Ok() => {}
-                    Err(e) => { return outcome(account.view(), "jwt update resulted in error", e.text()); }
-                }
-                return done;
-            }
             if (changed) {
                 match (rebuildJwtAccounts(mut options)) {
                     Ok() => { let _ = done.changed.push(ownText(account.view())); }
@@ -2154,15 +2187,16 @@ fn applyMemoryClaim(
         return same;
     }
     // verifyAccountClaims: a trusted issuer, and no blocking issues, the times among them.
-    var trusted = false;
+    var keys = Vector<String>.create();
     match (borrow options.auth.operator) {
         Some(t) => {
             for (k in 0..t.trusted.length) {
-                trusted = trusted || claim.issuer.view() == t.trusted[k].view();
+                let _ = keys.push(ownText(t.trusted[k].view()));
             }
         }
         null => {}
     }
+    let trusted = holdsKey(borrow keys, claim.issuer.view());
     let nats = claim.claims.get("nats");
     let valid = match (nats) {
         Some(n) => match (accountJwtValid(pubKey.view(), n)) {
@@ -2180,6 +2214,9 @@ fn applyMemoryClaim(
     };
     if (!trusted || !valid || !jwtTimesValid(borrow claim, nowSeconds())) {
         return outcome(pubKey.view(), "jwt update resulted in error", "account validation failed");
+    }
+    if (olderThan(body, options.preloadJwts[index].view(), borrow keys)) {
+        return outcome(pubKey.view(), "jwt update resulted in error", JWT_OLDER);
     }
     let before = ownText(options.preloadJwts[index].view());
     options.preloadJwts[index] = ownText(body);

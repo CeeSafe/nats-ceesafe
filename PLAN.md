@@ -6894,6 +6894,35 @@ all the same; `starttime.py` 61, `cpause.py` 97, `prio.py` 70, `creset.py` 75, `
 (10 new, in `atomic_batch_tests.cee`), the alloc sweep with 0 failures in 32,386 runs; the conformance suites differing
 0, with a new case, "js: atomic batch publish (allow_atomic)" (50 cases in js). On macOS.
 
+### Step 105: older account JWTs in claims updates (2026-12-22)
+
+ROADMAP.md, R1.1. A fix nats-server made after the commit this port follows (`cd876be`, `e9da75b`; the trusted issuer in
+`5385374`), and a security fix here: a client of the system account could put an old JWT of an account back.
+
+- **A JWT issued before the stored one** is refused by the full resolver's update requests, on all three subjects:
+  `jwt is older than the stored jwt, it must be re-issued` (saveUpdate, in `saveClaim`). One issued in the same second is
+  taken, as there is no order between the two. An older one is also taken when the stored JWT does not stand any more
+  (`claimStands`: it does not decode, no trusted key signed it, or it has blocking issues; its times do not count, so an
+  expired JWT still keeps an older one out).
+- **A JWT no trusted operator key signed** is refused before it is stored: `account JWT issuer is not trusted`. Without
+  this, the first rule could be passed by: such a JWT, stored first, does not stand, and the old JWT then replaces it. The
+  account is `n/a` in the answer on the subjects that name the account, as in nats-server.
+- **The MEMORY resolver** refuses an older JWT with the same text, once its other checks have passed.
+- **Not taken over:** the rest of `e9da75b` orders updates of one account that overlap; here they are applied one at a
+  time. The MEMORY resolver's text for another issuer stays the followed commit's (`account validation failed`), where
+  nats-server's `main` now says `jwt: unknown issuer: jwt: issuer public key required`.
+- The conformance case "updates: an older JWT replaces a newer one" had two JWTs of the same second; it is now called
+  "updates: another JWT issued in the same second".
+
+Checked: `tools/release/claimsage.py`, 24 cases, each on a server of its own: revocations, a removed signing key and
+another issuer's JWT, each followed by the JWT before it, on the three subjects and after a restart; the same second, an
+expired JWT, an operator's signing key, a delete, connected clients; and five cases with the MEMORY resolver. Against
+nats-server's `main` of 2026-12-22 (`06bd4ba`): one case differs, the MEMORY resolver's text above. The followed commit
+differs from that `main` in 19 and 1.0.8 in 21, letting the revoked user log in again. `memupd.py`: the same but for the
+differences known from step 85, and with the full resolver the refused issuer.
+`leafrevoke.py`: client and leaf node closed. 380 unit tests (2 new), the alloc sweep with 0 failures in 32,768 runs, the
+conformance suites differing 0. On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
