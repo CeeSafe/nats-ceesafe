@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.8](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.8) | 2026-12-22 | Fix: after an update of a consumer's filters, its pending messages are counted again, an interest stream drops the messages no consumer wants, and a work queue refuses overlapping filters. Nothing else changes from 1.0.7. | `vkuttyp/nats-ceesafe:1.0.8` |
 | [1.0.7](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.7) | 2026-12-21 | Fix: a push consumer whose deliver subject is updated goes on delivering, to the new one. Nothing else changes from 1.0.6. | `vkuttyp/nats-ceesafe:1.0.7` |
 | [1.0.6](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.6) | 2026-12-21 | Fix: a pull request whose client has gone takes no more messages, and JetStream works in a cluster whose list of gateways names the cluster itself. Nothing else changes from 1.0.5. | `vkuttyp/nats-ceesafe:1.0.6` |
 | [1.0.5](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.5) | 2026-12-21 | Fix: creating a replicated stream or consumer no longer sometimes takes over four seconds. Nothing else changes from 1.0.4. | `vkuttyp/nats-ceesafe:1.0.5` |
@@ -26,6 +27,14 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.8: consumers whose filters are updated
+
+In 1.0.7 and earlier, an update that changed a consumer's `filter_subject` or `filter_subjects` was accepted and the
+consumer delivered the messages of its new filters, but its `num_pending` stayed the old filters' count until it had read
+to the stream's end, an interest stream kept the messages no consumer wanted any more, and on a single server a work
+queue took filters that overlap another consumer's. Now the count is taken again, those messages go, and the overlap is
+refused, as in nats-server. See the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.8).
 
 ## 1.0.7: push consumers whose deliver subject is updated
 

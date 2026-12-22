@@ -48,7 +48,7 @@ results compared. [How it is checked](/reference/how-it-is-checked) describes th
 
 ## Status
 
-Version 1.0.0 was released on 2026-12-10, and 1.0.1, a security fix, and 1.0.2, a fix for connections the server closes, on 2026-12-16. 1.0.3, a security fix, followed on 2026-12-17, and 1.0.4, a fix for replicated consumers, 1.0.5, a fix for slow creation of replicated streams and consumers, 1.0.6, a fix for pull requests whose client has gone and for JetStream clusters with gateways, and 1.0.7, a fix for push consumers whose deliver subject is updated, on 2026-12-21. It serves core NATS, accounts and JWTs, TLS, clusters, gateways, leaf
+Version 1.0.0 was released on 2026-12-10, and 1.0.1, a security fix, and 1.0.2, a fix for connections the server closes, on 2026-12-16. 1.0.3, a security fix, followed on 2026-12-17, and 1.0.4, a fix for replicated consumers, 1.0.5, a fix for slow creation of replicated streams and consumers, 1.0.6, a fix for pull requests whose client has gone and for JetStream clusters with gateways, and 1.0.7, a fix for push consumers whose deliver subject is updated, on 2026-12-21. 1.0.8, a fix for consumers whose filters are updated, followed on 2026-12-22. It serves core NATS, accounts and JWTs, TLS, clusters, gateways, leaf
 nodes, JetStream on one server and in clusters, key-value and object stores, MQTT and WebSocket. Clustered JetStream
 is marked experimental. [Releases](/reference/releases) lists every version, and
 [Not supported yet](/reference/not-supported) lists what is refused.

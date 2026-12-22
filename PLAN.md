@@ -6611,6 +6611,18 @@ conformance suites differ in 0, but `user: good credentials, verbose` differed i
 nats-server's `+OK` after a bcrypt password came later than the suite waits (1f7108f, which waits longer, is on main
 only). The arm64 image was not run.
 
+**1.0.8 (2026-12-22).** Step 98's filters part, alone, on 1.0.7 (branch `release-1.0.8`, 5339b6d, ceesafec v0.95.66): the
+count of pending messages, an interest stream's cleanup and a work queue's overlap after an update of a consumer's
+filters. A change of the deliver group or of the replicas stays refused there, cleanly (10012), and a deliver subject
+someone listens on can still be left. `updates.py`, its filter and retention cases: 12 on one server and 25 in each
+cluster (all nats-ceesafe, and mixed both ways) as nats-server, on macOS and with the published linux/amd64 image's
+binary, and as containers for one server and the unmixed cluster; 1.0.7 differs in 21 of the 37. Its other cases differ
+where they did in 1.0.7 (one server, unmixed cluster). `pushmove.py` as 1.0.7, `leadermove.py` 0 different, `pullgone.py`
+94 same with 404 for 408 left, on both systems. 229 unit tests, plain and with the alloc sweep, and the conformance
+suites with 0 differing, on macOS and Linux (CI); kvcheck R3, 277 lines, differing 0, on macOS. The probes are run two at
+a time at most: five jobs at once made the replicated filter cases fail (repeated publishes after slow answers). The
+arm64 image was not run.
+
 ### Step 98: updates of a consumer (2026-12-21)
 
 What an update of a consumer did differently from nats-server (`updateConfig`, `checkNewConsumerConfig`), listed in
