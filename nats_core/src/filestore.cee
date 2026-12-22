@@ -149,8 +149,9 @@ fn fsJoin(dir: StringView, name: StringView) -> Result<String, DiskError> {
     return Ok(out);
 }
 
-/// A directory and its parents (os.MkdirAll).
-fn fsMakeDirs(path: StringView) -> Result<void, DiskError> {
+/// A directory and its parents (os.MkdirAll); the directory each new one is in is marked, as its entry is not on the
+/// disk yet (mkdirAllWithOptionalSync).
+fn fsMakeDirs(path: StringView, marks: borrow mut Vector<String>) -> Result<void, DiskError> {
     var at = String.create();
     var first = true;
     for (part in path.split("/")) {
@@ -168,7 +169,7 @@ fn fsMakeDirs(path: StringView) -> Result<void, DiskError> {
             Ok(Some(_)) => {}
             _ => {
                 match (Directory.create(at.view())) {
-                    Ok() => {}
+                    Ok() => { fsMark(marks, fsParent(at.view()))?; }
                     Err(_) => {
                         // Made meanwhile, or a real failure: the next step tells.
                         match (File.kind(at.view())) {
@@ -210,28 +211,58 @@ public fn fsRemoveAll(path: StringView) -> Result<void, DiskError> {
     }
 }
 
-fn fsWriteFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
+fn fsWriteFile(path: StringView, bytes: Slice<u8>, sync: bool) -> Result<void, DiskError> {
     var f = match (File.create(path)) {
         Ok(f) => f,
         Err(_) => { return Err(DiskError.Io); }
     };
-    return match (f.write(bytes)) {
-        Ok() => Ok(),
-        Err(_) => Err(DiskError.Io),
-    };
+    fsIo(f.write(bytes))?;
+    return if (sync) fsIo(f.syncAll()) else Ok();
 }
 
-/// A file replaced whole: written aside, renamed over it.
-fn fsReplaceFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
-    var tmp = String.create();
-    if (!tmp.append(path).isOk() || !tmp.append(".tmp").isOk()) {
+/// A file replaced whole: written aside, renamed over it (writeAtomically). With `sync` its bytes are on the disk
+/// before the rename and the rename before this returns.
+fn fsReplaceFile(path: StringView, bytes: Slice<u8>, sync: bool) -> Result<void, DiskError> {
+    let tmp = fsAside(path)?;
+    fsWriteFile(tmp.view(), bytes, sync)?;
+    return fsRename(tmp.view(), path, sync);
+}
+
+/// `path`.tmp, where a file is written before it takes its place.
+fn fsAside(path: StringView) -> Result<String, DiskError> {
+    var tmp = fsCopyText(path)?;
+    if (!tmp.append(".tmp").isOk()) {
         return Err(DiskError.NoMemory);
     }
-    fsWriteFile(tmp.view(), bytes)?;
-    return match (File.rename(tmp.view(), path)) {
-        Ok() => Ok(),
-        Err(_) => Err(DiskError.Io),
-    };
+    return Ok(tmp);
+}
+
+fn fsRename(from: StringView, to: StringView, sync: bool) -> Result<void, DiskError> {
+    fsIo(File.rename(from, to))?;
+    return if (sync) fsIo(Directory.sync(fsParent(to))) else Ok();
+}
+
+/// writeStreamMeta: meta.inf aside, meta.sum, then meta.inf in its place, so a crash leaves a pair that
+/// nats-server's recoverStagedMeta takes too.
+fn fsWriteMeta(
+    dir: StringView,
+    meta: Slice<u8>,
+    sum: Slice<u8>,
+    sync: bool,
+    marks: borrow mut Vector<String>,
+) -> Result<void, DiskError> {
+    let inf = fsJoin(dir, "meta.inf")?;
+    let sumPath = fsJoin(dir, "meta.sum")?;
+    let tmp = fsAside(inf.view())?;
+    fsReplaceFile(tmp.view(), meta, sync)?;
+    fsReplaceFile(sumPath.view(), sum, sync)?;
+    fsRename(tmp.view(), inf.view(), sync)?;
+    if (!sync) {
+        fsMark(marks, inf.view())?;
+        fsMark(marks, sumPath.view())?;
+        fsMark(marks, dir)?;
+    }
+    return Ok();
 }
 
 /// Text copied, its allocation failing as an error: a stream's name keys its records' hashes and its directory is
@@ -250,10 +281,8 @@ fn fsTruncate(path: StringView, length: u64) -> Result<void, DiskError> {
         Ok(f) => f,
         Err(_) => { return Err(DiskError.Io); }
     };
-    return match (f.setLength(length)) {
-        Ok() => Ok(),
-        Err(_) => Err(DiskError.Io),
-    };
+    fsIo(f.setLength(length))?;
+    return fsIo(f.syncAll());
 }
 
 /// A block or key file's number ("12.blk": 12), for the suffix given.
@@ -340,6 +369,8 @@ fn fsFinishRewrite(msgs: StringView) -> Result<void, DiskError> {
         }
     }
     if (found) {
+        // The new names on the disk before the marker goes: else a power cut could leave old and new blocks mixed.
+        fsIo(Directory.sync(msgs))?;
         match (File.remove(marker.view())) {
             Ok() => {}
             Err(_) => { return Err(DiskError.Io); }
@@ -516,14 +547,18 @@ public enum DiskOp {
     RemoveDir(String),
     /// A directory made, with its parents.
     CreateDir(String),
-    /// A file written whole (a consumer's o.dat).
-    WriteFile(String, Vector<u8>),
+    /// A file written whole (a consumer's o.dat), and how it reaches the disk.
+    WriteFile(String, Vector<u8>, Durable),
     /// A finished block compressed in place (written aside and renamed), its key when encrypted.
     CompressBlock(String, StoreKey?),
 }
 
-/// The operations, in order; the first failure ends them.
-public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
+/// The operations, in order; the first failure ends them. With `always` (`sync: always`) all they wrote is on the
+/// disk when this returns; else the files and directories written and not synced are returned, for the background
+/// sync. What is replaced as a whole is synced before it takes the old one's place either way, as those bytes may
+/// be the only copy of messages synced long ago.
+public fn runDiskOps(ops: borrow Vector<DiskOp>, always: bool) -> Result<Vector<String>, DiskError> {
+    var marks = Vector<String>.create();
     // Appends to one block that follow each other are written together: one open and one write for a batch of
     // messages.
     var joined: usize = 0;
@@ -535,20 +570,16 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
             DiskOp.CreateStream(dir, msgs, meta, sum) => {
                 let _ = fsRemoveAll(dir.view());
                 let obs = fsJoin(dir.view(), "obs")?;
-                fsMakeDirs(msgs.view())?;
-                fsMakeDirs(obs.view())?;
-                let inf = fsJoin(dir.view(), "meta.inf")?;
-                let sumPath = fsJoin(dir.view(), "meta.sum")?;
-                fsWriteFile(inf.view(), meta.view())?;
-                fsWriteFile(sumPath.view(), sum.view())?;
+                fsMakeDirs(msgs.view(), mut marks)?;
+                fsMakeDirs(obs.view(), mut marks)?;
+                fsWriteMeta(dir.view(), meta.view(), sum.view(), always, mut marks)?;
                 let first = fsJoin(msgs.view(), "1.blk")?;
-                fsWriteFile(first.view(), "".bytes())?;
+                fsWriteFile(first.view(), "".bytes(), false)?;
+                fsMark(mut marks, first.view())?;
+                fsMark(mut marks, msgs.view())?;
             }
             DiskOp.WriteMeta(dir, meta, sum) => {
-                let inf = fsJoin(dir.view(), "meta.inf")?;
-                let sumPath = fsJoin(dir.view(), "meta.sum")?;
-                fsWriteFile(inf.view(), meta.view())?;
-                fsWriteFile(sumPath.view(), sum.view())?;
+                fsWriteMeta(dir.view(), meta.view(), sum.view(), always, mut marks)?;
             }
             DiskOp.Append(path, bytes) => {
                 var more = Vector<u8>.create();
@@ -570,14 +601,17 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     }
                     joined += 1;
                 }
+                // A new block's name has to reach the disk as well.
+                match (File.kind(path.view())) {
+                    Ok(Some(_)) => {}
+                    _ => { fsMark(mut marks, fsParent(path.view()))?; }
+                }
                 var f = match (File.openAppend(path.view())) {
                     Ok(f) => f,
                     Err(_) => { return Err(DiskError.Io); }
                 };
-                match (f.write(if (more.length > 0) more.view() else bytes.view())) {
-                    Ok() => {}
-                    Err(_) => { return Err(DiskError.Io); }
-                }
+                fsIo(f.write(if (more.length > 0) more.view() else bytes.view()))?;
+                fsMark(mut marks, path.view())?;
             }
             DiskOp.Rewrite(msgs, blocks, keys) => {
                 // Written aside, then the marker (every new file whole), then renamed into place and the old ones
@@ -585,11 +619,11 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                 // the new ones (fsFinishRewrite).
                 for (b in 0..blocks.length) {
                     let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".blk.tmp")?;
-                    fsWriteFile(tmp.view(), blocks[b].view())?;
+                    fsWriteFile(tmp.view(), blocks[b].view(), true)?;
                 }
                 for (b in 0..keys.length) {
                     let tmp = fsBlockName(msgs.view(), truncate<u32>(b + 1), ".key.tmp")?;
-                    fsWriteFile(tmp.view(), keys[b].view())?;
+                    fsWriteFile(tmp.view(), keys[b].view(), true)?;
                 }
                 var counts = Vector<u8>.create();
                 let ok = appendDecimal(mut counts, blocks.length as u64).isOk() && counts.push(32u8).isOk() &&
@@ -598,8 +632,11 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     return Err(DiskError.NoMemory);
                 }
                 let marker = fsJoin(msgs.view(), FS_REWRITE)?;
-                fsWriteFile(marker.view(), counts.view())?;
+                fsIo(Directory.sync(msgs.view()))?;
+                fsWriteFile(marker.view(), counts.view(), true)?;
+                fsIo(Directory.sync(msgs.view()))?;
                 fsFinishRewrite(msgs.view())?;
+                fsMark(mut marks, msgs.view())?;
             }
             DiskOp.WriteAt(path, offset, bytes0, key) => {
                 // A compressed block is decompressed, changed and compressed again (atomicOverwriteFile); an
@@ -627,7 +664,7 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                         Some(k) => { k.xor(0, packed.viewMut()); }
                         null => {}
                     }
-                    fsReplaceFile(path.view(), packed.view())?;
+                    fsReplaceFile(path.view(), packed.view(), true)?;
                     continue;
                 }
                 match (key) {
@@ -638,13 +675,15 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     Ok(f) => f,
                     Err(_) => { return Err(DiskError.Io); }
                 };
-                match (f.writeAt(bytes.view(), *offset)) {
-                    Ok() => {}
-                    Err(_) => { return Err(DiskError.Io); }
-                }
+                fsIo(f.writeAt(bytes.view(), *offset))?;
+                fsMark(mut marks, path.view())?;
             }
-            DiskOp.RemoveDir(dir) => { fsRemoveAll(dir.view())?; }
-            DiskOp.CreateDir(dir) => { fsMakeDirs(dir.view())?; }
+            DiskOp.RemoveDir(dir) => {
+                fsRemoveAll(dir.view())?;
+                // Its name gone from the disk too, or a power cut would bring back a block whose messages are removed.
+                fsMark(mut marks, fsParent(dir.view()))?;
+            }
+            DiskOp.CreateDir(dir) => { fsMakeDirs(dir.view(), mut marks)?; }
             DiskOp.CompressBlock(path, key) => {
                 // Compressed, then encrypted (the encryption covers the compression's metadata).
                 var current = fsReadFile(path.view())?;
@@ -658,13 +697,41 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                         Some(k) => { k.xor(0, packed.viewMut()); }
                         null => {}
                     }
-                    fsReplaceFile(path.view(), packed.view())?;
+                    fsReplaceFile(path.view(), packed.view(), true)?;
                 }
             }
-            DiskOp.WriteFile(path, bytes) => { fsWriteFile(path.view(), bytes.view())?; }
+            DiskOp.WriteFile(path, bytes, durable) => {
+                match (durable) {
+                    Durable.Always => { fsReplaceFile(path.view(), bytes.view(), true)?; }
+                    Durable.Marked => {
+                        fsReplaceFile(path.view(), bytes.view(), always)?;
+                        if (!always) {
+                            fsMark(mut marks, path.view())?;
+                            fsMark(mut marks, fsParent(path.view()))?;
+                        }
+                    }
+                    Durable.AsSet => { fsReplaceFile(path.view(), bytes.view(), always)?; }
+                    Durable.InPlace => { fsWriteFile(path.view(), bytes.view(), false)?; }
+                }
+            }
         }
     }
-    return Ok();
+    if (!always) {
+        return Ok(marks);
+    }
+    // Each file once, however many writes it took: a batch of messages costs one sync per block.
+    var done = HashMap<String, bool>.create();
+    while (marks.length > 0) {
+        let p = marks.pop() ?? { break; };
+        if (done.get(borrow p).isSome()) {
+            continue;
+        }
+        fsSyncPath(p.view())?;
+        if (!done.put(p, true).isOk()) {
+            return Err(DiskError.NoMemory);
+        }
+    }
+    return Ok(marks);
 }
 
 /// A stream's directory on disk and its block being written: what to write is queued as DiskOps.
@@ -771,7 +838,7 @@ impl StreamDisk {
         match (keyFile) {
             Some(k) => {
                 let path = fsJoin(dir, "meta.key")?;
-                if (!ops.push(DiskOp.WriteFile(path, k)).isOk()) {
+                if (!ops.push(DiskOp.WriteFile(path, k, Durable.Marked)).isOk()) {
                     return Err(DiskError.NoMemory);
                 }
             }
@@ -828,7 +895,7 @@ impl StreamDisk {
         let msgs = fsJoin(this.dir.view(), "msgs")?;
         let path = fsBlockName(msgs.view(), block, ".key")?;
         var file = Vector<u8>.create();
-        let ok = file.extend(key.file.view()).isOk() && ops.push(DiskOp.WriteFile(path, file)).isOk() &&
+        let ok = file.extend(key.file.view()).isOk() && ops.push(DiskOp.WriteFile(path, file, Durable.Marked)).isOk() &&
             this.keys.put(block, key).isOk();
         if (!ok) {
             return Err(DiskError.NoMemory);
@@ -926,7 +993,7 @@ impl StreamDisk {
             match (this.newMetaKey()?) {
                 Some(k) => {
                     let path = fsJoin(this.dir.view(), "meta.key")?;
-                    if (!ops.push(DiskOp.WriteFile(path, k)).isOk()) {
+                    if (!ops.push(DiskOp.WriteFile(path, k, Durable.Marked)).isOk()) {
                         return Err(DiskError.NoMemory);
                     }
                 }

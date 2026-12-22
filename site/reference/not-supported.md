@@ -93,7 +93,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `jetstream { meta_compact, meta_compact_size, meta_compact_sync }` | Refused |
 | `jetstream { max_concurrent_io }` | Refused |
 | an account's `jetstream { cluster_traffic }` | Refused |
-| `jetstream { sync, sync_interval }` | `always` is refused. An interval is accepted with no effect: the server does not sync its files, so a power cut can lose what the operating system had not written yet |
 | `jetstream { strict }` | Accepted, no effect (strict mode is always on) |
 | a stream whose key files neither `key` nor `prev_key` opens | Not loaded; a `[WRN]` line at start names it (`stream "K" of account "$G" left out: ...`). Keep the old key until a rotation is complete |
 | `max_memory_store` default on macOS | 256 MiB, as the server cannot read the machine's memory size there. On Linux it is three quarters of the memory, as in nats-server. |

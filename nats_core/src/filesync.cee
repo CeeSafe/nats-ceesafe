@@ -1,0 +1,167 @@
+// Writing the store's files so that they survive a power cut (`jetstream { sync }`; filestore.go's SyncAlways and
+// syncBlocks). With `sync: always` runDiskOps syncs what it wrote before it returns, and the answers to a batch of
+// messages go only after it. Else it returns what it wrote, and a task beside JetStream's syncs that every
+// `sync_interval` (two minutes unless set).
+
+/// defaultSyncInterval, in nanoseconds.
+public const DEFAULT_SYNC_INTERVAL: u64 = 120000000000;
+
+/// How a file written whole reaches the disk.
+public enum Durable {
+    /// Synced before anything after it, whatever `sync` says (writeFileWithSync): a raft group's vote, peers and
+    /// snapshots, without which a server could vote twice in a term.
+    Always,
+    /// Synced with `sync: always`, else by the next background sync: a block's key.
+    Marked,
+    /// Synced with `sync: always`, else left to the system: a consumer's state.
+    AsSet,
+    /// Written over in place and never synced: a stream's or consumer's group's commit index, only a floor for the
+    /// replay.
+    InPlace,
+}
+
+fn fsIo(r: Result<void, IoError>) -> Result<void, DiskError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(DiskError.Io),
+};
+
+/// The directory a path is in.
+fn fsParent(path: StringView) -> StringView => match (path.lastIndexOf("/")) {
+    Some(at) => if (at == 0) "/" else path.slice(0, at),
+    null => ".",
+};
+
+/// A file or directory synced; one removed meanwhile needs none.
+fn fsSyncPath(path: StringView) -> Result<void, DiskError> {
+    return match (File.kind(path)) {
+        Ok(Some(PathKind.Directory)) => match (Directory.sync(path)) {
+            Ok() => Ok(),
+            Err(_) => fsGoneOr(path),
+        },
+        Ok(Some(_)) => {
+            var f = match (File.openReadWrite(path)) {
+                Ok(f) => f,
+                Err(_) => { return fsGoneOr(path); }
+            };
+            fsIo(f.syncAll())
+        }
+        Ok(null) => Ok(),
+        Err(_) => Err(DiskError.Io),
+    };
+}
+
+/// A path that could not be synced: no error when it is gone.
+fn fsGoneOr(path: StringView) -> Result<void, DiskError> => match (File.kind(path)) {
+    Ok(null) => Ok(),
+    _ => Err(DiskError.Io),
+};
+
+/// What a background sync was given, each path synced; the ones that could not be, returned.
+public fn fsSyncPaths(paths: borrow Vector<String>) -> Vector<String> {
+    var failed = Vector<String>.create();
+    for (p in paths.iter()) {
+        if (fsSyncPath(p.view()).isErr()) {
+            let _ = failed.push(copyText(p.view()));
+        }
+    }
+    return failed;
+}
+
+/// A directory with all it holds (a restored stream's).
+fn fsSyncTree(path: StringView) -> Result<void, DiskError> {
+    match (File.kind(path)) {
+        Ok(Some(PathKind.Directory)) => {
+            let names = match (Directory.list(path)) {
+                Ok(n) => n,
+                Err(_) => { return Err(DiskError.Io); }
+            };
+            for (n in names.iter()) {
+                let child = fsJoin(path, n.view())?;
+                fsSyncTree(child.view())?;
+            }
+        }
+        _ => {}
+    }
+    return fsSyncPath(path);
+}
+
+/// `path` noted as written and not synced yet.
+fn fsMark(marks: borrow mut Vector<String>, path: StringView) -> Result<void, DiskError> {
+    // Writes in a row are often to one file.
+    if (marks.length > 0 && marks[marks.length - 1].view() == path) {
+        return Ok();
+    }
+    if (!marks.push(fsCopyText(path)?).isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    return Ok();
+}
+
+impl JetStream {
+    public fn setSync(borrow mut this, always: bool, interval: u64) {
+        this.jsSyncAlways = always;
+        this.jsSyncInterval = interval;
+        // setSyncTimer: the first one between half the interval and all of it, so servers do not sync together.
+        let every = this.jsSyncEvery();
+        var b = [0u8; 8];
+        let _ = Random.fill(mut b[..]);
+        this.jsSyncAt = truncate<i64>(nowNs() + every / 2 + fsGet(b[..], 0, 8) % (every / 2 + 1));
+    }
+
+    /// The background sync's interval: 0 is nats-server's default.
+    fn jsSyncEvery(borrow this) -> u64 => if (this.jsSyncInterval == 0) DEFAULT_SYNC_INTERVAL
+        else this.jsSyncInterval;
+
+    /// The files written and not synced, kept for the next background sync, each once.
+    fn jsMark(borrow mut this, marks: Vector<String>) -> Result<void, AllocError> {
+        var given = marks;
+        while (given.length > 0) {
+            let p = given.pop() ?? { break; };
+            if (this.jsMarked.get(borrow p).isSome()) {
+                continue;
+            }
+            var again = String.create();
+            again.append(p.view())?;
+            this.jsMarked.put(again, true)?;
+            this.jsMarks.push(p)?;
+        }
+        return Ok();
+    }
+
+    /// When the next background sync is due (0: nothing to sync).
+    fn jsNextDiskSync(borrow this) -> i64 => if (this.jsMarks.length == 0) 0 else this.jsSyncAt;
+
+    /// syncBlocks: what was written since the last one given to the task that syncs, when it is time. Its channel
+    /// full means that task is behind: the paths wait for the next time.
+    fn jsDiskSync(borrow mut this, syncs: borrow Channel<Vector<String>>, now: i64) -> Result<void, AllocError> {
+        if (this.jsMarks.length == 0 || now < this.jsSyncAt) {
+            return Ok();
+        }
+        this.jsSyncAt = now + truncate<i64>(this.jsSyncEvery());
+        let marks = replace(mut this.jsMarks, Vector<String>.create());
+        this.jsMarked = HashMap<String, bool>.create();
+        return match (syncs.trySend(marks)) {
+            Ok() => Ok(),
+            Err(back) => this.jsMark(back),
+        };
+    }
+}
+
+/// The background sync's task: each list of files synced on a worker thread, beside JetStream's work, until the
+/// channel is closed.
+async fn diskSyncTask(syncs: borrow Channel<Vector<String>>, shared: borrow Arc<Shared>) {
+    loop {
+        let paths = match (await syncs.recvAsync()) {
+            Ok(Some(p)) => p,
+            _ => { return; }
+        };
+        let failed = await Async.blocking(() => fsSyncPaths(borrow paths));
+        for (p in failed.iter()) {
+            var line = String.create();
+            let _ = line.append("[ERR] JetStream could not sync ");
+            let _ = line.append(p.view());
+            let _ = line.append("\n");
+            await log(borrow shared.get().logger, line.view());
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// Tests of `jetstream { sync }` (filesync.cee): its settings, and what runDiskOps leaves to the background sync.
+// That a sync reaches the disk is not seen here: the probe release/syncprobe.py counts the system calls.
+
+fn syncOptions(value: StringView) -> Result<JetStreamOptions, String> {
+    var text = String.create();
+    text.append("jetstream { ")!;
+    text.append(value)!;
+    text.append(" }\n")!;
+    return match (optionsFromText(text.view())) {
+        Ok(o) => Ok(o.jetstream),
+        Err(e) => Err(e),
+    };
+}
+
+fn syncIs(value: StringView, always: bool, interval: u64) -> Result<void, TestFailure> {
+    match (syncOptions(value)) {
+        Ok(j) => {
+            Check.isTrue(j.syncAlways == always, value)?;
+            return Check.equalU64(j.syncInterval, interval);
+        }
+        Err(e) => { return Check.equalText("", e.view()); }
+    }
+}
+
+@test
+fn syncSettings() -> Result<void, TestFailure> {
+    syncIs("max_mem: 1024", false, 120000000000)?;
+    syncIs("sync: always", true, 120000000000)?;
+    syncIs("sync_interval: ALWAYS", true, 120000000000)?;
+    syncIs("sync: 10s", false, 10000000000)?;
+    syncIs("sync_interval: \"1m30s\"", false, 90000000000)?;
+    syncIs("sync: 30", false, 30000000000)?;
+    syncIs("sync: 0s", false, 0)?;
+    for (bad in ["sync: x", "sync: true", "sync: \"-5s\""]) {
+        Check.isTrue(syncOptions(bad).isErr(), bad)?;
+    }
+    return Ok();
+}
+
+fn syncMarked(marks: borrow Vector<String>, end: StringView) -> bool {
+    for (m in marks.iter()) {
+        if (m.view().endsWith(end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn syncOps(dir: StringView) -> Vector<DiskOp> {
+    let none: StoreCrypt? = null;
+    var ops = Vector<DiskOp>.create();
+    var disk = StreamDisk.create(mut ops, dir, "S", "$G", "{}".bytes(), 100, borrow none)!;
+    for (s in 1u64..6u64) {
+        disk.appendMsg(mut ops, s, "a".bytes(), "".bytes(), "hello".bytes(), 1000)!;
+    }
+    return ops;
+}
+
+/// What was written is returned to be synced later, new blocks' directory included; with `always` nothing is left.
+@test
+fn writesAreMarkedOrSynced() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let dir = crashDir(root.view(), "later");
+    let ops = syncOps(dir.view());
+    let marks = runDiskOps(borrow ops, false)!;
+    for (end in ["/later/msgs/1.blk", "/later/msgs/3.blk", "/later/msgs", "/later/meta.inf", "/later/meta.sum", "/later"]) {
+        Check.isTrue(syncMarked(borrow marks, end), end)?;
+    }
+    Check.equalU64(fsSyncPaths(borrow marks).length as u64, 0)?;
+    let now = crashDir(root.view(), "now");
+    let same = syncOps(now.view());
+    Check.equalU64(runDiskOps(borrow same, true)!.length as u64, 0)?;
+    for (d in [dir.view(), now.view()]) {
+        var ms = crashStore();
+        let _ = crashRecover(d, 100, mut ms);
+        Check.equalU64(ms.msgCountNow(), 5)?;
+        for (name in Directory.list(d)!.iter()) {
+            Check.isTrue(!name.view().endsWith(".tmp"), name.view())?;
+        }
+    }
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+/// A file removed before the background sync comes to it is no failure.
+@test
+fn removedFilesNeedNoSync() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    var paths = Vector<String>.create();
+    paths.push(crashDir(root.view(), "gone"))!;
+    paths.push(copyText(root.view()))!;
+    Check.equalU64(fsSyncPaths(borrow paths).length as u64, 0)?;
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}
+
+/// A file written whole takes the old one's place whole, and leaves nothing aside.
+@test
+fn filesAreReplacedWhole() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let path = crashDir(root.view(), "f");
+    crashWrite(path.view(), "old and longer".bytes());
+    for (always in [false, true]) {
+        var ops = Vector<DiskOp>.create();
+        for (d in [Durable.InPlace, Durable.AsSet, Durable.Marked, Durable.Always]) {
+            var bytes = Vector<u8>.create();
+            bytes.extend("new".bytes())!;
+            ops.push(DiskOp.WriteFile(copyText(path.view()), bytes, d))!;
+        }
+        let marks = runDiskOps(borrow ops, always)!;
+        Check.isTrue(syncMarked(borrow marks, "/f") == !always, "the marked one waits")?;
+        Check.isTrue(crashRead(path.view()).view() == "new".bytes(), "replaced")?;
+        Check.equalU64(Directory.list(root.view())!.length as u64, 1)?;
+    }
+    let _ = fsRemoveAll(root.view());
+    return Ok();
+}

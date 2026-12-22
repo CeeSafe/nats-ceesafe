@@ -50,7 +50,7 @@ jetstream {
 | `key` | `ek`, `encryption_key` | The key for encryption at rest. |
 | `prev_key` | `prev_ek`, `prev_encryption_key` | The previous key, while rotating keys. |
 | `cipher` | | `chacha` (or `chachapoly`, the default) or `aes`. |
-| `sync`, `sync_interval` | | An interval is accepted so that existing configurations load, but the server does not sync files itself: the operating system writes them out. `always` is refused. |
+| `sync` | `sync_interval` | How often written messages are synced to the disk: a duration (`2m` by default) or `always`. See [syncing to the disk](#syncing-to-the-disk). |
 | `strict` | | Accepted; strict checking is always on. |
 
 The server refuses to start when the block contains one of these keys, with the error `jetstream '<key>' is not supported yet`:
@@ -60,6 +60,29 @@ The server refuses to start when the block contains one of these keys, with the 
 Any other key is refused as `unknown field`. An unknown `cipher` is refused as `Unknown cipher type`.
 
 A domain must be usable in a subject: it may not contain `.`, `*`, `>` or white space, and it may not be one of the names JetStream uses for its own subjects.
+
+## Syncing to the disk
+
+A message is written to its stream's file before the server acknowledges it. The operating system keeps such a write in memory for a while, so a crash of the server loses nothing, but a power cut or a crash of the machine can. `sync` says when the server makes the system put the writes on the disk:
+
+| `sync` | A power cut can lose |
+|---|---|
+| not set | what was written in the last 2 minutes |
+| a duration, such as `10s` | what was written in that time |
+| `always` | nothing that was acknowledged |
+
+With `always`, a publisher waits for the disk. Messages that arrive together share one sync, so many publishers, or one that does not wait for each acknowledgement, lose the least speed.
+
+```
+jetstream {
+  store_dir: "/data"
+  sync: always
+}
+```
+
+In a cluster, a replicated stream has its messages on more than one server, which protects them when one machine fails. `always` protects them when all fail at once.
+
+The votes, members and snapshots of replicated streams and of the cluster itself are always synced, whatever `sync` says. A reload cannot change `sync`.
 
 The full list of server options is in the [configuration reference](/reference/configuration).
 

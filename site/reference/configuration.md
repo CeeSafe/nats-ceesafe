@@ -521,7 +521,7 @@ jetstream {
 | `key` / `ek` / `encryption_key` | string | none | Turns on encryption at rest with this key. |
 | `prev_key` / `prev_ek` / `prev_encryption_key` | string | none | The previous key, for changing keys. |
 | `cipher` | string | `chachapoly` | `chachapoly` (or `chacha`) or `aes`. |
-| `sync`, `sync_interval` | duration | | An interval is **ignored**: the server does not sync its files. `always` is **refused**. |
+| `sync` / `sync_interval` | duration or `always` | `2m` | How often written messages are synced to the disk; `always` syncs them before they are acknowledged. See [syncing to the disk](/guide/jetstream/enabling#syncing-to-the-disk). A reload may not change it. |
 | `strict` | | | **Ignored.** Strict checking is always on. |
 | `limits` | map | none | Server-wide limits: `max_ack_pending`, `max_request_batch`, `default_max_consumers` (1000), `duplicate_window`, `max_ha_assets`, and a `batch` map for atomic batches (`max_msgs`, `max_inflight_per_stream`, `max_inflight_total`, `timeout`). See [limits](/guide/jetstream/limits#server-wide-limits-for-streams-and-consumers). A reload may change it. |
 | `unique_tag` | string | none | A prefix of server tags, such as `az:`. The servers of one stream's or consumer's group must each have a tag with the prefix, all different. See [placement](/guide/jetstream/clustered#placement). |
