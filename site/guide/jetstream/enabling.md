@@ -54,7 +54,7 @@ jetstream {
 
 The server refuses to start when the block contains one of these keys, with the error `jetstream '<key>' is not supported yet`:
 
-`extension_hint`, `limits`, `tpm`, `unique_tag`, `max_outstanding_catchup`, `max_buffered_size`, `max_buffered_msgs`, `request_queue_limit`, `info_queue_limit`, `meta_compact`, `meta_compact_size`, `meta_compact_sync`, `max_concurrent_io`.
+`extension_hint`, `tpm`, `max_outstanding_catchup`, `max_buffered_size`, `max_buffered_msgs`, `request_queue_limit`, `info_queue_limit`, `meta_compact`, `meta_compact_size`, `meta_compact_sync`, `max_concurrent_io`.
 
 Any other key is refused as `unknown field`. An unknown `cipher` is refused as `Unknown cipher type`.
 

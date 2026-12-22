@@ -93,7 +93,13 @@ server_tags: [ "az:1", "ssd" ]
 nats stream add ORDERS --subjects 'orders.>' --replicas 3 --tag ssd --defaults
 ```
 
-A server tagged `!jetstream` takes no streams or consumers. `jetstream.unique_tag` is refused as not supported yet.
+A server tagged `!jetstream` takes no streams or consumers.
+
+`jetstream { unique_tag: "az:" }` spreads each group over servers whose tags with that prefix differ, as in nats-server:
+with servers tagged `az:1`, `az:1`, `az:2` and `az:3`, a stream of three replicas gets one server of each zone. A server
+with no tag of the prefix is not chosen, and a stream that needs more distinct tags than there are is refused: `no
+suitable peers for placement, server tag not unique`. A stream's placement tag that begins with the prefix turns the rule
+off for that stream. It is the meta leader's setting that counts, so give every server the same one.
 
 When placement cannot be satisfied (not enough servers online, with the tags, or with room), the request fails with
 nats-server's error.
@@ -193,6 +199,5 @@ A store directory written by one server can also be read by the other.
 - **Advisories:** quorum lost, out of storage, API limit and domain leader advisories are not sent.
 - **Snapshots in a cluster:** a clustered snapshot holds the stream leader's view of its consumers, not each
   consumer leader's. See [Snapshots and restore](/guide/jetstream/snapshots).
-- **Placement:** `jetstream.unique_tag` is refused.
 
 [Not supported yet](/reference/not-supported) lists everything the server refuses.

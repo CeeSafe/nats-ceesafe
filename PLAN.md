@@ -6722,6 +6722,27 @@ different; `refuse.py` 56 of 56 (the block's two refused limits in place of the 
 tests (`server_limits_tests.cee`), the alloc sweep with 0 failures in 30,976 runs; the conformance suites differing 0. No
 conformance case: the suites' servers start without the block. On macOS.
 
+### Step 101: unique_tag (2026-12-22)
+
+`jetstream { unique_tag }` (JetStreamUniqueTag, selectPeerGroup's `checkUniqueTag`) was refused. It is taken now, trimmed
+and in lower case: the meta leader gives a group no two peers whose server tags with that prefix are the same, and no
+peer without such a tag (`plUnique` in `jsSelectPeersSkipping`). The peers a group has keep their tags and are not
+asked to have one; a placement tag that begins with the prefix, excluded or not, turns the rule off for that stream. What
+cannot be placed is refused with `server tag not unique` among the reasons (after `insufficient storage`). `/jsz`'s
+`config` shows `unique_tag`.
+
+`max_ha_assets`, planned with it, is not in this step: nats-server's meta leader keeps a count of replicated assets per
+peer, with what is proposed and not yet applied, and checks it at a stream's create and scaling and at a consumer's
+create and update. It stays refused by name, as a step of its own.
+
+Checked: `tools/release/uniquetag.py`, clusters of five (zones a, a, b, c and a server without one), all nats-ceesafe
+and mixed both ways, against five nats-servers: the zones of streams of 1 to 5 replicas, placement tags, scaling up and
+down, consumers, /jsz, and the same without the setting; 15 comparisons in each of the three, all the same, three runs.
+`updates.py` 341, `pedantic.py` 371 and `srvlimits.py` 257, all the same; `starttime.py` 61, `cpause.py` 97, `prio.py`
+70, `creset.py` 75, `pullgone.py` 101, all the same; `leadermove.py` 0 different; `refuse.py` 55 of 55; kvcheck R3
+differing 0. 361 unit tests, the alloc sweep with 0 failures in 31,047 runs; the conformance suites differing 0. No
+conformance case: the suites run one server. On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
