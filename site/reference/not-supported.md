@@ -105,7 +105,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | the `flow_control` ack policy | Refused (API) |
 | `consumer` in a stream's sources or mirror | Refused (API) |
-| `pedantic` in stream and consumer create requests | Refused (API) |
 | a stream `placement` on a single server | Refused (API); a cluster places by it |
 | a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_atomic is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused |
 | a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |

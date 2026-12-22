@@ -2,7 +2,7 @@
 
 This page lists the stream and consumer settings that nats-ceesafe accepts, what each does, and what is refused. The field names are those of the JSON API, which the client libraries and the `nats` CLI use. The examples were run with the `nats` CLI against nats-ceesafe 1.0.
 
-Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052) or `consumer pedantic is not supported yet` (10012). They are never silently dropped.
+Settings this server does not implement are refused with an error that names them, such as `stream placement is not supported yet` (error code 10052). They are never silently dropped.
 
 ## A first stream and consumer
 
@@ -109,7 +109,7 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 |---|---|
 | `allow_msg_counter`, `allow_msg_schedules` | `true` is refused: `stream allow_msg_counter is not supported yet`. A stream nats-server stored with one still loads, and a message with a `Nats-Incr` or `Nats-Schedule` header is refused (`message counters is disabled`, 10168; `message schedules is disabled`, 10188). |
 | `allow_atomic`, `allow_batched` | `true` is refused: `stream allow_atomic is not supported yet`. |
-| `pedantic` (in the request) | `true` is refused: `stream pedantic is not supported yet`. |
+| `pedantic` (in a stream or consumer request) | Taken, as in nats-server: a value the server would set or change for you is refused with `pedantic mode: ...` (error code 10157), such as `max_msgs: -2`, a `max_age` below the default duplicate window with no `duplicate_window`, or a consumer without `max_ack_pending` on a stream whose `consumer_limits` set one. |
 
 ### Publishing headers
 

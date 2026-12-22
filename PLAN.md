@@ -6660,6 +6660,35 @@ machine; while the sweep and the `js` suite ran, three of six runs differed in o
 unsubscribe`, `same reply twice`), and none of 15 runs after they ended, nor of 10 with the build before this step.
 This step does not touch pull requests; the cases wait 0.3 s for a subscription to cross a route.
 
+### Step 99: pedantic requests (2026-12-22)
+
+`pedantic` in a stream's create and update request and in a consumer's create request was refused (`stream pedantic is
+not supported yet`). It is taken now, as nats-server's `checkStreamCfg` and `setConsumerConfigDefaults` take it: where
+the server would set or change a value, the request is refused instead (`pedantic mode: ...`, 400, 10157).
+
+- **Streams** (`checkStreamCfgFor`, `checkSourcing`): a limit below -1 (`max_msgs`, `max_msgs_per_subject`, `max_bytes`,
+  `max_msg_size`, `max_consumers`), a `max_age` below the default duplicates window with none given, a subject delete
+  marker without message TTLs or roll-ups and message scheduling without roll-ups (these three with nats-server's
+  10052), a republish without a source or one implied by the subject transform, and a mirror whose `mirror_direct` is
+  not its origin's `allow_direct`. `StreamCfg.pedantic` is the request's and is not kept. The server-wide duplicates
+  limit is not here (`jetstream { limits }` is refused).
+- **Consumers** (`setConsumerDefaults`, which now returns the error): negative `max_deliver` (below -1), `max_waiting`,
+  `max_ack_pending` (below -1), `max_batch`, `max_expires`, `max_bytes`, `idle_heartbeat`, `inactive_threshold` and
+  `priority_timeout`, a backoff whose first value is not `ack_wait`, and no `max_ack_pending` or `inactive_threshold`
+  where the stream's `consumer_limits` set one. `ConsumerRequest.pedantic`.
+- **A mirror's origin in a cluster.** `checkStreamCfg` looked for it among the server's own streams, so a mirror asked
+  of a server that does not hold the origin (an R1 origin elsewhere) did not inherit `mirror_direct`, and was not checked
+  against the origin's `max_msg_size`. Like nats-server's `getStream`, a cluster now reads the assignments
+  (`jsAssignedCfgs`). This is a difference of the released 1.0.x too.
+- A wrong type for `pedantic` or `stream_name` in a consumer request names `CreateConsumerRequest`, not its `config`.
+
+Checked: `tools/release/pedantic.py`, the same requests to both servers on one server and in clusters of three (all
+nats-ceesafe, and mixed both ways, R1 and R3): 53 and 318 comparisons, all the same. `updates.py` 341 of 341; `starttime.py`
+61, `cpause.py` 97, `prio.py` 70, `creset.py` 75, `pullgone.py` 101, all the same; `leadermove.py` 0 different; `refuse.py`
+55 of 55; kvcheck R3 differing 0. 355 unit tests (`pedantic_tests.cee`), the alloc sweep with 0 failures in 30,480 runs;
+the conformance suites differing 0, with the new case "js: pedantic stream and consumer requests" (48 js cases). On
+macOS; the probes two at a time at most.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
