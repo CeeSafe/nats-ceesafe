@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.9](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.9) | 2026-12-22 | Security fix: a claims update no longer replaces an account's JWT with one issued before it, or with one no trusted operator key signed. Nothing else changes from 1.0.8. | `vkuttyp/nats-ceesafe:1.0.9` |
 | [1.0.8](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.8) | 2026-12-22 | Fix: after an update of a consumer's filters, its pending messages are counted again, an interest stream drops the messages no consumer wants, and a work queue refuses overlapping filters. Nothing else changes from 1.0.7. | `vkuttyp/nats-ceesafe:1.0.8` |
 | [1.0.7](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.7) | 2026-12-21 | Fix: a push consumer whose deliver subject is updated goes on delivering, to the new one. Nothing else changes from 1.0.6. | `vkuttyp/nats-ceesafe:1.0.7` |
 | [1.0.6](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.6) | 2026-12-21 | Fix: a pull request whose client has gone takes no more messages, and JetStream works in a cluster whose list of gateways names the cluster itself. Nothing else changes from 1.0.5. | `vkuttyp/nats-ceesafe:1.0.6` |
@@ -27,6 +28,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.9: older account JWTs in claims updates
+
+In operator mode with a directory resolver (`resolver { type: full }`), 1.0.8 and earlier take a claims update without
+looking at when its JWT was issued. A client of the system account that has an old JWT of an account can put it back:
+users revoked since then can log in again, and signing keys removed since then are valid again. An account JWT that no
+trusted operator key signed is stored too, which makes the account unusable until a good one is sent. Now both are
+refused, as in nats-server 2.15.4. To go back to an older state of an account, sign it again. Servers without an
+operator, or with the MEMORY resolver, are not affected. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.9) and
+[GHSA-3xxh-jvj7-q2jh](https://github.com/CeeSafe/nats-ceesafe/security/advisories/GHSA-3xxh-jvj7-q2jh).
 
 ## 1.0.8: consumers whose filters are updated
 

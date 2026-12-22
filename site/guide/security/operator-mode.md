@@ -279,8 +279,10 @@ With a directory resolver, the server answers these requests in the system accou
 | `$SYS.REQ.CLAIMS.DELETE` | deletes accounts; needs `allow_delete` and a request signed by the operator (`nsc push --prune`) |
 
 An update is checked the way nats-server checks it. It must be a valid account JWT, signed by the operator or one of
-its signing keys (only a signing key under `strict_signing_key_usage`), for the account named in the subject. An
-older JWT does not replace a newer one, and a tombstone blocks a JWT issued before the delete. The answer says
+its signing keys (only a signing key under `strict_signing_key_usage`), for the account named in the subject. A
+JWT issued before the stored one does not replace it, unless the stored one no longer passes these checks, and a
+tombstone blocks a JWT issued before the delete. To go back to an older state of an account, sign it again. Releases
+before 1.0.9 took older JWTs, and JWTs no trusted key signed. The answer says
 `jwt updated`, or why not. The system account itself cannot be deleted.
 
 ### What an update does to connected clients

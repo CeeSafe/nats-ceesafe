@@ -6923,6 +6923,14 @@ differences known from step 85, and with the full resolver the refused issuer.
 `leafrevoke.py`: client and leaf node closed. 380 unit tests (2 new), the alloc sweep with 0 failures in 32,768 runs, the
 conformance suites differing 0. On macOS.
 
+**1.0.9 (2026-12-22).** This step without its MEMORY part (1.0.x answers no claims updates with that resolver), alone, on
+1.0.8 (branch `release-1.0.9`, fc7c4d2, ceesafec v0.95.66); advisory GHSA-3xxh-jvj7-q2jh. `claimsage.py`, its 19 cases with the
+full resolver: as nats-server's `main`, on macOS and with the published linux/amd64 image; 1.0.8 differs in 16 of them on
+both. `leafrevoke.py` and `leafrevoke_image.py`: closed as in 1.0.3. 231 unit tests, plain and with the alloc sweep, and
+the conformance suites with 0 differing, on macOS and Linux (CI), the updates suite on macOS only, as 1.0.x's CI does not
+run it. In CI on macOS `user: wrong password` differed once, nats-server's answer coming after the suite's wait (1f7108f
+is not in 1.0.x); the job run again had 0 differing. The arm64 image was not run.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

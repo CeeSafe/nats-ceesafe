@@ -13,8 +13,10 @@ and 1.0.3, a security fix on top of that (branch `release-1.0.3`), on 2026-12-17
 and consumers (branch `release-1.0.5`), the same day (tag `v1.0.5`, image `vkuttyp/nats-ceesafe:1.0.5`), 1.0.6, a fix
 for pull requests whose client has gone and for JetStream clusters with gateways (branch `release-1.0.6`), the same day
 (tag `v1.0.6`, image `vkuttyp/nats-ceesafe:1.0.6`), 1.0.7, a fix for push consumers whose deliver subject is updated
-(branch `release-1.0.7`), the same day (tag `v1.0.7`, image `vkuttyp/nats-ceesafe:1.0.7`), and 1.0.8, a fix for consumers
-whose filters are updated (branch `release-1.0.8`), on 2026-12-22 (tag `v1.0.8`, image `vkuttyp/nats-ceesafe:1.0.8`). This plan says what each release holds, what has to change in the
+(branch `release-1.0.7`), the same day (tag `v1.0.7`, image `vkuttyp/nats-ceesafe:1.0.7`), 1.0.8, a fix for consumers
+whose filters are updated (branch `release-1.0.8`), on 2026-12-22 (tag `v1.0.8`, image `vkuttyp/nats-ceesafe:1.0.8`),
+and 1.0.9, a security fix for claims updates (branch `release-1.0.9`), the same day (tag `v1.0.9`, image
+`vkuttyp/nats-ceesafe:1.0.9`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -39,6 +41,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.6** | Pull requests nobody listens for take no more messages (PLAN.md, after 1.0, step 96), and a server does not dial its own cluster as a gateway (step 4), alone. | As for 1.0.4, with the pull request and gateway cases, on macOS and with the published image. |
 | **1.0.7** | A push consumer goes on delivering when its deliver subject is updated (PLAN.md, after 1.0, step 97), alone. | As for 1.0.4, with the deliver subject cases, on macOS and with the published image. |
 | **1.0.8** | An update of a consumer's filters: pending messages counted again, an interest stream's unwanted messages dropped, a work queue's overlap refused (PLAN.md, after 1.0, step 98, its filters part), alone. | As for 1.0.7, with the filter cases, on macOS and with the published image. |
+| **1.0.9** | A claims update with an older JWT, or with one no trusted operator key signed, is refused (PLAN.md, after 1.0, step 105), alone. | As for 1.0.4, with the claims update cases, on macOS and with the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

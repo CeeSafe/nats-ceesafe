@@ -7,15 +7,15 @@ Features that nats-ceesafe does not have at all are listed separately, in [Not s
 
 ## Version numbers
 
-nats-ceesafe has its own version, 1.0.8, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
+nats-ceesafe has its own version, 1.0.9, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
 off by the version the server reports, so the protocol version is what they see:
 
 | Where | What it shows |
 |---|---|
 | `INFO` sent to clients | `"version":"2.16.0"` |
 | `/varz` and the system account's `VARZ` and server objects | `"version": "2.16.0"` |
-| `nats-ceesafe --version` | `nats-ceesafe: v1.0.8 (NATS server 2.16.0)` |
-| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.8 (NATS server 2.16.0)`, and no `Git` line |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.9 (NATS server 2.16.0)` |
+| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.9 (NATS server 2.16.0)`, and no `Git` line |
 
 `INFO` also has no `go` or `api_lvl` field. The server id is a server nkey, `N` and 55 base32 characters, made
 afresh at each start, and `xkey` the server's curve key, as on nats-server.
@@ -171,6 +171,9 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 
 ## Accounts and JWTs
 
+- **A claims update with an older JWT, or with one no trusted operator key signed,** is refused (`jwt is older than the
+  stored jwt, it must be re-issued`, `account JWT issuer is not trusted`), as nats-server 2.15.4
+  refuses it. The nats-server commit this port follows stores both, and nats-server 2.14.11 stores the older one.
 - **Deleted account tombstones** keep only the account's key and the time of the delete. nats-server keeps the
   deleted JWT's other claims in the tombstone too.
 - **A JWT that does not decode**: the reason given, and the list of validation issues, are not worded as Go's jwt
