@@ -83,7 +83,7 @@ const JS_SETTINGS: i8 = -2;
 /// JsWork.interest for lame duck mode (transferRaftLeaders).
 const JS_LAME_DUCK: i8 = -3;
 
-/// JsWork.interest for the server-wide limits after a reload: the four numbers in the body.
+/// JsWork.interest for the server-wide limits after a reload: the numbers in the body.
 const JS_SERVER_LIMITS: i8 = -6;
 
 /// The work that gives JetStream the reloaded server-wide limits.
@@ -91,7 +91,17 @@ fn jsServerLimitsWork(l: borrow JsServerLimits) -> Result<JsWork, AllocError> {
     var w = jsLameDuckWork();
     w.interest = JS_SERVER_LIMITS;
     var text = String.create();
-    for (n in [l.maxRequestBatch, l.maxAckPending, l.duplicates, l.defaultMaxConsumers, l.maxHaAssets]) {
+    for (n in [
+        l.maxRequestBatch,
+        l.maxAckPending,
+        l.duplicates,
+        l.defaultMaxConsumers,
+        l.maxHaAssets,
+        l.maxBatchInflightPerStream,
+        l.maxBatchInflightTotal,
+        l.maxBatchSize,
+        l.maxBatchTimeout,
+    ]) {
         if (n < 0) {
             text.append("-")?;
             text.appendNumber(truncate<u64>(0 - n))?;
@@ -106,11 +116,11 @@ fn jsServerLimitsWork(l: borrow JsServerLimits) -> Result<JsWork, AllocError> {
 
 /// jsServerLimitsWork's body, read back.
 fn jsServerLimitsOf(body: Slice<u8>) -> JsServerLimits {
-    var out = [0i64, 0, 0, 0, 0];
+    var out = [0i64, 0, 0, 0, 0, 0, 0, 0, 0];
     var at: usize = 0;
     var neg = false;
     for (i in 0..body.length) {
-        if (at >= 5) {
+        if (at >= 9) {
             break;
         }
         let b = body[i];
@@ -132,6 +142,10 @@ fn jsServerLimitsOf(body: Slice<u8>) -> JsServerLimits {
         duplicates: out[2],
         defaultMaxConsumers: out[3],
         maxHaAssets: out[4],
+        maxBatchInflightPerStream: out[5],
+        maxBatchInflightTotal: out[6],
+        maxBatchSize: out[7],
+        maxBatchTimeout: out[8],
     };
 }
 
@@ -238,6 +252,8 @@ struct JsStream {
     store: MemStore;
     dedupe: Vector<DedupeEntry>;
     lastMsgId: Vector<u8>;
+    /// The atomic batches being staged (atomic_batch.cee).
+    batches: Vector<AtomicBatch>;
     consumers: Vector<JsConsumer>;
     /// A file stream's directory (null for memory storage).
     disk: StreamDisk?;
@@ -521,6 +537,10 @@ public struct JetStream {
     jsGroupOpens: Vector<JsGroupOpen>;
     jsGroupRecovering: bool;
     jsApplying: bool;
+    /// An atomic batch's messages being stored: checked already, and the PubAck names the batch and its count.
+    jsBatched: bool;
+    jsBatchId: Vector<u8>;
+    jsBatchCount: u64;
     jsFollowing: bool;
     /// A stream dropped without advisories (removeStream's stop): none of its own or its consumers'.
     jsNoAdvisory: bool;
@@ -739,7 +759,9 @@ async fn jetStreamTask(
         let expiry = state.jsNextExpiryAll();
         let syncs = state.jsNextSyncAll();
         let metaAt = state.metaNext();
-        let next0 = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
+        let batchAt = state.jsNextBatchExpiry();
+        let nextA = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
+        let next0 = if (nextA == 0 || (batchAt != 0 && batchAt < nextA)) batchAt else nextA;
         let next1 = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
         let next2 = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
         let next = if (next2 == 0 || state.reportAt < next2) state.reportAt else next2;
@@ -848,6 +870,10 @@ async fn jetStreamTask(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
         match (state.expireDue(truncate<i64>(nowNs()))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        match (state.batchesDue(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
@@ -1335,6 +1361,9 @@ impl JetStream {
             jsGroupOpens: Vector<JsGroupOpen>.create(),
             jsGroupRecovering: false,
             jsApplying: false,
+            jsBatched: false,
+            jsBatchId: Vector<u8>.create(),
+            jsBatchCount: 0,
             jsFollowing: false,
             jsNoAdvisory: false,
             jsPeerRemoves: Vector<PeerRemoveReply>.create(),
@@ -1947,7 +1976,7 @@ impl JetStream {
         // Settings a request may carry that this server would keep but not carry out (atomic and batched publishes,
         // counters, schedules): refused here, not at decoding, so a stream read back from a store still loads.
         if (given.unsupported.view().length() == 0) {
-            let unapplied: StringView? = if (given.allowAtomic) Some("allow_atomic")
+            let unapplied: StringView? = if (given.allowAtomic && given.replicas > 1) Some("allow_atomic with replicas")
                 else if (given.allowBatched) Some("allow_batched")
                 else if (given.allowMsgCounter) Some("allow_msg_counter")
                 else if (given.allowSchedules) Some("allow_msg_schedules") else null;
@@ -2199,6 +2228,7 @@ impl JetStream {
             store: store,
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
+            batches: Vector<AtomicBatch>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
             itr: itr,
@@ -2383,6 +2413,10 @@ impl JetStream {
         let ttlsOn = checked.allowMsgTtl && !old.allowMsgTtl;
         let sized = checked.maxMsgSize != old.maxMsgSize;
         this.streams[index].cfg = checked;
+        // A stream that no longer takes atomic batches drops the ones being staged.
+        if (!this.streams[index].cfg.allowAtomic) {
+            this.jsBatchesDropped(index);
+        }
         this.jsWriteMeta(index)?;
         if (sized) {
             // Rate limited consumers use the max msg size as their burst.
@@ -2902,6 +2936,9 @@ impl JetStream {
             (this.jsDomain.view() == "_" || (out.extend(",\"domain\":".bytes()).isOk() &&
                 jsonText(mut out, this.jsDomain.view().bytes()).isOk())) &&
             out.extend(",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() &&
+            (!this.jsBatched || duplicate || (out.extend(",\"batch\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsBatchId.view()).isOk() && out.extend(",\"count\":".bytes()).isOk() &&
+                jsonNumber(mut out, this.jsBatchCount).isOk())) &&
             out.extend(if (duplicate) ",\"duplicate\": true}".bytes() else "}".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
@@ -2923,6 +2960,7 @@ impl JetStream {
             noInterest: false,
             error: Vector<u8>.create(),
             ns: nowNs(),
+            held: false,
         });
         this.jsTraceOnly = req.traceOnly;
         let done = this.jsIngestMsg(req);
@@ -2992,6 +3030,23 @@ impl JetStream {
             Some(h) => h.view(),
             null => req.hdr.view(),
         };
+        // A message of a fast batch (getFastBatch: its reply ends in .$FI), which no stream takes here.
+        if (batchFastReply(req.reply.view())) {
+            if (this.jsFollower(index)) {
+                return Ok();
+            }
+            this.jsTraceStream(index, published, false)?;
+            return this.jsFastBatch(index, account, req.reply.view(), hdr, req.body.view());
+        }
+        // A message of an atomic batch (getBatchId), which only a stream's leader takes.
+        let batchId = jsHeader(hdr, "Nats-Batch-Id")?;
+        if (batchId.length > 0) {
+            if (this.jsFollower(index)) {
+                return Ok();
+            }
+            this.jsTraceStream(index, published, false)?;
+            return this.jsAtomic(index, account, published, req.reply.view(), hdr, req.body.view(), batchId.view());
+        }
         // A replicated stream: its leader proposes the message, the others drop it (processClusteredInboundMsg).
         // Only the leader subscribes on nats-server (subscribeToStream): a follower here gives no `js` event.
         match (this.jsReplicated(index)) {
@@ -3141,7 +3196,7 @@ impl JetStream {
             }
         }
         // Applying a replicated stream's log (canConsistencyCheck false): the leader checked before it proposed.
-        let checks = !this.jsApplying;
+        let checks = !this.jsApplying && !this.jsBatched;
         if (checks && this.streams[index].cfg.sealed) {
             return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
         }
@@ -3163,8 +3218,9 @@ impl JetStream {
         var rollupSub = false;
         var rollupAll = false;
         if (hdr.length > 0) {
-            if (checks && !sourced && jsHasHeader(hdr, "Nats-Incr")) {
-                return this.jsPubFail(account, reply, index, jsError(400, 10168, "message counters is disabled"));
+            match (if (checks && !sourced) jsIncrError(hdr) else null) {
+                Some(e) => { return this.jsPubFail(account, reply, index, e); }
+                null => {}
             }
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (checks && expectedStream.length > 0 &&
@@ -3364,7 +3420,7 @@ impl JetStream {
                 Err(_) => 0,
             };
         }
-        if (standalone && !this.jsApplying) {
+        if (standalone && !this.jsApplying && !this.jsBatched) {
             let size = if (memory) memStoreMsgSize(subject, hdr, msg) else fileStoreMsgSize(subject, hdr, msg);
             match (this.jsMessageExceeds(index, size)) {
                 Some(e) => { return this.jsPubFail(account, reply, index, e); }
@@ -3772,6 +3828,7 @@ impl JetStream {
             store: store,
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
+            batches: Vector<AtomicBatch>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
             itr: itr,
@@ -3788,6 +3845,9 @@ impl JetStream {
         }
         // Its consumers (obs): configurations and states read back.
         let index = this.streams.length - 1;
+        if (this.streams[index].cfg.allowAtomic && this.streams[index].cfg.replicas <= 1) {
+            this.jsBatchRollBack(index)?;
+        }
         this.jsExpireOnRecover(index)?;
         if (this.streams[index].cfg.allowMsgTtl) {
             this.jsRecoverTtls(index)?;

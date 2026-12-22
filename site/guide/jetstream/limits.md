@@ -31,6 +31,12 @@ jetstream {
     default_max_consumers: 2000
     duplicate_window: "1m"
     max_ha_assets: 200
+    batch {
+      max_msgs: 500
+      max_inflight_per_stream: 20
+      max_inflight_total: 400
+      timeout: "5s"
+    }
   }
 }
 ```
@@ -45,7 +51,20 @@ jetstream {
 
 Streams and consumers keep the values they were created with. A configuration reload may change the block (`Reloaded: JetStream limits`); the new limits apply to what is created or updated afterwards. `/jsz` and `/varz` show the block as `limits`.
 
-The `batch` limits are refused at start-up: `jetstream limits 'batch' is not supported yet`.
+### Atomic batches
+
+The `batch` block bounds [atomic batch publish](/guide/jetstream/streams-and-consumers#atomic-batch-publish), as in
+nats-server. A setting left out, or not above zero, keeps its default.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `max_msgs` | 1000 | The messages one batch may have. A longer one is given up: `atomic publish batch is too large: 500` (400, 10199). |
+| `max_inflight_per_stream` | 50 | The batches one stream holds at a time, waiting for their commit. One more is refused: `atomic publish too many inflight` (429, 10210). |
+| `max_inflight_total` | 1000 | The same for all the streams of the server together. |
+| `timeout` | `10s` | How long a batch waits for its next message. After that it is given up, with an advisory. |
+
+A reload may change them; the new values hold for the messages that come afterwards. `/jsz` and `/varz` show them as
+`max_batch_size`, `max_batch_inflight_per_stream`, `max_batch_inflight_total` and `max_batch_timeout` (nanoseconds).
 
 ### max_ha_assets
 

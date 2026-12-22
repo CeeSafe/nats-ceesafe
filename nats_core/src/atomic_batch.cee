@@ -1,0 +1,834 @@
+// Atomic batch publish (PLAN.md, after 1.0, step 104; stream.go's processJetStreamAtomicBatchMsg and
+// jetstream_batching.go's atomicBatch, batchStagedDiff and checkMsgHeadersPreClusteredProposal). A stream with
+// `allow_atomic` takes messages that carry Nats-Batch-Id and Nats-Batch-Sequence: they are staged, each answered
+// with an empty message, until one carries Nats-Batch-Commit ("1": it is the batch's last message; "eob": it only
+// ends the batch). Then every staged message is checked against the stream and the ones before it, and all are
+// stored, or none is. A batch whose next message does not come within the timeout is dropped, and so is one with a
+// gap or with too many messages; an advisory says so. The limits are `jetstream { limits { batch { ... } } }`.
+//
+// nats-server stages a file stream's batch on disk; here it is staged in memory, as a turn of JetStream stores the
+// whole batch. A replicated stream's batch (one proposal of all its entries) is not done: `allow_atomic` is refused
+// with more than one replica.
+
+/// streamMaxBatchTimeout, streamMaxAtomicBatchInflightPerStream, streamMaxAtomicBatchInflightTotal and
+/// streamMaxAtomicBatchSize: what holds without a limit in the configuration.
+const BATCH_TIMEOUT: i64 = 10000000000;
+const BATCH_INFLIGHT_PER_STREAM: i64 = 50;
+const BATCH_INFLIGHT_TOTAL: i64 = 1000;
+const BATCH_MAX_MSGS: i64 = 1000;
+
+/// A staged message, as published.
+struct BatchMsg {
+    subject: Vector<u8>;
+    hdr: Vector<u8>;
+    msg: Vector<u8>;
+}
+
+/// atomicBatch: a batch being staged, the sequence of its last message and when it is given up.
+struct AtomicBatch {
+    id: Vector<u8>;
+    lseq: u64;
+    expires: i64;
+    msgs: Vector<BatchMsg>;
+}
+
+/// inflightSubjectRunningTotal: what a batch's checked messages add to a subject.
+struct BatchSubject {
+    subject: Vector<u8>;
+    ops: u64;
+    bytes: u64;
+}
+
+/// batchExpectedPerSubject: a subject's last sequence, as an earlier message of the batch found it.
+struct BatchExpected {
+    subject: Vector<u8>;
+    seq: u64;
+}
+
+/// batchStagedDiff: what the batch's messages checked so far would change.
+struct BatchDiff {
+    ids: Vector<Vector<u8>>;
+    inflight: Vector<BatchSubject>;
+    bytes: u64;
+    expected: Vector<BatchExpected>;
+    count: u64;
+}
+
+fn newBatchDiff() -> BatchDiff => BatchDiff {
+    ids: Vector<Vector<u8>>.create(),
+    inflight: Vector<BatchSubject>.create(),
+    bytes: 0,
+    expected: Vector<BatchExpected>.create(),
+    count: 0,
+};
+
+/// Nats-Batch-Commit: absent, "1", "eob", or anything else.
+enum BatchCommit {
+    None,
+    Last,
+    EndOfBatch,
+    Invalid,
+}
+
+fn batchCommitOf(hdr: Slice<u8>) -> BatchCommit => match (sliceHeader("Nats-Batch-Commit".bytes(), hdr)) {
+    Some(c) => if (c == "eob".bytes()) BatchCommit.EndOfBatch
+        else if (c == "1".bytes()) BatchCommit.Last else BatchCommit.Invalid,
+    null => BatchCommit.None,
+};
+
+/// getBatchSequence: Nats-Batch-Sequence as a number (parseUint64: digits only, within 64 bits).
+fn batchSeqOf(hdr: Slice<u8>) -> u64? {
+    let text = sliceHeader("Nats-Batch-Sequence".bytes(), hdr) ?? { return null; };
+    if (text.length == 0) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (i in 0..text.length) {
+        let c = text[i];
+        if (c < 48u8 || c > 57u8) {
+            return null;
+        }
+        let digit = (c - 48u8) as u64;
+        if (n > 1844674407370955161 || (n == 1844674407370955161 && digit > 5)) {
+            return null;
+        }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+/// FastBatchSuffix: whether a publish's reply subject marks a message of a fast batch (`allow_batched`).
+fn batchFastReply(reply: Slice<u8>) -> bool =>
+    reply.length > 4 && reply[reply.length - 4..reply.length] == ".$FI".bytes();
+
+/// A limit of the configuration, or nats-server's when none is set.
+fn batchLimit(set: i64, otherwise: i64) -> i64 => if (set > 0) set else otherwise;
+
+/// The messages a batch has at sequence `seq`: the one that only ends it is not counted.
+fn batchSize(seq: u64, eob: bool) -> u64 => if (eob && seq > 0) seq - 1 else seq;
+
+/// genHeader(hdr, Nats-Batch-Commit, 1): the header with the commit line added.
+fn batchWithCommit(hdr: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    if (hdr.length >= 4 && hdr[hdr.length - 2] == 13u8 && hdr[hdr.length - 1] == 10u8) {
+        out.extend(hdr[0..hdr.length - 2])?;
+    } else {
+        out.extend("NATS/1.0\r\n".bytes())?;
+    }
+    out.extend("Nats-Batch-Commit: 1\r\n\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// getMessageIncr on a stream without counters: nothing for no value, else the increment is invalid (not a decimal
+/// number) or counters are disabled.
+fn jsIncrError(hdr: Slice<u8>) -> JsError? {
+    let v = sliceHeader("Nats-Incr".bytes(), hdr) ?? { return null; };
+    if (v.length == 0) {
+        return null;
+    }
+    var from: usize = 0;
+    if (v[0] == 43u8 || v[0] == 45u8) {
+        from = 1;
+    }
+    var valid = from < v.length;
+    for (i in from..v.length) {
+        if (v[i] < 48u8 || v[i] > 57u8) {
+            valid = false;
+        }
+    }
+    return if (valid) Some(jsError(400, 10168, "message counters is disabled"))
+        else Some(jsError(400, 10171, "message counter increment is invalid"));
+}
+
+/// A batch that a stop cut short while it was written: the sequences at the store's end that belong to one batch
+/// whose commit is not there, the last one first. Only when the batch's message is the store's very last sequence
+/// (a commit that was stored and then removed leaves its sequence behind, and the batch stays).
+fn batchTornTail(store: borrow MemStore) -> Vector<u64> {
+    var out = Vector<u64>.create();
+    let last = store.lastSeqNow();
+    if (last == 0) {
+        return out;
+    }
+    var id = Vector<u8>.create();
+    var want: u64 = 0;
+    var seq = last;
+    while (seq > 0) {
+        let sm = match (store.loadMsg(seq)) {
+            Ok(m) => m,
+            Err(_) => { break; }
+        };
+        let at = batchSeqOf(sm.hdr.view()) ?? { break; };
+        let mid = match (sliceHeader("Nats-Batch-Id".bytes(), sm.hdr.view())) {
+            Some(v) => v,
+            null => { break; }
+        };
+        if (seq == last) {
+            match (batchCommitOf(sm.hdr.view())) {
+                BatchCommit.None => {}
+                _ => { break; }
+            }
+            if (mid.length == 0 || at == 0 || !id.extend(mid).isOk()) {
+                break;
+            }
+            want = at;
+        } else if (mid != id.view() || at != want) {
+            break;
+        }
+        if (!out.push(seq).isOk()) {
+            break;
+        }
+        if (want == 1) {
+            break;
+        }
+        want -= 1;
+        seq -= 1;
+    }
+    return out;
+}
+
+fn batchSubjectAt(list: borrow Vector<BatchSubject>, subject: Slice<u8>) -> usize? {
+    for (i in 0..list.length) {
+        if (list[i].subject.view() == subject) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn batchCopy(b: Slice<u8>) -> Result<Vector<u8>, RouterError> {
+    var out = Vector<u8>.create();
+    if (!out.extend(b).isOk()) {
+        return Err(RouterError.NoMemory);
+    }
+    return Ok(out);
+}
+
+impl JetStream {
+    /// The batch `id` being staged on the stream at `index`.
+    fn jsBatchAt(borrow this, index: usize, id: Slice<u8>) -> usize? {
+        for (i in 0..this.streams[index].batches.length) {
+            if (this.streams[index].batches[i].id.view() == id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// globalInflightAtomicBatches: the batches being staged on this server.
+    fn jsBatchesInflight(borrow this) -> usize {
+        var n: usize = 0;
+        for (s in 0..this.streams.length) {
+            n += this.streams[s].batches.length;
+        }
+        return n;
+    }
+
+    /// getCleanupTimeout.
+    fn jsBatchTimeout(borrow this) -> i64 => batchLimit(this.srvLimits.maxBatchTimeout, BATCH_TIMEOUT);
+
+    /// When the first batch being staged is given up, 0 for none.
+    fn jsNextBatchExpiry(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (s in 0..this.streams.length) {
+            for (i in 0..this.streams[s].batches.length) {
+                let at = this.streams[s].batches[i].expires;
+                if (next == 0 || at < next) {
+                    next = at;
+                }
+            }
+        }
+        return next;
+    }
+
+    /// The cleanup timers: the batches whose next message did not come in time go, each with its advisory.
+    public fn batchesDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        for (s in 0..this.streams.length) {
+            var i: usize = 0;
+            while (i < this.streams[s].batches.length) {
+                if (this.streams[s].batches[i].expires > now) {
+                    i += 1;
+                    continue;
+                }
+                let b = this.streams[s].batches.remove(i);
+                this.jsBatchAbandoned(s, b.id.view(), "timeout")?;
+            }
+        }
+        return Ok();
+    }
+
+    /// A stream read back at start: a batch whose write a stop cut short is taken out, so that all of a batch is
+    /// there or none of it (nats-server, which stages a batch on disk, writes the rest instead).
+    fn jsBatchRollBack(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let torn = batchTornTail(borrow this.streams[index].store);
+        if (torn.length == 0) {
+            return Ok();
+        }
+        for (i in 0..torn.length) {
+            match (this.streams[index].store.removeMsg(torn[i], false)) {
+                Ok(_) => {}
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+        }
+        let account = this.streams[index].account;
+        let ok = this.jsLogs.append("[WRN]   Removed a partial batch write for stream '").isOk() &&
+            this.jsLogs.append(this.jsNames[account as usize].view()).isOk() && this.jsLogs.append(" > ").isOk() &&
+            this.jsLogs.append(this.streams[index].cfg.name.view()).isOk() &&
+            this.jsLogs.append("' (seq ").isOk() && this.jsLogs.appendNumber(torn[torn.length - 1]).isOk() &&
+            this.jsLogs.append(" to ").isOk() && this.jsLogs.appendNumber(torn[0]).isOk() &&
+            this.jsLogs.append(")\n").isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsStoreEvents(index);
+    }
+
+    /// deleteAtomicBatches: a stream that no longer takes batches drops the ones being staged.
+    fn jsBatchesDropped(borrow mut this, index: usize) {
+        this.streams[index].batches.clear();
+    }
+
+    /// sendStreamBatchAbandonedAdvisory: in the stream's account, and in the system account with the account's name.
+    fn jsBatchAbandoned(borrow mut this, index: usize, id: Slice<u8>, reason: StringView) -> Result<void, RouterError> {
+        if (this.jsNoAdvisory) {
+            return Ok();
+        }
+        let account = this.streams[index].account;
+        var head = Vector<u8>.create();
+        var tail = Vector<u8>.create();
+        var subject = Vector<u8>.create();
+        var named = Vector<u8>.create();
+        var both = Vector<u8>.create();
+        let name = this.streams[index].cfg.name.view().bytes();
+        let ok =
+            JetStream.jsEventHead(mut head, "io.nats.jetstream.advisory.v1.stream_batch_abandoned").isOk() &&
+                jsonKey(mut tail, "stream", false).isOk() && jsonText(mut tail, name).isOk() &&
+                this.jsDomainField(mut tail).isOk() && jsonKey(mut tail, "batch", false).isOk() &&
+                jsonText(mut tail, id).isOk() && jsonKey(mut tail, "reason", false).isOk() &&
+                jsonText(mut tail, reason.bytes()).isOk() && tail.push(125u8).isOk() &&
+                subject.extend("$JS.EVENT.ADVISORY.STREAM.BATCH_ABANDONED.".bytes()).isOk() &&
+                subject.extend(name).isOk() && both.extend(subject.view()).isOk() && named.extend(head.view()).isOk() &&
+                jsonKey(mut named, "account", false).isOk() &&
+                jsonText(mut named, this.jsNames[account as usize].view().bytes()).isOk() &&
+                named.extend(tail.view()).isOk() && head.extend(tail.view()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (account != this.jsSystem) {
+            this.jsAdvise(account, subject, head)?;
+        }
+        return this.jsAdvise(this.jsSystem, both, named);
+    }
+
+    /// processJetStreamFastBatchMsg on a stream without `allow_batched`, which is every stream here: its first
+    /// checks, then the refusal.
+    fn jsFastBatch(
+        borrow mut this,
+        index: usize,
+        account: u32,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        this.jsOutcome = OUT_STORED;
+        if (this.jsTraceOnly) {
+            return this.jsTraceError("batch publish does not support trace-only messages".bytes());
+        }
+        if (this.streams[index].cfg.sealed) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
+        }
+        if (this.jsServerFull(jsMemoryStorage(borrow this.streams[index].cfg))) {
+            return this.jsPubFail(account, reply, index, jsError(503, 10023, "insufficient resources"));
+        }
+        let maxSize = this.streams[index].cfg.maxMsgSize;
+        if (maxSize >= 0 && (truncate<i64>(
+            hdr.length,
+        ) > maxSize || truncate<i64>(msg.length) > maxSize - truncate<i64>(hdr.length))) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
+        }
+        return this.jsPubFail(account, reply, index, jsError(400, 10205, "batch publish is disabled"));
+    }
+
+    /// processJetStreamAtomicBatchMsg: a message with Nats-Batch-Id for the stream at `index`.
+    fn jsAtomic(
+        borrow mut this,
+        index: usize,
+        account: u32,
+        subject: Slice<u8>,
+        reply: Slice<u8>,
+        given: Slice<u8>,
+        msg: Slice<u8>,
+        id: Slice<u8>,
+    ) -> Result<void, RouterError> {
+        this.jsOutcome = OUT_STORED;
+        if (this.jsTraceOnly) {
+            return this.jsTraceError("batch publish does not support trace-only messages".bytes());
+        }
+        if (this.streams[index].cfg.sealed) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
+        }
+        let memory = jsMemoryStorage(borrow this.streams[index].cfg);
+        if (this.jsServerFull(memory)) {
+            return this.jsPubFail(account, reply, index, jsError(503, 10023, "insufficient resources"));
+        }
+        let size = sgMsgSize(!memory, subject.length, given.length, msg.length);
+        match (this.jsMessageExceeds(index, size)) {
+            Some(e) => { return this.jsPubFail(account, reply, index, e); }
+            null => {}
+        }
+        let maxSize = this.streams[index].cfg.maxMsgSize;
+        if (maxSize >= 0 && (truncate<i64>(
+            given.length,
+        ) > maxSize || truncate<i64>(msg.length) > maxSize - truncate<i64>(given.length))) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
+        }
+        // A replicated stream takes no batches here (one stored by nats-server may have the setting).
+        if (!this.streams[index].cfg.allowAtomic || this.jsReplicated(index).isSome()) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10174, "atomic publish is disabled"));
+        }
+        if (id.length > 64) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10179, "atomic publish batch ID is invalid"));
+        }
+        let seq = batchSeqOf(given) ?? {
+            return this.jsPubFail(account, reply, index, jsError(400, 10175, "atomic publish sequence is missing"));
+        };
+        let commit = batchCommitOf(given);
+        let eob = match (commit) {
+            BatchCommit.EndOfBatch => true,
+            _ => false,
+        };
+        let commits = match (commit) {
+            BatchCommit.None => false,
+            _ => true,
+        };
+        let now = truncate<i64>(nowNs());
+        this.batchesDue(now)?;
+        let maxMsgs = truncate<u64>(batchLimit(this.srvLimits.maxBatchSize, BATCH_MAX_MSGS));
+        let timeout = this.jsBatchTimeout();
+        var at: usize = 0;
+        match (this.jsBatchAt(index, id)) {
+            Some(i) => { at = i; }
+            null => {
+                // A batch starts at its first message.
+                if (seq != 1) {
+                    if (batchSize(seq, eob) > maxMsgs) {
+                        return this.jsPubFail(account, reply, index, this.jsBatchTooLarge(maxMsgs)?);
+                    }
+                    return this.jsPubFail(account, reply, index, jsBatchIncomplete());
+                }
+                let perStream = batchLimit(this.srvLimits.maxBatchInflightPerStream, BATCH_INFLIGHT_PER_STREAM);
+                let total = batchLimit(this.srvLimits.maxBatchInflightTotal, BATCH_INFLIGHT_TOTAL);
+                if (this.streams[index].batches.length + 1 > truncate<usize>(perStream) ||
+                    this.jsBatchesInflight() + 1 > truncate<usize>(total)) {
+                    return this.jsPubFail(
+                        account,
+                        reply,
+                        index,
+                        jsError(429, 10210, "atomic publish too many inflight"),
+                    );
+                }
+                let b = AtomicBatch {
+                    id: batchCopy(id)?,
+                    lseq: 0,
+                    expires: now + timeout,
+                    msgs: Vector<BatchMsg>.create(),
+                };
+                if (!this.streams[index].batches.push(b).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                at = this.streams[index].batches.length - 1;
+            }
+        }
+        match (commit) {
+            BatchCommit.Invalid => {
+                let _ = this.streams[index].batches.remove(at);
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10200, "atomic publish batch commit is invalid"),
+                );
+            }
+            _ => {}
+        }
+        // Nats-Required-Api-Level: refused above this server's, and not stored.
+        var lowered = Vector<u8>.create();
+        var useLowered = false;
+        match (sliceHeader("Nats-Required-Api-Level".bytes(), given)) {
+            Some(level) if (level.length > 0) => {
+                if ((jsDecimal(level) ?? 1000) > JS_API_LEVEL) {
+                    let _ = this.streams[index].batches.remove(at);
+                    this.jsBatchAbandoned(index, id, "unsupported")?;
+                    return this.jsPubFail(
+                        account,
+                        reply,
+                        index,
+                        jsError(412, 10185, "JetStream minimum api level required"),
+                    );
+                }
+                lowered = match (syncDropHeader(given, "Nats-Required-Api-Level".bytes(), false)) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                useLowered = true;
+            }
+            _ => {}
+        }
+        let hdr = if (useLowered) lowered.view() else given;
+        this.streams[index].batches[at].expires = now + timeout;
+        this.streams[index].batches[at].lseq += 1;
+        // A gap, or a batch of nothing.
+        if (this.streams[index].batches[at].lseq != seq || (seq == 1 && eob)) {
+            let _ = this.streams[index].batches.remove(at);
+            this.jsBatchAbandoned(index, id, "incomplete")?;
+            return this.jsPubFail(account, reply, index, jsBatchIncomplete());
+        }
+        if (batchSize(seq, eob) > maxMsgs) {
+            let _ = this.streams[index].batches.remove(at);
+            this.jsBatchAbandoned(index, id, "large")?;
+            return this.jsPubFail(account, reply, index, this.jsBatchTooLarge(maxMsgs)?);
+        }
+        if (!eob) {
+            let staged = BatchMsg { subject: batchCopy(subject)?, hdr: batchCopy(hdr)?, msg: batchCopy(msg)? };
+            if (!this.streams[index].batches[at].msgs.push(staged).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        if (!commits) {
+            // Staged: an empty answer, and no trace event.
+            match (borrow mut this.jsTrace) {
+                Some(t) => { t.held = true; }
+                null => {}
+            }
+            if (reply.length == 0 || this.streams[index].cfg.noAck) {
+                return Ok();
+            }
+            return this.jsSend(account, reply, Vector<u8>.create(), Counted.Uncounted);
+        }
+        let b = this.streams[index].batches.remove(at);
+        return this.jsBatchCommit(index, account, reply, b, eob);
+    }
+
+    /// The commit: each message checked as the stream will be once the ones before it are stored, then all stored;
+    /// the last one's PubAck carries the batch and its count.
+    fn jsBatchCommit(
+        borrow mut this,
+        index: usize,
+        account: u32,
+        reply: Slice<u8>,
+        b: AtomicBatch,
+        eob: bool,
+    ) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        let base = this.streams[index].store.lastSeqNow();
+        var diff = newBatchDiff();
+        for (k in 0..b.msgs.length) {
+            let m = borrow b.msgs[k];
+            // The subject the stream stores it under, for the checks.
+            var mapped = batchCopy(m.subject.view())?;
+            match (borrow this.streams[index].itr) {
+                Some(tr) => {
+                    match (tr.matchSubject(m.subject.view())) {
+                        Ok(Some(t)) => { mapped = t; }
+                        Ok(null) => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+                null => {}
+            }
+            if (jsHeader(m.hdr.view(), "Nats-Expected-Last-Msg-Id")?.length > 0) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10177, "atomic publish unsupported header used: Nats-Expected-Last-Msg-Id"),
+                );
+            }
+            match (this.jsBatchCheck(index, mut diff, base, mapped.view(), m.hdr.view(), m.msg.view(), now)?) {
+                Some(e) => { return this.jsPubFail(account, reply, index, e); }
+                null => {}
+            }
+        }
+        // Stored: the checks are done (canConsistencyCheck false), and only the last message answers.
+        this.jsBatched = true;
+        this.jsBatchId = batchCopy(b.id.view())?;
+        this.jsBatchCount = truncate<u64>(b.msgs.length);
+        var done: Result<void, RouterError> = Ok();
+        for (k in 0..b.msgs.length) {
+            let m = borrow b.msgs[k];
+            let last = k + 1 == b.msgs.length;
+            var committed = Vector<u8>.create();
+            if (last && eob) {
+                committed = match (batchWithCommit(m.hdr.view())) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        done = Err(RouterError.NoMemory);
+                        break;
+                    }
+                };
+            }
+            let hdr = if (last && eob) committed.view() else m.hdr.view();
+            done = this.jsProcess(
+                index,
+                account,
+                m.subject.view(),
+                if (last) reply else "".bytes(),
+                hdr,
+                m.msg.view(),
+                0,
+                0,
+                false,
+                true,
+            );
+            if (done.isErr() || this.jsOutcome != OUT_STORED) {
+                break;
+            }
+        }
+        this.jsBatched = false;
+        this.jsBatchId.clear();
+        this.jsBatchCount = 0;
+        return done;
+    }
+
+    /// checkMsgHeadersPreClusteredProposal for a message of a batch on a stream that is not replicated: the error
+    /// that refuses the batch, or null with the message added to `diff`. `base` is the stream's last sequence
+    /// before the batch, `subject` the subject it is stored under.
+    fn jsBatchCheck(
+        borrow mut this,
+        index: usize,
+        diff: borrow mut BatchDiff,
+        base: u64,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        now: i64,
+    ) -> Result<JsError?, RouterError> {
+        if (hdr.length > 0) {
+            if (hdr.length > 65535) {
+                return Ok(Some(jsError(400, 10097, "header size exceeds maximum allowed of 64k")));
+            }
+            match (jsIncrError(hdr)) {
+                Some(e) => { return Ok(Some(e)); }
+                null => {}
+            }
+            let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
+            if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
+                return Ok(Some(jsError(400, 10060, "expected stream does not match")));
+            }
+            match (messageTtl(hdr)) {
+                Some(t) => {
+                    if (t != 0 && !this.streams[index].cfg.allowMsgTtl) {
+                        return Ok(Some(jsError(400, 10166, "per-message TTL is disabled")));
+                    }
+                }
+                null => {
+                    if (!this.streams[index].cfg.allowMsgTtl) {
+                        return Ok(Some(jsError(400, 10166, "per-message TTL is disabled")));
+                    }
+                    return Ok(Some(jsError(400, 10165, "invalid per-message TTL")));
+                }
+            }
+            let msgId = jsHeader(hdr, "Nats-Msg-Id")?;
+            if (msgId.length > 0) {
+                for (p in diff.ids.iter()) {
+                    if (p.view() == msgId.view()) {
+                        return Ok(Some(batchDuplicate()));
+                    }
+                }
+                let window = this.streams[index].cfg.duplicates;
+                match (this.jsDuplicate(index, msgId.view(), window, now)?) {
+                    Some(seq) => {
+                        if (seq > 0) {
+                            return Ok(Some(batchDuplicate()));
+                        }
+                        return Ok(Some(jsError(409, 10158, "duplicate message id is in process")));
+                    }
+                    null => {}
+                }
+                if (!diff.ids.push(msgId).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+            if (jsHeader(hdr, "Nats-Stream-Source")?.length > 0) {
+                return Ok(Some(jsError(400, 10227, "message stream source header is not allowed")));
+            }
+            // Expected last sequence: the stream's with the batch's messages so far, and only on the first.
+            match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
+                Some(want) => {
+                    let mlseq = base + diff.count;
+                    if (want != mlseq) {
+                        return Ok(Some(jsWrongLastSequence(mlseq)?));
+                    }
+                    if (diff.inflight.length > 0) {
+                        return Ok(Some(jsError(400, 10164, "wrong last sequence")));
+                    }
+                }
+                null => {}
+            }
+            let perSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence")?;
+            let forSubject = jsHeader(hdr, "Nats-Expected-Last-Subject-Sequence-Subject")?;
+            match (jsDecimal(perSubject.view())) {
+                Some(want) => {
+                    let seqSubj = if (forSubject.length > 0) forSubject.view() else subject;
+                    // A subject the batch already writes to cannot be checked.
+                    if (batchSubjectAt(borrow diff.inflight, seqSubj).isSome()) {
+                        return Ok(Some(jsError(400, 10164, "wrong last sequence")));
+                    }
+                    var cached: u64? = null;
+                    for (e in diff.expected.iter()) {
+                        if (e.subject.view() == seqSubj) {
+                            cached = Some(e.seq);
+                        }
+                    }
+                    match (cached) {
+                        Some(found) => {
+                            if (found != want) {
+                                return Ok(Some(jsWrongLastSequence(found)?));
+                            }
+                        }
+                        null => {
+                            var last: u64 = 0;
+                            var failed = false;
+                            match (this.streams[index].store.loadLastSeq(seqSubj)) {
+                                Ok(s) => { last = s; }
+                                Err(StoreError.NotFound) => { failed = want != 0; }
+                                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                                Err(_) => { failed = true; }
+                            }
+                            if (failed || last != want) {
+                                return Ok(Some(jsWrongLastSequence(last)?));
+                            }
+                            let e = BatchExpected { subject: batchCopy(seqSubj)?, seq: last };
+                            if (!diff.expected.push(e).isOk()) {
+                                return Err(RouterError.NoMemory);
+                            }
+                        }
+                    }
+                }
+                null => {
+                    if (forSubject.length > 0) {
+                        return Ok(Some(
+                            jsError(400, 10193, "missing sequence for expected last sequence per subject"),
+                        ));
+                    }
+                }
+            }
+            if (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next")) {
+                return Ok(Some(jsError(400, 10188, "message schedules is disabled")));
+            }
+            if (jsHasHeader(hdr, "Nats-Scheduler")) {
+                return Ok(Some(jsError(400, 10212, "message schedules invalid scheduler")));
+            }
+            // A rollup: of the subject only on its first message in the batch, of the stream only on the batch's
+            // first.
+            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            if (rollup.length > 0) {
+                if (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge) {
+                    return Ok(Some(jsError(500, 10111, "rollup not permitted")));
+                }
+                if (rollup.view() == "sub".bytes()) {
+                    if (batchSubjectAt(borrow diff.inflight, subject).isSome()) {
+                        return Ok(Some(jsError(500, 10111, "batch rollup sub invalid")));
+                    }
+                } else if (rollup.view() == "all".bytes()) {
+                    if (diff.inflight.length > 0) {
+                        return Ok(Some(jsError(500, 10111, "batch rollup all invalid")));
+                    }
+                } else {
+                    var d = String.create();
+                    var q = Vector<u8>.create();
+                    let ok = jsonText(mut q, rollup.view()).isOk() && d.append("rollup value invalid: ").isOk() &&
+                        d.append(StringView.fromUtf8(q.view()) ?? "").isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return Ok(Some(jsError(500, 10111, d.view())));
+                }
+            }
+        }
+        // The message joins what the batch adds.
+        let file = !jsMemoryStorage(borrow this.streams[index].cfg);
+        let size = sgMsgSize(file, subject.length, hdr.length, msg.length);
+        var at: usize = 0;
+        match (batchSubjectAt(borrow diff.inflight, subject)) {
+            Some(i) => {
+                at = i;
+                diff.inflight[i].ops += 1;
+                diff.inflight[i].bytes += size;
+            }
+            null => {
+                let s = BatchSubject { subject: batchCopy(subject)?, ops: 1, bytes: size };
+                if (!diff.inflight.push(s).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+                at = diff.inflight.length - 1;
+            }
+        }
+        diff.bytes += size;
+        diff.count += 1;
+        // The account's limits, for the whole batch so far.
+        match (this.jsMessageExceeds(index, diff.bytes)) {
+            Some(e) => { return Ok(Some(e)); }
+            null => {}
+        }
+        // Discard new: what is stored and what the batch adds against the limits.
+        if (this.streams[index].cfg.discardNew) {
+            let maxMsgs = this.streams[index].cfg.maxMsgs;
+            let maxBytes = this.streams[index].cfg.maxBytes;
+            if (maxMsgs > 0 || maxBytes > 0) {
+                let st = match (this.streams[index].store.state()) {
+                    Ok(s) => s,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                var msgs = st.msgs;
+                var bytes = st.bytes;
+                for (f in diff.inflight.iter()) {
+                    msgs += f.ops;
+                    bytes += f.bytes;
+                }
+                if (maxMsgs > 0 && msgs > truncate<u64>(maxMsgs)) {
+                    return Ok(Some(jsError(503, 10077, "maximum messages exceeded")));
+                }
+                if (maxBytes > 0 && bytes > truncate<u64>(maxBytes)) {
+                    return Ok(Some(jsError(503, 10077, "maximum bytes exceeded")));
+                }
+            }
+            let maxPer = this.streams[index].cfg.maxMsgsPer;
+            if (this.streams[index].cfg.discardNewPer && maxPer > 0 && !jsHasValue(hdr, "Nats-Rollup")) {
+                var held: u64 = 0;
+                let totals = match (this.streams[index].store.subjectsTotals(subject)) {
+                    Ok(t) => t,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                for (t in totals.iter()) {
+                    if (t.subject.view() == subject) {
+                        held = t.state.msgs;
+                    }
+                }
+                if (held + diff.inflight[at].ops > truncate<u64>(maxPer)) {
+                    return Ok(Some(jsError(503, 10077, "maximum messages per subject exceeded")));
+                }
+            }
+        }
+        return Ok(null);
+    }
+
+    /// NewJSAtomicPublishTooLargeBatchError: the limit it names.
+    fn jsBatchTooLarge(borrow this, max: u64) -> Result<JsError, RouterError> {
+        var d = String.create();
+        if (!d.append("atomic publish batch is too large: ").isOk() || !d.appendNumber(max).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(jsError(400, 10199, d.view()));
+    }
+}
+
+fn jsBatchIncomplete() -> JsError => jsError(400, 10176, "atomic publish batch is incomplete");
+
+fn batchDuplicate() -> JsError => jsError(400, 10201, "atomic publish batch contains duplicate message id");
+
+/// Whether the header has `key` with a value.
+fn jsHasValue(hdr: Slice<u8>, key: StringView) -> bool => match (sliceHeader(key.bytes(), hdr)) {
+    Some(v) => v.length > 0,
+    null => false,
+};

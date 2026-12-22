@@ -6808,6 +6808,92 @@ same (the build before this step: 64 of 94 different).
 different; `refuse.py` 54 of 54; kvcheck R3 differing 0. 368 unit tests, the alloc sweep with 0 failures in 31,823
 runs; the conformance suites differing 0, with a new case, "js: requests that take no body" (49 cases in js). On macOS.
 
+### Step 104: atomic batch publish and its limits (2026-12-22)
+
+The refused list had `jetstream { limits { batch { ... } } }`. The block bounds atomic batch publish, a stream's
+`allow_atomic`, which was refused too, so the limits meant nothing alone. This step does both, for streams of one
+replica (a single server, or such a stream in a cluster).
+
+- **Batches** (`atomic_batch.cee`; processJetStreamAtomicBatchMsg). A message with `Nats-Batch-Id` goes to the batch
+  handler, whatever the stream allows. Its first checks are nats-server's, in its order: a sealed stream, the server's
+  and the account's limits, the message size, `atomic publish is disabled` (10174), an id above 64 bytes (10179), a
+  missing or unreadable `Nats-Batch-Sequence` (10175). A batch starts at sequence 1 and is held on the stream; each
+  message that is not the last is answered with an empty message. `Nats-Batch-Commit` is `1` (this message is the
+  last) or `eob` (it only ends the batch); anything else is 10200. A gap, a repeated sequence or an `eob` at sequence 1
+  gives the batch up (10176), and so does one message too many (10199).
+- **The commit** checks every message as the stream will be once the ones before it are stored
+  (checkMsgHeadersPreClusteredProposal with its batchStagedDiff): an id twice in the batch or one the stream has
+  (10201), `Nats-Expected-Last-Sequence` only on the first message, an expected subject sequence only for a subject
+  the batch has not written to, a rollup of a subject only on its first message and of the stream only on the batch's
+  first, `Nats-Expected-Last-Msg-Id` refused (10177), the account's limits for the whole batch, and `discard: new`
+  with what the batch adds. One failure refuses the batch and nothing is stored. Otherwise all are stored in one turn
+  of JetStream, with their batch headers; the last one's PubAck carries `"batch"` and `"count"`, and an `eob` commit
+  puts `Nats-Batch-Commit: 1` on the last stored message.
+- **The limits** (`limits { batch { max_msgs, max_inflight_per_stream, max_inflight_total, timeout } }`): nats-server's
+  defaults without them (1000, 50, 1000, 10 s), a reload applies them to the messages that come after it, and `/jsz`
+  and `/varz` show them (`max_batch_size`, `max_batch_inflight_per_stream`, `max_batch_inflight_total`,
+  `max_batch_timeout`). A batch whose next message does not come within the timeout is given up; each message gives
+  it the whole time again.
+- **The advisory** `$JS.EVENT.ADVISORY.STREAM.BATCH_ABANDONED.<stream>` (`timeout`, `large`, `incomplete`,
+  `unsupported`), in the stream's account and, with the account's name, in the system account.
+- **A stream** takes `allow_atomic` with one replica. Turning it off drops the batches being held; deleting the stream
+  does too.
+- **Message tracing.** A traced message that a batch holds gives no trace event at all, as on nats-server (its event
+  waits for a JetStream part that never comes); the commit's event has the last stored subject; a refusal is the `js`
+  event's error; a trace-only batch message is refused in its event (`batch publish does not support trace-only
+  messages`) and nothing is held.
+- **Wrong types in the `limits` block** now give nats-server's text (`interface conversion: interface {} is string,
+  not int64`), for the batch limits and the block's older ones.
+
+Found on the way, and fixed:
+
+- **A fast batch message** (`allow_batched`, still refused: a publish whose reply subject ends in `.$FI`) was stored
+  as a plain message. nats-server answers `batch publish is disabled` (10205) on a stream without the setting, after
+  the sealed, server limit and message size checks; so does this server now.
+- **`Nats-Incr`** with a value that is not a number is `message counter increment is invalid` (10171), and an empty
+  one is no increment; both were `message counters is disabled`.
+
+Not done, and said so:
+
+- **Replicated streams.** nats-server proposes a batch's entries together and its followers apply all or none
+  (batchMsgOp, batchCommitMsgOp, batchApply). Not ported: `allow_atomic` with more than one replica is refused at
+  create and update (`stream allow_atomic with replicas is not supported yet`), and a replicated stream that has the
+  setting from a nats-server store answers a batch message with 10174.
+- **Staging on disk.** nats-server stages a file stream's batch in a store of its own, and at a restart writes the rest
+  of a batch whose commit a stop cut short. Here a batch is held in memory and its messages are written together (one
+  write for each block file). If a stop still cuts that short, the stream read back at start ends in a batch's message
+  that has no commit: those messages are removed (`Removed a partial batch write for stream ...`), only when that
+  message is the stream's very last sequence, so that a commit stored and later deleted does not take its batch with
+  it. `site/reference/differences.md` says so.
+- **A traced batch message in a cluster** (`Nats-Trace-Dest`): compared on a single server only.
+- **A fast batch through an import**, whose reply subject is in `Nats-Request-Info`, is not recognised.
+
+Seen while probing, not of this step:
+
+- **A stream made in the first seconds of a mixed cluster** (two nats-ceesafe, one nats-server) twice in about a
+  dozen runs of the probe took publishes from another server only after about two seconds (`503` no responders until
+  then), with two clusters starting at once on the machine. Thirty runs of a script for this alone did not show it;
+  not explained.
+- **`/jsz` and `/varz` in the first moments after start** can answer without the JetStream configuration and limits:
+  monitoring listens before JetStream is up. nats-server starts JetStream first.
+
+The probe waits for a new cluster to settle because of these two.
+
+Checked: `tools/release/atomicbatch.py`, against nats-server, a single server and clusters of three (all nats-ceesafe
+and mixed both ways), memory and file streams: staging and both commits with what is stored, two batches at once, a
+plain publish between, every refusal and its place among the others, gaps and repeats with their advisories in both
+accounts, the API level header, no-ack, interest, transformed, sealed and updated streams, 30 batches refused or taken
+at the commit with what is left of them, discard new three ways, the limits with their timeouts, a reload, the
+defaults (a thousand messages, fifty batches, ten seconds), `/jsz` and `/varz`, message tracing, fast batch replies and
+14 configurations; 692 comparisons, the same, twice. `tools/release/batchtorn.py` (this server alone): a stream file
+cut inside a committed batch's last message, the server started again: the batch's two other messages are removed
+with the log line, the batch whose commit was deleted stays, and publishes go on; 8 of 8.
+`emptybody.py` 188, `haassets.py` 81, `uniquetag.py` 45, `srvlimits.py` 257, `updates.py` 341 and `pedantic.py` 371,
+all the same; `starttime.py` 61, `cpause.py` 97, `prio.py` 70, `creset.py` 75, `pullgone.py` 101, all the same;
+`leadermove.py` 0 different; `refuse.py` 53 of 53 (the `batch` case left it); kvcheck R3 differing 0. 378 unit tests
+(10 new, in `atomic_batch_tests.cee`), the alloc sweep with 0 failures in 32,386 runs; the conformance suites differing
+0, with a new case, "js: atomic batch publish (allow_atomic)" (50 cases in js). On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

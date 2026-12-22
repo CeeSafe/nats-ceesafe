@@ -1,0 +1,234 @@
+import json.JsonWriter;
+
+// Tests of atomic batch publish and its limits (PLAN.md, after 1.0, step 104): the headers, the limits block and its
+// report. Batches run end to end against nats-server in tools/release/atomicbatch.py and in the conformance suite.
+
+fn batchHeader(lines: StringView) -> String {
+    var h = String.from("NATS/1.0\r\n")!;
+    h.append(lines)!;
+    h.append("\r\n")!;
+    return h;
+}
+
+@test
+fn batchSequencesAreDecimalNumbers() -> Result<void, TestFailure> {
+    Check.isTrue(batchSeqOf(batchHeader("Nats-Batch-Sequence: 1\r\n").view().bytes()) == Some(1u64), "one")?;
+    Check.isTrue(
+        batchSeqOf(batchHeader("Nats-Batch-Id: b\r\nNats-Batch-Sequence: 1001\r\n").view().bytes()) == Some(1001u64),
+        "after another header",
+    )?;
+    Check.isTrue(
+        batchSeqOf(
+            batchHeader("Nats-Batch-Sequence: 18446744073709551615\r\n").view().bytes(),
+        ) == Some(18446744073709551615u64),
+        "the largest",
+    )?;
+    let refused = [
+        "Nats-Batch-Id: b\r\n", "Nats-Batch-Sequence: \r\n", "Nats-Batch-Sequence: x\r\n", "Nats-Batch-Sequence: -1\r\n",
+        "Nats-Batch-Sequence: +1\r\n", "Nats-Batch-Sequence: 1.5\r\n", "Nats-Batch-Sequence: 18446744073709551616\r\n",
+        "Nats-Batch-Sequence: 99999999999999999999999\r\n",
+    ];
+    for (i in 0..refused.length) {
+        Check.isTrue(batchSeqOf(batchHeader(refused[i]).view().bytes()).isNull(), refused[i])?;
+    }
+    Check.isTrue(batchSeqOf("".bytes()).isNull(), "no header")?;
+    return Ok();
+}
+
+fn commitKind(lines: StringView) -> i64 => match (batchCommitOf(batchHeader(lines).view().bytes())) {
+    BatchCommit.None => 0,
+    BatchCommit.Last => 1,
+    BatchCommit.EndOfBatch => 2,
+    BatchCommit.Invalid => 3,
+};
+
+@test
+fn batchCommitsAreOneOrEob() -> Result<void, TestFailure> {
+    Check.equalI64(0, commitKind("Nats-Batch-Id: b\r\n"))?;
+    Check.equalI64(1, commitKind("Nats-Batch-Commit: 1\r\n"))?;
+    Check.equalI64(2, commitKind("Nats-Batch-Id: b\r\nNats-Batch-Commit: eob\r\n"))?;
+    Check.equalI64(3, commitKind("Nats-Batch-Commit: 2\r\n"))?;
+    Check.equalI64(3, commitKind("Nats-Batch-Commit: EOB\r\n"))?;
+    Check.equalI64(3, commitKind("Nats-Batch-Commit: \r\n"))?;
+    Check.equalI64(3, commitKind("Nats-Batch-Commit: true\r\n"))?;
+    return Ok();
+}
+
+@test
+fn batchLimitsHaveNatsServersDefaults() -> Result<void, TestFailure> {
+    Check.equalI64(1000, batchLimit(0, BATCH_MAX_MSGS))?;
+    Check.equalI64(50, batchLimit(-3, BATCH_INFLIGHT_PER_STREAM))?;
+    Check.equalI64(1000, batchLimit(0, BATCH_INFLIGHT_TOTAL))?;
+    Check.equalI64(10000000000, batchLimit(0, BATCH_TIMEOUT))?;
+    Check.equalI64(7, batchLimit(7, BATCH_MAX_MSGS))?;
+    // The message that only ends a batch is not one of its messages.
+    Check.isTrue(batchSize(4, false) == 4, "four")?;
+    Check.isTrue(batchSize(4, true) == 3, "three and an eob")?;
+    Check.isTrue(batchSize(0, true) == 0, "nothing")?;
+    return Ok();
+}
+
+@test
+fn theCommitHeaderIsAddedAtTheEnd() -> Result<void, TestFailure> {
+    let h = batchHeader("Nats-Batch-Id: b\r\nNats-Batch-Sequence: 2\r\n");
+    let out = batchWithCommit(h.view().bytes())!;
+    Check.isTrue(
+        out.view() == "NATS/1.0\r\nNats-Batch-Id: b\r\nNats-Batch-Sequence: 2\r\nNats-Batch-Commit: 1\r\n\r\n".bytes(),
+        "after the last line",
+    )?;
+    let none = batchWithCommit("".bytes())!;
+    Check.isTrue(none.view() == "NATS/1.0\r\nNats-Batch-Commit: 1\r\n\r\n".bytes(), "a header of its own")?;
+    Check.equalI64(1, match (batchCommitOf(out.view())) {
+        BatchCommit.Last => 1,
+        _ => 0,
+    })?;
+    return Ok();
+}
+
+fn incrCode(lines: StringView) -> u64 => match (jsIncrError(batchHeader(lines).view().bytes())) {
+    Some(e) => e.errCode,
+    null => 0,
+};
+
+@test
+fn incrementsAreInvalidOrDisabled() -> Result<void, TestFailure> {
+    Check.isTrue(incrCode("Nats-Msg-Id: a\r\n") == 0, "no increment")?;
+    Check.isTrue(incrCode("Nats-Incr: \r\n") == 0, "an empty one is none")?;
+    Check.isTrue(incrCode("Nats-Incr: 1\r\n") == 10168, "disabled")?;
+    Check.isTrue(incrCode("Nats-Incr: -25\r\n") == 10168, "a negative one")?;
+    Check.isTrue(incrCode("Nats-Incr: +7\r\n") == 10168, "a signed one")?;
+    Check.isTrue(incrCode("Nats-Incr: x\r\n") == 10171, "not a number")?;
+    Check.isTrue(incrCode("Nats-Incr: 1.5\r\n") == 10171, "not whole")?;
+    Check.isTrue(incrCode("Nats-Incr: -\r\n") == 10171, "a sign alone")?;
+    return Ok();
+}
+
+@test
+fn fastBatchRepliesEndInTheSuffix() -> Result<void, TestFailure> {
+    Check.isTrue(batchFastReply("_INBOX.a.b.10.fail.1.0.$FI".bytes()), "a fast batch's reply")?;
+    Check.isTrue(batchFastReply("x.$FI".bytes()), "the suffix after anything")?;
+    Check.isTrue(!batchFastReply(".$FI".bytes()), "the suffix alone")?;
+    Check.isTrue(!batchFastReply("_INBOX.a.b".bytes()), "an inbox")?;
+    Check.isTrue(!batchFastReply("".bytes()), "no reply")?;
+    Check.isTrue(!batchFastReply("a.$FI.b".bytes()), "not at the end")?;
+    return Ok();
+}
+
+@test
+fn batchSubjectsAreFound() -> Result<void, TestFailure> {
+    var d = newBatchDiff();
+    Check.isTrue(batchSubjectAt(borrow d.inflight, "a".bytes()).isNull(), "none yet")?;
+    d.inflight.push(BatchSubject { subject: batchCopy("a".bytes())!, ops: 1, bytes: 20 })!;
+    d.inflight.push(BatchSubject { subject: batchCopy("b".bytes())!, ops: 2, bytes: 40 })!;
+    Check.isTrue(batchSubjectAt(borrow d.inflight, "b".bytes()) == Some(1usize), "the second")?;
+    Check.isTrue(batchSubjectAt(borrow d.inflight, "c".bytes()).isNull(), "another")?;
+    Check.isTrue(jsHasValue(batchHeader("Nats-Rollup: sub\r\n").view().bytes(), "Nats-Rollup"), "a value")?;
+    Check.isTrue(!jsHasValue(batchHeader("Nats-Rollup: \r\n").view().bytes(), "Nats-Rollup"), "an empty one")?;
+    Check.isTrue(!jsHasValue(batchHeader("Nats-Msg-Id: a\r\n").view().bytes(), "Nats-Rollup"), "none")?;
+    return Ok();
+}
+
+fn batchLimitsOf(text: StringView) -> Result<JsServerLimits, String> {
+    var o = ServerOptions.defaults();
+    let m = parseConf(text.bytes(), "")!;
+    return match (applyConfig(borrow m, mut o)) {
+        Ok(_) => Ok(o.jetstream.server),
+        Err(e) => Err(String.from(e.text())!),
+    };
+}
+
+@test
+fn theBatchLimitsAreReadAndReported() -> Result<void, TestFailure> {
+    let l = batchLimitsOf(
+        "jetstream { limits { BATCH { max_inflight_per_stream: 4, Max_Inflight_Total: 9, max_msgs: 20, timeout: \"1m30s\" } } }",
+    )!;
+    Check.equalI64(4, l.maxBatchInflightPerStream)?;
+    Check.equalI64(9, l.maxBatchInflightTotal)?;
+    Check.equalI64(20, l.maxBatchSize)?;
+    Check.equalI64(90000000000, l.maxBatchTimeout)?;
+    Check.equalI64(1000, l.defaultMaxConsumers)?;
+    let none = batchLimitsOf("jetstream { limits { batch { } } }")!;
+    Check.isTrue(none == noJsServerLimits(), "an empty block sets nothing")?;
+    // They travel to JetStream at a reload.
+    let w = jsServerLimitsWork(borrow l)!;
+    Check.isTrue(jsServerLimitsOf(w.body.view()) == l, "the limits come back")?;
+    // JSLimitOpts: after max_duplicate_window, before default_max_consumers.
+    var w2 = JsonWriter.compact();
+    var shown = batchLimitsOf(
+        "jetstream { limits { duplicate_window: \"1s\", batch { max_inflight_per_stream: 4, max_inflight_total: 9, max_msgs: 20, timeout: \"2s\" } } }",
+    )!;
+    shown.defaultMaxConsumers = 5;
+    writeJsLimits(mut w2, borrow shown)!;
+    let out = w2.finish()!;
+    Check.isTrue(
+        out.view() == "{\"max_duplicate_window\":1000000000,\"max_batch_inflight_per_stream\":4,\"max_batch_inflight_total\":9,\"max_batch_size\":20,\"max_batch_timeout\":2000000000,\"default_max_consumers\":5}".bytes(),
+        "as nats-server writes them",
+    )?;
+    return Ok();
+}
+
+@test
+fn theBatchLimitsBlockRefuses() -> Result<void, TestFailure> {
+    let cases = [
+        "jetstream { limits { batch { max_things: 5 } } }",
+        "unknown field \"max_things\"",
+        "jetstream { limits { batch: 5 } }",
+        "Expected a map to define batch limits, got int64",
+        "jetstream { limits { batch: \"x\" } }",
+        "Expected a map to define batch limits, got string",
+        "jetstream { limits { batch { timeout: \"soon\" } } }",
+        "time: invalid duration \"soon\"",
+        "jetstream { limits { batch { max_msgs: \"5\" } } }",
+        "interface conversion: interface {} is string, not int64",
+        "jetstream { limits { batch { timeout: 5 } } }",
+        "interface conversion: interface {} is int64, not string",
+        "jetstream { limits { batch { max_inflight_total: 1.5 } } }",
+        "interface conversion: interface {} is float64, not int64",
+    ];
+    var i: usize = 0;
+    while (i < cases.length) {
+        match (batchLimitsOf(cases[i])) {
+            Ok(_) => { return Check.fail(cases[i]); }
+            Err(e) => { Check.equalText(cases[i + 1], e.view())?; }
+        }
+        i += 2;
+    }
+    return Ok();
+}
+
+fn batchStored(ms: borrow mut MemStore, lines: StringView) -> u64 {
+    let h = batchHeader(lines);
+    return ms.storeMsg("a".bytes(), h.view().bytes(), "m".bytes(), 1)!;
+}
+
+@test
+fn aBatchCutShortIsFoundAtTheEnd() -> Result<void, TestFailure> {
+    var ms = MemStore.create(StoreConfig.unlimited());
+    Check.isTrue(batchTornTail(borrow ms).length == 0, "an empty store")?;
+    let _ = ms.storeMsg("a".bytes(), "".bytes(), "plain".bytes(), 1)!;
+    // A whole batch: its last message has the commit.
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b1\r\nNats-Batch-Sequence: 1\r\n");
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b1\r\nNats-Batch-Sequence: 2\r\nNats-Batch-Commit: 1\r\n");
+    Check.isTrue(batchTornTail(borrow ms).length == 0, "a committed batch stays")?;
+    // The first two of a batch of three.
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b2\r\nNats-Batch-Sequence: 1\r\n");
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b2\r\nNats-Batch-Sequence: 2\r\n");
+    let torn = batchTornTail(borrow ms);
+    Check.isTrue(torn.length == 2 && torn[0] == 5 && torn[1] == 4, "the two, the last first")?;
+    // Removed: nothing of the batch is left, and the one before it is whole.
+    let _ = ms.removeMsg(5, false)!;
+    let _ = ms.removeMsg(4, false)!;
+    Check.isTrue(batchTornTail(borrow ms).length == 0, "nothing after the removal")?;
+    // A batch whose commit was removed afterwards is not cut short: the commit's sequence is the store's last.
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b3\r\nNats-Batch-Sequence: 1\r\n");
+    let last = batchStored(mut ms, "Nats-Batch-Id: b3\r\nNats-Batch-Sequence: 2\r\nNats-Batch-Commit: 1\r\n");
+    let _ = ms.removeMsg(last, false)!;
+    Check.isTrue(batchTornTail(borrow ms).length == 0, "a removed commit")?;
+    // Only the messages of the one batch, in order: another batch's, or a plain one, ends the walk.
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b4\r\nNats-Batch-Sequence: 1\r\nNats-Batch-Commit: 1\r\n");
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b5\r\nNats-Batch-Sequence: 2\r\n");
+    let _ = batchStored(mut ms, "Nats-Batch-Id: b5\r\nNats-Batch-Sequence: 3\r\n");
+    let part = batchTornTail(borrow ms);
+    Check.isTrue(part.length == 2 && part[0] == 10 && part[1] == 9, "what is there of it")?;
+    return Ok();
+}

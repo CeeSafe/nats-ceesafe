@@ -86,7 +86,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| `jetstream { limits { batch { ... } } }` | Refused. The block's other limits (`max_ack_pending`, `max_request_batch`, `default_max_consumers`, `duplicate_window`, `max_ha_assets`) are done |
 | `jetstream { extension_hint }` | Refused |
 | `jetstream { tpm }` | Refused |
 | `jetstream { max_outstanding_catchup, max_buffered_size, max_buffered_msgs }` | Refused |
@@ -105,7 +104,8 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | the `flow_control` ack policy | Refused (API) |
 | `consumer` in a stream's sources or mirror | Refused (API) |
 | a stream `placement` on a single server | Refused (API); a cluster places by it |
-| a stream's `allow_atomic`, `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_atomic is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused |
+| a stream's `allow_atomic` with more than one replica | Refused (API) at create and update: `stream allow_atomic with replicas is not supported yet`. Atomic batch publish is done on streams of one replica. A replicated stream stored with it (by nats-server) still loads, and answers a batch message with `atomic publish is disabled` |
+| a stream's `allow_batched`, `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_batched is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused: a fast batch message (its reply subject ends in `.$FI`) with `batch publish is disabled` (10205), as on any stream without the setting |
 | a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |
 | message scheduling | Not done |
 | extending a JetStream over a leaf node (observer mode) | Not done; a cluster or gateway port without routes and with a leaf node remote in the system account, which nats-server clusters over the leaf node, is refused at startup |
