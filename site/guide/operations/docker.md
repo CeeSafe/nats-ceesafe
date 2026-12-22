@@ -78,12 +78,12 @@ with an error naming it.
 
 | Command | Effect |
 |---|---|
-| `docker stop nats` | SIGTERM: the server stops cleanly and syncs the file store |
+| `docker stop nats` | SIGTERM: the server stops cleanly: what is pending is written to the file store |
 | `docker kill -s HUP nats` | reload the configuration file |
 | `docker kill -s USR2 nats` | lame duck mode: stop accepting clients, close the connected ones over `lame_duck_duration`, then exit |
 | `docker kill -s USR1 nats` | reopen the log file, when logging to a file |
 
-Give `docker stop` enough time (`-t 30`, or `stop_grace_period` in Compose) for the store to be synced.
+Give `docker stop` enough time (`-t 30`, or `stop_grace_period` in Compose) for the store to be written.
 
 ## Compose
 
@@ -144,7 +144,7 @@ server with `-c /etc/nats/nats.conf` and locks the container down:
 | `read_only: true` | nothing outside the volume can be written |
 | `cap_drop: [ALL]`, `no-new-privileges` | the server needs no Linux capabilities |
 | `mem_limit: 512m`, `pids_limit: 256` | bounds on what a runaway process can take |
-| `stop_grace_period: 30s` | time for a clean stop and the store's final sync |
+| `stop_grace_period: 30s` | time for a clean stop and the store's last writes |
 | `logging` with `max-size` and `max-file` | Docker rotates the log |
 
 The example's file pins an image tag (`1.0.9`); change it to the release you run.

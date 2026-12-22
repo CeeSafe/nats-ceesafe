@@ -6931,6 +6931,14 @@ the conformance suites with 0 differing, on macOS and Linux (CI), the updates su
 run it. In CI on macOS `user: wrong password` differed once, nats-server's answer coming after the suite's wait (1f7108f
 is not in 1.0.x); the job run again had 0 differing. The arm64 image was not run.
 
+### Step 106: `sync: always` is refused until it is done (2026-12-22)
+
+ROADMAP.md, R1.2, its first part. `jetstream { sync: always }` was accepted and did nothing: a client was answered before
+the message was on the disk. It is refused at start until step 107 carries it out. An interval is still accepted without
+effect, and the documents say so; docker.md no longer says that a stop syncs the store.
+
+Checked: `syncAlwaysIsRefused`; `refuse.py`, 54 of 54 with the new case.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

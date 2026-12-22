@@ -50,7 +50,8 @@ jetstream {
 | `key` | `ek`, `encryption_key` | The key for encryption at rest. |
 | `prev_key` | `prev_ek`, `prev_encryption_key` | The previous key, while rotating keys. |
 | `cipher` | | `chacha` (or `chachapoly`, the default) or `aes`. |
-| `strict`, `sync`, `sync_interval` | | Accepted so that existing configurations load, but their values are not used. |
+| `sync`, `sync_interval` | | An interval is accepted so that existing configurations load, but the server does not sync files itself: the operating system writes them out. `always` is refused. |
+| `strict` | | Accepted; strict checking is always on. |
 
 The server refuses to start when the block contains one of these keys, with the error `jetstream '<key>' is not supported yet`:
 
