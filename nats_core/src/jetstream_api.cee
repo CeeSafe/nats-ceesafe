@@ -83,6 +83,57 @@ const JS_SETTINGS: i8 = -2;
 /// JsWork.interest for lame duck mode (transferRaftLeaders).
 const JS_LAME_DUCK: i8 = -3;
 
+/// JsWork.interest for the server-wide limits after a reload: the four numbers in the body.
+const JS_SERVER_LIMITS: i8 = -6;
+
+/// The work that gives JetStream the reloaded server-wide limits.
+fn jsServerLimitsWork(l: borrow JsServerLimits) -> Result<JsWork, AllocError> {
+    var w = jsLameDuckWork();
+    w.interest = JS_SERVER_LIMITS;
+    var text = String.create();
+    for (n in [l.maxRequestBatch, l.maxAckPending, l.duplicates, l.defaultMaxConsumers]) {
+        if (n < 0) {
+            text.append("-")?;
+            text.appendNumber(truncate<u64>(0 - n))?;
+        } else {
+            text.appendNumber(truncate<u64>(n))?;
+        }
+        text.append(" ")?;
+    }
+    w.body.extend(text.view().bytes())?;
+    return Ok(w);
+}
+
+/// jsServerLimitsWork's body, read back.
+fn jsServerLimitsOf(body: Slice<u8>) -> JsServerLimits {
+    var out = [0i64, 0, 0, 0];
+    var at: usize = 0;
+    var neg = false;
+    for (i in 0..body.length) {
+        if (at >= 4) {
+            break;
+        }
+        let b = body[i];
+        if (b == 45u8) {
+            neg = true;
+        } else if (b == 32u8) {
+            if (neg) {
+                out[at] = 0 - out[at];
+            }
+            neg = false;
+            at += 1;
+        } else {
+            out[at] = out[at] * 10 + ((b - 48u8) as i64);
+        }
+    }
+    return JsServerLimits {
+        maxRequestBatch: out[0],
+        maxAckPending: out[1],
+        duplicates: out[2],
+        defaultMaxConsumers: out[3],
+    };
+}
+
 /// The work that puts JetStream in lame duck mode.
 fn jsLameDuckWork() -> JsWork => JsWork {
     api: false,
@@ -379,6 +430,8 @@ public struct JetStream {
     jsCrypt: StoreCrypt?;
     /// The server's max_pending: a direct get's bytes when it names none.
     jsMaxPending: i64;
+    /// The server-wide limits (`jetstream { limits }`), which a reload replaces: new and updated assets take them.
+    srvLimits: JsServerLimits;
     /// The server's settings now (a rate limit's burst: max_payload, the accounts' too), and their generation.
     jsLive: Arc<Settings>?;
     jsLiveSeen: u64;
@@ -1220,6 +1273,7 @@ impl JetStream {
             jsNames: Vector<String>.create(),
             jsCrypt: crypt,
             jsMaxPending: 67108864,
+            srvLimits: noJsServerLimits(),
             jsLive: null,
             jsLiveSeen: 0,
             jsLameDuck: false,
@@ -1294,6 +1348,11 @@ impl JetStream {
         return Ok(js);
     }
 
+    /// The server-wide limits (JetStreamLimits), at start and after a reload.
+    public fn setServerLimits(borrow mut this, limits: JsServerLimits) {
+        this.srvLimits = limits;
+    }
+
     /// The server's max_pending (direct gets' default limit on bytes).
     public fn setMaxPending(borrow mut this, n: u64) {
         this.jsMaxPending = checkedTruncate<i64>(n) ?? 67108864;
@@ -1323,6 +1382,10 @@ impl JetStream {
         }
         if (w.interest == JS_JSZ) {
             return this.jsJszDetail(w);
+        }
+        if (w.interest == JS_SERVER_LIMITS) {
+            this.srvLimits = jsServerLimitsOf(w.body.view());
+            return Ok();
         }
         if (w.interest == JS_SETTINGS) {
             let tiers = match (copyTiers(borrow w.tiers)) {
@@ -1953,8 +2016,9 @@ impl JetStream {
                 sel.limits.maxBytesRequired,
                 if (jsMemoryStorage(given)) sel.limits.memoryMaxStreamBytes
                     else sel.limits.storeMaxStreamBytes,
+                this.srvLimits.duplicates,
             ),
-            null => checkStreamCfgIn(given, others),
+            null => checkStreamCfgFor(given, others, false, 0, this.srvLimits.duplicates),
         };
     }
 
@@ -4096,6 +4160,19 @@ impl Router {
             trace: 0,
             traceOnly: false,
             noListener: false,
+        };
+        match (borrow this.jsWork) {
+            Some(c) => { let _ = c.trySend(w); }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// A reload's server-wide limits, for the JetStream task.
+    fn jsSendServerLimits(borrow mut this, l: borrow JsServerLimits) -> Result<void, RouterError> {
+        let w = match (jsServerLimitsWork(l)) {
+            Ok(w) => w,
+            Err(_) => { return Err(RouterError.NoMemory); }
         };
         match (borrow this.jsWork) {
             Some(c) => { let _ = c.trySend(w); }

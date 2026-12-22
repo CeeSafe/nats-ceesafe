@@ -86,7 +86,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 
 | Option | Status |
 |---|---|
-| `jetstream { limits { ... } }` (server-wide `max_ack_pending`, `max_request_batch`, `default_max_consumers`) | Refused |
+| `jetstream { limits { max_ha_assets } }` and `jetstream { limits { batch { ... } } }` | Refused. The block's other limits (`max_ack_pending`, `max_request_batch`, `default_max_consumers`, `duplicate_window`) are done |
 | `jetstream { extension_hint }` | Refused |
 | `jetstream { tpm }` | Refused |
 | `jetstream { unique_tag }` | Refused |

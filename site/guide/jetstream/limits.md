@@ -18,7 +18,32 @@ When a stream is created or updated with a `max_bytes`, that amount is reserved 
 | Memory | `insufficient memory resources available` (500, 10028) |
 | File | `insufficient storage resources available` (500, 10047) |
 
-The `jetstream` block has no `limits` sub-block in this server. A configuration with one is refused at start-up: `jetstream 'limits' is not supported yet`.
+### Server-wide limits for streams and consumers
+
+The `limits` sub-block of `jetstream` sets limits that apply to every account, as in nats-server:
+
+```
+jetstream {
+  store_dir: /data
+  limits {
+    max_ack_pending: 5000
+    max_request_batch: 500
+    default_max_consumers: 2000
+    duplicate_window: "1m"
+  }
+}
+```
+
+| Setting | Effect |
+|---|---|
+| `max_ack_pending` | The highest `max_ack_pending` a consumer may have, and the default when it is below 1000. A higher one is refused: `consumer max ack pending exceeds system limit of 5000` (400, 10121). |
+| `max_request_batch` | The highest `max_batch` a pull consumer may have, and its default. A higher one is refused: `consumer max request batch exceeds server limit of 500` (400, 10125). |
+| `default_max_consumers` | How many consumers a stream may have when neither the stream nor the account sets a maximum. The default is 1000; `-1` is no limit. |
+| `duplicate_window` | The longest `duplicate_window` a stream may have, and the default when it is below two minutes. A longer one is refused: `duplicates window can not be larger then server limit of 1m0s` (500, 10052). |
+
+Streams and consumers keep the values they were created with. A configuration reload may change the block (`Reloaded: JetStream limits`); the new limits apply to what is created or updated afterwards. `/jsz` and `/varz` show the block as `limits`.
+
+`max_ha_assets` and the `batch` limits are refused at start-up: `jetstream limits 'max_ha_assets' is not supported yet`.
 
 Remember that file streams are also held in memory in nats-ceesafe 1.0. `max_file_store` does not protect the server's memory. See [memory use of file streams](/guide/jetstream/enabling#memory-use-of-file-streams).
 

@@ -1,0 +1,147 @@
+// Tests of the server-wide JetStream limits (`jetstream { limits { ... } }`; PLAN.md, after 1.0, step 100). The limits
+// run end to end against nats-server in tools/release/srvlimits.py.
+
+fn limitsOf(text: StringView) -> Result<JsServerLimits, String> {
+    var o = ServerOptions.defaults();
+    let m = parseConf(text.bytes(), "")!;
+    return match (applyConfig(borrow m, mut o)) {
+        Ok(_) => Ok(o.jetstream.server),
+        Err(e) => Err(String.from(e.text())!),
+    };
+}
+
+@test
+fn theLimitsBlockIsRead() -> Result<void, TestFailure> {
+    let none = limitsOf("jetstream { store_dir: js }")!;
+    Check.isTrue(none == noJsServerLimits(), "the defaults without a block")?;
+    let l = limitsOf(
+        "jetstream { limits { MAX_ACK_PENDING: 50, max_request_batch: 20, default_max_consumers: 3, duplicate_window: \"1m30s\" } }",
+    )!;
+    Check.equalI64(50, l.maxAckPending)?;
+    Check.equalI64(20, l.maxRequestBatch)?;
+    Check.equalI64(3, l.defaultMaxConsumers)?;
+    Check.equalI64(90000000000, l.duplicates)?;
+    // setBaselineOptions: none given, or 0, is the default; -1 is no limit.
+    let zero = limitsOf("jetstream { limits { default_max_consumers: 0 } }")!;
+    Check.equalI64(1000, zero.defaultMaxConsumers)?;
+    let off = limitsOf("jetstream { limits { default_max_consumers: -1 } }")!;
+    Check.equalI64(-1, off.defaultMaxConsumers)?;
+    return Ok();
+}
+
+@test
+fn theLimitsBlockRefuses() -> Result<void, TestFailure> {
+    let cases = [
+        "jetstream { limits { max_things: 5 } }",
+        "unknown field \"max_things\"",
+        "jetstream { limits: 5 }",
+        "Expected a map to define JetStreamLimits, got int64",
+        "jetstream { limits { duplicate_window: \"soon\" } }",
+        "time: invalid duration \"soon\"",
+        "jetstream { limits { max_ha_assets: 5 } }",
+        "jetstream limits 'max_ha_assets' is not supported yet",
+        "jetstream { limits { batch { max_msgs: 5 } } }",
+        "jetstream limits 'batch' is not supported yet",
+    ];
+    var i: usize = 0;
+    while (i < cases.length) {
+        match (limitsOf(cases[i])) {
+            Ok(_) => { return Check.fail(cases[i]); }
+            Err(e) => { Check.equalText(cases[i + 1], e.view())?; }
+        }
+        i += 2;
+    }
+    return Ok();
+}
+
+fn limitedConsumer(request: StringView, srv: borrow JsServerLimits) -> String {
+    let req = match (decodeConsumerRequest(request.bytes())) {
+        Ok(r) => r,
+        Err(e) => { return e.description; }
+    };
+    var cfg = req.cfg;
+    let stream = emptyStreamCfg();
+    let acc = dynamicJsLimits();
+    match (setConsumerDefaults(mut cfg, borrow stream, borrow acc, srv, req.pedantic)) {
+        Ok() => {}
+        Err(e) => { return e.description; }
+    }
+    match (checkConsumerCfgWith(borrow cfg, borrow stream, borrow acc, srv)) {
+        Ok() => {}
+        Err(e) => { return e.description; }
+    }
+    var out = String.create();
+    out.appendNumber(truncate<u64>(cfg.maxAckPending))!;
+    out.append(" ")!;
+    out.appendNumber(truncate<u64>(cfg.maxBatch))!;
+    return out;
+}
+
+@test
+fn consumersTakeTheServersLimits() -> Result<void, TestFailure> {
+    var srv = noJsServerLimits();
+    srv.maxAckPending = 50;
+    srv.maxRequestBatch = 20;
+    let head = "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"d\",\"ack_policy\":\"explicit\"";
+    let cases = [
+        "}}",
+        "50 20",
+        ",\"max_ack_pending\":50,\"max_batch\":20}}",
+        "50 20",
+        ",\"max_ack_pending\":51}}",
+        "consumer max ack pending exceeds system limit of 50",
+        ",\"max_batch\":21}}",
+        "consumer max request batch exceeds server limit of 20",
+        ",\"deliver_subject\":\"in\"}}",
+        "50 0",
+        "},\"pedantic\":true}",
+        "pedantic mode: max_request_batch must be set if it's JetStream limits are set",
+    ];
+    var i: usize = 0;
+    while (i < cases.length) {
+        var body = String.from(head)!;
+        body.append(cases[i])!;
+        Check.equalText(cases[i + 1], limitedConsumer(body.view(), borrow srv).view())?;
+        i += 2;
+    }
+    let none = noJsServerLimits();
+    var plain = String.from(head)!;
+    plain.append("}}")!;
+    Check.equalText("1000 0", limitedConsumer(plain.view(), borrow none).view())?;
+    return Ok();
+}
+
+@test
+fn streamsTakeTheServersDuplicateWindow() -> Result<void, TestFailure> {
+    let none = Vector<StreamCfg>.create();
+    let limit: i64 = 30000000000;
+    let plain = decodeStreamCfg("{\"name\":\"S\"}".bytes())!;
+    let got = checkStreamCfgFor(borrow plain, borrow none, false, 0, limit)!;
+    Check.equalI64(limit, got.duplicates)?;
+    let wide = decodeStreamCfg("{\"name\":\"S\",\"duplicate_window\":60000000000}".bytes())!;
+    match (checkStreamCfgFor(borrow wide, borrow none, false, 0, limit)) {
+        Ok(_) => { return Check.fail("a window above the limit"); }
+        Err(e) => {
+            Check.equalText("duplicates window can not be larger then server limit of 30s", e.description.view())?;
+        }
+    }
+    let strict = decodeStreamCfg("{\"name\":\"S\",\"pedantic\":true}".bytes())!;
+    match (checkStreamCfgFor(borrow strict, borrow none, false, 0, limit)) {
+        Ok(_) => { return Check.fail("pedantic with the limit"); }
+        Err(e) => {
+            Check.equalText(
+                "pedantic mode: duplicate window limits are higher than current limits",
+                e.description.view(),
+            )?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn reloadedLimitsTravel() -> Result<void, TestFailure> {
+    let l = JsServerLimits { maxRequestBatch: 20, maxAckPending: 0, duplicates: 90000000000, defaultMaxConsumers: -1 };
+    let w = jsServerLimitsWork(borrow l)!;
+    Check.isTrue(jsServerLimitsOf(w.body.view()) == l, "the limits come back")?;
+    return Ok();
+}

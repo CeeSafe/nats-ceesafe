@@ -6689,6 +6689,39 @@ nats-ceesafe, and mixed both ways, R1 and R3): 53 and 318 comparisons, all the s
 the conformance suites differing 0, with the new case "js: pedantic stream and consumer requests" (48 js cases). On
 macOS; the probes two at a time at most.
 
+### Step 100: the server-wide JetStream limits (2026-12-22)
+
+`jetstream { limits { ... } }` (JSLimitOpts, `parseJetStreamLimits`) was refused. Four of its limits are taken now, in
+`JsServerLimits` (`options.jetstream.server`, `JetStream.srvLimits`):
+
+- **`max_ack_pending`**: the default of a consumer's when below 1000, and its ceiling (10121), in
+  `setConsumerDefaults` and `checkConsumerCfgWith`.
+- **`max_request_batch`**: a pull consumer's `max_batch` when none is given, and its ceiling (10125). Step 99's
+  pedantic check for it is here too.
+- **`default_max_consumers`**: a stream's maximum when neither it nor the account's tier sets one (it was the constant
+  1000); 0 or none is 1000 (setBaselineOptions), below 0 no limit.
+- **`duplicate_window`**: the default duplicates window when below two minutes, and its ceiling (`duplicates window can
+  not be larger then server limit of 30s`), with step 99's pedantic check (`checkStreamCfgFor`'s `maxDuplicates`).
+- `/jsz` and `/varz` (and the system requests that answer with them) show the block as `limits`, with only the fields
+  set and `default_max_consumers`.
+- **Reload.** nats-server takes a changed block (`Reloaded: JetStream limits`); assets keep what they were made with.
+  The jetstream block is compared without its `limits` for the reload's refusal (`jetstreamPinnedText`), the line is
+  logged in the Options' order (before `write_deadline`), and the router sends the new limits to the JetStream task
+  (`JS_SERVER_LIMITS`).
+- **Still refused, by name:** `max_ha_assets` (the meta leader's count of replicated assets per peer in placement) and
+  `batch` (atomic batch publishing is not done).
+- Kept difference: a number for `duplicate_window`, or a string for one of the numbers, is Go's type-assertion panic
+  text in nats-server (`interface conversion: interface {} is int64, not string`); here it is a message that names the
+  setting. Both refuse to start.
+
+Checked: `tools/release/srvlimits.py`, the same configurations and requests on both servers, with /jsz, /varz, three
+reloads and the `-t` refusals, on one server and in clusters of three (all nats-ceesafe, and mixed both ways, R1 and
+R3): 257 comparisons, all the same. `pedantic.py` 371 and `updates.py` 341, all the same;
+`starttime.py` 61, `cpause.py` 97, `prio.py` 70, `creset.py` 75, `pullgone.py` 101, all the same; `leadermove.py` 0
+different; `refuse.py` 56 of 56 (the block's two refused limits in place of the block); kvcheck R3 differing 0. 360 unit
+tests (`server_limits_tests.cee`), the alloc sweep with 0 failures in 30,976 runs; the conformance suites differing 0. No
+conformance case: the suites' servers start without the block. On macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

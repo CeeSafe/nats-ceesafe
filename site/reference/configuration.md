@@ -522,7 +522,8 @@ jetstream {
 | `prev_key` / `prev_ek` / `prev_encryption_key` | string | none | The previous key, for changing keys. |
 | `cipher` | string | `chachapoly` | `chachapoly` (or `chacha`) or `aes`. |
 | `strict`, `sync`, `sync_interval` | | | **Ignored.** Strict checking is always on. |
-| `extension_hint`, `limits`, `tpm`, `unique_tag`, `max_outstanding_catchup`, `max_buffered_size`, `max_buffered_msgs`, `request_queue_limit`, `info_queue_limit`, `meta_compact`, `meta_compact_size`, `meta_compact_sync`, `max_concurrent_io` | | | **Refused.** |
+| `limits` | map | none | Server-wide limits: `max_ack_pending`, `max_request_batch`, `default_max_consumers` (1000) and `duplicate_window`. See [limits](/guide/jetstream/limits#server-wide-limits-for-streams-and-consumers). Its `max_ha_assets` and `batch` are **refused**. A reload may change it. |
+| `extension_hint`, `tpm`, `unique_tag`, `max_outstanding_catchup`, `max_buffered_size`, `max_buffered_msgs`, `request_queue_limit`, `info_queue_limit`, `meta_compact`, `meta_compact_size`, `meta_compact_sync`, `max_concurrent_io` | | | **Refused.** |
 
 Any other key is an error. With a `cluster` port, JetStream needs `server_name` and `cluster.name`. See
 [Enabling JetStream](/guide/jetstream/enabling) and [Limits](/guide/jetstream/limits).
