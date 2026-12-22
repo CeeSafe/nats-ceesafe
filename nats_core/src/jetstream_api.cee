@@ -172,16 +172,24 @@ const VIA_SYSTEM: u8 = 1;
 const VIA_SYSTEM_DENIED: u8 = 2;
 
 /// The disk work queued, done on a worker thread, before what depends on it is sent: with `sync: always` it is on the
-/// disk when this returns, else what it wrote is kept for the background sync.
+/// disk when this returns, else what it wrote is kept for the background sync. After a failure nothing more is
+/// written, and what was to be sent is dropped: it would say that what is lost was stored.
 async fn jsWriteDisk(state: borrow mut JetStream) {
     let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+    if (state.jsDiskFault.isSome()) {
+        state.out.clear();
+        return;
+    }
     if (ops.length == 0) {
         return;
     }
     let always = state.jsSyncAlways;
     match (await Async.blocking(() => runDiskOps(borrow ops, always))) {
         Ok(marks) => { let _ = state.jsMark(marks); }
-        Err(_) => {}
+        Err(e) => {
+            state.jsDiskFault = e;
+            state.out.clear();
+        }
     }
 }
 
@@ -192,11 +200,11 @@ async fn jsAskRouting(state: borrow mut JetStream, commands: borrow Channel<Batc
         Ok(ch) => ch,
         Err(_) => { return null; }
     };
+    await jsWriteDisk(mut state);
     var cmds = replace(mut state.out, Vector<Cmd>.create());
     if (!cmds.push(Cmd.JsRouting(answer.clone())).isOk()) {
         return null;
     }
-    await jsWriteDisk(mut state);
     match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
         Ok() => {}
         Err(_) => { return null; }
@@ -471,6 +479,8 @@ public struct JetStream {
     jsSyncInterval: u64;
     /// The files written and not synced yet, each once, and when the next background sync is due.
     jsMarks: Vector<String>;
+    /// The write that failed: JetStream stops (jsDisabled).
+    jsDiskFault: DiskError?;
     jsMarked: HashMap<String, bool>;
     jsSyncAt: i64;
     out: Vector<Cmd>;
@@ -952,11 +962,11 @@ async fn jetStreamWork(
                 Ok(ch) => ch,
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
+            await jsWriteDisk(mut state);
             var cmds = replace(mut state.out, Vector<Cmd>.create());
             if (!cmds.push(Cmd.JsCount(state.metaAccount(), state.metaVoteSubject(), answer.clone())).isOk()) {
                 return Err(ServeError.NoMemory);
             }
-            await jsWriteDisk(mut state);
             match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
                 Ok() => {}
                 Err(_) => { return Ok(); }
@@ -1013,11 +1023,11 @@ async fn jetStreamWork(
                 Ok(ch) => ch,
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
+            await jsWriteDisk(mut state);
             var cmds = replace(mut state.out, Vector<Cmd>.create());
             if (!cmds.push(Cmd.JsCount(state.metaAccount(), copyBytesOf(vote.view()), answer.clone())).isOk()) {
                 return Err(ServeError.NoMemory);
             }
-            await jsWriteDisk(mut state);
             match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
                 Ok() => {}
                 Err(_) => { return Ok(); }
@@ -1146,6 +1156,10 @@ async fn jetStreamWork(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
         await jsWriteDisk(mut state);
+        if (state.jsDiskFault.isSome() || shared.get().jsDown.get().load() != 0) {
+            await jsDisabled(borrow state.jsDiskFault, borrow work, borrow commands, borrow shared);
+            return Ok();
+        }
         match (state.jsDiskSync(borrow toSync, truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
@@ -1351,6 +1365,7 @@ impl JetStream {
             jsSyncAlways: false,
             jsSyncInterval: DEFAULT_SYNC_INTERVAL,
             jsMarks: Vector<String>.create(),
+            jsDiskFault: null,
             jsMarked: HashMap<String, bool>.create(),
             jsSyncAt: 0,
             out: Vector<Cmd>.create(),

@@ -41,14 +41,11 @@ Done when no accepted option is without its effect unless the start says so, and
 | # | Work | Why now | Size |
 |---|---|---|---|
 | R1.1 | **Done** (step 105, and 1.0.9): claims updates follow nats-server's later rules (`cd876be`, `e9da75b`, `5385374`) for the full and MEMORY resolvers | A fix nats-server made after the pinned commit | S |
-| R1.2 | `sync` and `sync_interval`: sync file stores, their directories, Raft logs, and the term and vote. Every 2 minutes by default, on each write with `always` | They are accepted with no effect, and nothing in `nats_core` syncs a file explicitly. nats-server syncs in the background by default. Until it is done, refuse `sync: always` | M |
+| R1.2 | **Done** (steps 106 to 108): `sync` and `sync_interval`, Raft votes, peers and snapshots always synced, and JetStream stops when its store cannot be written instead of acknowledging what is lost | nats-server syncs in the background by default | M |
 | R1.3 | The gaps no document names (below): carry out the simple ones, list the others | The documents are what users decide by | S |
 | R1.4 | MQTT: a user's `subscribe` deny list applied to deliveries and to retained messages | A permission that is not enforced | S |
 | R1.5 | Interest and work-queue retention for replicated consumers (processReplicatedAck): remove a message after the replicas have the ack, not at once on the leader | A leader lost at the wrong moment could leave a message removed that its consumer did not finish | M |
 | R1.6 | The two observations of step 104: a new stream in a young mixed cluster that answers 503 for about two seconds, and monitoring that listens before JetStream is up | The first is unexplained | S |
-
-`site/guide/operations/docker.md` says that a stop syncs the file store. Nothing found in the sources does that:
-correct it with R1.2.
 
 **R1.3, found by the probe.** All are refused at start, as `unknown field` or with the usage text, so none is silent.
 

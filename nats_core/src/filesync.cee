@@ -20,9 +20,15 @@ public enum Durable {
     InPlace,
 }
 
+fn fsFault(e: IoError) -> DiskError => match (e) {
+    IoError.StorageFull => DiskError.Full,
+    IoError.PermissionDenied => DiskError.Denied,
+    _ => DiskError.Io,
+};
+
 fn fsIo(r: Result<void, IoError>) -> Result<void, DiskError> => match (r) {
     Ok() => Ok(),
-    Err(_) => Err(DiskError.Io),
+    Err(e) => Err(fsFault(e)),
 };
 
 /// The directory a path is in.
@@ -148,7 +154,8 @@ impl JetStream {
 }
 
 /// The background sync's task: each list of files synced on a worker thread, beside JetStream's work, until the
-/// channel is closed.
+/// channel is closed. A sync that fails may have lost what was written, and trying again would not tell: JetStream
+/// stops, as for a write that fails.
 async fn diskSyncTask(syncs: borrow Channel<Vector<String>>, shared: borrow Arc<Shared>) {
     loop {
         let paths = match (await syncs.recvAsync()) {
@@ -162,6 +169,39 @@ async fn diskSyncTask(syncs: borrow Channel<Vector<String>>, shared: borrow Arc<
             let _ = line.append(p.view());
             let _ = line.append("\n");
             await log(borrow shared.get().logger, line.view());
+            shared.get().jsDown.get().store(1);
+        }
+    }
+}
+
+/// A write to the store failed (handleOutOfSpace, handleWritePermissionError): what was not written must not be
+/// acknowledged, and what comes after it would not fit the files. JetStream stops; the rest of the server goes on.
+/// Its work is taken and dropped, so nothing waits for it, until the server ends.
+async fn jsDisabled(
+    why: borrow DiskError?,
+    work: borrow Channel<JsWork>,
+    commands: borrow Channel<Batch>,
+    shared: borrow Arc<Shared>,
+) {
+    shared.get().jsDown.get().store(1);
+    await log(
+        borrow shared.get().logger,
+        match (why) {
+            Some(DiskError.Full) => "[ERR] JetStream out of resources, will be DISABLED\n",
+            Some(DiskError.Denied) => "[ERR] File system permission denied while writing, disabling JetStream\n",
+            _ => "[ERR] JetStream could not write to its store, will be DISABLED\n",
+        },
+    );
+    await log(borrow shared.get().logger, "[INF] Initiating JetStream Shutdown...\n");
+    var cmds = Vector<Cmd>.create();
+    if (cmds.push(Cmd.JsDown).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+    }
+    await log(borrow shared.get().logger, "[INF] JetStream Shutdown\n");
+    loop {
+        match (await work.recvAsync()) {
+            Ok(Some(_)) => {}
+            _ => { return; }
         }
     }
 }

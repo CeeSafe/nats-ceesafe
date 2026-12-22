@@ -51,7 +51,7 @@ Every endpoint answers `GET` only (anything else gets `405 Method Not Allowed`) 
 
 | Path | What it reports |
 |---|---|
-| `/healthz` | `{"status":"ok"}` while the server is running |
+| `/healthz` | `{"status":"ok"}` while the server is running, or a 503 once JetStream stopped because its store could not be written |
 | `/varz` | the server's identity, settings (ports, limits, timeouts; the `cluster`, `gateway`, `leaf`, `mqtt` and `websocket` blocks) and totals (connections, messages, bytes, slow consumers) |
 | `/connz` | the client connections: address, name, client library, counters, pending bytes, subscriptions |
 | `/subsz` | the subscription table's statistics, and optionally the subscriptions themselves (`/subscriptionsz` is the same) |

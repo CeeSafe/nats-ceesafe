@@ -6939,6 +6939,51 @@ effect, and the documents say so; docker.md no longer says that a stop syncs the
 
 Checked: `syncAlwaysIsRefused`; `refuse.py`, 54 of 54 with the new case.
 
+### Step 107: `sync` and `sync_interval` (2026-12-22)
+
+ROADMAP.md, R1.2. Nothing here synced a file. Now (`filesync.cee`, `runDiskOps`):
+
+- **`sync: always`** (SyncAlways): what a turn of JetStream's task wrote is synced before anything it sends, so no PubAck
+  goes before its message is on the disk. A batch costs one sync per file. New directories and blocks have their
+  directory synced too.
+- **Else** the files written are synced every `sync_interval` (2 minutes by default, the first time after half to all of
+  it) by a task beside JetStream's, which does not wait for it (syncBlocks). As in nats-server, a consumer's state is
+  synced only with `always`, and a stop syncs nothing.
+- **Always, whatever the setting** (writeFileWithSync): a raft group's vote, peers and snapshots. Without it a server
+  could forget a vote in a power cut and vote twice in the term. Also a rewrite's blocks and marker, a compressed block and
+  a restored stream, which take the place of bytes synced long ago.
+- **Files are replaced whole** (written aside, renamed): votes, peers, snapshots, consumer states, keys and metadata were
+  written over in place. meta.inf and meta.sum go in the order recoverStagedMeta expects.
+- `/jsz`, `/varz`: `sync_interval`, `sync_always`. A reload that changes them is refused with nats-server's line. A negative
+  interval is refused at start; nats-server starts, and its timer panics.
+- Queued answers no longer leave before the disk work queued with them when a consumer's interest is asked
+  (`jsWatchQueue`).
+- **Kept difference:** a replicated stream's own files are synced at each batch with `always`; nats-server relies on the
+  raft log and syncs them before a snapshot (SyncOnFlush).
+
+### Step 108: a store that cannot be written (2026-12-23)
+
+Found with step 107: a failed write was passed over, and the message acknowledged. The published 1.0.9, its store on a full
+8 MB disk, acknowledged 700 messages, kept 510, logged nothing and stayed healthy. Now the first failed write or sync
+stops JetStream (handleOutOfSpace, handleWritePermissionError): what was to be sent is dropped, an `[ERR]` line says why,
+`/jsz` shows it disabled, and `/healthz` and `$SYS.REQ.SERVER.<id>.HEALTHZ` answer 503. Core messaging goes on. nats-server
+stops only the stream when it is on one server; here it is JetStream as a whole (differences.md).
+
+Checked for 107 and 108, on Linux (ext4) unless said:
+
+- `syncprobe.py`, from strace: with `always`, no write with PubAcks before the sync of its block; with `2s`, every block
+  synced within 1.6 s; before, no sync at all. `synccluster.py`: votes, peers and snapshots of three servers, 40 of 40
+  synced before their rename and their directory after; before, 0 of 26. nats-server the same way: 49 of 49.
+- `diskfull.py`: 510 acknowledged, 510 there after a restart with room, as nats-server; the same with `always`.
+- `killloop.py`, 12 kills each with the default and with `always`: 0 failures.
+- `syncopt.py` (macOS), `/jsz`, `/varz`, reloads and refused values: 12 of 12 as nats-server. The same setting written
+  another way is no change (`sync` is no longer part of the block's text a reload compares).
+- `syncperf.py`, against step 106: the default unchanged within the noise (145k and 146k messages a second on one server,
+  83k and 95k with three replicas; one at a time with three replicas 2.6k and 2.3k). With `always`, one server: 113k with
+  1000 in flight (nats-server 2.5k), 1.5k one at a time (1.9k); three replicas: 52k (75k) and 0.7k (1.2k).
+- 385 unit tests (5 new), the alloc sweep with 0 failures in 33,233 runs, and on macOS the conformance
+  suites with 0 differing and `creset.py`, 75 of 75.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

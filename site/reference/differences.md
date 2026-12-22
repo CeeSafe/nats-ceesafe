@@ -62,6 +62,11 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **Imports are resolved when the configuration is read.** nats-server resolves an account's imports when the account
   is first used. The result is the same, except for the time checks of a JWT account that only becomes valid later.
 - **`jetstream { strict: false }`** is accepted and ignored. Strict mode is always on.
+- **A store that cannot be written** (a full disk, for example) stops JetStream on that server until it is restarted.
+  nats-server does so in a cluster or when a permission is missing; for a stream on one server it stops only that
+  stream. Neither acknowledges the message that could not be written.
+- **`sync: always` on a replicated stream** syncs the stream's own files at each batch as well as its Raft log;
+  nats-server syncs the stream's files only before a snapshot.
 
 ## Logging
 

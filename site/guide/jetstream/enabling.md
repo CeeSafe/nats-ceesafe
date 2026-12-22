@@ -180,3 +180,9 @@ A file store that keeps messages on disk is planned for a later release.
 - [Limits](/guide/jetstream/limits)
 - [Clustered JetStream](/guide/jetstream/clustered)
 - [Production checklist](/guide/operations/production)
+
+## When the store cannot be written
+
+When a write to the store fails, because the disk is full or the server may not write there, JetStream stops on that server. The message that could not be written is not acknowledged, the log has an `[ERR]` line (`JetStream out of resources, will be DISABLED` for a full disk), and `/healthz` answers with status 503. Core messaging goes on.
+
+Make room or correct the permissions, then restart the server. Every message it acknowledged is still there.
