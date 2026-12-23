@@ -201,6 +201,21 @@ nats: error: could not create Stream: maximum number of streams reached (10027)
 
 A stream's own limits (`max_msgs`, `max_bytes`, `max_age` and so on) are different: reaching them discards old messages, or refuses new ones with `discard: new`. See [streams and consumers](/guide/jetstream/streams-and-consumers#limits).
 
+## When more arrives than JetStream handles
+
+What JetStream has not handled yet waits in memory, up to nats-server's default limits:
+
+- **A stream's messages:** 100,000, or 128 MB. A message over that is not stored. The server logs
+  `Dropping messages due to excessive stream ingest rate on '<account>' > '<stream>': IPQ len limit reached` (or
+  `IPQ size limit reached`), and a publisher that asked for an acknowledgement gets status 429 with the error
+  `too many requests` (429, 10167). Clients that wait for their acknowledgements never get there.
+- **API requests:** 10,000, with the information requests (`INFO`, `NAMES`, `LIST`) counted apart from the others. The
+  request that reaches the limit has all that wait dropped, unanswered. The server logs
+  `JetStream API queue limit reached, dropping 10000 requests` and publishes an advisory on
+  `$JS.EVENT.ADVISORY.API.LIMIT_REACHED` in the system account.
+
+These limits cannot be configured yet. Acknowledgements and the servers' own messages have no limit.
+
 ## In a cluster
 
 In a cluster, the account's limits are checked by the meta leader when it assigns a stream, against the streams already assigned to the account across the cluster, tier by tier. The servers tell each other what each account uses on them, so a publish is checked against the account's use on every server.

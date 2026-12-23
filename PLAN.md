@@ -7144,6 +7144,47 @@ a route's pool was made, about 1.0 to 1.2 s after the start: a server that dials
 tries again after a second, and the account's interest goes over a pool connection that is not there yet. Two such
 rounds make the two seconds seen in step 104.
 
+### After 1.0, step 114: nothing JetStream is sent is lost without a word
+
+**The bug, in every 1.0.x.** The router hands work to JetStream's task through a channel of 4,096 entries, and dropped
+what it had no room for, with no log line and no answer: published messages, acknowledgements, API requests, account
+settings after a claims update, and by the code Raft's messages between servers. Found while preparing step 113's probe:
+of 80,000 messages of 200 bytes published to a file stream without waiting for their acknowledgements, 1.0.13 and `main`
+stored about 6,700, nats-server all. A publisher that waits for its acknowledgements never got there.
+
+**Now** (`js_queue.cee`) the router keeps, in order, what the channel does not take, and JetStream's task says when it has
+taken some (`Cmd.JsRoom`; the router never waits for it, since that task waits for the router at times). The limits are
+nats-server's:
+
+- A stream's messages (queueInbound): 100,000 or 128 MB not handled yet. Over that, the warning
+  `Dropping messages due to excessive stream ingest rate on ...`, and with a reply subject the 429 answer (10167).
+- API requests (apiDispatch): 10,000, the information requests counted apart; the one that reaches it has all that
+  wait dropped, with the warning and the `API.LIMIT_REACHED` advisory.
+- Acknowledgements, pull requests, settings and Raft's messages are never dropped. Raft's go before the rest that waits.
+
+**A turn for the others.** The server's tasks share a thread, and JetStream's task did not give way while its channel
+had work: with 4,000 slow requests (`STREAM.INFO` with a subject filter over 60,000 subjects) from a client, its PING was
+answered after 6.4 s. After ten milliseconds of work the other tasks now have a turn (`giveTurn`): 0.3 s. A turn after each
+millisecond let quick requests in faster than JetStream answers them, so that 60,000 at once reached the limit, which they
+do not on nats-server.
+
+Not done: `max_buffered_msgs`, `max_buffered_size`, `request_queue_limit` and `info_queue_limit` stay refused (R3.6).
+
+Checked on Linux, against nats-server:
+
+- `queuefull.py`: 80,000 messages at once (file and memory, one stream and eight, with and without replies) and 4,000 of
+  60,000 bytes are all stored, as on nats-server. Of 600,000 at once, both store a part, refuse the rest with the same 429
+  and write the same warning; nats-server stores about 400,000 and this server 105,000, as it is slower.
+- `queuefull_cluster.py`: 160,000 at once into eight streams of three replicas, on clusters of nats-server, of this server
+  and mixed: all stored, the copies the same, no leader lost.
+- 14,000 slow `STREAM.INFO` requests at once: 4,000 answers on both, with the same warning. The advisory was not
+  compared.
+- One publisher with 1,000 or 3,000 messages in flight: about 4% fewer messages a second than step 113's build. Seen on the
+  way, not explained: `main` is about 30% slower than 1.0.13 there (1,000 in flight: 193,000 against 265,000 a second).
+- `ackretain.py` 0 differing, `updates.py` 341 of 341, `leadermove.py` 0 differing, `pullgone.py` 101 of 101 in three runs (one
+  case differed once before, a 404 for a 408, with other probes running).
+- 400 unit tests with the allocation sweep: 34,428 runs, 0 failures. The 18 conformance suites: 0 differing.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

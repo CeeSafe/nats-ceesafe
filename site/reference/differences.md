@@ -71,6 +71,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   stream. Neither acknowledges the message that could not be written.
 - **`sync: always` on a replicated stream** syncs the stream's own files at each batch as well as its Raft log;
   nats-server syncs the stream's files only before a snapshot.
+- **The limits on what waits for JetStream** are nats-server's, but nats-server handles streams side by side and API
+  requests with several workers, so it reaches them later under the same load.
 
 ## Logging
 
