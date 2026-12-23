@@ -135,7 +135,7 @@ nats-server versions without them:
 
 - **statsz figures.** The memory and CPU figures differ: there are no `mem`, `cpu` or `gomaxprocs` values to report.
 - **Subscription totals** leave out nats-server's other internal `$SYS` subscriptions. For example, `nats server list`
-  shows 56 subscriptions for nats-ceesafe where nats-server shows 77 for the same setup. `/varz`'s `subscriptions`
+  shows 63 subscriptions for nats-ceesafe where nats-server shows 77 for the same setup. `/varz`'s `subscriptions`
   counts clients' subscriptions.
 - **No match cache.** nats-server caches subject match results; nats-ceesafe does not. `/subsz` reports
   `num_cache`, `cache_hit_rate`, `max_fanout` and `avg_fanout` as 0.
