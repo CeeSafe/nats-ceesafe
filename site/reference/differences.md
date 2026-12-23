@@ -7,15 +7,15 @@ Features that nats-ceesafe does not have at all are listed separately, in [Not s
 
 ## Version numbers
 
-nats-ceesafe has its own version, 1.0.12, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
+nats-ceesafe has its own version, 1.0.13, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
 off by the version the server reports, so the protocol version is what they see:
 
 | Where | What it shows |
 |---|---|
 | `INFO` sent to clients | `"version":"2.16.0"` |
 | `/varz` and the system account's `VARZ` and server objects | `"version": "2.16.0"` |
-| `nats-ceesafe --version` | `nats-ceesafe: v1.0.12 (NATS server 2.16.0)` |
-| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.12 (NATS server 2.16.0)`, and no `Git` line |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.13 (NATS server 2.16.0)` |
+| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.13 (NATS server 2.16.0)`, and no `Git` line |
 
 `INFO` also has no `go` or `api_lvl` field. The server id is a server nkey, `N` and 55 base32 characters, made
 afresh at each start, and `xkey` the server's curve key, as on nats-server.
@@ -112,6 +112,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   counts clients' subscriptions.
 - **No match cache.** nats-server caches subject match results; nats-ceesafe does not. `/subsz` reports
   `num_cache`, `cache_hit_rate`, `max_fanout` and `avg_fanout` as 0.
+- **`/jsz` counts** (streams, messages, bytes) are refreshed once a second, so they can be up to a second old; nats-server
+  counts at each request. `STREAM.INFO` is exact on both.
 - **Fewer fields** in `/varz` and in the server object of system messages, which has no `feature_flags`. Each
   system message is therefore shorter. `/varz` has no `go`, `mem`, `gomaxprocs`, `cpu`,
   `feature_flags` or `disk_io_wait_stats`. `stalled_clients` counts the times a publisher

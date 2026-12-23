@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.13](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13) | 2026-12-23 | Fix: an acknowledged message on an `interest` or `workqueue` stream of several replicas goes from every replica, and a new Raft leader leads only once its log is applied. Nothing else changes from 1.0.12. | `vkuttyp/nats-ceesafe:1.0.13` |
 | [1.0.12](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.12) | 2026-12-23 | Security fix: messages on a subject that a user's `subscribe` deny list names are no longer delivered to that user. Nothing else changes from 1.0.11. | `vkuttyp/nats-ceesafe:1.0.12` |
 | [1.0.11](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.11) | 2026-12-23 | Security fix: the user and password in `--cluster` are asked of routes, and `--tlscert`, `--tlskey` and `--tlscacert` turn TLS on. Nothing else changes from 1.0.10. | `vkuttyp/nats-ceesafe:1.0.11` |
 | [1.0.10](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.10) | 2026-12-23 | Fix: JetStream stops when its store cannot be written, instead of acknowledging messages that are lost; votes, members and snapshots of replicated groups are synced to the disk; `sync: always` is refused. Nothing else changes from 1.0.9. | `vkuttyp/nats-ceesafe:1.0.10` |
@@ -31,6 +32,16 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.13: acknowledged messages on replicated streams
+
+In every earlier release, an acknowledged message on an `interest` or `workqueue` stream of several replicas left only
+one replica. The stream's message count changed with its leader, and a consumer deleted and created again could get
+finished messages a second time. Single servers and streams with one replica are not affected.
+
+**Upgrade every server of the cluster.** Shortly after the servers start, they remove the acknowledged messages that earlier
+releases left behind, so message counts may drop. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13).
 
 ## 1.0.12: `subscribe` deny lists
 

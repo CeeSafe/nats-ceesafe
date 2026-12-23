@@ -7098,16 +7098,25 @@ floor, so by its code a later check may drop messages the consumer has yet to ge
 
 Checked on Linux against nats-server: `ackretain.py` (each server's own copy after acks, leader changes, consumer
 deletes, a follower down and a leader killed right after acks; three of ours, mixed both ways): 0 of 231 differing, 77 of
-174 before in its first form. The leader kill, timed on 384 more clusters of ours: the last acked message was gone from
-both survivors at most 9.1 seconds later, most often at once or after one election. The probe looks after about 12
-seconds, and three times in all found one acked message still there: on clusters with ours, and on nats-server alone.
-Probably an election that took a second round (not seen happen); every such message was gone at the probe's next look.
+174 before in its first form. After a leader kill the last acked message goes once a new leader is elected: at most 9.4
+seconds later in 480 more timed kills, and on nats-server alone as well. In 96 of them each ack's confirmation was checked,
+and none was missing. (The probe first looked after about 7.5 seconds, less than an election can take, so it differed now
+and then; it waits 12 now.)
 96 fresh clusters each of this build, 1.0.12 and nats-server all took a first stream at once, so waiting for the log
 before leading holds nothing up.
 `creset.py` 75, `updates.py` 341, `pullgone.py` 101 and `leadermove.py`: 0 differing; `haassets.py` 81, its two
 differences gone when run alone. Draining an R3 work queue of 20,000 messages took 1.9 s (1.2 s on 1.0.12, 0.4 s on
 nats-server; one run each, with the tests running beside it). 394 unit tests (3 new), the alloc sweep with 0 failures in
-34,042 runs, and CI's 18 conformance suites with 0 differing. Not run on macOS.
+34,042 runs, and CI's 18 conformance suites with 0 differing; CI ran the tests and the suites on macOS too.
+
+1.0.13 is 1.0.12 with this step but for its change of retention, and nothing else (branch `release-1.0.13`, 3a3a41b,
+ceesafec v0.95.66). `ackretain.py` with `COUNT=1` (the count of messages, as 1.0.x's `/jsz` lists no streams): 0 of 222
+differing, where 1.0.12 differs in 45 of 74; a 1.0.12 cluster's directories end with equal copies; `leadermove.py` 0
+differing; `pullgone.py` and `updates.py` as 1.0.12. 240 unit tests, the sweep with 0 failures in 18,292 runs, CI on macOS
+and Linux. The same with the published image, but for one case in its second run (and once more in a later run of the
+binary): a new consumer's first pull got nothing, and its leader said 0 pending with 10 messages in the stream. 23 more full
+runs did not show it (14 of 1.0.13, 9 of 1.0.12). `ackretain_freeze.py` makes the same picture on 1.0.12, this build and
+nats-server by stopping the consumer's leader for three seconds, so probably the busy machine did that (not seen happen).
 
 ## Later phases
 
