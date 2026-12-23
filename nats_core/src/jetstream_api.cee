@@ -466,13 +466,40 @@ enum Counted {
     Uncounted,
 }
 
-/// JetStream's task: each piece of work, then its commands to the router as one batch.
+/// JetStream's task, with the one that gives the other tasks their turn beside it.
 async fn jetStreamTask(
     js: JetStream,
     work: Channel<JsWork>,
     commands: Channel<Batch>,
     shared: Arc<Shared>,
     ready: Channel<bool>,
+) -> Result<void, ServeError> {
+    let turns = match (Turns.create()) {
+        Ok(t) => t,
+        Err(_) => { return Err(ServeError.NoMemory); }
+    };
+    let turnsHere = turns.clone();
+    return await Async.scope(ServeError.NoMemory, (s) => {
+        s.spawn(async move () => {
+            await turnGiver(borrow turnsHere);
+            return Ok();
+        });
+        s.spawn(async move () => {
+            let ran = await jetStreamWork(js, work, commands, shared, ready, turns.clone());
+            turns.asked.close();
+            return ran;
+        });
+    });
+}
+
+/// Each piece of work, then its commands to the router as one batch.
+async fn jetStreamWork(
+    js: JetStream,
+    work: Channel<JsWork>,
+    commands: Channel<Batch>,
+    shared: Arc<Shared>,
+    ready: Channel<bool>,
+    turns: Turns,
 ) -> Result<void, ServeError> {
     var state = js;
     let waiting = shared.get().jsWaiting.clone();
@@ -596,7 +623,17 @@ async fn jetStreamTask(
     state.reportAt = truncate<i64>(nowNs());
     // Work taken from the channel while batching that has to start a turn of its own.
     var held: JsWork? = null;
+    var worked: u64 = 0;
+    var turnAt = Clock.monotonicNanos();
     loop {
+        // The server's tasks share a thread, and work that waits is taken without a wait: after ten milliseconds of it
+        // (as Go's scheduler does) the others have a turn, so that a flood of slow requests does not keep the clients
+        // waiting.
+        worked += Clock.monotonicNanos() - turnAt;
+        if (worked >= JS_TURN_NS) {
+            worked = 0;
+            await giveTurn(borrow turns);
+        }
         if (state.jsLogs.view().length() > 0) {
             let lines = replace(mut state.jsLogs, String.create());
             await log(borrow shared.get().logger, lines.view());
@@ -654,6 +691,7 @@ async fn jetStreamTask(
                 Err(_) => {}
             }
         }
+        turnAt = Clock.monotonicNanos();
         // A push consumer's create: its deliver subject's interest, asked of the router first and watched from then
         // on (registerNotification answers at once).
         match (borrow got) {
@@ -913,6 +951,8 @@ const NOT_ENABLED: StringView = "JetStream not enabled for account";
 
 /// The most messages the JetStream task handles in one turn after the work that woke it.
 const JS_BATCH: u32 = 256;
+/// How long JetStream's task works before the server's other tasks have a turn.
+const JS_TURN_NS: u64 = 10000000;
 
 /// isJSONObjectOrArray: a request body with options.
 fn jsHasOptions(body: Slice<u8>) -> bool {
