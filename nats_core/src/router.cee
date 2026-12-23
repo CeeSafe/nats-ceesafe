@@ -222,6 +222,8 @@ struct InternalRequest {
     hdr: Vector<u8>;
     /// JetStream's: the subject of the subscription that took it (a consumer's delivery shows another).
     matched: Vector<u8>;
+    /// For a stream: its messages that wait for JetStream.
+    inbound: Arc<JsInbound>?;
 }
 
 /// JetStream's API ($JS.API.>, in every account) and a stream's subjects.
@@ -453,6 +455,10 @@ public enum Cmd {
     /// none), header and payload, and the subject subscribers see (empty: the routed one; jsPubMsg's dsubj and subj).
     JsMsg(u32, Vector<u8>, Vector<u8>, i64, Vector<u8>, Vector<u8>),
     JsSub(u32, Vector<u8>),
+    /// A stream's subject subscribed, with its count of the messages that wait for JetStream.
+    JsStreamSub(u32, Vector<u8>, Arc<JsInbound>),
+    /// JetStream's task took work: there may be room for what waits (js_queue.cee).
+    JsRoom,
     /// An account's JetStream could not be enabled (its API has no responders), or now is.
     JsBlocked(u32, bool),
     /// A JetStream subscription in a queue group (a stream's direct gets, in _sys_).
@@ -679,6 +685,8 @@ struct Subscription {
     weight: i64;
     /// The leaf cluster the interest came from (a leaf's, or a route's LS+ origin): never told back to it.
     origin: Vector<u8>;
+    /// A stream's subject: its messages that wait for JetStream.
+    inbound: Arc<JsInbound>?;
 }
 
 /// A service reply mapping (addRespServiceImport): what a `_R_.` subject in one account goes back to.
@@ -1068,7 +1076,7 @@ public struct Router {
     /// The reply subjects of waiting pull requests (pull_interest.cee), by the requester's account and subject
     /// (awaitedKey), and those JetStream has yet to hear have no listener.
     jsAwaited: HashMap<Vector<u8>, Vector<AwaitedReply>>;
-    jsRepliesGone: Vector<AwaitedReply>;
+    jsBacklog: JsBacklog;
     /// MQTT: requests waiting for JetStream's answer, the client IDs connections hold, and the accounts whose MQTT
     /// streams are made.
     mqttWaits: Vector<MqttWait>;
@@ -1248,7 +1256,7 @@ public struct Router {
             nodes: Vector<NodeName>.create(),
             jsWatches: Vector<JsWatch>.create(),
             jsAwaited: HashMap<Vector<u8>, Vector<AwaitedReply>>.create(),
-            jsRepliesGone: Vector<AwaitedReply>.create(),
+            jsBacklog: JsBacklog.create(),
             mqttWaits: Vector<MqttWait>.create(),
             mqttHolders: Vector<MqttHolder>.create(),
             mqttReady: Vector<u32>.create(),
@@ -1432,6 +1440,7 @@ public struct Router {
                 shadows: Vector<u32>.create(),
                 weight: 1,
                 origin: Vector<u8>.create(),
+                inbound: null,
             };
         }
         return Ok();
@@ -2530,6 +2539,7 @@ public struct Router {
             shadows: Vector<u32>.create(),
             weight: weight,
             origin: Router.copyOf(origin.view()),
+            inbound: null,
         };
         let s = borrow this.subs[slot as usize];
         var subj = Vector<u8>.create();
@@ -5052,9 +5062,10 @@ public struct Router {
                     other => { this.apply(other)?; }
                 }
             }
+            this.sendJsRefusals()?;
             this.sendDeferred()?;
             this.checkJsWatches()?;
-            this.sendRepliesGone();
+            this.jsHandWaiting()?;
             while (this.claimRequests.length > 0) {
                 let c = this.claimRequests.remove(0);
                 let _ = claims.trySend(c); // a full queue drops it: the requester times out
@@ -5314,6 +5325,11 @@ public struct Router {
                 sent?;
             }
             Cmd.JsSub(account, subject) => { let _ = this.addInternalSub(account, subject.view(), JS_STREAM)?; }
+            Cmd.JsStreamSub(account, subject, inbound) => {
+                let slot = this.addInternalSub(account, subject.view(), JS_STREAM)?;
+                this.subs[slot as usize].inbound = inbound;
+            }
+            Cmd.JsRoom => {} // the batch's end sends what waits
             Cmd.JsBlocked(account, blocked) => {
                 if (this.setJsBlocked(account, blocked).isErr()) {
                     return Err(RouterError.NoMemory);
@@ -5422,13 +5438,8 @@ public struct Router {
             Cmd.AsyncInfo(parts) => { this.asyncInfo(borrow parts)?; }
             Cmd.LameDuckEvent(done) => {
                 this.lameDuckEvent()?;
-                let js = match (borrow this.jsWork) {
-                    Some(w) => {
-                        let _ = w.trySend(jsLameDuckWork());
-                        true
-                    }
-                    null => false,
-                };
+                let js = this.jsWork.isSome();
+                this.jsHand(jsLameDuckWork())?;
                 let _ = done.trySend(js);
             }
             Cmd.LameDuck(parts, reply) => {
@@ -5640,6 +5651,7 @@ public struct Router {
             shadows: Vector<u32>.create(),
             weight: 1,
             origin: Vector<u8>.create(),
+            inbound: null,
         })) {
             Ok() => { return Ok(s); }
             Err(_) => { return Err(RouterError.NoMemory); }
@@ -5726,6 +5738,7 @@ public struct Router {
             shadows: Vector<u32>.create(),
             weight: 1,
             origin: Vector<u8>.create(),
+            inbound: null,
         };
         this.addShadows(slot)?;
         return Ok();
@@ -5793,6 +5806,7 @@ public struct Router {
                 shadows: Vector<u32>.create(),
                 weight: 1,
                 origin: Vector<u8>.create(),
+                inbound: null,
             };
             match (this.subs[slot as usize].shadows.push(shadow)) {
                 Ok() => {}
@@ -6173,6 +6187,10 @@ public struct Router {
             account: account,
             hdr: Vector<u8>.create(),
             matched: Vector<u8>.create(),
+            inbound: match (borrow this.subs[slot as usize].inbound) {
+                Some(q) => Some(q.clone()),
+                null => null,
+            },
         };
         if (req.kind == JS_STREAM && !req.matched.extend(this.subs[slot as usize].subject.view()).isOk()) {
             return Err(RouterError.NoMemory);

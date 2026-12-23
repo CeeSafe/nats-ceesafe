@@ -1,0 +1,136 @@
+// What the router hands to JetStream's task when the channel between them is full (js_queue.cee).
+
+fn work(n: u8, subject: StringView) -> JsWork {
+    var w = jsLameDuckWork();
+    w.interest = -1;
+    w.path = n;
+    w.subject = wholeCopy(subject.bytes())!;
+    return w;
+}
+
+fn routerWith(c: borrow Channel<JsWork>, waiting: borrow Arc<AtomicU64>) -> Router {
+    var names = Vector<String>.create();
+    names.push(String.from("$G")!)!;
+    var r = Router.create(1000, borrow names, borrow Imports.none())!;
+    r.setJetStream(c.clone(), NO_SYSTEM, "", waiting.clone())!;
+    return r;
+}
+
+/// The numbers of the work the channel has now, in order.
+fn taken(c: borrow Channel<JsWork>) -> String {
+    var s = String.create();
+    loop {
+        let w = c.tryRecv() ?? { return s; };
+        s.appendNumber(w.path as u64)!;
+        s.append(" ")!;
+    }
+}
+
+@test
+fn nothingIsLostWhenTheChannelIsFull() {
+    let c = Channel<JsWork>.create(3)!;
+    let waiting = Arc<AtomicU64>.create(AtomicU64.create(0))!;
+    var r = routerWith(borrow c, borrow waiting);
+    for (n in 1..9) {
+        r.jsHand(work(truncate<u8>(n), "a"))!;
+    }
+    assert(waiting.get().load() == 1);
+    assert(taken(borrow c).view() == "1 2 3 ");
+    // Room again: the rest in its order, and new work after it.
+    r.jsHandWaiting()!;
+    r.jsHand(work(9, "a"))!;
+    assert(taken(borrow c).view() == "4 5 6 ");
+    r.jsHandWaiting()!;
+    assert(taken(borrow c).view() == "7 8 9 ");
+    waiting.get().store(0);
+    r.jsHandWaiting()!;
+    r.jsHand(work(10, "a"))!;
+    assert(taken(borrow c).view() == "10 ");
+    assert(waiting.get().load() == 0);
+}
+
+@test
+fn raftGoesBeforeWhatWaits() {
+    let c = Channel<JsWork>.create(2)!;
+    let waiting = Arc<AtomicU64>.create(AtomicU64.create(0))!;
+    var r = routerWith(borrow c, borrow waiting);
+    for (n in 1..5) {
+        r.jsHand(work(truncate<u8>(n), "a"))!;
+    }
+    r.jsHand(work(11, "$NRG.AE.g"))!;
+    r.jsHand(work(12, "$NRG.AE.g"))!;
+    assert(taken(borrow c).view() == "1 2 ");
+    r.jsHandWaiting()!;
+    assert(taken(borrow c).view() == "11 12 ");
+    r.jsHandWaiting()!;
+    assert(taken(borrow c).view() == "3 4 ");
+}
+
+@test
+fn streamLimits() {
+    let q = jsInbound("S".bytes())!;
+    {
+        let one = jsCounted(borrow q, 100);
+        assert(q.get().messages.load() == 1 && q.get().bytes.load() == 100 && one.size == 100);
+    }
+    // Handled: it waits no more.
+    assert(q.get().messages.load() == 0 && q.get().bytes.load() == 0);
+    q.get().messages.store(99999);
+    assert(inboundFull(q.get(), 10).isNull());
+    q.get().messages.store(100000);
+    assert((inboundFull(q.get(), 10) ?? "") == "IPQ len limit reached");
+    q.get().messages.store(5);
+    q.get().bytes.store(134217718);
+    assert(inboundFull(q.get(), 10).isNull());
+    assert((inboundFull(q.get(), 11) ?? "") == "IPQ size limit reached");
+}
+
+@test
+fn refusedMessageIsAnswered() {
+    let c = Channel<JsWork>.create(4)!;
+    let waiting = Arc<AtomicU64>.create(AtomicU64.create(0))!;
+    var r = routerWith(borrow c, borrow waiting);
+    let q = jsInbound("S".bytes())!;
+    q.get().messages.store(100000);
+    var w = work(1, "a");
+    w.reply = wholeCopy("i".bytes())!;
+    assert(!r.jsStreamTakes(mut w, borrow q)!);
+    assert(r.jsBacklog.refusals.length == 1);
+    r.sendJsRefusals()!;
+    assert(r.jsBacklog.refusals.length == 0);
+    var body = Vector<u8>.create();
+    tooManyRequests(mut body, "S".bytes())!;
+    let expected = """
+        {"error":{"code":429,"err_code":10167,"description":"too many requests"},"stream":"S","seq":0}
+        """;
+    assert(StringView.fromUtf8(body.view())! == expected);
+    // The same warning once a second.
+    var line = String.from("[WRN] Dropping messages due to excessive stream ingest rate on '")!;
+    line.append(r.names[0].view())!;
+    line.append("' > 'S': IPQ len limit reached\n")!;
+    assert(!r.jsBacklog.warnDue(line.view(), nowNs())!);
+    assert(r.jsBacklog.warnDue("[WRN] another\n", nowNs())!);
+}
+
+@test
+fn apiLimitDropsAllThatWait() {
+    let c = Channel<JsWork>.create(4)!;
+    let waiting = Arc<AtomicU64>.create(AtomicU64.create(0))!;
+    var r = routerWith(borrow c, borrow waiting);
+    var first = work(1, "$JS.API.STREAM.CREATE.S");
+    assert(r.jsApiTakes(mut first)!);
+    var info = work(2, "$JS.API.STREAM.INFO.S");
+    assert(r.jsApiTakes(mut info)!);
+    match (borrow r.jsBacklog.api) {
+        Some(q) => { q.get().messages.store(9999); }
+        null => { assert(false); }
+    }
+    var last = work(3, "$JS.API.STREAM.CREATE.T");
+    assert(!r.jsApiTakes(mut last)!);
+    assert(jsWorkDropped(borrow first) && !jsWorkDropped(borrow info));
+    var next = work(4, "$JS.API.STREAM.CREATE.T");
+    assert(r.jsApiTakes(mut next)! && !jsWorkDropped(borrow next));
+    // A pull request is its consumer's, not the API's.
+    var pull = work(5, "$JS.API.CONSUMER.MSG.NEXT.S.c");
+    assert(r.jsApiTakes(mut pull)! && pull.pending.isNull());
+}

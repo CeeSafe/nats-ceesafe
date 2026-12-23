@@ -28,6 +28,8 @@ public struct JsWork {
     public tiers: Vector<JsTier>;
     /// A pull request whose reply subject nobody listens on (pull_interest.cee).
     public noListener: bool;
+    /// Its part of what waits for JetStream: a stream's messages, or the API's requests (js_queue.cee).
+    public pending: InboundToken?;
 }
 
 /// Whether two JWTs give an account the same JetStream.
@@ -88,6 +90,7 @@ fn jsLameDuckWork() -> JsWork => JsWork {
     path: 0,
     tiers: Vector<JsTier>.create(),
     noListener: false,
+    pending: null,
 };
 
 const VIA_ACCOUNT: u8 = 0;
@@ -210,6 +213,8 @@ struct JsStream {
     syncCheckAt: i64;
     /// Acks that came before their messages, by sequence (preAcks, interest.cee).
     preAcks: U64Map<Vector<PreAck>>;
+    /// Its messages that wait to be handled (js_queue.cee).
+    inbound: Arc<JsInbound>;
 }
 
 /// A stream's transforms from its configuration: the subject transform's and republish's (none when not given, or
@@ -369,6 +374,8 @@ public struct JetStream {
     jsMaxPending: i64;
     /// Lame duck mode: the leaders handed over, and every node (and every one made after) an observer.
     jsLameDuck: bool;
+    /// The router's lines for the log (JS_WARN), until the task writes them.
+    jsLogs: String;
     /// File changes the work so far made, for the task to run on a worker thread.
     diskOps: Vector<DiskOp>;
     /// The write that failed: JetStream stops (jsDisabled).
@@ -468,6 +475,7 @@ async fn jetStreamTask(
     ready: Channel<bool>,
 ) -> Result<void, ServeError> {
     var state = js;
+    let waiting = shared.get().jsWaiting.clone();
     // enableJetStream's banner: the start now, the limits once they are known, then how long it took.
     let started = Clock.monotonicNanos();
     await log(borrow shared.get().logger, "[INF] Starting JetStream\n");
@@ -589,6 +597,21 @@ async fn jetStreamTask(
     // Work taken from the channel while batching that has to start a turn of its own.
     var held: JsWork? = null;
     loop {
+        if (state.jsLogs.view().length() > 0) {
+            let lines = replace(mut state.jsLogs, String.create());
+            await log(borrow shared.get().logger, lines.view());
+        }
+        // The router holds work the channel had no room for: some was taken.
+        if (waiting.get().swap(0) != 0) {
+            var room = Vector<Cmd>.create();
+            if (!room.push(Cmd.JsRoom).isOk()) {
+                return Err(ServeError.NoMemory);
+            }
+            match (await commands.sendAsync(Batch { from: 0, cmds: room })) {
+                Ok() => {}
+                Err(_) => { return Ok(); }
+            }
+        }
         // The next inactive consumer's or stream expiry's time bounds the wait.
         let deletion = state.nextDeletion();
         let expiry = state.jsNextExpiryAll();
@@ -1062,6 +1085,7 @@ impl JetStream {
             jsCrypt: crypt,
             jsMaxPending: 67108864,
             jsLameDuck: false,
+            jsLogs: String.create(),
             diskOps: Vector<DiskOp>.create(),
             jsDiskFault: null,
             out: Vector<Cmd>.create(),
@@ -1132,6 +1156,13 @@ impl JetStream {
         this.restoreJobs.length == 0 && this.jsGroupOpens.length == 0 && this.jsGroupWantsInterest().isNull();
 
     public fn handle(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        if (jsWorkDropped(w)) {
+            return Ok();
+        }
+        if (w.interest == JS_WARN) {
+            return if (this.jsLogs.append(StringView.fromUtf8(w.subject.view()) ?? "").isOk()) Ok()
+                else Err(RouterError.NoMemory);
+        }
         if (w.interest == JS_LAME_DUCK) {
             // transferRaftLeaders: each leader steps down, and every node becomes an observer.
             this.jsLameDuck = true;
@@ -1768,7 +1799,7 @@ impl JetStream {
         borrow mut this,
         account: u32,
         subjects: borrow Vector<String>,
-        on: bool,
+        inbound: Arc<JsInbound>?,
     ) -> Result<void, RouterError> {
         if (this.jsFollowing) {
             return Ok();
@@ -1778,7 +1809,10 @@ impl JetStream {
             if (!s.extend(subjects[i].view().bytes()).isOk()) {
                 return Err(RouterError.NoMemory);
             }
-            let cmd = if (on) Cmd.JsSub(account, s) else Cmd.JsUnsub(account, s);
+            let cmd = match (borrow inbound) {
+                Some(q) => Cmd.JsStreamSub(account, s, q.clone()),
+                null => Cmd.JsUnsub(account, s),
+            };
             if (!this.out.push(cmd).isOk()) {
                 return Err(RouterError.NoMemory);
             }
@@ -1889,6 +1923,10 @@ impl JetStream {
                 Err(_) => { return Ok(null); }
             }
         }
+        let inbound = match (jsInbound(cfg.name.view().bytes())) {
+            Ok(q) => q,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
         let (itr, rtr) = jsStreamTransforms(borrow cfg);
         let stream = JsStream {
             account: account,
@@ -1910,6 +1948,7 @@ impl JetStream {
             srcState: Vector<SourceState>.create(),
             syncCheckAt: 0,
             preAcks: U64Map<Vector<PreAck>>.create(),
+            inbound: inbound,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -1929,7 +1968,7 @@ impl JetStream {
             Ok(s) => s,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        this.jsSubscribe(account, borrow subjects, true)?;
+        this.jsSubscribe(account, borrow subjects, this.streams[index].inbound.clone())?;
         if (this.streams[index].cfg.allowDirect) {
             let name = copyText(this.streams[index].cfg.name.view());
             this.jsDirectSubs(account, name.view(), true)?;
@@ -2071,8 +2110,8 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
-        this.jsSubscribe(account, borrow gone, false)?;
-        this.jsSubscribe(account, borrow came, true)?;
+        this.jsSubscribe(account, borrow gone, null)?;
+        this.jsSubscribe(account, borrow came, this.streams[index].inbound.clone())?;
         if (old.allowDirect != checked.allowDirect) {
             this.jsDirectSubs(account, checked.name.view(), checked.allowDirect)?;
         }
@@ -2219,7 +2258,7 @@ impl JetStream {
             Some(d) => { let _ = d.destroy(mut this.diskOps); }
             null => {}
         }
-        this.jsSubscribe(account, borrow gone.cfg.subjects, false)?;
+        this.jsSubscribe(account, borrow gone.cfg.subjects, null)?;
         if (gone.cfg.allowDirect) {
             this.jsDirectSubs(account, gone.cfg.name.view(), false)?;
         }
@@ -3306,7 +3345,11 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
-        this.jsSubscribe(account, borrow cfg.subjects, true)?;
+        let inbound = match (jsInbound(cfg.name.view().bytes())) {
+            Ok(q) => q,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.jsSubscribe(account, borrow cfg.subjects, inbound.clone())?;
         if (cfg.allowDirect) {
             this.jsDirectSubs(account, cfg.name.view(), true)?;
         }
@@ -3331,6 +3374,7 @@ impl JetStream {
             srcState: Vector<SourceState>.create(),
             syncCheckAt: 0,
             preAcks: U64Map<Vector<PreAck>>.create(),
+            inbound: inbound,
         };
         if (!this.streams.push(stream).isOk()) {
             return Err(RouterError.NoMemory);
@@ -3473,8 +3517,10 @@ impl Router {
         work: Channel<JsWork>,
         system: u32,
         domain: StringView,
+        waiting: Arc<AtomicU64>,
     ) -> Result<void, RouterError> {
         this.jsWork = work;
+        this.jsBacklog.waiting = waiting;
         if (domain.length() > 0) {
             let ok = this.jsDomainApi.extend("$JS.".bytes()).isOk() && this.jsDomainApi.extend(domain.bytes()).isOk() &&
                 this.jsDomainApi.extend(".API.".bytes()).isOk();
@@ -3646,11 +3692,9 @@ impl Router {
                 path: VIA_ACCOUNT,
                 tiers: Vector<JsTier>.create(),
                 noListener: false,
+                pending: null,
             };
-            match (borrow this.jsWork) {
-                Some(c) => { let _ = c.trySend(w); }
-                null => {}
-            }
+            this.jsHand(w)?;
         }
         return Ok();
     }
@@ -3705,11 +3749,9 @@ impl Router {
                 path: if (on) 1 else 0,
                 tiers: tiers,
                 noListener: false,
+                pending: null,
             };
-            match (borrow this.jsWork) {
-                Some(c) => { let _ = c.trySend(w); }
-                null => {}
-            }
+            this.jsHand(w)?;
         }
         return Ok();
     }
@@ -3784,6 +3826,7 @@ impl Router {
             shadows: Vector<u32>.create(),
             weight: 1,
             origin: Vector<u8>.create(),
+            inbound: null,
         };
         return Ok(slot);
     }
@@ -3806,19 +3849,16 @@ impl Router {
             path: VIA_ACCOUNT,
             tiers: Vector<JsTier>.create(),
             noListener: false,
+            pending: null,
         };
         if (!w.subject.extend(req.subject.view()).isOk() || !w.body.extend(req.body.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        match (borrow this.jsWork) {
-            Some(c) => { let _ = c.trySend(w); }
-            null => {}
-        }
+        this.jsHand(w)?;
         return Ok();
     }
 
-    /// An API request or a stream's message, handed to JetStream's task (a full queue drops it, as nats-server's
-    /// limited queues do).
+    /// An API request, a stream's message, an ack or Raft's, handed to JetStream's task (js_queue.cee).
     fn toJetStream(borrow mut this, req: borrow InternalRequest) -> Result<void, RouterError> {
         var w = JsWork {
             api: req.kind == JS_API,
@@ -3833,6 +3873,7 @@ impl Router {
             path: VIA_ACCOUNT,
             tiers: Vector<JsTier>.create(),
             noListener: false,
+            pending: null,
         };
         let ok = w.via.extend(req.matched.view()).isOk() && w.subject.extend(req.subject.view()).isOk() &&
             w.reply.extend(req.reply.view()).isOk() &&
@@ -3892,9 +3933,12 @@ impl Router {
             !this.requestInfo(mut w.info, req.from, req.account, req.subject.view(), req.hdr.view()).isOk()) {
             return Err(RouterError.NoMemory);
         }
-        match (borrow this.jsWork) {
-            Some(c) => { let _ = c.trySend(w); }
-            null => {}
+        let taken = match (borrow req.inbound) {
+            Some(of) => this.jsStreamTakes(mut w, of)?,
+            null => !w.api || this.jsApiTakes(mut w)?,
+        };
+        if (taken) {
+            this.jsHand(w)?;
         }
         return Ok();
     }

@@ -1,0 +1,388 @@
+// What the router hands to JetStream's task. The channel between them is limited, and the router must not wait for room in
+// it (JetStream's task waits for the router at times): what the channel does not take stays here, in order, until
+// JetStream's task says there is room (Cmd.JsRoom). Nothing is dropped for want of room, as in nats-server's queues
+// (ipqueue.go), but for the limits those have:
+// - a stream's messages (queueInbound): 100,000 or 128 MB not handled yet. Those over it are dropped with a warning,
+//   and answered with a 429 when they have a reply.
+// - API requests (apiDispatch): 10,000 not handled yet, the information requests counted apart. The one that reaches it
+//   has all of them dropped, with a warning and an advisory.
+// Raft's messages go before the others that wait here, so that a server that is behind is still heard as alive;
+// nats-server's groups have queues of their own.
+
+/// streamDefaultMaxQueueMsgs, streamDefaultMaxQueueBytes and JSDefaultRequestQueueLimit.
+const STREAM_QUEUE_MSGS: u64 = 100000;
+const STREAM_QUEUE_BYTES: u64 = 134217728;
+const API_QUEUE_LIMIT: u64 = 10000;
+/// rateLimitLogging's interval: the same warning is written once in it.
+const WARN_INTERVAL: u64 = 1000000000;
+/// JsWork.interest for a line the router has for the log.
+const JS_WARN: i8 = -8;
+
+/// What of one kind waits for JetStream: a stream's messages, or the API's requests.
+public struct JsInbound {
+    /// The stream's name; empty for the API's.
+    name: Vector<u8>;
+    messages: AtomicU64;
+    bytes: AtomicU64;
+    /// Not 0 once the limit had these requests dropped.
+    dropped: AtomicU64;
+}
+
+fn jsInbound(name: Slice<u8>) -> Result<Arc<JsInbound>, AllocError> {
+    var n = Vector<u8>.create();
+    n.extend(name)?;
+    return Arc<JsInbound>.create(JsInbound {
+        name: n,
+        messages: AtomicU64.create(0),
+        bytes: AtomicU64.create(0),
+        dropped: AtomicU64.create(0),
+    });
+}
+
+/// One piece of work's part of a JsInbound, until it is handled.
+@noncopy
+public struct InboundToken {
+    of: Arc<JsInbound>;
+    size: u64;
+
+    drop {
+        let _ = this.of.get().messages.fetchSub(1);
+        let _ = this.of.get().bytes.fetchSub(this.size);
+    }
+}
+
+fn jsCounted(of: borrow Arc<JsInbound>, size: u64) -> InboundToken {
+    let _ = of.get().messages.fetchAdd(1);
+    let _ = of.get().bytes.fetchAdd(size);
+    return InboundToken { of: of.clone(), size: size };
+}
+
+/// Why a stream takes no more for now (errIPQLenLimitReached, errIPQSizeLimitReached), or null.
+fn inboundFull(q: borrow JsInbound, size: u64) -> StringView? {
+    if (q.messages.load() >= STREAM_QUEUE_MSGS) {
+        return "IPQ len limit reached";
+    }
+    if (q.bytes.load() + size > STREAM_QUEUE_BYTES) {
+        return "IPQ size limit reached";
+    }
+    return null;
+}
+
+/// Whether an API request was dropped with the others that waited.
+fn jsWorkDropped(w: borrow JsWork) -> bool => match (borrow w.pending) {
+    Some(p) => p.of.get().dropped.load() != 0,
+    null => false,
+};
+
+/// The requests apiDispatch puts in a queue: not those a consumer or a stream has subscriptions of its own for.
+fn isQueuedApi(subject: Slice<u8>) -> bool => !startsWith(subject, "$JS.API.CONSUMER.MSG.NEXT.") &&
+    !startsWith(subject, "$JS.API.DIRECT.") && !startsWith(subject, "$JS.API.CONSUMER.RESET.");
+
+/// infopairs: the requests of the "JetStream API info queue".
+fn isInfoApi(subject: Slice<u8>) -> bool => subject == "$JS.API.INFO".bytes() ||
+    subject == "$JS.API.STREAM.NAMES".bytes() || subject == "$JS.API.STREAM.LIST".bytes() ||
+    startsWith(subject, "$JS.API.STREAM.INFO.") || startsWith(subject, "$JS.API.CONSUMER.NAMES.") ||
+    startsWith(subject, "$JS.API.CONSUMER.LIST.") || startsWith(subject, "$JS.API.CONSUMER.INFO.");
+
+/// Work in the order it came: taken from `ahead`, which has it reversed, and added to `behind`.
+struct JsLane {
+    ahead: Vector<JsWork>;
+    behind: Vector<JsWork>;
+}
+
+impl JsLane {
+    fn create() -> JsLane => JsLane { ahead: Vector<JsWork>.create(), behind: Vector<JsWork>.create() };
+
+    fn isEmpty(borrow this) -> bool => this.ahead.length == 0 && this.behind.length == 0;
+
+    fn add(borrow mut this, w: JsWork) -> Result<void, AllocError> => this.behind.push(w);
+
+    fn clear(borrow mut this) {
+        this.ahead.clear();
+        this.behind.clear();
+    }
+
+    /// Sends what `to` has room for; whether that was all.
+    fn sendTo(borrow mut this, to: borrow Channel<JsWork>) -> Result<bool, AllocError> {
+        loop {
+            if (this.ahead.length == 0) {
+                if (this.behind.length == 0) {
+                    return Ok(true);
+                }
+                this.ahead = replace(mut this.behind, Vector<JsWork>.create());
+                var lo: usize = 0;
+                var hi = this.ahead.length;
+                while (lo + 1 < hi) {
+                    hi -= 1;
+                    this.ahead.swap(lo, hi);
+                    lo += 1;
+                }
+            }
+            let w = this.ahead.pop() ?? { return Ok(true); };
+            match (to.trySend(w)) {
+                Ok() => {}
+                Err(back) => {
+                    this.ahead.push(back)?;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// The router's side of the hand-over.
+struct JsBacklog {
+    raft: JsLane;
+    rest: JsLane;
+    /// Not 0 while work waits here: JetStream's task then sends Cmd.JsRoom when it has taken some.
+    waiting: Arc<AtomicU64>?;
+    /// The API's requests, and its information requests, that JetStream has yet to handle.
+    api: Arc<JsInbound>?;
+    info: Arc<JsInbound>?;
+    /// The warnings written, and when.
+    warned: HashMap<String, u64>;
+    /// 429 answers to send after the batch at hand: account, subject, body.
+    refusals: Vector<JsRefusal>;
+}
+
+struct JsRefusal {
+    account: u32;
+    reply: Vector<u8>;
+    stream: Vector<u8>;
+}
+
+impl JsBacklog {
+    fn create() -> JsBacklog => JsBacklog {
+        raft: JsLane.create(),
+        rest: JsLane.create(),
+        waiting: null,
+        api: null,
+        info: null,
+        warned: HashMap<String, u64>.create(),
+        refusals: Vector<JsRefusal>.create(),
+    };
+
+    /// Whether a warning is due (RateLimitWarnf).
+    fn warnDue(borrow mut this, text: StringView, now: u64) -> Result<bool, AllocError> {
+        var key = String.create();
+        key.append(text)?;
+        match (this.warned.get(borrow key)) {
+            Some(at) => {
+                if (now - *at < WARN_INTERVAL) {
+                    return Ok(false);
+                }
+            }
+            null => {}
+        }
+        if (this.warned.length() >= 1024) {
+            this.warned = HashMap<String, u64>.create();
+        }
+        let _ = this.warned.put(key, now)?;
+        return Ok(true);
+    }
+}
+
+impl Router {
+    /// Work for JetStream's task, after all that was handed over before it (Raft's messages: before the rest that
+    /// waits).
+    fn jsHand(borrow mut this, w: JsWork) -> Result<void, RouterError> {
+        var left = w;
+        match (borrow this.jsWork) {
+            Some(c) => {
+                if (this.jsBacklog.raft.isEmpty() && this.jsBacklog.rest.isEmpty()) {
+                    match (c.trySend(left)) {
+                        Ok() => { return Ok(); }
+                        Err(back) => { left = back; }
+                    }
+                }
+            }
+            null => { return Ok(); }
+        }
+        let first = left.interest == JS_LAME_DUCK || startsWith(left.subject.view(), "$NRG.");
+        let lane = if (first) borrow mut this.jsBacklog.raft else borrow mut this.jsBacklog.rest;
+        if (!lane.add(left).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsHandWaiting();
+    }
+
+    /// Sends JetStream's task what waits, as far as there is room.
+    fn jsHandWaiting(borrow mut this) -> Result<void, RouterError> {
+        if (this.jsBacklog.raft.isEmpty() && this.jsBacklog.rest.isEmpty()) {
+            return Ok();
+        }
+        let to = match (borrow this.jsWork) {
+            Some(c) => c,
+            null => { return Ok(); }
+        };
+        if (to.isClosed()) {
+            this.jsBacklog.raft.clear(); // JetStream stopped with the server
+            this.jsBacklog.rest.clear();
+            return Ok();
+        }
+        // Twice: the second time with JetStream's task knowing that work waits. If the channel is full then, the task
+        // has yet to take from it and will look.
+        for (round in 0..2) {
+            let all = match (this.jsBacklog.raft.sendTo(to)) {
+                Ok(false) => false,
+                Ok(true) => match (this.jsBacklog.rest.sendTo(to)) {
+                    Ok(done) => done,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                },
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (all) {
+                return Ok();
+            }
+            match (borrow this.jsBacklog.waiting) {
+                Some(flag) => {
+                    if (round == 0) {
+                        flag.get().store(1);
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// queueInbound: whether a stream's message is taken; one over the limit is warned of and refused.
+    fn jsStreamTakes(
+        borrow mut this,
+        w: borrow mut JsWork,
+        of: borrow Arc<JsInbound>,
+    ) -> Result<bool, RouterError> {
+        let size = (w.hdr.length + w.body.length + w.reply.length + w.subject.length) as u64;
+        let why = inboundFull(of.get(), size) ?? {
+            w.pending = jsCounted(of, size);
+            return Ok(true);
+        };
+        var line = String.create();
+        let ok = line.append("[WRN] Dropping messages due to excessive stream ingest rate on '").isOk() && line.append(
+            this.names[w.account as usize].view(),
+        ).isOk() && line.append("' > '").isOk() &&
+            line.append(StringView.fromUtf8(of.get().name.view()) ?? "").isOk() && line.append("': ").isOk() &&
+            line.append(why).isOk() && line.append("\n").isOk();
+        if (!ok || !this.jsWarn(line).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (w.reply.length > 0) {
+            let refusal = JsRefusal {
+                account: w.account,
+                reply: wholeCopy(w.reply.view()) ?? { return Err(RouterError.NoMemory); },
+                stream: wholeCopy(of.get().name.view()) ?? { return Err(RouterError.NoMemory); },
+            };
+            if (!this.jsBacklog.refusals.push(refusal).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// apiDispatch's queues: a request counted; at the limit, all that wait are dropped, this one too.
+    fn jsApiTakes(borrow mut this, w: borrow mut JsWork) -> Result<bool, RouterError> {
+        if (!isQueuedApi(w.subject.view())) {
+            return Ok(true);
+        }
+        let info = isInfoApi(w.subject.view());
+        let current = if (info) replace(mut this.jsBacklog.info, null) else replace(mut this.jsBacklog.api, null);
+        let of = current ?? match (jsInbound("".bytes())) {
+            Ok(q) => q,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        w.pending = jsCounted(borrow of, 0);
+        let waiting = of.get().messages.load();
+        if (waiting < API_QUEUE_LIMIT) {
+            if (info) {
+                this.jsBacklog.info = of;
+            } else {
+                this.jsBacklog.api = of;
+            }
+            return Ok(true);
+        }
+        // Those JetStream has yet to come to are skipped there; the next request starts a count of its own.
+        of.get().dropped.store(1);
+        var line = String.create();
+        let ok = line.append(
+            if (info) "[WRN] JetStream API info queue" else "[WRN] JetStream API queue",
+        ).isOk() && line.append(" limit reached, dropping ").isOk() && line.appendNumber(waiting).isOk() &&
+            line.append(" requests\n").isOk();
+        if (!ok || !this.jsWarn(line).isOk() || !this.jsApiLimitAdvisory(waiting).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok(false);
+    }
+
+    fn jsWarn(borrow mut this, line: String) -> Result<void, AllocError> {
+        if (this.jsBacklog.warnDue(line.view(), nowNs())?) {
+            // JetStream's task writes it, before it goes on with what waits.
+            var w = jsLameDuckWork();
+            w.interest = JS_WARN;
+            w.subject.extend(line.view().bytes())?;
+            this.jsBacklog.raft.add(w)?;
+        }
+        return Ok();
+    }
+
+    /// JSAPILimitReachedAdvisory, in the system account.
+    fn jsApiLimitAdvisory(borrow mut this, dropped: u64) -> Result<void, AllocError> {
+        if (this.system == NO_SYSTEM) {
+            return Ok();
+        }
+        var body = Vector<u8>.create();
+        JetStream.jsEventHead(mut body, "io.nats.jetstream.advisory.v1.api_limit_reached")?;
+        jsonKey(mut body, "server", false)?;
+        match (borrow this.sysInfo) {
+            Some(i) => { jsonText(mut body, i.name.view().bytes())?; }
+            null => { body.extend("\"\"".bytes())?; }
+        }
+        // "$JS.<domain>.API."
+        let d = this.jsDomainApi.view();
+        if (d.length > 9) {
+            jsonKey(mut body, "domain", false)?;
+            jsonText(mut body, d[4..d.length - 5])?;
+        }
+        jsonKey(mut body, "dropped", false)?;
+        jsonNumber(mut body, dropped)?;
+        body.push(125u8)?;
+        var subject = Vector<u8>.create();
+        subject.extend("$JS.EVENT.ADVISORY.API.LIMIT_REACHED".bytes())?;
+        return this.deferred.push(DeferredEvent { subject: subject, body: body });
+    }
+
+    /// The 429 answers to the messages refused (NewJSStreamTooManyRequestsError).
+    fn sendJsRefusals(borrow mut this) -> Result<void, RouterError> {
+        if (this.jsBacklog.refusals.length == 0) {
+            return Ok();
+        }
+        let list = replace(mut this.jsBacklog.refusals, Vector<JsRefusal>.create());
+        let hdr = "NATS/1.0 429 Too Many Requests\r\n\r\n".bytes();
+        for (r in list.iter()) {
+            let reply = wholeCopy(r.reply.view()) ?? { return Err(RouterError.NoMemory); };
+            var message = Vector<u8>.create();
+            let ok = message.extend(hdr).isOk() && tooManyRequests(mut message, r.stream.view()).isOk();
+            if (!ok) {
+                return Err(RouterError.NoMemory);
+            }
+            this.apply(
+                Cmd.JsMsg(
+                    r.account,
+                    reply,
+                    Vector<u8>.create(),
+                    truncate<i64>(hdr.length),
+                    message,
+                    Vector<u8>.create(),
+                ),
+            )?;
+        }
+        return Ok();
+    }
+}
+
+/// The PubAck of a message refused for want of room.
+fn tooManyRequests(out: borrow mut Vector<u8>, stream: Slice<u8>) -> Result<void, AllocError> {
+    let error = "{\"error\":{\"code\":429,\"err_code\":10167,\"description\":\"too many requests\"},\"stream\":";
+    out.extend(error.bytes())?;
+    jsonText(mut out, stream)?;
+    return out.extend(",\"seq\":0}".bytes());
+}
