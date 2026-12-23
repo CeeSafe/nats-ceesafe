@@ -197,6 +197,8 @@ public struct MonitorInfo {
     public httpStats: Arc<HttpReqStats>;
     /// Not 0 once JetStream stopped because its store could not be written.
     public jsDown: Arc<AtomicU64>;
+    /// 0 until the server accepts clients (readyForConnections).
+    public accepting: Arc<AtomicU64>;
     /// The gateways known now, with the URLs learned from their INFOs (/varz's remote gateway URLs).
     public gatewayState: Arc<Mutex<GatewayState>>;
     /// Stale connections and stalls, as the server's tasks count them.
@@ -399,6 +401,7 @@ public fn monitorInfoWithAccounts(old: borrow MonitorInfo, auth: borrow AuthConf
         configDigest: copyText(old.configDigest.view()),
         httpStats: old.httpStats.clone(),
         jsDown: old.jsDown.clone(),
+        accepting: old.accepting.clone(),
         gatewayState: old.gatewayState.clone(),
         counters: old.counters.clone(),
         certNotAfter: old.certNotAfter,
@@ -1874,9 +1877,62 @@ fn parseBool(text: StringView) -> bool? {
 fn badRequest(message: borrow String) -> Result<Vector<u8>, AllocError> =>
     response("400 Bad Request", "text/plain; charset=utf-8", message.view().bytes());
 
-/// healthz when JetStream is configured and does not run (NewJSNotEnabledError).
-const HEALTH_JS_DOWN: StringView =
-    "{\"status\":\"unavailable\",\"error\":\"JetStream not enabled\"}";
+/// HandleHealthz for what this server checks: that it accepts clients (readyForConnections; not while JetStream reads
+/// its streams back) and that JetStream, once on, runs (NewJSNotEnabledError). `js-server-only` leaves the second out;
+/// `details` lists what is wrong. The other options are read, as nats-server refuses a value that is no boolean.
+fn healthz(info: borrow MonitorInfo, query: StringView) -> Result<Vector<u8>, AllocError> {
+    let names =
+        ["js-enabled", "js-enabled-only", "js-server-only", "js-meta-only", "leaf-remotes-connected", "details"];
+    var serverOnly = false;
+    var details = false;
+    for (i in 0..names.length) {
+        let text = queryValue(query, names[i]) ?? String.create();
+        let on = parseBool(text.view()) ?? {
+            let why = decodeError("boolean", names[i], "ParseBool", text.view());
+            return badRequest(borrow why);
+        };
+        serverOnly = serverOnly || (on && names[i] == "js-server-only");
+        details = details || (on && names[i] == "details");
+    }
+    if (info.accepting.get().load() == 0) {
+        // The listeners that wait for JetStream, in readyForConnections' order.
+        var why = copyText("failed to be ready for connections after 1ms: server");
+        if (info.leafnodes.port > 0) {
+            why.append(", leafnode")?;
+        }
+        if (info.wsPort > 0) {
+            why.append(", websocket")?;
+        }
+        if (info.mqttPort > 0) {
+            why.append(", mqtt")?;
+        }
+        return unhealthy("500 Internal Server Error", "error", "CONNECTION", why.view(), details);
+    }
+    if (!serverOnly && info.jsDown.get().load() != 0) {
+        return unhealthy("503 Service Unavailable", "unavailable", "JETSTREAM", "JetStream not enabled", details);
+    }
+    return response("200 OK", "application/json", "{\"status\":\"ok\"}".bytes());
+}
+
+fn unhealthy(
+    code: StringView,
+    status: StringView,
+    kind: StringView,
+    why: StringView,
+    details: bool,
+) -> Result<Vector<u8>, AllocError> {
+    var b = Vector<u8>.create();
+    b.extend("{\"status\":".bytes())?;
+    jsonText(mut b, (if (details) "error" else status).bytes())?;
+    if (details) {
+        b.extend(",\"errors\":[{\"type\":".bytes())?;
+        jsonText(mut b, kind.bytes())?;
+    }
+    b.extend(",\"error\":".bytes())?;
+    jsonText(mut b, why.bytes())?;
+    b.extend((if (details) "}]}" else "}").bytes())?;
+    return response(code, "application/json", b.view());
+}
 
 fn response(status: StringView, contentType: StringView, body: Slice<u8>) -> Result<Vector<u8>, AllocError> {
     var r = Vector<u8>.create();
@@ -2520,11 +2576,7 @@ async fn serveRequest(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
     } else if (path == "/healthz") {
-        if (info.get().jsDown.get().load() == 0) {
-            response("200 OK", "application/json", "{\"status\":\"ok\"}".bytes())
-        } else {
-            response("503 Service Unavailable", "application/json", HEALTH_JS_DOWN.bytes())
-        }
+        healthz(info.get(), query)
     } else if (path == "/varz") {
         let s = await snapshotOf(borrow commands, false, false, false)?;
         match (varzJson(info.get(), borrow s, now, true)) {

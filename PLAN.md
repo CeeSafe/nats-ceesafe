@@ -6875,7 +6875,8 @@ Seen while probing, not of this step:
   then), with two clusters starting at once on the machine. Thirty runs of a script for this alone did not show it;
   not explained.
 - **`/jsz` and `/varz` in the first moments after start** can answer without the JetStream configuration and limits:
-  monitoring listens before JetStream is up. nats-server starts JetStream first.
+  monitoring listens before JetStream is up. (Step 113 corrects what stood here: nats-server's monitoring listens
+  first too, but shows JetStream's configuration from its first answer.)
 
 The probe waits for a new cluster to settle because of these two.
 
@@ -7117,6 +7118,31 @@ and Linux. The same with the published image, but for one case in its second run
 binary): a new consumer's first pull got nothing, and its leader said 0 pending with 10 messages in the stream. 23 more full
 runs did not show it (14 of 1.0.13, 9 of 1.0.12). `ackretain_freeze.py` makes the same picture on 1.0.12, this build and
 nats-server by stopping the consumer's leader for three seconds, so probably the busy machine did that (not seen happen).
+
+### After 1.0, step 113: the start window, and a young cluster's late first answers (R1.6)
+
+**Monitoring while the server starts.** nats-server opens its monitoring port before anything else and JetStream after it.
+Until it accepts clients, `/healthz` is a 500: `{"status":"error","error":"failed to be ready for connections after 1ms:
+server"}`, and `/varz` and `/jsz` show JetStream's configuration and limits from the first answer. Ours said
+`{"status":"ok"}` while the streams were still being read back, and JetStream as disabled.
+
+- `/healthz` answers that 500 until clients are accepted, with the leaf node, websocket and MQTT listeners named when
+  there are any, as they wait too. It reads `details` and `js-server-only`; a boolean that is none is nats-server's 400.
+  The system request `HEALTHZ` says the same.
+- JetStream's task reports its configuration and limits before it reads the streams (`JsReport.loading`). Statsz carries
+  JetStream only after that, since other servers place streams by it.
+- Not done: the checks `/healthz` makes in a cluster (the meta leader, streams and consumers that are current), its
+  `account`, `stream` and `consumer`, and `leaf-remotes-connected`.
+
+Checked with `startwindow.py` (600,000 messages in 8 streams, the index files removed) against nats-server: the same answers
+before and after. The unit test is `healthWhileStarting`.
+
+**A new stream that answers 503 at first.** Not a fault of ours: `young503.py` publishes to a new stream from every
+server of a young cluster. Of 48 clusters each, the first acknowledgement came late (0.3 to 0.9 s) in 4 of nats-ceesafe
+with nats-server, 1 of nats-ceesafe alone and 1 of nats-server alone. In all of them it came when the last connection of
+a route's pool was made, about 1.0 to 1.2 s after the start: a server that dials before the other listens is refused and
+tries again after a second, and the account's interest goes over a pool connection that is not there yet. Two such
+rounds make the two seconds seen in step 104.
 
 ## Later phases
 

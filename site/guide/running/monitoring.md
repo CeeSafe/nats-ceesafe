@@ -51,7 +51,7 @@ Every endpoint answers `GET` only (anything else gets `405 Method Not Allowed`) 
 
 | Path | What it reports |
 |---|---|
-| `/healthz` | `{"status":"ok"}` while the server is running, or a 503 once JetStream stopped because its store could not be written |
+| `/healthz` | `{"status":"ok"}` once the server accepts clients, a 500 while it is still starting, or a 503 once JetStream stopped because its store could not be written |
 | `/varz` | the server's identity, settings (ports, limits, timeouts; the `cluster`, `gateway`, `leaf`, `mqtt` and `websocket` blocks) and totals (connections, messages, bytes, slow consumers) |
 | `/connz` | the client connections: address, name, client library, counters, pending bytes, subscriptions |
 | `/subsz` | the subscription table's statistics, and optionally the subscriptions themselves (`/subscriptionsz` is the same) |
@@ -85,14 +85,14 @@ Account NOPE does not exist
 `/connz` reads nats-server's query parameters (`sort`, `offset`, `limit`, `cid`, `acc`, `user`, `auth`, `subs`,
 `state`). Like nats-server, it keeps the last 10,000 closed client and leaf connections (`max_closed_clients`), with
 when and why each closed, for `state=closed` and `state=any`. `/jsz` reads its options too
-(`accounts`, `streams`, `consumers`, `config`, `acc` and the rest). `/varz` and `/healthz` read none. The
+(`accounts`, `streams`, `consumers`, `config`, `acc` and the rest). `/healthz` reads `details` and `js-server-only`, `/varz` none. The
 [reference](/reference/monitoring#http-endpoints) lists exactly what each endpoint reads.
 
 ### What to watch
 
 | Signal | Where |
 |---|---|
-| The process is alive and serving | `/healthz` |
+| The server accepts clients | `/healthz` |
 | Connections against `max_connections` | `/varz`: `connections`, `total_connections` |
 | Clients falling behind | `/varz`: `slow_consumers`; `/connz`: `pending_bytes` per client |
 | Message and byte rates | `/varz`: `in_msgs`, `out_msgs`, `in_bytes`, `out_bytes` (take the difference between two readings) |

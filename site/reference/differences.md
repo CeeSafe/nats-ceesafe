@@ -82,6 +82,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **The JetStream cluster's health check** at start says only `JetStream has not established contact with a meta
   leader`. A restarted server that already knows its leader by then writes nothing there, where nats-server goes on
   to check its streams and consumers (`JetStream stream '...' is not current`).
+- **`/healthz` checks less than nats-server's**: that clients are accepted and that JetStream runs, not whether the
+  cluster has a meta leader or whether streams and consumers are current.
 - **"error opening file"** for a log file that cannot be opened has no date in front, nor do syslog's fatal errors
   (`error connecting to syslog: ...`, `error invalid network type: ...`).
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`
