@@ -156,7 +156,6 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `mqtt { js_domain }` | Refused: `mqtt "js_domain" is not supported yet` |
 | `mqtt { consumer_replicas }` | Accepted with a warning: `consumer replicas setting ignored in this server version` |
 | the flappers' jail (clients that keep reconnecting with one client ID) | Not done |
-| a subscription's deny list applied to its deliveries and to retained messages | Not done |
 | Sparkplug B | Not done |
 
 ## Where these come from

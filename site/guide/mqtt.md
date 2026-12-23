@@ -190,8 +190,6 @@ nats-ceesafe and nats-server servers; sessions are taken over across servers of 
 - **`js_domain`** is refused at startup.
 - **The flappers' jail:** nats-server delays a client ID that keeps reconnecting and taking itself over. This server
   does not.
-- **Deny lists on deliveries:** a subscription's deny list is not applied to the messages delivered to it, nor to the
-  retained messages it receives.
 - **Permission reloads:** after a configuration reload changes permissions, the retained messages are not checked
   again against the new permissions, as nats-server checks them.
 - **Sparkplug B** is not supported.

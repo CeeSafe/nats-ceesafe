@@ -7038,6 +7038,35 @@ Checked on Linux: `newopts.py`, each option's session, INFO, log lines, `/varz` 
 `flagsem.py`, 80 of 80; 390 unit tests (2 new), the alloc sweep with 0 failures in
 33,728 runs, and CI's 18 conformance suites with 0 differing, all for steps 109 and 110 together. Not run on macOS.
 
+### Step 111: subscribe deny lists on deliveries (2026-12-23, ROADMAP.md R1.4)
+
+R1.4 named MQTT. Its probe was first run with NATS clients, and found that their denies had gaps too, in every release so
+far (0.1.0 to 1.0.11). A message on a denied subject was delivered when:
+
+- **The deny entry and the subscription only overlap:** neither takes in the other (deny `foo.*.bar`, subscribe
+  `foo.a.>`). The filter was made only for an entry inside the subscription (`needsDenyFilter`); now for any that collides
+  (loadMsgDenyFilterIfNeeded). Ours alone: nats-server always asked whether they collide.
+- **The entry names a queue** (deny `foo.bar q1`, subscribe `foo.*` in `q1`): the filter took the entry as a subject.
+  nats-server enforces these on deliveries since 2.15.0 (its commit 2a45fb2e1).
+- **A plain entry and one with a queue match together** (deny `foo.bar` and `foo.bar q1`, subscribe in `q2`): the
+  subscription was allowed.
+- **The entry's queue is a wildcard** (`foo.bar v1.*`): never matched. In an allow list it refused what it should allow.
+- **A reload or a claims update brings the entry:** a subscription that stays was no longer filtered until the client's
+  next wildcard SUB. The router now makes the filter with the new permissions, and drops a late one of the old.
+- **MQTT:** QoS 1 and 2 deliveries and retained messages. The router tells the client's writer the list (`DENY` lines),
+  which acknowledges a denied delivery to JetStream and leaves out a denied retained message.
+- **Leaf nodes:** an entry with a queue, on the hub.
+
+Also fixed: an MQTT filter whose consumer the permissions refuse (SUBACK 128) still got QoS 0 messages.
+
+Kept difference: when the leaf node picked for a queue group is denied the message, another leaf node's member gets it;
+nats-server drops it.
+
+Checked on Linux against nats-server: `denysub.py` (35 subscriptions), `denyreload.py` (21: before and after a reload,
+and leaf nodes), `mqttdeny.py` (47: each QoS, live, retained, reloaded and restored), 0 differing; 23 of the 47 differed
+before. `retain.py` and `qos.py` unchanged. 391 unit tests (1 new), the alloc sweep
+with 0 failures in 33,789 runs, and CI's 18 conformance suites with 0 differing. Not run on macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

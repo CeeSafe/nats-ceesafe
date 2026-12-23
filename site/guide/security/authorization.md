@@ -56,7 +56,7 @@ For subscriptions the server compares the subscription's subject with the entrie
   allow entry `orders.>`, but `>` is not.
 - A subscription that is equal to, or inside, a deny entry is refused.
 - A wildcard subscription that only overlaps a deny entry is allowed, but messages on the denied subjects are not
-  delivered to it. A user with `subscribe: { allow: ">", deny: "a.secret" }` may subscribe to `a.*` and receives
+  delivered to it. This holds for MQTT clients too, with their retained messages, and for leaf nodes. A user with `subscribe: { allow: ">", deny: "a.secret" }` may subscribe to `a.*` and receives
   `a.open`, but never `a.secret`.
 
 ## Queue groups
@@ -71,7 +71,8 @@ permissions: {
 ```
 
 With this, the user may subscribe to `work` only in queue group `q1`, and to `events` in any group or none. A plain
-subscription to `work`, or one in queue group `q2`, is refused. Queue entries are accepted only in `subscribe`; in
+subscription to `work`, or one in queue group `q2`, is refused. The queue group's name may have wildcards: `work v1.*`.
+In a `deny` list, such an entry denies the subject to that queue group only. Queue entries are accepted only in `subscribe`; in
 `publish` the entry is refused as an invalid subject.
 
 ## allow_responses
