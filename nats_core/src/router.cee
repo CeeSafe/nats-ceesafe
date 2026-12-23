@@ -498,8 +498,9 @@ public enum Cmd {
     /// A snapshot for monitoring, with each connection's subjects when the flag is set
     Stats(Channel<Snapshot>, bool),
     /// conn, its subscribe deny list: from now on, nothing matching it is delivered to that connection
-    /// (loadMsgDenyFilter, for a wildcard subscription that takes in a denied subject)
-    DenyFilter(u64, Vector<String>),
+    /// (loadMsgDenyFilter, for a subscription that can overlap a denied subject), and the version of the permissions it
+    /// comes from
+    DenyFilter(u64, Vector<String>, u64),
     /// conn, subject, queue, sid, verbose, whether the subject is valid. The router answers it: the subscription
     /// limit first, then an invalid subject, then +OK for verbose (processSubEx's order).
     Sub(u64, Vector<u8>, Vector<u8>?, Vector<u8>, bool, bool),
@@ -3575,6 +3576,21 @@ public struct Router {
             },
             null => null,
         };
+        // The filter is not left for the next SUB: the subscriptions that stay are filtered too.
+        var denied = Vector<String>.create();
+        match (borrow check) {
+            Some(cp) => {
+                let entries = cp.denySubjects();
+                for (i in 0..entries.length) {
+                    match (denied.push(copyText(entries[i].view()))) {
+                        Ok() => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+            }
+            null => {}
+        }
+        this.setDenyFilter(id, denied)?;
         var refused = Vector<u32>.create();
         match (this.conns.getMut(borrow id)) {
             Some(c) => {
@@ -3585,7 +3601,6 @@ public struct Router {
                     },
                     null => null,
                 };
-                c.denyFilter = null;
                 c.permits.get().store(permissions);
                 match (borrow mut check) {
                     Some(cp) => {
@@ -5191,18 +5206,14 @@ public struct Router {
                     }
                 }
             }
-            Cmd.DenyFilter(id, list) => {
-                // loadMsgDenyFilter inserts each deny entry as it is written.
-                var filter = match (Sublist.create()) {
-                    Ok(f) => f,
-                    Err(_) => { return Err(RouterError.NoMemory); }
+            Cmd.DenyFilter(id, list, version) => {
+                // One from before a reload is late: applyPermissions has set the new one.
+                let current = match (this.conns.get(borrow id)) {
+                    Some(c) => c.permits.get().version.load() == version,
+                    null => false,
                 };
-                for (i in 0..list.length) {
-                    let _ = filter.insert(list[i].view().bytes(), null, truncate<u32>(i));
-                }
-                match (this.conns.getMut(borrow id)) {
-                    Some(c) => { c.denyFilter = filter; }
-                    null => {}
+                if (current) {
+                    this.setDenyFilter(id, list)?;
                 }
             }
             Cmd.Subs(reply, withSubs) => {
@@ -5264,6 +5275,22 @@ public struct Router {
                 }
                 if (mapDomain) {
                     this.mapJsDomain(account)?;
+                }
+                // On a hub, a subscribe deny entry with a queue holds for that queue's deliveries (filterRouteTargetDeny).
+                if (!spoke) {
+                    match (borrow user.permissions) {
+                        Some(p) => {
+                            let denies = match (listSublist(borrow p.subscribe.deny, true)) {
+                                Ok(list) => list,
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            };
+                            match (this.conns.getMut(borrow id)) {
+                                Some(c) => { c.denyFilter = denies; }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
                 }
                 this.leafUp(id, account, spoke, perms, cluster, isolated)?;
             }
@@ -5954,13 +5981,46 @@ public struct Router {
                 match (borrow c.denyFilter) {
                     Some(f) => {
                         let _ = f.matchSubject(subject, mut scratch);
-                        return scratch.psubs().length > 0;
+                        let s = borrow this.subs[slot as usize];
+                        return scratch.psubs().length > 0 || (s.hasQueue && queueNamed(borrow scratch, s.queue.view()));
                     }
                     null => { return false; }
                 }
             }
             null => { return false; }
         }
+    }
+
+    /// loadMsgDenyFilter: the connection's deliveries are filtered against these entries from now on. An MQTT client's
+    /// writer gets them too, for what only it knows the subject of: QoS 1 and 2 deliveries and retained messages.
+    fn setDenyFilter(borrow mut this, id: u64, list: Vector<String>) -> Result<void, RouterError> {
+        var mqtt = false;
+        var lines = Vector<u8>.create();
+        if (!lines.extend("DENY\r\n".bytes()).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        for (i in 0..list.length) {
+            if (!(lines.extend("DENY ".bytes()).isOk() && lines.extend(list[i].view().bytes()).isOk() &&
+                lines.extend("\r\n".bytes()).isOk())) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        let given: Vector<String>? = if (list.length > 0) list else null;
+        let filter = match (listSublist(borrow given, true)) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (this.conns.getMut(borrow id)) {
+            Some(c) => {
+                c.denyFilter = filter;
+                mqtt = c.mqtt;
+            }
+            null => {}
+        }
+        if (mqtt) {
+            this.sendLine(id, lines.view())?;
+        }
+        return Ok();
     }
 
     fn deliver(
@@ -6328,9 +6388,9 @@ public struct Router {
                         continue;
                     }
                     if (viaLeaf && (!this.leafAllows(this.subs[m as usize].conn, subject, true) ||
-                        (this.msgOrigin.length > 0 && this.leafClusterOf(
-                            this.subs[m as usize].conn,
-                        ).view() == this.msgOrigin.view()))) {
+                        this.deniedTo(m, subject) || (this.msgOrigin.length > 0 && this.leafClusterOf(
+                        this.subs[m as usize].conn,
+                    ).view() == this.msgOrigin.view()))) {
                         continue;
                     }
                     if (viaLeaf || this.subs[m as usize].origin.length > 0) {

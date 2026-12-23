@@ -1269,6 +1269,7 @@ async fn mqttOut(
         lastPi: 0,
         publishes: Vector<MqttPending>.create(),
         pubRels: Vector<MqttPending>.create(),
+        denied: null,
     };
     loop {
         let chunk = match (await out.recvAsync()?) {
@@ -1369,6 +1370,10 @@ async fn mqttOut(
                         await jsAck(commands, id, o.account, reply)?;
                         continue;
                     }
+                    if (deniedHere(borrow o, stripped)) {
+                        await jsAck(commands, id, o.account, reply)?;
+                        continue;
+                    }
                     let tracked = trackPublish(mut o, sid, reply, qos);
                     if (tracked.pi == 0) {
                         // Past max_ack_pending: JetStream delivers it again later.
@@ -1411,6 +1416,10 @@ async fn mqttOut(
                 var pong = Vector<u8>.create();
                 let _ = pong.extend("PONG\r\n".bytes());
                 let _ = inbound.trySend(pong);
+            } else if (startsWith(line, "DENY")) {
+                if (!denyLine(mut o, line[4..line.length])) {
+                    return Err(ServeError.NoMemory);
+                }
             } else if (line == "PONG".bytes()) {
                 let _ = acks.trySend(MqttAck.Pong);
             } else if (startsWith(line, "-ERR ")) {
@@ -1448,6 +1457,42 @@ struct MqttOutState {
     lastPi: u16;
     publishes: Vector<MqttPending>;
     pubRels: Vector<MqttPending>;
+    /// The subscribe deny list, once a subscription can overlap it (the router's DENY lines).
+    denied: Sublist?;
+}
+
+/// checkDenySub for a message whose own subject only the writer sees.
+fn deniedHere(o: borrow MqttOutState, subject: Slice<u8>) -> bool {
+    match (borrow o.denied) {
+        Some(list) => {
+            var found = MatchResult.create();
+            let _ = list.matchSubject(subject, mut found);
+            return found.psubs().length > 0;
+        }
+        null => { return false; }
+    }
+}
+
+/// A DENY line: alone it starts a list anew, else it adds an entry; one with a queue is no MQTT subscription's.
+fn denyLine(o: borrow mut MqttOutState, entry: Slice<u8>) -> bool {
+    let text = (StringView.fromUtf8(entry) ?? "").trim();
+    if (text.length() == 0) {
+        o.denied = null;
+        return true;
+    }
+    if (text.indexOf(" ").isSome()) {
+        return true;
+    }
+    if (o.denied.isNull()) {
+        o.denied = match (Sublist.create()) {
+            Ok(s) => s,
+            Err(_) => { return false; }
+        };
+    }
+    match (borrow mut o.denied) {
+        Some(list) => { return list.insert(text.bytes(), null, 1).isOk(); }
+        null => { return true; }
+    }
 }
 
 struct MqttPending {
@@ -1651,8 +1696,19 @@ async fn mqttControl(
             return Ok(true);
         }
         let topic = data[at + 2..at + 2 + topicLen];
-        let payload = data[at + 2 + topicLen..data.length];
-        let pi = bumpPi(o);
+        let rest = data[at + 2 + topicLen..data.length];
+        if (rest.length < 2) {
+            return Ok(true);
+        }
+        let subjectLen = ((rest[0] as usize) << 8) | (rest[1] as usize);
+        if (2 + subjectLen > rest.length) {
+            return Ok(true);
+        }
+        let payload = rest[2 + subjectLen..rest.length];
+        if (deniedHere(o, rest[2..2 + subjectLen])) {
+            return Ok(true);
+        }
+        let pi = if (qos == 0) 0 else bumpPi(o);
         if (pi == 0) {
             qos = 0;
         } else {
@@ -3021,15 +3077,25 @@ async fn mqttFilter(
     )?;
     match (step) {
         MqttSetupStep.Done => {}
-        other => { return Ok(other); }
+        MqttSetupStep.Refused => {
+            // cleanupFailedSub: a refused filter gets nothing, its QoS 0 messages neither.
+            let _ = await mqttUnsubscribe(inbound, subject, qos)?;
+            return Ok(MqttSetupStep.Refused);
+        }
+        MqttSetupStep.Gone => { return Ok(MqttSetupStep.Gone); }
     }
     if (needsLevelUp(subject)) {
         let _ = sid.extend(" fwc".bytes());
         let up = subject[0..subject.length - 2];
-        return await mqttConsumer(
+        let upStep = await mqttConsumer(
             inbound, acks, out, pending, commands, id, st, up, sid.view(), qos, fromSub,
             reserved,
-        );
+        )?;
+        match (upStep) {
+            MqttSetupStep.Refused => { let _ = await mqttUnsubscribe(inbound, subject, qos)?; }
+            _ => {}
+        }
+        return Ok(upStep);
     }
     return Ok(MqttSetupStep.Done);
 }
@@ -3749,21 +3815,14 @@ async fn mqttSendRetained(
         if (st.rejectQos2Pub && qos == 2) {
             continue;
         }
-        if (qos == 0) {
-            let p = match (publishPacketWith(topic.view(), payload.view(), 0, 0, false, true)) {
-                Ok(p) => p,
-                Err(_) => { return Err(ServeError.NoMemory); }
-            };
-            if (!sendRaw(out, pending, p.view())) {
-                return Ok();
-            }
-            continue;
-        }
-        // qos, the sid's length and the sid, the topic's length and the topic, the payload.
+        // qos, then with their lengths the sid, the topic and the subject, then the payload.
+        let prefix = "$MQTT.rmsgs.".length();
+        let plain = subjects[i].view()[(if (subjects[i].length > prefix) prefix else 0)..subjects[i].length];
         var note = Vector<u8>.create();
         let built = note.push(qos).isOk() && putUint16(mut note, truncate<u16>(sid.length)).isOk() &&
             note.extend(sid).isOk() && putUint16(mut note, truncate<u16>(topic.length)).isOk() &&
-            note.extend(topic.view()).isOk() && note.extend(payload.view()).isOk();
+            note.extend(topic.view()).isOk() && putUint16(mut note, truncate<u16>(plain.length)).isOk() &&
+            note.extend(plain).isOk() && note.extend(payload.view()).isOk();
         if (!built) {
             return Err(ServeError.NoMemory);
         }
