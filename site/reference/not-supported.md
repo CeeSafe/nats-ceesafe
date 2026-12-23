@@ -122,7 +122,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Feature | Status |
 |---|---|
 | stream moves (changing a stream's placement), cancelling a move | Not done |
-| interest and work-queue retention for replicated consumers | Not done: their stream acks run on the leader at once |
+| changing a stream's retention in a cluster | Not done: the update gets no answer and changes nothing; on a single server it works |
 
 ## Monitoring and system requests
 

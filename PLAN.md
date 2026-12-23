@@ -7070,6 +7070,45 @@ and leaf nodes), `mqttdeny.py` (47: each QoS, live, retained, reloaded and resto
 before. `retain.py` and `qos.py` unchanged. 391 unit tests (1 new), the alloc sweep
 with 0 failures in 33,789 runs, and CI's 18 conformance suites with 0 differing. Not run on macOS.
 
+### Step 112: interest and work-queue streams of several replicas (2026-12-23, ROADMAP.md R1.5)
+
+The gap was larger than its note said ("stream acks run on the leader at once"). An ack took its message out of the
+**consumer leader's own copy** of the stream and out of no other, and nothing was proposed to the stream's group.
+Measured on 1.0.12 with an R3 work queue, 10 messages, all acked: the stream has 0 or 10 messages, depending on which
+server leads it, and a consumer deleted and made again gets all 10 a second time; from nats-server it gets none.
+
+- **An ack counts once it is committed** (processReplicatedAck): every member of the consumer's group acks the stream
+  after its store took the ack, an ack of all with what was pending below it. The leader no longer acks in place; an ack
+  none consumer's deliveries are proposed as acks (`pull.cee`, `consumer_groups.cee`).
+- **The stream's leader proposes the delete** (`interest.cee`, ackMsg), queued with the turn's other proposals; a
+  follower takes nothing out by itself, but for an interest stream's first message. A follower of the consumer goes by its
+  store in needAck, not by what it kept from when it led.
+- **Pre-acks:** an ack that comes before its message is kept until the message is stored.
+- **The interest check** (checkInterestState): when a stream's or consumer's leader changes, after a consumer's snapshot, 5
+  to 10 s after a group starts, 5 to 15 s after a catch-up, then every 2 to 2.5 minutes. It also removes what 1.0.x left
+  behind: a 1.0.12 cluster's directories started with this give three equal copies, the same as with nats-server.
+- **A new leader leads once its log is applied** (raft.go's aflr), found on the way: ours acted as leader when elected. A
+  consumer's new leader read its state before the last committed acks were applied and kept those messages pending. This
+  holds for every group, the meta group included.
+- **A stream updated to interest retention** drops what its consumers acked, or everything when it has none (one server; in
+  a cluster the update still gets no answer, R3.3, now listed in not-supported.md).
+
+Kept difference: after CONSUMER.RESET to an earlier sequence the check starts from there. nats-server keeps its check
+floor, so by its code a later check may drop messages the consumer has yet to get (read, not reproduced).
+
+Checked on Linux against nats-server: `ackretain.py` (each server's own copy after acks, leader changes, consumer
+deletes, a follower down and a leader killed right after acks; three of ours, mixed both ways): 0 of 231 differing, 77 of
+174 before in its first form. The leader kill, timed on 384 more clusters of ours: the last acked message was gone from
+both survivors at most 9.1 seconds later, most often at once or after one election. The probe looks after about 12
+seconds, and three times in all found one acked message still there: on clusters with ours, and on nats-server alone.
+Probably an election that took a second round (not seen happen); every such message was gone at the probe's next look.
+96 fresh clusters each of this build, 1.0.12 and nats-server all took a first stream at once, so waiting for the log
+before leading holds nothing up.
+`creset.py` 75, `updates.py` 341, `pullgone.py` 101 and `leadermove.py`: 0 differing; `haassets.py` 81, its two
+differences gone when run alone. Draining an R3 work queue of 20,000 messages took 1.9 s (1.2 s on 1.0.12, 0.4 s on
+nats-server; one run each, with the tests running beside it). 394 unit tests (3 new), the alloc sweep with 0 failures in
+34,042 runs, and CI's 18 conformance suites with 0 differing. Not run on macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

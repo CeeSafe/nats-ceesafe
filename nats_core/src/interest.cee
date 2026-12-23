@@ -1,0 +1,372 @@
+// Interest and work-queue retention (stream.go's ackMsg, noInterest, the pre-acks and checkInterestState; consumer.go's
+// needAck, checkStateForInterestStream and cleanupNoInterestMessages): a message goes once no consumer needs it. On a
+// single server the ack takes it out at once. A replicated consumer's ack counts once it is committed, on every member
+// (processReplicatedAck); the stream's leader alone then proposes the delete, so that every copy loses the same
+// messages. What that misses (a leader lost between the two, a copy that caught up) a check finds later.
+
+/// checkInterestState: 5 to 10 seconds after a group starts, 5 to 15 after a catch-up, then every 2 minutes and up to
+/// 30 seconds.
+const INTEREST_CHECK: i64 = 120000000000;
+const INTEREST_CHECK_JITTER: i64 = 30000000000;
+const INTEREST_CHECK_SOON: i64 = 5000000000;
+
+/// A consumer whose ack of a message came before the message did (preAcks). Its creation time tells it from a later
+/// consumer of the same name.
+struct PreAck {
+    created: i64;
+    name: Vector<u8>;
+}
+
+impl JetStream {
+    /// Whether the stream keeps its messages by interest (Retention.Interest and Retention.WorkQueue).
+    fn jsByInterest(borrow this, stream: usize) -> bool => match (this.streams[stream].cfg.retention) {
+        Retention.Limits => false,
+        _ => true,
+    };
+
+    fn jsInterestOnly(borrow this, stream: usize) -> bool => match (this.streams[stream].cfg.retention) {
+        Retention.Interest => true,
+        _ => false,
+    };
+
+    // ---- Pre-acks.
+
+    fn jsPreAcked(borrow this, stream: usize, index: usize, seq: u64) -> bool {
+        let c = borrow this.streams[stream].consumers[index];
+        match (this.streams[stream].preAcks.get(borrow seq)) {
+            Some(list) => {
+                for (p in list.iter()) {
+                    if (p.created == c.created && p.name.view() == c.name.view().bytes()) {
+                        return true;
+                    }
+                }
+            }
+            null => {}
+        }
+        return false;
+    }
+
+    /// registerPreAck.
+    fn jsPreAck(borrow mut this, stream: usize, index: usize, seq: u64) -> Result<void, RouterError> {
+        if (this.jsPreAcked(stream, index, seq)) {
+            return Ok();
+        }
+        let c = borrow this.streams[stream].consumers[index];
+        let mine = PreAck { created: c.created, name: copyBytesOf(c.name.view().bytes()) };
+        match (this.streams[stream].preAcks.getMut(borrow seq)) {
+            Some(list) => { return if (list.push(mine).isOk()) Ok() else Err(RouterError.NoMemory); }
+            null => {}
+        }
+        var list = Vector<PreAck>.create();
+        if (!list.push(mine).isOk() || !this.streams[stream].preAcks.put(seq, list).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    /// clearPreAck.
+    fn jsPreAckTaken(borrow mut this, stream: usize, index: usize, seq: u64) {
+        let c = borrow this.streams[stream].consumers[index];
+        let created = c.created;
+        let name = copyBytesOf(c.name.view().bytes());
+        var left: usize = 1;
+        match (this.streams[stream].preAcks.getMut(borrow seq)) {
+            Some(list) => {
+                var i: usize = 0;
+                while (i < list.length) {
+                    if (list[i].created == created && list[i].name.view() == name.view()) {
+                        let _ = list.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                left = list.length;
+            }
+            null => {}
+        }
+        if (left == 0) {
+            let _ = this.streams[stream].preAcks.remove(borrow seq);
+        }
+    }
+
+    /// clearAllPreAcksBelowFloor.
+    fn jsPreAcksBelow(borrow mut this, stream: usize, floor: u64) -> Result<void, RouterError> {
+        var gone = Vector<u64>.create();
+        for (i in 0..this.streams[stream].preAcks.length()) {
+            let seq = *this.streams[stream].preAcks.keyAt(i);
+            if (seq < floor && !gone.push(seq).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        for (i in 0..gone.length) {
+            let _ = this.streams[stream].preAcks.remove(borrow gone[i]);
+        }
+        return Ok();
+    }
+
+    /// processJetStreamMsg's end, a message stored: when every consumer that wants it has acked it already, the
+    /// stream's leader proposes its delete. It is stored first, so that every copy holds the same.
+    fn jsStoredPreAcked(borrow mut this, stream: usize, seq: u64) -> Result<void, RouterError> {
+        if (this.streams[stream].preAcks.length() == 0 || !this.streams[stream].preAcks.contains(borrow seq) ||
+            !this.jsNoInterest(stream, seq)?) {
+            return Ok();
+        }
+        let k = this.jsProposing(stream) ?? { return Ok(); };
+        return if (this.jsGroups[k].node.isLeader()) this.jsProposeAcked(k, seq, false) else Ok();
+    }
+
+    // ---- Interest.
+
+    /// needAck: whether a consumer still needs a message (filtered out: no; else past its ack floor and not acked,
+    /// or held for having reached max deliver). A replicated consumer's follower goes by its store.
+    fn jsNeedAck(borrow mut this, stream: usize, index: usize, seq: u64) -> Result<bool, RouterError> {
+        let c = borrow this.streams[stream].consumers[index];
+        let filtered = c.cfg.filterSubject.view().length() > 0 || c.cfg.filterSubjects.length > 0;
+        if (filtered) {
+            let subject = match (this.streams[stream].store.subjectForSeq(seq)) {
+                Ok(s) => s,
+                Err(StoreError.NotFound) => { return Ok(false); }
+                Err(_) => { return Ok(true); }
+            };
+            if (!jsConsumerMatches(borrow this.streams[stream].consumers[index].cfg, subject.view())) {
+                return Ok(false);
+            }
+        }
+        return Ok(jcNeeds(borrow this.streams[stream].consumers[index], seq));
+    }
+
+    /// noInterest: whether no consumer needs a message; one that acked it before it came does not.
+    fn jsNoInterest(borrow mut this, stream: usize, seq: u64) -> Result<bool, RouterError> {
+        for (i in 0..this.streams[stream].consumers.length) {
+            if (!this.jsPreAcked(stream, i, seq) && this.jsNeedAck(stream, i, seq)?) {
+                return Ok(false);
+            }
+        }
+        let _ = this.streams[stream].preAcks.remove(borrow seq);
+        return Ok(true);
+    }
+
+    /// The stream's ackMsg, by the consumer that acked (null for a delivery that is its own ack): on an interest or
+    /// work-queue stream a message goes when no consumer needs it. True when it went, or is to go by the stream's
+    /// log, or has yet to come.
+    fn jsAckStreamMsg(borrow mut this, stream: usize, by: usize?, seq: u64) -> Result<bool, RouterError> {
+        if (seq == 0 || !this.jsByInterest(stream)) {
+            return Ok(false);
+        }
+        let st = this.streams[stream].store.indexState();
+        if (seq > st.lastSeq) {
+            match (by) {
+                Some(i) => { this.jsPreAck(stream, i, seq)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        match (by) {
+            Some(i) => { this.jsPreAckTaken(stream, i, seq); }
+            null => {}
+        }
+        if (seq < st.firstSeq || !this.jsNoInterest(stream, seq)?) {
+            return Ok(false);
+        }
+        match (this.jsProposing(stream)) {
+            Some(k) => {
+                if (by.isNull() || this.jsGroups[k].node.isLeader()) {
+                    this.jsProposeAcked(k, seq, true)?;
+                    return Ok(true);
+                }
+                // A follower takes nothing out by itself, but for an interest stream's first message: the servers may
+                // have stored different first ones while the stream's first consumer was made.
+                if (!this.jsInterestOnly(stream) || seq != st.firstSeq) {
+                    return Ok(true);
+                }
+            }
+            null => {}
+        }
+        match (this.streams[stream].store.removeMsg(seq, false)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        this.jsStoreEvents(stream)?;
+        return Ok(true);
+    }
+
+    /// The delete of a message nobody needs (streamMsgDelete with no request), sent with the turn's other proposals;
+    /// a server that does not lead the stream may send it to the one that does (ForwardProposal).
+    fn jsProposeAcked(borrow mut this, k: usize, seq: u64, forward: bool) -> Result<void, RouterError> {
+        var b = Vector<u8>.create();
+        let ok = b.push(OP_DELETE_MSG).isOk() && b.extend("{\"stream\":".bytes()).isOk() &&
+            jsonText(mut b, this.jsGroups[k].stream.view().bytes()).isOk() && b.extend(",\"seq\":".bytes()).isOk() &&
+            jsonNumber(mut b, seq).isOk() &&
+            b.extend(",\"no_erase\":true,\"subject\":\"\",\"reply\":\"\"}\n".bytes()).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        if (forward && !this.jsGroups[k].node.isLeader()) {
+            if (!this.jsGroups[k].node.forwardProposal(b).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+            return this.jsGroupFlush(k);
+        }
+        return if (this.jsGroups[k].node.proposeLater(b).isOk()) Ok() else Err(RouterError.NoMemory);
+    }
+
+    /// cleanupNoInterestMessages, after a consumer of an interest stream went: with none left everything goes,
+    /// else what no consumer needs from its ack floor on.
+    fn jsCleanupNoInterest(borrow mut this, stream: usize, floor: u64) -> Result<void, RouterError> {
+        if (!this.jsInterestOnly(stream)) {
+            return Ok();
+        }
+        if (this.streams[stream].consumers.length == 0) {
+            let _ = this.streams[stream].store.purge();
+            this.jsPreAcksBelow(stream, this.streams[stream].store.indexState().firstSeq)?;
+            return this.jsStoreEvents(stream);
+        }
+        let st = this.streams[stream].store.indexState();
+        var seq = if (floor < st.firstSeq) st.firstSeq else floor;
+        while (seq <= st.lastSeq && seq > 0) {
+            if (this.streams[stream].store.subjectForSeq(seq).isOk() && this.jsNoInterest(stream, seq)?) {
+                let _ = this.streams[stream].store.removeMsg(seq, false);
+            }
+            seq += 1;
+        }
+        return this.jsStoreEvents(stream);
+    }
+
+    // ---- The check.
+
+    /// checkStateForInterestStream: what a consumer's store says it acked, acked on the stream again. Its check floor
+    /// moves to the first message that is still to go or still pending, so the next check starts there.
+    fn jsCheckConsumerInterest(borrow mut this, stream: usize, index: usize) -> Result<void, RouterError> {
+        if (!this.jsByInterest(stream)) {
+            return Ok();
+        }
+        let ss = this.streams[stream].store.indexState();
+        let c = borrow mut this.streams[stream].consumers[index];
+        let floor = c.st.afStream;
+        if (floor > ss.lastSeq) {
+            if (floor + 1 > c.chkflr) {
+                c.chkflr = floor + 1;
+            }
+            return Ok();
+        }
+        let to = if (c.st.pending.length > 0 && c.st.dStream > floor) c.st.dStream else floor;
+        let end = if (to < ss.lastSeq) to else ss.lastSeq;
+        var seq = if (c.chkflr > ss.firstSeq) c.chkflr else ss.firstSeq;
+        var retry: u64 = 0;
+        while (to > 0 && seq <= end) {
+            if (this.jsConsumerHolds(stream, index, seq)?) {
+                if (seq > floor) {
+                    if (retry == 0) {
+                        retry = seq;
+                    }
+                    if (jpIndex(borrow this.streams[stream].consumers[index].st.pending, seq).isNull()) {
+                        let _ = this.jsAckStreamMsg(stream, index, seq)?;
+                    }
+                } else if (this.jsAckStreamMsg(stream, index, seq)? && retry == 0) {
+                    retry = seq;
+                }
+            }
+            seq += 1;
+        }
+        if (retry == 0) {
+            // Nothing to look at again: from the next message it takes, if there is one.
+            retry = floor + 1;
+            while (retry <= ss.lastSeq && !this.jsConsumerHolds(stream, index, retry)?) {
+                retry += 1;
+            }
+        }
+        let c2 = borrow mut this.streams[stream].consumers[index];
+        if (retry > c2.chkflr) {
+            c2.chkflr = retry;
+        }
+        return Ok();
+    }
+
+    /// Whether the stream has a message at `seq` that the consumer's filters take.
+    fn jsConsumerHolds(borrow this, stream: usize, index: usize, seq: u64) -> Result<bool, RouterError> =>
+        match (this.streams[stream].store.subjectForSeq(seq)) {
+            Ok(s) => Ok(jsConsumerMatches(borrow this.streams[stream].consumers[index].cfg, s.view())),
+            Err(StoreError.NoMemory) => Err(RouterError.NoMemory),
+            Err(_) => Ok(false),
+        };
+
+    /// checkInterestState: every consumer's state, then an interest stream's head below what any of them may need.
+    fn jsCheckInterest(borrow mut this, stream: usize) -> Result<void, RouterError> {
+        if (!this.jsByInterest(stream) || this.streams[stream].consumers.length == 0) {
+            return Ok();
+        }
+        let last = this.streams[stream].store.lastSeqNow();
+        for (i in 0..this.streams[stream].consumers.length) {
+            this.jsCheckConsumerInterest(stream, i)?;
+        }
+        var low = this.streams[stream].consumers[0].chkflr;
+        for (c in this.streams[stream].consumers.iter()) {
+            if (c.chkflr < low) {
+                low = c.chkflr;
+            }
+        }
+        if (low > last + 1) {
+            low = last + 1;
+        }
+        // A floor of 0: a consumer not checked yet.
+        if (this.jsInterestOnly(stream) && low > this.streams[stream].store.indexState().firstSeq) {
+            match (this.streams[stream].store.compact(low)) {
+                Ok(_) => {}
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => {}
+            }
+            this.jsStoreEvents(stream)?;
+        }
+        return this.jsPreAcksBelow(stream, this.streams[stream].store.indexState().firstSeq);
+    }
+
+    /// The check of group `k`'s stream when its time came (monitorStream's ticker); not while a catch-up runs.
+    fn jsInterestTick(borrow mut this, k: usize, now: i64) -> Result<void, RouterError> {
+        if (this.jsGroups[k].interestAt == 0 || now < this.jsGroups[k].interestAt) {
+            return Ok();
+        }
+        this.jsGroups[k].interestAt = now + INTEREST_CHECK + rnRandom(0, INTEREST_CHECK_JITTER);
+        if (this.jsGroups[k].catchup.isSome()) {
+            return Ok();
+        }
+        let stream = this.streamIndex(
+            this.jsGroups[k].account,
+            this.jsGroups[k].stream.view().bytes(),
+        ) ?? { return Ok(); };
+        return this.jsCheckInterest(stream);
+    }
+
+    /// The retention changed to interest (updateWithAdvisory): with no consumers everything goes, else what they no
+    /// longer need.
+    fn jsRetentionChanged(borrow mut this, stream: usize) -> Result<void, RouterError> {
+        if (this.streams[stream].consumers.length > 0) {
+            for (i in 0..this.streams[stream].consumers.length) {
+                this.jsCheckConsumerInterest(stream, i)?;
+            }
+            return Ok();
+        }
+        match (this.streams[stream].store.compact(this.streams[stream].store.lastSeqNow() + 1)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return this.jsStoreEvents(stream);
+    }
+}
+
+/// needAck past the filters: by what the consumer's leader keeps, or by a follower's store.
+fn jcNeeds(c: borrow JsConsumer, seq: u64) -> bool {
+    let floor = if (c.follower) c.st.afStream else c.asflr;
+    let next = if (c.follower) c.st.dStream + 1 else c.sseq;
+    let pending = if (c.follower) borrow c.st.pending else borrow c.pending;
+    let rdc = if (c.follower) borrow c.st.rdc else borrow c.rdc;
+    let need = seq > floor && match (c.cfg.ackPolicy) {
+        AckPolicy.Explicit => seq >= next || jpIndex(pending, seq).isSome(),
+        _ => true,
+    };
+    return need || jcHas(rdc, seq);
+}
+
+/// The ack floor of a consumer that is going (cleanupNoInterestMessages reads a follower's from its store).
+fn jcFloor(c: borrow JsConsumer) -> u64 => if (c.follower) c.st.afStream else c.asflr;

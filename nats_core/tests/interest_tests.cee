@@ -1,0 +1,98 @@
+// Tests of what keeps a message on an interest or work-queue stream (src/interest.cee), and of when a group's new leader
+// leads (src/raft_run.cee). Whole streams, their copies on every server and lost leaders run end to end against
+// nats-server in the probes.
+
+const INTEREST_T0: i64 = 1000000000000;
+
+/// A consumer of a replicated group: its leader keeps 3 pending, its store (what a follower knows) 2, 3 and a message
+/// that reached its last delivery, 1.
+fn interestConsumer(policy: AckPolicy) -> JsConsumer {
+    var cfg = emptyConsumerCfg();
+    cfg.ackPolicy = policy;
+    var c = newJsConsumer(String.from("a")!, cfg, INTEREST_T0, 1, Vector<u64>.create(), 0, false);
+    c.sseq = 4;
+    c.asflr = 2;
+    c.pending.push(JsPending { sseq: 3, dseq: 3, ts: 0 })!;
+    c.st.dStream = 4;
+    c.st.afStream = 1;
+    c.st.pending.push(JsPending { sseq: 2, dseq: 2, ts: 0 })!;
+    c.st.pending.push(JsPending { sseq: 3, dseq: 3, ts: 0 })!;
+    c.st.rdc.push(JsCount { sseq: 1, n: 5 })!;
+    return c;
+}
+
+/// The sequences 1 to 5 a consumer needs, as digits.
+fn interestNeeds(c: borrow JsConsumer) -> String {
+    var out = String.create();
+    for (seq in 1u64..6u64) {
+        if (jcNeeds(c, seq)) {
+            out.appendNumber(seq)!;
+        }
+    }
+    return out;
+}
+
+/// needAck: a leader goes by what it keeps, a follower by its store.
+@test
+fn aFollowerNeedsWhatItsStoreHolds() -> Result<void, TestFailure> {
+    var c = interestConsumer(AckPolicy.Explicit);
+    Check.equalText("345", interestNeeds(borrow c).view())?;
+    Check.equalU64(2, jcFloor(borrow c))?;
+    c.follower = true;
+    Check.equalText("1235", interestNeeds(borrow c).view())?;
+    Check.equalU64(1, jcFloor(borrow c))?;
+    var all = interestConsumer(AckPolicy.All);
+    Check.equalText("345", interestNeeds(borrow all).view())?;
+    all.follower = true;
+    Check.equalText("12345", interestNeeds(borrow all).view())?;
+    return Ok();
+}
+
+fn interestNode() -> RaftNode {
+    let st = RaftDiskState {
+        rec: null,
+        peers: null,
+        termVote: null,
+        commit: null,
+        snapName: String.create(),
+        snap: null,
+        oldSnaps: Vector<String>.create(),
+    };
+    var known = Vector<Vector<u8>>.create();
+    known.push(copyBytesOf("a1111111".bytes()))!;
+    let peers = PeerState { knownPeers: known, clusterSize: 1, domainExt: 0 };
+    return RaftNode.open("G", "a1111111".bytes(), "/none", 0, st, peers, INTEREST_T0)!;
+}
+
+/// switchToLeader's aflr: an elected node leads once what its log held is applied, and follows nobody meanwhile.
+@test
+fn aLeaderLeadsOnceItsLogIsApplied() -> Result<void, TestFailure> {
+    var node = interestNode();
+    node.switchToLeader(INTEREST_T0)!;
+    Check.isTrue(node.committed.length == 1, "its first entry committed")?;
+    Check.isTrue(!node.isLeader(), "not before it is applied")?;
+    Check.isTrue(!node.follows(), "and no other one leads")?;
+    node.appliedTo(node.committed[0].index);
+    Check.isTrue(node.isLeader(), "then")?;
+    // What it proposes from then on does not put it back.
+    Check.isTrue(node.propose(copyBytesOf("x".bytes()), INTEREST_T0)!, "a proposal")?;
+    Check.isTrue(node.isLeader(), "still")?;
+    return Ok();
+}
+
+/// ForwardProposal: sent to the group's proposal subject, for its leader.
+@test
+fn aFollowerForwardsAProposal() -> Result<void, TestFailure> {
+    var node = interestNode();
+    node.out.clear();
+    node.forwardProposal(copyBytesOf("x".bytes()))!;
+    Check.isTrue(node.out.length == 1, "one message")?;
+    match (borrow node.out[0]) {
+        Cmd.JsSend(_, subject, reply, body) => {
+            Check.isTrue(subject.view() == "$NRG.P.G".bytes(), "the subject")?;
+            Check.isTrue(reply.length == 0 && body.view() == "x".bytes(), "the entry, no reply")?;
+        }
+        _ => { return Check.isTrue(false, "a message"); }
+    }
+    return Ok();
+}

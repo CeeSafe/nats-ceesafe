@@ -44,7 +44,7 @@ Done when no accepted option is without its effect unless the start says so, and
 | R1.2 | **Done** (steps 106 to 108; the stop, the Raft files and a refusal of `sync: always` also in 1.0.10): `sync` and `sync_interval`, Raft votes, peers and snapshots always synced, and JetStream stops when its store cannot be written instead of acknowledging what is lost | nats-server syncs in the background by default | M |
 | R1.3 | **Done** (steps 109 and 110; its two security fixes also in 1.0.11), but for `--signal`: the gaps no document named (below) | The documents are what users decide by | S |
 | R1.4 | **Done** (step 111), with the gaps of NATS clients' and leaf nodes' deny lists found on the way: MQTT: a user's `subscribe` deny list applied to deliveries and to retained messages | A permission that is not enforced | S |
-| R1.5 | Interest and work-queue retention for replicated consumers (processReplicatedAck): remove a message after the replicas have the ack, not at once on the leader | A leader lost at the wrong moment could leave a message removed that its consumer did not finish | M |
+| R1.5 | **Done** (step 112): interest and work-queue retention for replicated consumers (processReplicatedAck): a message goes from every replica once the ack is committed, not at once from the consumer leader's copy alone | The replicas differed after every ack, and a new consumer could get finished work again | M |
 | R1.6 | The two observations of step 104: a new stream in a young mixed cluster that answers 503 for about two seconds, and monitoring that listens before JetStream is up | The first is unexplained | S |
 
 **R1.3, found by the probe.** The first two groups are done, except `--signal`, which needs a call in CeeSafe to signal

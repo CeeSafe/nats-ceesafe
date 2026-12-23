@@ -578,7 +578,7 @@ impl JetStream {
                 if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
                     this.jcApply(k, e.data.view())?;
                 } else if (e.kind == ENTRY_SNAPSHOT && !this.jsGroups[k].leader) {
-                    this.jcProcessSnapshot(k, e.data.view());
+                    this.jcProcessSnapshot(k, e.data.view())?;
                 } else if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
                     match (borrow mut this.jsGroups[k].mig) {
                         Some(m) => { m.at = truncate<i64>(nowNs()) + MIGRATE_FAST; }
@@ -601,13 +601,18 @@ impl JetStream {
         if (leader != this.jsGroups[k].leader) {
             this.jcLeaderChange(k, leader)?;
             if (k < this.jsGroups.length) {
+                // The acks its last leader committed and the stream has yet to take.
+                match (if (this.jsGroupRecovering) null else this.jcLocal(k)) {
+                    Some(at) => { this.jsCheckConsumerInterest(at.stream, at.index)?; }
+                    null => {}
+                }
                 this.jsMigrationLeaderChange(k, now)?;
             }
         } else if (this.jsGroups[k].node.nudge) {
             this.jsMigrationWatch(k, now)?;
         }
         this.jsGroups[k].node.nudge = false;
-        if (!leader && !this.jsGroups[k].node.leaderless()) {
+        if (this.jsGroups[k].node.follows()) {
             this.jsGroups[k].responded = true;
         }
         return this.jsGroupFlush(k);
@@ -643,7 +648,17 @@ impl JetStream {
                 return Ok();
             }
             let explicit = r.at < data.length && data[r.at] == 1u8;
+            // processReplicatedAck: an ack of all takes what the store has pending below it too.
+            var below = Vector<u64>.create();
+            let byInterest = this.jsByInterest(at.stream);
             let c = borrow mut this.streams[at.stream].consumers[at.index];
+            if (byInterest && !explicit && c.ackAll()) {
+                for (p in c.st.pending.iter()) {
+                    if (p.sseq < sseq && !below.push(p.sseq).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+            }
             c.stAcksNow(dseq, sseq, explicit, now);
             c.lat = now;
             var i: usize = 0;
@@ -653,6 +668,13 @@ impl JetStream {
                     this.jsSendEmpty(rp.account, rp.reply.view())?;
                 } else {
                     i += 1;
+                }
+            }
+            // A log replayed at start: the stream's own has the deletes, and its check finds what they miss.
+            if (byInterest && !this.jsGroupRecovering) {
+                let _ = this.jsAckStreamMsg(at.stream, at.index, sseq)?;
+                for (s in 0..below.length) {
+                    let _ = this.jsAckStreamMsg(at.stream, at.index, below[s])?;
                 }
             }
             return Ok();
@@ -708,19 +730,20 @@ impl JetStream {
 
     /// A snapshot entry on a follower: the store takes the state unless it has a newer one (Update's
     /// ErrStoreOldUpdate).
-    fn jcProcessSnapshot(borrow mut this, k: usize, data: Slice<u8>) {
-        let at = this.jcLocal(k) ?? { return; };
-        let st = decodeConsumerState(data) ?? { return; };
+    fn jcProcessSnapshot(borrow mut this, k: usize, data: Slice<u8>) -> Result<void, RouterError> {
+        let at = this.jcLocal(k) ?? { return Ok(); };
+        let st = decodeConsumerState(data) ?? { return Ok(); };
         let c = borrow mut this.streams[at.stream].consumers[at.index];
         if (st.afCons > st.dCons || st.afStream > st.dStream) {
-            return;
+            return Ok();
         }
         if (st.dCons < c.st.dCons || st.afStream < c.st.afStream) {
-            return;
+            return Ok();
         }
         c.st = st;
         c.started = true;
         c.dirty = true;
+        return if (this.jsGroupRecovering) Ok() else this.jsCheckConsumerInterest(at.stream, at.index);
     }
 
     /// doSnapshot: the store's state (EncodedState) installed in the node; not while the log is replayed, nor

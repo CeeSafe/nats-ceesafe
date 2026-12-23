@@ -74,6 +74,12 @@ A consumer of a replicated stream is replicated as well, with its own Raft group
 acknowledgement state survives a server's loss. By default a consumer has as many replicas as its stream. It may ask
 for fewer; a larger number is treated as the stream's. An ephemeral consumer created the old way on a limits stream has one replica.
 
+On an `interest` or `workqueue` stream, an acknowledged message is removed once the consumer's group has stored the
+acknowledgement and no other consumer needs the message. The stream's leader then removes it from every replica. Up to
+1.0.12 only the consumer's leader removed it from its own copy, so the replicas differed: the stream's message count
+changed with its leader, and a new consumer could get finished messages again. Servers upgraded from there remove what was
+left behind when they start.
+
 ## Placement
 
 A stream's `placement` limits which servers may hold it:
@@ -187,9 +193,7 @@ A store directory written by one server can also be read by the other.
 ## What is not done yet
 
 - **Moving a stream:** a placement change of an existing stream, and cancelling a move.
-- **Changing a stream's retention** policy after it is created.
-- **Interest and work-queue streams with replicated consumers:** the stream removes acknowledged messages on its
-  leader at once, instead of through the consumer's replicated acknowledgements as nats-server does.
+- **Changing a stream's retention** policy after it is created: in a cluster the update gets no answer.
 - **Ephemeral consumers that lose all their peers** are not cleaned up as nats-server does.
 - **All peers offline:** a stream or consumer whose servers are all gone shows as missing after about 4 seconds,
   rather than at once, and the consumer list does not report it as offline.
