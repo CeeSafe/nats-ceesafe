@@ -7180,7 +7180,7 @@ Checked on Linux, against nats-server:
 - 14,000 slow `STREAM.INFO` requests at once: 4,000 answers on both, with the same warning. The advisory was not
   compared.
 - One publisher with 1,000 or 3,000 messages in flight: about 4% fewer messages a second than step 113's build. Seen on the
-  way, not explained: `main` is about 30% slower than 1.0.13 there (1,000 in flight: 193,000 against 265,000 a second).
+  way: `main` is about 30% slower than 1.0.13 there (1,000 in flight: 193,000 against 265,000 a second); step 115.
 - `ackretain.py` 0 differing, `updates.py` 341 of 341, `leadermove.py` 0 differing, `pullgone.py` 101 of 101 in three runs (one
   case differed once before, a 404 for a 408, with other probes running).
 - 400 unit tests with the allocation sweep: 34,428 runs, 0 failures. The 18 conformance suites: 0 differing.
@@ -7191,6 +7191,35 @@ other client waiting for 20 s behind 14,000 slow requests. `queuefull.py`, `queu
 `ackretain.py` (`COUNT=1`) and `leadermove.py` as `main`, with the published image too; `pullgone.py` as 1.0.13, but for one case
 that differed once and not in 8 more runs. One publisher with 1,000 in flight: 256,000 messages a second, 1.0.13 280,000. 245
 unit tests, the sweep with 0 failures in 18,492 runs, CI on macOS and Linux.
+
+### After 1.0, step 115: the time `main` lost for each message since 1.0
+
+`main` published about 30% slower than 1.0.x. The compiler is not the cause: 1.0.14's source built with v0.95.91 is about 5%
+slower than with v0.95.66. Profiles of both servers showed the time spread over the router's loop, and its cause: `Cmd`, what the
+readers, the router and JetStream send each other, had grown from 568 to 912 bytes with the steps since 1.0. A message needs 96
+to 144 of them, but each push, swap, pop and match moves the size of the largest variant.
+
+- **`Cmd` is 152 bytes:** the large and rare parts (a CONNECT's options, reports, reloads, links' and closed connections'
+  details) are in a `Box`.
+- **No trace, no work:** `traceBegin` and `traceEnd` looked up and moved a `RouterTrace` for each message; they now return at
+  once when none is pending. `withoutRequestInfo` copied each stored message's header; it now copies only one that has the line.
+- **An ordinary publish does not go through `handle`** (`plainPublish`): a call of that async function clears its whole frame, which
+  had grown from 2,872 to 12,736 bytes. A publish that needs an answer, a check of its subject (`pedantic`) or a refusal still
+  does.
+
+The server's CPU time for each message (`cpumsg.py`, Linux, medians of five runs; clients with `pedantic: false`):
+
+| | 1.0.14 | step 114 | step 115 |
+|---|---|---|---|
+| JetStream, 1,000 in flight, memory | 3.45 µs | 5.10 µs | 3.40 µs |
+| the same with a header | 4.10 µs | 6.00 µs | 4.10 µs |
+| core NATS, one publisher and one subscriber | 1.15 µs | 1.65 µs | 0.85 µs |
+
+Checked on Linux: 400 unit tests with the allocation sweep (34,411 runs, 0 failures) and the 18 conformance suites with 0
+differing. For what the change touches, against nats-server: tracing (`msgtrace.py` 41, `msgtrace_links.py` 70), `latency.py`
+39, account reloads (`accreload.py` 28), refused logins and leaf nodes (`autherr.py` 12, `leafperms.py` 96, `leafgone.py`),
+`mappings.py` 17, `denysub.py` 35, `varzreload.py` 19, `ackretain.py`, and step 114's floods and clusters: 0 differing.
+`sysreqctl.py` differs as before this step: that nats-server's INFO has a `git_commit`.
 
 ## Later phases
 
