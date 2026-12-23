@@ -6984,6 +6984,17 @@ Checked for 107 and 108, on Linux (ext4) unless said:
 - 385 unit tests (5 new), the alloc sweep with 0 failures in 33,233 runs, and on macOS the conformance
   suites with 0 differing and `creset.py`, 75 of 75.
 
+**1.0.10 (2026-12-23).** The parts of steps 106 to 108 that 1.0.x needs, alone, on 1.0.9 (branch `release-1.0.10`, e9a5395,
+ceesafec v0.95.66): JetStream stops when its store cannot be written, a raft group's vote, peers and snapshots are synced and
+replaced whole (`DiskOp.ReplaceFile`), and `sync: always` is refused. Messages are not synced there, at an interval or
+otherwise. On Linux, with the published linux/amd64 image or its binary: `diskfull.py` 510 acknowledged and 510 there (1.0.9:
+700 and 510), the same fill in the container (`diskfull_image.py`), `synccluster.py` 40 of 40 (1.0.9: 0 of 26). New,
+`diskfullcluster.py`, the disk of a stream's leader full in a cluster of three: another member takes over, 700 of 700
+acknowledged, one sent again after 5.3 s (nats-server 2.1 s), and the full member catches up after a restart with room.
+`killloop.py`, 12 kills: 0 failures. `syncperf.py` against 1.0.9: one server with 1000 in flight 3 and 5 % slower in two runs,
+the rest not slower. 234 unit tests, plain and with the alloc sweep, and the conformance suites with 0 differing, on macOS
+and Linux (CI), the updates suite on macOS only. The arm64 image was not run.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

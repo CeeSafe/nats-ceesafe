@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.10](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.10) | 2026-12-23 | Fix: JetStream stops when its store cannot be written, instead of acknowledging messages that are lost; votes, members and snapshots of replicated groups are synced to the disk; `sync: always` is refused. Nothing else changes from 1.0.9. | `vkuttyp/nats-ceesafe:1.0.10` |
 | [1.0.9](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.9) | 2026-12-22 | Security fix: a claims update no longer replaces an account's JWT with one issued before it, or with one no trusted operator key signed. Nothing else changes from 1.0.8. | `vkuttyp/nats-ceesafe:1.0.9` |
 | [1.0.8](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.8) | 2026-12-22 | Fix: after an update of a consumer's filters, its pending messages are counted again, an interest stream drops the messages no consumer wants, and a work queue refuses overlapping filters. Nothing else changes from 1.0.7. | `vkuttyp/nats-ceesafe:1.0.8` |
 | [1.0.7](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.7) | 2026-12-21 | Fix: a push consumer whose deliver subject is updated goes on delivering, to the new one. Nothing else changes from 1.0.6. | `vkuttyp/nats-ceesafe:1.0.7` |
@@ -28,6 +29,19 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.10: a store that cannot be written
+
+1.0.9 and earlier pass over a write to the store that fails. On a full disk, publishers still get their
+acknowledgements, but the messages are only in memory and are lost at the next restart, and neither the log nor
+`/healthz` shows it. Now JetStream stops at the first write that fails: nothing is acknowledged after it, the log has an
+`[ERR]` line, and `/healthz` answers 503. Core messaging goes on. Make room, then restart the server.
+
+A replicated group's votes, members and snapshots are now synced to the disk and replaced whole.
+
+**A server with `sync: always` does not start with 1.0.10** (`jetstream 'sync: always' is not supported yet`): 1.0.x
+accepted the setting without effect. Remove it before you upgrade. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.10).
 
 ## 1.0.9: older account JWTs in claims updates
 

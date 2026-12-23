@@ -23,7 +23,7 @@ on. So there are two targets: the gaps against the pinned commit (R1 to R6), and
 
 | Milestone | Holds | Release |
 |---|---|---|
-| R1 | Safety, and options that are accepted but do nothing | 1.0.9 (R1.1), then 1.1.0 from `main` |
+| R1 | Safety, and options that are accepted but do nothing | 1.0.9 (R1.1), 1.0.10 (parts of R1.2), then 1.1.0 from `main` |
 | R2 | The JetStream features that are still refused | 1.2.0 |
 | R3 | Clustered JetStream: the rest | 1.3.0 |
 | R4 | Security: resolvers, TLS, OCSP | 1.4.0 |
@@ -41,7 +41,7 @@ Done when no accepted option is without its effect unless the start says so, and
 | # | Work | Why now | Size |
 |---|---|---|---|
 | R1.1 | **Done** (step 105, and 1.0.9): claims updates follow nats-server's later rules (`cd876be`, `e9da75b`, `5385374`) for the full and MEMORY resolvers | A fix nats-server made after the pinned commit | S |
-| R1.2 | **Done** (steps 106 to 108): `sync` and `sync_interval`, Raft votes, peers and snapshots always synced, and JetStream stops when its store cannot be written instead of acknowledging what is lost | nats-server syncs in the background by default | M |
+| R1.2 | **Done** (steps 106 to 108; the stop, the Raft files and a refusal of `sync: always` also in 1.0.10): `sync` and `sync_interval`, Raft votes, peers and snapshots always synced, and JetStream stops when its store cannot be written instead of acknowledging what is lost | nats-server syncs in the background by default | M |
 | R1.3 | The gaps no document names (below): carry out the simple ones, list the others | The documents are what users decide by | S |
 | R1.4 | MQTT: a user's `subscribe` deny list applied to deliveries and to retained messages | A permission that is not enforced | S |
 | R1.5 | Interest and work-queue retention for replicated consumers (processReplicatedAck): remove a message after the replicas have the ack, not at once on the leader | A leader lost at the wrong moment could leave a message removed that its consumer did not finish | M |

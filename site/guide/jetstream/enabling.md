@@ -82,6 +82,10 @@ jetstream {
 
 In a cluster, a replicated stream has its messages on more than one server, which protects them when one machine fails. `always` protects them when all fail at once.
 
+::: warning Not in the 1.0.x releases
+`sync` works on `main`, not in 1.0.x: those releases leave all syncing of messages to the operating system. 1.0.10 refuses `sync: always` at startup, earlier ones accept it without effect.
+:::
+
 The votes, members and snapshots of replicated streams and of the cluster itself are always synced, whatever `sync` says. A reload cannot change `sync`.
 
 The full list of server options is in the [configuration reference](/reference/configuration).
@@ -186,3 +190,5 @@ A file store that keeps messages on disk is planned for a later release.
 When a write to the store fails, because the disk is full or the server may not write there, JetStream stops on that server. The message that could not be written is not acknowledged, the log has an `[ERR]` line (`JetStream out of resources, will be DISABLED` for a full disk), and `/healthz` answers with status 503. Core messaging goes on.
 
 Make room or correct the permissions, then restart the server. Every message it acknowledged is still there.
+
+Releases before 1.0.10 go on acknowledging on a full disk, and lose those messages at the next restart.
