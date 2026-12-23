@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.11](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.11) | 2026-12-23 | Security fix: the user and password in `--cluster` are asked of routes, and `--tlscert`, `--tlskey` and `--tlscacert` turn TLS on. Nothing else changes from 1.0.10. | `vkuttyp/nats-ceesafe:1.0.11` |
 | [1.0.10](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.10) | 2026-12-23 | Fix: JetStream stops when its store cannot be written, instead of acknowledging messages that are lost; votes, members and snapshots of replicated groups are synced to the disk; `sync: always` is refused. Nothing else changes from 1.0.9. | `vkuttyp/nats-ceesafe:1.0.10` |
 | [1.0.9](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.9) | 2026-12-22 | Security fix: a claims update no longer replaces an account's JWT with one issued before it, or with one no trusted operator key signed. Nothing else changes from 1.0.8. | `vkuttyp/nats-ceesafe:1.0.9` |
 | [1.0.8](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.8) | 2026-12-22 | Fix: after an update of a consumer's filters, its pending messages are counted again, an interest stream drops the messages no consumer wants, and a work queue refuses overlapping filters. Nothing else changes from 1.0.7. | `vkuttyp/nats-ceesafe:1.0.8` |
@@ -29,6 +30,16 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.11: the `--cluster` and TLS flags
+
+Every earlier release ignores the user and password in `--cluster nats://user:pass@host:port`: any host that can reach
+the cluster port can join as a route, read clients' messages and publish to them. They also leave the client port in
+plaintext when `--tlscert` and `--tlskey` are given without `--tls`. Settings in a configuration file are not affected.
+
+**Before you upgrade a cluster started with a password in `--cluster`,** give the same user and password in every server's
+`--routes` addresses: 1.0.11 refuses a server without them. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.11).
 
 ## 1.0.10: a store that cannot be written
 

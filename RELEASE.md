@@ -16,8 +16,10 @@ for pull requests whose client has gone and for JetStream clusters with gateways
 (branch `release-1.0.7`), the same day (tag `v1.0.7`, image `vkuttyp/nats-ceesafe:1.0.7`), 1.0.8, a fix for consumers
 whose filters are updated (branch `release-1.0.8`), on 2026-12-22 (tag `v1.0.8`, image `vkuttyp/nats-ceesafe:1.0.8`),
 1.0.9, a security fix for claims updates (branch `release-1.0.9`), the same day (tag `v1.0.9`, image
-`vkuttyp/nats-ceesafe:1.0.9`), and 1.0.10, a fix for a store that cannot be written (branch `release-1.0.10`), on
-2026-12-23 (tag `v1.0.10`, image `vkuttyp/nats-ceesafe:1.0.10`). This plan says what each release holds, what has to change in the
+`vkuttyp/nats-ceesafe:1.0.9`), 1.0.10, a fix for a store that cannot be written (branch `release-1.0.10`), on
+2026-12-23 (tag `v1.0.10`, image `vkuttyp/nats-ceesafe:1.0.10`), and 1.0.11, a
+security fix for the `--cluster` and TLS flags (branch `release-1.0.11`), the same day (tag `v1.0.11`, image
+`vkuttyp/nats-ceesafe:1.0.11`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -44,6 +46,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.8** | An update of a consumer's filters: pending messages counted again, an interest stream's unwanted messages dropped, a work queue's overlap refused (PLAN.md, after 1.0, step 98, its filters part), alone. | As for 1.0.7, with the filter cases, on macOS and with the published image. |
 | **1.0.9** | A claims update with an older JWT, or with one no trusted operator key signed, is refused (PLAN.md, after 1.0, step 105), alone. | As for 1.0.4, with the claims update cases, on macOS and with the published image. |
 | **1.0.10** | JetStream stops when its store cannot be written, Raft votes, peers and snapshots are synced, and `sync: always` is refused (PLAN.md, after 1.0, steps 106 to 108, those parts), alone. | As for 1.0.4, with the full disk, the synced Raft files and the kill loop on Linux, and the full disk with the published image. |
+| **1.0.11** | `--cluster`'s user and password are asked of routes, and TLS certificate flags turn TLS on (PLAN.md, after 1.0, step 109, those parts), alone. | As for 1.0.4, with `flagsec.py` and a rolling upgrade from 1.0.10, on macOS and with the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

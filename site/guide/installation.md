@@ -8,7 +8,7 @@ This page covers two ways to get nats-ceesafe: the Docker image, and building it
 Each release is published to Docker Hub as `vkuttyp/nats-ceesafe`, for `linux/amd64` and `linux/arm64`.
 
 ```sh
-docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe:1.0.10
+docker run -p 4222:4222 -p 8222:8222 -v nats-data:/data vkuttyp/nats-ceesafe:1.0.11
 ```
 
 ### Tags
@@ -17,7 +17,7 @@ A release `vX.Y.Z` is pushed under three tags:
 
 | Tag | Example | Meaning |
 |---|---|---|
-| `X.Y.Z` | `1.0.10` | that exact release |
+| `X.Y.Z` | `1.0.11` | that exact release |
 | `X.Y` | `1.0` | the latest patch release of that minor version |
 | `latest` | `latest` | the latest release (never a pre-release such as `1.1.0-rc.1`) |
 
@@ -43,7 +43,7 @@ mount it and pass `-c`:
 ```sh
 docker run -p 4222:4222 -v nats-data:/data \
   -v "$PWD/nats.conf:/etc/nats/nats.conf:ro" \
-  vkuttyp/nats-ceesafe:1.0.10 -c /etc/nats/nats.conf
+  vkuttyp/nats-ceesafe:1.0.11 -c /etc/nats/nats.conf
 ```
 
 When you replace the arguments, JetStream and monitoring are only on if your flags or file turn them on. See
@@ -55,7 +55,7 @@ You need:
 
 - **ceesafec**, the CeeSafe compiler. CI pins the version it builds with in
   [.github/workflows/ci.yml](https://github.com/CeeSafe/nats-ceesafe/blob/main/.github/workflows/ci.yml); main builds
-  with v0.95.91, and 1.0.0 to 1.0.10 were built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
+  with v0.95.91, and 1.0.0 to 1.0.11 were built with v0.95.66. Releases are at [github.com/CeeSafe/CeeSafe](https://github.com/CeeSafe/CeeSafe/releases).
 - **git**: `ceesafec fetch` takes the TLS library, [ceetls](https://github.com/CeeSafe/ceetls), from GitHub at the
   commit the manifests name.
 - **[CeeSafeLibs](https://github.com/CeeSafe/CeeSafeLibs)**, checked out beside the directory that holds this
@@ -88,13 +88,13 @@ nats-ceesafe --version
 ```
 
 ```text
-nats-ceesafe: v1.0.10 (NATS server 2.16.0)
+nats-ceesafe: v1.0.11 (NATS server 2.16.0)
 ```
 
 With Docker:
 
 ```sh
-docker run --rm vkuttyp/nats-ceesafe:1.0.10 --version
+docker run --rm vkuttyp/nats-ceesafe:1.0.11 --version
 ```
 
 Then start it and look for the ready line:
@@ -105,7 +105,7 @@ nats-ceesafe -p 4222
 
 ```text
 [INF] Starting nats-ceesafe
-[INF]   Version:  1.0.10 (NATS server 2.16.0)
+[INF]   Version:  1.0.11 (NATS server 2.16.0)
 ...
 [INF] Listening for client connections on 0.0.0.0:4222
 [INF] Server is ready

@@ -49,7 +49,7 @@ configured.
 
 | Flag | Same as |
 |---|---|
-| `--tls` | turn client TLS on |
+| `--tls` | turn client TLS on (any of the flags below does too) |
 | `--tlscert <file>` | `cert_file` |
 | `--tlskey <file>` | `key_file` |
 | `--tlscacert <file>` | `ca_file` |

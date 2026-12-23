@@ -203,8 +203,8 @@ The same settings can be given on the command line, as with nats-server:
 
 | Flag | Meaning |
 |---|---|
-| `--cluster nats://host:port` | Where to accept routes. `--cluster_listen` is the same flag. |
-| `--routes url,url,...` | Seed routes, comma-separated. |
+| `--cluster nats://user:pass@host:port` | Where to accept routes, and the user and password they must present (none when left out). `--cluster_listen` is the same flag. |
+| `--routes url,url,...` | Seed routes, comma-separated, each with that user and password if there is one. |
 | `--cluster_name name` | The cluster's name. |
 | `-n`, `--name`, `--server_name` | The server's name. |
 
@@ -212,6 +212,11 @@ The same settings can be given on the command line, as with nats-server:
 nats-ceesafe -p 4222 -n n1 --cluster nats://0.0.0.0:6222 --cluster_name c1 \
   --routes nats://n2.example.net:6222,nats://n3.example.net:6222
 ```
+
+::: danger
+Releases before 1.0.11 ignore the user and password in `--cluster` and accept every route. Upgrade, or use the file's
+`authorization`.
+:::
 
 Flags are applied after the configuration file. See [Command line](/reference/command-line) for every flag.
 
