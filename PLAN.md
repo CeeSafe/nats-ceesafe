@@ -7012,6 +7012,32 @@ Found with it, all three in the released 1.0.x too:
 Checked: `flagsem.py`, 80 command lines on both servers (exit, texts, INFO, `/varz`, the route's INFO), 0 differing but for
 the exit status of a wrong flag (differences.md); 388 unit tests (3 new).
 
+**1.0.11 (2026-12-23).** The two security fixes of step 109, alone, on 1.0.10 (branch `release-1.0.11`, 11d9098, ceesafec
+v0.95.66; advisory GHSA-rpv6-gpq8-p6c5): `--cluster`'s user and password are asked of routes, and any TLS certificate flag
+turns TLS on. Every release since 0.1.0 had both gaps. Unlike `main`, a `--cluster` without a user keeps the file's
+`authorization`. `flagsec.py`, with the published image's binary on Linux: a route without credentials read a client's
+message and published one with 1.0.10, and is refused by 1.0.11 and nats-server. 1.0.10 and 1.0.11 form a cluster both ways
+when `--routes` has the credentials; without them 1.0.11 refuses 1.0.10. 236 unit tests, plain and with the alloc sweep, and
+the conformance suites, on macOS and Linux (CI). The arm64 image was not run.
+
+### Step 110: five options (2026-12-23, ROADMAP.md R1.3)
+
+- `trace_headers`: a trace line shows a message's header block (`tracedPart`, trace.cee), on both directions.
+- `max_subscription_tokens` (`max_sub_tokens`): checked after the permissions (maxTokensViolation).
+- `server_metadata`: in `/varz` and the system events' server object. A reload that changes it is refused, as for
+  `server_tags`; nats-server applies it.
+- `no_fast_producer_stall`: a client's message is left out for a connection with more than three quarters of `max_pending`
+  waiting (`skipsSlow`, router.cee), and a message trace says so. Routed messages are not left out: such a link is only cut
+  off at `max_pending`.
+- `allow_non_tls`, on the client and MQTT ports: the first byte tells TLS from plaintext, again after a PROXY header.
+- Found with it and left for later: `/connz` has no `tls_version`, `tls_cipher_suite`, `tls_peer_certs` or `tls_first`.
+
+What R1.3 does not carry out is in `not-supported.md`. `--signal` waits for a call in CeeSafe to signal another process.
+
+Checked on Linux: `newopts.py`, each option's session, INFO, log lines, `/varz` and reloads on both servers, 0 differing;
+`flagsem.py`, 80 of 80; 390 unit tests (2 new), the alloc sweep with 0 failures in
+33,728 runs, and CI's 18 conformance suites with 0 differing, all for steps 109 and 110 together. Not run on macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -7,15 +7,15 @@ Features that nats-ceesafe does not have at all are listed separately, in [Not s
 
 ## Version numbers
 
-nats-ceesafe has its own version, 1.0.10, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
+nats-ceesafe has its own version, 1.0.11, and speaks the protocol of nats-server 2.16.0. Clients turn features on and
 off by the version the server reports, so the protocol version is what they see:
 
 | Where | What it shows |
 |---|---|
 | `INFO` sent to clients | `"version":"2.16.0"` |
 | `/varz` and the system account's `VARZ` and server objects | `"version": "2.16.0"` |
-| `nats-ceesafe --version` | `nats-ceesafe: v1.0.10 (NATS server 2.16.0)` |
-| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.10 (NATS server 2.16.0)`, and no `Git` line |
+| `nats-ceesafe --version` | `nats-ceesafe: v1.0.11 (NATS server 2.16.0)` |
+| the startup log | `Starting nats-ceesafe`, then `Version:  1.0.11 (NATS server 2.16.0)`, and no `Git` line |
 
 `INFO` also has no `go` or `api_lvl` field. The server id is a server nkey, `N` and 55 base32 characters, made
 afresh at each start, and `xkey` the server's curve key, as on nats-server.
@@ -47,6 +47,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   error with the line and column before it starts logging. When the file also has an error, the warnings found before
   it are written before the error, as nats-server does. Reading stops at the error, so a warning nats-server would
   find later in the file is not written.
+- **`no_fast_producer_stall`** leaves out messages for slow clients only; nats-server also leaves them out for slow routes,
+  gateways and leaf nodes.
 - **A wrong flag** ends with status 2 and the usage on standard error; nats-server ends with 0 and the usage on standard
   output. The usage lists this server's flags.
 - **Unsupported options** are refused with `... is not supported yet`, where nats-server would accept them.

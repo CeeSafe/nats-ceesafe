@@ -47,6 +47,14 @@ public struct ServerOptions {
     public httpBasePath: String;
     /// no_header_support: the server takes and gives no headers (supportsHeaders false).
     public noHeaderSupport: bool;
+    /// max_sub_tokens: the most tokens a client's subscription may have (0: no limit).
+    public maxSubTokens: u64;
+    /// no_fast_producer_stall: a client's messages to a slow consumer are left out instead of slowing the client.
+    public noProducerStall: bool;
+    /// allow_non_tls: with TLS on, clients that do not start it are taken in plaintext.
+    public allowNonTls: bool;
+    /// server_metadata: names and values in turn, by name.
+    public metadata: Vector<String>;
     /// proxy_protocol: client connections may start with a PROXY header, which gives the client's address.
     public proxyProtocol: bool;
     /// TLS for client connections (tls { ... }, --tls ...).
@@ -155,6 +163,10 @@ public struct ServerOptions {
         httpHost: String.create(),
         httpBasePath: String.create(),
         noHeaderSupport: false,
+        maxSubTokens: 0,
+        noProducerStall: false,
+        allowNonTls: false,
+        metadata: Vector<String>.create(),
         proxyProtocol: false,
         tls: TlsOptions.none(),
         authTimeoutSet: false,
@@ -218,6 +230,7 @@ struct Shared {
     logger: Logger;
     /// no_header_support: every INFO and CONNECT says headers false, and clients get none.
     noHeaders: bool;
+    maxSubTokens: u64;
     serverId: Vector<u8>;
     /// The raw seed of the server's key, whose public key is serverId: it signs auth callout requests.
     serverSeed: Vector<u8>;
@@ -240,6 +253,8 @@ struct Shared {
     stopping: AtomicU64;
     /// JetStream stopped after a write to its store failed (jsDisabled): /healthz says so.
     jsDown: Arc<AtomicU64>;
+    /// no_fast_producer_stall (1), for the router.
+    noStall: Arc<AtomicU64>;
     /// The routes, gateways and leaf connections now open, whose closing lines shutdown waits for.
     links: AtomicU64;
     /// The settings a reload may change (PLAN.md, phase 2 step 7b), and how many reloads there have been.
@@ -706,6 +721,8 @@ public struct Settings {
     tlsTimeoutMs: u64;
     /// handshake_first: TLS before INFO; with a fallback delay (ms, else 0), INFO first after all for a client that
     /// sends nothing by then.
+    /// allow_non_tls: clients may stay in plaintext.
+    allowNonTls: bool;
     tlsFirst: bool;
     /// proxy_protocol, for the client port's connections (not websocket or MQTT ones).
     proxyProtocol: bool;
@@ -794,6 +811,7 @@ fn settingsFrom(options: borrow ServerOptions, tlsConfig: TlsConfig?) -> Result<
         tlsVerify: options.tls.verify,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: options.tls.handshakeFirst,
+        allowNonTls: options.allowNonTls,
         proxyProtocol: options.proxyProtocol,
         tlsFirstFallbackMs: options.tls.handshakeFirstFallbackMs,
         infoAuthRequired: options.auth.required() &&
@@ -851,6 +869,7 @@ fn mqttSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: false,
+        allowNonTls: false,
         proxyProtocol: false,
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
@@ -914,6 +933,7 @@ fn wsSettingsFrom(options: borrow ServerOptions, authTimeoutMs: u64) -> Result<S
         tlsVerify: false,
         tlsTimeoutMs: options.tls.timeoutMs,
         tlsFirst: false,
+        allowNonTls: false,
         proxyProtocol: false,
         tlsFirstFallbackMs: 0,
         infoAuthRequired: required,
@@ -1280,7 +1300,7 @@ fn infoLine(
     nonce: Slice<u8>,
     maxPayload: i64,
 ) -> Result<Vector<u8>, AllocError> =>
-    infoLineWith(shared, cfg, clientId, clientIp, connectInfo, account, nonce, false, maxPayload);
+    infoLineWith(shared, cfg, clientId, clientIp, connectInfo, account, nonce, false, maxPayload, false);
 
 /// The client INFO; with `ldm`, lame duck mode's (sendLDMToClients): `"ldm":true`, and connect_urls only the other
 /// servers' (none: left out). `maxPayload` is the client's own limit, -1 for the server's.
@@ -1294,6 +1314,8 @@ fn infoLineWith(
     nonce: Slice<u8>,
     ldm: bool,
     maxPayload: i64,
+    /// allow_non_tls: a TLS-first client's INFO still says tls_required.
+    tlsShown: bool,
 ) -> Result<Vector<u8>, AllocError> {
     var w = Vector<u8>.create();
     w.extend("INFO {\"server_id\":".bytes())?;
@@ -1323,9 +1345,14 @@ fn infoLineWith(
         w.extend(",\"auth_required\":true".bytes())?;
     }
     if (cfg.tls.isSome()) {
-        w.extend(",\"tls_required\":true".bytes())?;
+        if (!cfg.allowNonTls || tlsShown) {
+            w.extend(",\"tls_required\":true".bytes())?;
+        }
         if (cfg.tlsVerify) {
             w.extend(",\"tls_verify\":true".bytes())?;
+        }
+        if (cfg.allowNonTls) {
+            w.extend(",\"tls_available\":true".bytes())?;
         }
     }
     if (cfg.isWs && shared.wsTls.isSome()) {
@@ -1426,7 +1453,7 @@ fn clientInfos(shared: borrow Shared, cfg: borrow Settings) -> Result<ClientInfo
 
 fn infoParts(shared: borrow Shared, cfg: borrow Settings, ldm: bool) -> Result<InfoParts, AllocError> {
     // A placeholder client_ip, which INFO leaves out when empty, marks where each client's go.
-    var whole = infoLineWith(shared, cfg, 0, "0".bytes(), false, "$G", "".bytes(), ldm, 0)?;
+    var whole = infoLineWith(shared, cfg, 0, "0".bytes(), false, "$G", "".bytes(), ldm, 0, false)?;
     let text = whole.view();
     let payload = ",\"max_payload\":0".bytes();
     let ids = ",\"client_id\":0,\"client_ip\":\"0\"".bytes();
@@ -2466,6 +2493,25 @@ async fn handle(
                     }
                     null => {}
                 }
+                let _ = logged.extend(", SID ".bytes());
+                let _ = logged.extend(sid.view());
+                await connLine(borrow shared.logger, clog, "[ERR] ", logged.view());
+                if (clog.trace) {
+                    clog.dropSid(sid.view());
+                }
+                return Ok(Next.Go);
+            }
+            if (shared.maxSubTokens > 0 && tokenCount(subject.view()) as u64 > shared.maxSubTokens) {
+                // maxTokensViolation: told and logged, and the subscription is not made.
+                await flush(session, commands, answer)?;
+                var text = String.create();
+                let _ = text.append("-ERR 'Permissions Violation for Subscription to ");
+                quoted(mut text, subject.view());
+                let _ = text.append(", too many tokens'\r\n");
+                let _ = sendText(out, pending, text.view());
+                var logged = Vector<u8>.create();
+                let _ = logged.extend("Subscription Violation Too Many Tokens - Subject ".bytes());
+                goQuoteFull(mut logged, subject.view());
                 let _ = logged.extend(", SID ".bytes());
                 let _ = logged.extend(sid.view());
                 await connLine(borrow shared.logger, clog, "[ERR] ", logged.view());
@@ -4114,6 +4160,21 @@ async fn firstBytesWithin(tcp: borrow mut AsyncTcpStream, ms: u64) -> bool {
     };
 }
 
+/// TLS is on, and allow_non_tls too.
+fn takesBoth(cfg: borrow Settings) -> bool => cfg.allowNonTls && cfg.tls.isSome();
+
+/// Whether the first byte, waited for up to `ms`, begins a TLS record.
+async fn startsTls(tcp: borrow mut AsyncTcpStream, ms: u64) -> bool {
+    if (!(await firstBytesWithin(tcp, ms))) {
+        return false;
+    }
+    var b = [0u8; 1];
+    return match (tcp.peekNow(mut b[..])) {
+        Ok(Some(n)) => n > 0 && b[0] == 22u8,
+        _ => false,
+    };
+}
+
 async fn firstBytesPolled(tcp: borrow mut AsyncTcpStream, deadline: u64) -> bool {
     var b = [0u8; 4];
     loop {
@@ -4244,6 +4305,15 @@ async fn connectionBody(
             }
         }
     }
+    // allow_non_tls: the client's first bytes tell whether it starts TLS.
+    let sniffs = !isWs && !tlsFirst && takesBoth(settings.get());
+    var plaintext = false;
+    if (sniffs) {
+        plaintext = match (borrow mut plain) {
+            Some(t) => !(await startsTls(mut t, settings.get().tlsTimeoutMs)),
+            null => false,
+        };
+    }
     // The PROXY header, sent in plain ahead of everything else (TLS too), and read to its end only.
     if (proxied) {
         let header = match (borrow plain) {
@@ -4259,11 +4329,8 @@ async fn connectionBody(
             ProxyHeader.Failed(e) => {
                 var line = String.create();
                 let _ = line.append("[WRN] Error reading PROXY protocol header from ");
-                let ends = match (borrow plain) {
-                    Some(tcp) => socketEnds(tcp),
-                    null => SocketEnds { local: String.create(), remote: String.create() },
-                };
-                let _ = line.append(ends.remote.view());
+                // As accepted: a socket the peer has closed no longer tells its address.
+                let _ = line.append(joinHostPort(StringView.fromUtf8(clientIp.view()) ?? "", clientPort).view());
                 let _ = line.append(": ");
                 let _ = line.append(e.view());
                 let _ = line.append("\n");
@@ -4283,9 +4350,17 @@ async fn connectionBody(
             }
         }
     }
+    if (sniffs && proxied) {
+        // What was looked at may have been the PROXY header's.
+        plaintext = match (borrow mut plain) {
+            Some(t) => !(await startsTls(mut t, settings.get().tlsTimeoutMs)),
+            null => false,
+        };
+    }
+    let noTls: TlsConfig? = null;
     // With TLS, the client starts its handshake once it has the INFO; nats-server gives it the TLS timeout. (A
     // websocket client's TLS came before its HTTP request, and its settings have none here.)
-    match (borrow settings.get().tls) {
+    match (if (plaintext) borrow noTls else borrow settings.get().tls) {
         Some(config) => {
             let tcp = match (replace(mut plain, null)) {
                 Some(t) => t,
@@ -4324,7 +4399,7 @@ async fn connectionBody(
             await connLine(logger, clog.get(), "[DBG] ", version.view().bytes());
             secure = session;
             // The INFO that waited for the handshake: after a PROXY header, with the client's address.
-            let late = if (tlsFirst && proxied) match (infoLine(
+            let late = if (tlsFirst && (proxied || settings.get().allowNonTls)) match (infoLineWith(
                 shared.get(),
                 settings.get(),
                 id,
@@ -4332,7 +4407,9 @@ async fn connectionBody(
                 false,
                 "$G",
                 nonce.view(),
+                false,
                 -1,
+                true,
             )) {
                 Ok(line) => line,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -4622,7 +4699,7 @@ public struct Server {
         let first = settingsFrom(options, tlsConfig)?;
         let authTimeoutMs = first.authTimeoutMs;
         let infoAuthRequired = first.infoAuthRequired;
-        let tlsRequired = first.tls.isSome();
+        let tlsRequired = first.tls.isSome() && !options.allowNonTls;
         let tlsVerify = first.tlsVerify;
         let maxConnections = first.maxConnections;
         let tlsTimeoutMs = first.tlsTimeoutMs;
@@ -4949,6 +5026,7 @@ public struct Server {
         let shared = match (Arc<Shared>.create(Shared {
             logger: logger,
             noHeaders: options.noHeaderSupport,
+            maxSubTokens: options.maxSubTokens,
             serverId: serverId,
             serverSeed: serverSeed,
             xkey: xkey,
@@ -4985,6 +5063,10 @@ public struct Server {
             generation: AtomicU64.create(0),
             stopping: AtomicU64.create(0),
             jsDown: jsDown,
+            noStall: match (Arc<AtomicU64>.create(AtomicU64.create(if (options.noProducerStall) 1 else 0))) {
+                Ok(a) => a,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            },
             links: AtomicU64.create(0),
             clusterDynamic: clusterDynamic,
             cluster: clusterCopy,
@@ -5065,6 +5147,7 @@ public struct Server {
         if (options.noHeaderSupport) {
             router.noHeaderSupport();
         }
+        router.setNoStall(shared.get().noStall.clone());
         router.limitSubscriptions(options.maxSubscriptions);
         router.keepClosed(options.maxClosedClients);
         router.setTags(borrow options.auth.accountTags);
@@ -5375,6 +5458,7 @@ public struct Server {
             serverId: copyText(StringView.fromUtf8(shared.get().serverId.view()) ?? ""),
             serverName: copyText(StringView.fromUtf8(shared.get().serverName.view()) ?? ""),
             tags: copyTags(borrow options.serverTags),
+            metadata: copyTags(borrow options.metadata),
             host: copyText(StringView.fromUtf8(shared.get().infoHost.view()) ?? ""),
             port: shared.get().infoPort,
             httpHost: copyText(httpHost.view()),
@@ -5448,6 +5532,7 @@ public struct Server {
                     shared.get().leafClusterName.view(),
                 ) else String.create(),
                 tags: copyTags(borrow options.serverTags),
+                metadata: copyTags(borrow options.metadata),
                 jetstream: options.jetstream.enabled,
             };
             match (router.enableSystem(options.auth.system, sysInfo, info.clone())) {
@@ -5532,9 +5617,12 @@ public struct Server {
             if (options.proxyProtocol) {
                 let _ = line.append("[INF] PROXY protocol enabled for client connections\n");
             }
-            // With client TLS, nats-server says so (allow_non_tls, its "TLS available" case, is not taken here).
             if (options.tls.enabled) {
-                let _ = line.append("[INF] TLS required for client connections\n");
+                let firstOnly = options.tls.handshakeFirst && options.tls.handshakeFirstFallbackMs == 0;
+                let _ = line.append(
+                    if (options.allowNonTls && !firstOnly) "[INF] TLS available for client connections\n"
+                        else "[INF] TLS required for client connections\n",
+                );
                 if (options.tls.handshakeFirst && options.tls.handshakeFirstFallbackMs == 0) {
                     let _ = line.append(
                         "[WRN] Clients that are not using \"TLS Handshake First\" option will fail to connect\n",
@@ -6068,7 +6156,11 @@ async fn controlLoop(
                         let _ = line.append("  ");
                         let _ = line.appendNumber(request.body.length as u64);
                         let _ = line.append("]\n");
-                        match (payloadLine("<<-", request.body.view(), logger.maxTraced())) {
+                        match (payloadLine(
+                            "<<-",
+                            tracedPart(request.body.view(), headerLength(request.body.view()), logger.headersOnly()),
+                            logger.maxTraced(),
+                        )) {
                             Some(t) => {
                                 let _ = line.append("[TRC] ACCOUNT - ");
                                 let _ = line.append(StringView.fromUtf8(t.view()) ?? "");
@@ -6737,6 +6829,20 @@ fn reloadRefusal(old: borrow ServerOptions, new: borrow ServerOptions) -> String
             if (new.noHeaderSupport) "true" else "false",
         );
     }
+    if (old.allowNonTls != new.allowNonTls) {
+        return refusal(
+            "AllowNonTLS",
+            if (old.allowNonTls) "true" else "false",
+            if (new.allowNonTls) "true" else "false",
+        );
+    }
+    if (old.maxSubTokens != new.maxSubTokens) {
+        return refusal(
+            "MaxSubTokens",
+            numberText(truncate<i64>(old.maxSubTokens)).view(),
+            numberText(truncate<i64>(new.maxSubTokens)).view(),
+        );
+    }
     let oldCallout = calloutShown(borrow old.auth.callout);
     let newCallout = calloutShown(borrow new.auth.callout);
     if (oldCallout.view() != newCallout.view()) {
@@ -7043,6 +7149,7 @@ async fn reload(
     await noteReloaded(shared, "trace", was.trace, now.trace);
     await noteReloaded(shared, "debug", was.debug, now.debug);
     await noteReloaded(shared, "trace_verbose", was.traceVerbose, now.traceVerbose);
+    await noteReloaded(shared, "trace_headers", was.traceHeaders, now.traceHeaders);
     await noteReloaded(shared, "logtime", was.time, now.time);
     await noteReloaded(shared, "logtime_utc", was.utc, now.utc);
     // Then the other options that changed, in Options' field order (diffOptions walks the struct): max_connections;
@@ -7143,6 +7250,15 @@ async fn reload(
     }
     if (reports.view().length() > 0) {
         await log(borrow shared.logger, reports.view());
+    }
+    // noFastProdStallReload.
+    if (current.noProducerStall != next.noProducerStall) {
+        shared.noStall.get().store(if (next.noProducerStall) 1 else 0);
+        await log(
+            borrow shared.logger,
+            if (next.noProducerStall) "[INF] Reloaded: fast producers will not be stalled\n"
+                else "[INF] Reloaded: fast producers will be stalled\n",
+        );
     }
     if (sysDropped) {
         await log(
@@ -7283,7 +7399,7 @@ fn refreshMonitorInfo(shared: borrow Shared, settings: borrow Settings, digest: 
     fresh.maxPingsOut = settings.maxPingsOut;
     fresh.authTimeoutMs = settings.authTimeoutMs;
     fresh.authRequired = settings.infoAuthRequired;
-    fresh.tlsRequired = settings.tls.isSome();
+    fresh.tlsRequired = settings.tls.isSome() && !settings.allowNonTls;
     fresh.tlsVerify = settings.tlsVerify;
     fresh.maxConnections = settings.maxConnections;
     fresh.tlsTimeoutMs = settings.tlsTimeoutMs;
@@ -7582,7 +7698,11 @@ async fn runCallout(
         let _ = pubLine.append(" ");
         let _ = pubLine.appendNumber(request.length as u64);
         let _ = pubLine.append("]\n");
-        match (payloadLine("<<-", request.view(), shared.logger.maxTraced())) {
+        match (payloadLine(
+            "<<-",
+            tracedPart(request.view(), headerLength(request.view()), shared.logger.headersOnly()),
+            shared.logger.maxTraced(),
+        )) {
             Some(t) => {
                 let _ = pubLine.append("[TRC] ACCOUNT - ");
                 let _ = pubLine.append(StringView.fromUtf8(t.view()) ?? "");

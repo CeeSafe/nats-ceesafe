@@ -29,6 +29,9 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `max_payload` above 64 MiB (even with `max_pending` raised) | Refused: `max_payload above 64 MiB is not supported yet` |
 | any key the server does not know, such as `ocsp` | Refused: `unknown field "ocsp"` |
 | the subject match cache | Not done. `/subsz` reports its fields as 0. |
+| `disable_sublist_cache`, `feature_flags`, `prof_port`, `prof_block_rate` | Refused as unknown fields |
+| the flags `--signal` (`-sl`) and `--profile` | Refused; use `kill` in place of `--signal` |
+| a client connection's `tls_version`, `tls_cipher_suite`, `tls_peer_certs` and `tls_first` in `/connz` | Left out |
 
 ## Security
 
@@ -45,7 +48,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | imports chained beyond one hop | Not done: a request that arrived through a service import does not go on through the exporting account's own service imports |
-| a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
+| a reload that changes `client_advertise`, `log_file`, `log_size_limit`, `log_max_num`, `cluster`, `gateway`, `leafnodes`, `jetstream`, `server_tags`, `server_metadata`, `operator`, `resolver`, `system_account`, `websocket` or `mqtt` | Refused by the reload: `config reload not supported yet for <key>`; restart to change them. See [Signals](/guide/running/signals#what-a-reload-cannot-apply-yet) |
 | a reload that changes `debug` or `trace` | Applied to the server's own lines and to connections opened after it; connections already open keep their setting |
 
 ### Operator mode and JWTs
@@ -54,6 +57,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 |---|---|
 | `resolver: URL(...)` | Refused |
 | `resolver { type: cache }` | Refused |
+| `resolver_tls`, `resolver_pinned_accounts` | Refused as unknown fields |
 | `resolver { ttl }` with `type: full` | Refused, as in nats-server |
 | `resolver { interval }`: periodic exchange of JWTs between servers | Accepted, no effect |
 | fetching an unknown account from other servers | Not done: the user is refused after the resolver's `timeout` |
@@ -64,6 +68,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | Option | Status |
 |---|---|
 | `verify: optional` | Refused |
+| `--tlsverify=optional` | Refused |
 | `cipher_suites`, `curve_preferences`, `allow_insecure_cipher_suites` | Refused |
 | `pinned_certs`, `verify_cert_and_check_known_urls` | Refused |
 | `cert_store`, `cert_match_by`, `cert_match`, `ca_certs_match`, `cert_match_skip_invalid` | Refused |
@@ -72,7 +77,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | `insecure` in the client, leaf node hub, WebSocket and MQTT `tls` blocks | Refused (accepted for routes, gateways and leaf remotes) |
 | `tls` in a remote `gateways` entry | Refused: `gateway tls is not supported yet` |
 | `min_version` in the `leafnodes` block (the lowest nats-server version a leaf node may run; `min_version` inside a `tls` block works) | Refused |
-| OCSP (`ocsp` block) | Refused as an unknown field |
+| OCSP (`ocsp` block, `ocsp_cache`) | Refused as an unknown field |
 
 ## Clustering
 

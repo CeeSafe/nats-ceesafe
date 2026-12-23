@@ -10,7 +10,7 @@ This page lists every key the server reads from a configuration file, block by b
 - **Many keys have aliases.** They are listed with the key, separated by a slash: `max_connections` / `max_conn`.
 - **A key the server does not know stops it.** The server exits with status 1 and a message such as
   `nats-ceesafe: server.conf: unknown field "prof_port"`. This includes keys that nats-server knows but this server
-  does not, such as `prof_port`, `allow_non_tls`, `ocsp` and `default_js_domain`.
+  does not, such as `prof_port`, `ocsp` and `default_js_domain`.
 - **A key that is not supported yet also stops it.** Keys marked **refused** below are recognised, but the server
   exits with a message such as `tls 'cipher_suites' is not supported yet`. A configuration is never applied in part.
 - **A variable is not a key.** An entry that is used as a `$variable` elsewhere in the file is not reported as
@@ -44,14 +44,18 @@ This page lists every key the server reads from a configuration file, block by b
 | `listen` | string or integer | | `host:port` (IPv6 in brackets, such as `[::1]:4222`) or just a port. Sets `host` and `port` together. |
 | `server_name` | string | the server ID | The server's name, shown in monitoring and used by clustering. It may not contain spaces. Clustered JetStream and MQTT with a cluster or gateway need it. |
 | `server_tags` | string or list | none | Tags for JetStream placement. Each tag is trimmed and lower-cased, and repeats are dropped. |
+| `server_metadata` | map of strings | none | Names and values shown as `metadata` in `/varz` and in the server object of system events. |
 | `max_payload` | size | `1MB` (1,048,576) | The largest message payload a client may publish. It may not exceed `max_pending`, and values above 64 MiB are refused as not supported yet. |
 | `max_pending` | size | `64MB` (67,108,864) | The most bytes the server buffers for one client before it treats it as a slow consumer. |
 | `write_deadline` | duration | `10s` | How long a write to a client may take, and to a route, gateway or leaf node whose block sets none. A connection that misses it is a slow consumer. An integer is seconds, with nats-server's warning to use a duration. A reload changes it for new connections. |
 | `write_timeout` | string | `default` | What a missed write deadline does to a client: `close` (the default for clients) closes it; `retry` keeps it while the write moves, and closes it when nothing was written; over TLS a missed deadline closes it either way, as in nats-server. Links have their own, in their blocks. Not reloadable. |
 | `proxy_protocol` | boolean | `false` | Client connections may start with a PROXY protocol header (v1 or v2), whose address the server then uses for the client. See [Behind a load balancer](/guide/operations/production#behind-a-load-balancer). Not reloadable. |
+| `allow_non_tls` | boolean | `false` | With TLS on, also accept clients in plaintext, on the client and MQTT ports: INFO says `tls_available` instead of `tls_required`, and the client's first bytes decide. **Such clients send their credentials in the clear.** No effect with `handshake_first: true`. Changing it needs a restart. |
 | `max_control_line` | size | `4096` | The longest protocol line (such as a `PUB` or `SUB` line) a client may send. Values above 2,147,483,647 are refused. |
 | `max_connections` / `max_conn` | integer | `65536` | The most client connections at once. `0` means the default; a negative value refuses every client. |
 | `max_subscriptions` / `max_subs` | integer | `0` (no limit) | The most subscriptions one connection may hold. |
+| `max_subscription_tokens` / `max_sub_tokens` | integer | none | The most tokens a client's subscription subject may have, 1 to 255. A longer one is refused: `-ERR 'Permissions Violation for Subscription to "a.b.c", too many tokens'`. Changing it needs a restart. |
+| `no_fast_producer_stall` | boolean | `false` | `false`: a client that publishes to a slow consumer is slowed down. `true`: it is not, and messages are not delivered to a consumer with more than three quarters of `max_pending` waiting. |
 | `max_closed_clients` | integer | `10000` | How many closed connections `/connz?state=closed` keeps. A reload cannot change it. |
 | `ping_interval` | duration | `"2m"` | How often the server pings an idle client. |
 | `ping_max` | integer | `2` | How many pings may go unanswered before the server closes the connection. |
@@ -85,6 +89,7 @@ See [Signals, reload and lame duck mode](/guide/running/signals).
 | `debug` | boolean | `false` | Write `[DBG]` lines. |
 | `trace` | boolean | `false` | Write `[TRC]` lines: the protocol each client sends and receives. |
 | `trace_verbose` | boolean | `false` | Sets `trace` to the same value. This server has no further verbose trace level. |
+| `trace_headers` | boolean | `false` | Sets `trace` to the same value, and trace lines show a message's headers instead of its payload. |
 | `logtime` | boolean | `true` | Put the date and time on each log line. |
 | `logtime_utc` | boolean | `false` | Write the time in UTC instead of local time. |
 | `log_file` / `logfile` | string | none (standard error) | Append log lines to this file instead of standard error. |

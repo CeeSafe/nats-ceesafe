@@ -330,6 +330,31 @@ fn hexEscape(out: borrow mut Vector<u8>, prefix: StringView, v: u32, digits: u32
     }
 }
 
+/// What a trace line shows of a message (traceMsgInternal): all of it, or with trace_headers its header block (`hdr`
+/// bytes of it; 0 or less: it has none) without the empty line that ends it.
+public fn tracedPart<region r>(msg: Slice<r, u8>, hdr: i64, headersOnly: bool) -> Slice<r, u8> {
+    if (!headersOnly) {
+        return msg;
+    }
+    if (hdr < 4 || truncate<usize>(hdr) > msg.length) {
+        return msg[0..0];
+    }
+    return msg[0..truncate<usize>(hdr) - 4];
+}
+
+/// The length of the header block a message begins with, or -1.
+public fn headerLength(msg: Slice<u8>) -> i64 {
+    if (!startsWith(msg, "NATS/1.0")) {
+        return -1;
+    }
+    for (i in 3..msg.length) {
+        if (msg[i] == 10u8 && msg[i - 1] == 13u8 && msg[i - 2] == 10u8 && msg[i - 3] == 13u8) {
+            return truncate<i64>(i + 1);
+        }
+    }
+    return -1;
+}
+
 /// `<<- MSG_PAYLOAD: [%q]` or `->> …` (traceMsgInternal): nothing for an empty message. Longer than a
 /// max_traced_msg_len (`max`, 0 for none), its first `max` bytes quoted, then `...` inside the quotes.
 public fn payloadLine(arrow: StringView, msg: Slice<u8>, max: u64) -> Vector<u8>? {
@@ -503,7 +528,7 @@ public async fn traceIn(logger: borrow Logger, conn: borrow ConnLog, op: borrow 
             }
             let _ = t.extend(" ".bytes());
             let _ = appendDecimal(mut t, message.length as u64);
-            msg = payloadLine("<<-", message.view(), logger.maxTraced());
+            msg = payloadLine("<<-", tracedPart(message.view(), hdr as i64, logger.headersOnly()), logger.maxTraced());
         }
     }
     let _ = t.extend("]".bytes());
@@ -570,12 +595,14 @@ struct OutTrace {
     line: Vector<u8>;
     /// The payload bytes still to come, its closing CRLF included; 0 between operations.
     need: usize;
+    /// An HMSG's header length, else -1.
+    hdr: i64;
     payload: Vector<u8>;
 }
 
 impl OutTrace {
     /// The trace lines for these bytes, in order.
-    fn feed(borrow mut this, bytes: Slice<u8>, max: u64, lines: borrow mut Vector<Vector<u8>>) {
+    fn feed(borrow mut this, bytes: Slice<u8>, max: u64, headersOnly: bool, lines: borrow mut Vector<Vector<u8>>) {
         var i: usize = 0;
         while (i < bytes.length) {
             if (this.need > 0) {
@@ -585,7 +612,7 @@ impl OutTrace {
                 i += take;
                 if (this.need == 0) {
                     let n = if (this.payload.length >= 2) this.payload.length - 2 else 0;
-                    match (payloadLine("->>", this.payload.view()[0..n], max)) {
+                    match (payloadLine("->>", tracedPart(this.payload.view()[0..n], this.hdr, headersOnly), max)) {
                         Some(l) => { let _ = lines.push(l); }
                         null => {}
                     }
@@ -622,6 +649,15 @@ impl OutTrace {
             let size = parseSize(l[start..l.length]);
             if (size >= 0) {
                 this.need = truncate<usize>(size) + 2;
+                this.hdr = -1;
+                if (startsWith(l, "HMSG ") && start > 1) {
+                    let end = start - 1;
+                    var at = end;
+                    while (at > 0 && l[at - 1] != 32u8) {
+                        at -= 1;
+                    }
+                    this.hdr = parseSize(l[at..end]) as i64;
+                }
             }
         } else if (startsWith(l, "PING")) {
             let _ = t.extend("PING".bytes());
@@ -658,7 +694,7 @@ public async fn traceRelay(
     out: borrow Channel<Vector<u8>>,
     wire: borrow Channel<Vector<u8>>,
 ) -> Result<void, ServeError> {
-    var state = OutTrace { line: Vector<u8>.create(), need: 0, payload: Vector<u8>.create() };
+    var state = OutTrace { line: Vector<u8>.create(), need: 0, hdr: -1, payload: Vector<u8>.create() };
     loop {
         let bytes = match (await out.recvAsync()) {
             Ok(Some(b)) => b,
@@ -666,7 +702,7 @@ public async fn traceRelay(
         };
         await logEarly(logger, conn);
         var lines = Vector<Vector<u8>>.create();
-        state.feed(bytes.view(), logger.maxTraced(), mut lines);
+        state.feed(bytes.view(), logger.maxTraced(), logger.headersOnly(), mut lines);
         for (i in 0..lines.length) {
             await connLine(logger, conn, "[TRC] ", lines[i].view());
         }
