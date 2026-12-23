@@ -94,6 +94,58 @@ const VIA_ACCOUNT: u8 = 0;
 const VIA_SYSTEM: u8 = 1;
 const VIA_SYSTEM_DENIED: u8 = 2;
 
+/// The disk work queued, done on a worker thread, before what depends on it is sent. After a failure nothing more is
+/// written, and what was to be sent is dropped: it would say that what is lost was stored.
+async fn jsWriteDisk(state: borrow mut JetStream) {
+    let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
+    if (state.jsDiskFault.isSome()) {
+        state.out.clear();
+        return;
+    }
+    if (ops.length == 0) {
+        return;
+    }
+    match (await Async.blocking(() => runDiskOps(borrow ops))) {
+        Ok() => {}
+        Err(e) => {
+            state.jsDiskFault = e;
+            state.out.clear();
+        }
+    }
+}
+
+/// A write to the store failed (handleOutOfSpace, handleWritePermissionError): what was not written must not be
+/// acknowledged, and what comes after it would not fit the files. JetStream stops; the rest of the server goes on.
+/// Its work is taken and dropped, so nothing waits for it, until the server ends.
+async fn jsDisabled(
+    why: borrow DiskError?,
+    work: borrow Channel<JsWork>,
+    commands: borrow Channel<Batch>,
+    shared: borrow Arc<Shared>,
+) {
+    shared.get().jsDown.get().store(1);
+    await log(
+        borrow shared.get().logger,
+        match (why) {
+            Some(DiskError.Full) => "[ERR] JetStream out of resources, will be DISABLED\n",
+            Some(DiskError.Denied) => "[ERR] File system permission denied while writing, disabling JetStream\n",
+            _ => "[ERR] JetStream could not write to its store, will be DISABLED\n",
+        },
+    );
+    await log(borrow shared.get().logger, "[INF] Initiating JetStream Shutdown...\n");
+    var cmds = Vector<Cmd>.create();
+    if (cmds.push(Cmd.JsDown).isOk()) {
+        let _ = await commands.sendAsync(Batch { from: 0, cmds: cmds });
+    }
+    await log(borrow shared.get().logger, "[INF] JetStream Shutdown\n");
+    loop {
+        match (await work.recvAsync()) {
+            Ok(Some(_)) => {}
+            _ => { return; }
+        }
+    }
+}
+
 /// The work channel closed (the server shutting down): the meta group's last snapshot, written before the task ends.
 async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>) {
     // signalPullConsumers: the requests waiting on this server's consumers hear that it stops, and the groups it
@@ -107,10 +159,7 @@ async fn jsStopped(state: borrow mut JetStream, commands: borrow Channel<Batch>)
     }
     state.jsGroupsStop();
     state.metaStop();
-    let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-    if (ops.length > 0) {
-        let _ = await Async.blocking(() => runDiskOps(borrow ops));
-    }
+    await jsWriteDisk(mut state);
 }
 
 /// A deliver subject JetStream watches (the router's): its account, subject and queue group, how many consumers
@@ -318,6 +367,8 @@ public struct JetStream {
     jsLameDuck: bool;
     /// File changes the work so far made, for the task to run on a worker thread.
     diskOps: Vector<DiskOp>;
+    /// The write that failed: JetStream stops (jsDisabled).
+    jsDiskFault: DiskError?;
     out: Vector<Cmd>;
     /// How the last message processed went (OUT_*), for a mirror's or a source's sync.
     jsOutcome: u8;
@@ -520,10 +571,7 @@ async fn jetStreamTask(
             }
             Err(_) => {}
         }
-        let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-        if (ops.length > 0) {
-            let _ = await Async.blocking(() => runDiskOps(borrow ops));
-        }
+        await jsWriteDisk(mut state);
     }
     let first = replace(mut state.out, Vector<Cmd>.create());
     if (first.length > 0) {
@@ -660,13 +708,10 @@ async fn jetStreamTask(
                 Ok(ch) => ch,
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
+            await jsWriteDisk(mut state);
             var cmds = replace(mut state.out, Vector<Cmd>.create());
             if (!cmds.push(Cmd.JsCount(state.metaAccount(), state.metaVoteSubject(), answer.clone())).isOk()) {
                 return Err(ServeError.NoMemory);
-            }
-            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-            if (ops.length > 0) {
-                let _ = await Async.blocking(() => runDiskOps(borrow ops));
             }
             match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
                 Ok() => {}
@@ -691,13 +736,10 @@ async fn jetStreamTask(
                 Ok(ch) => ch,
                 Err(_) => { return Err(ServeError.NoMemory); }
             };
+            await jsWriteDisk(mut state);
             var cmds = replace(mut state.out, Vector<Cmd>.create());
             if (!cmds.push(Cmd.JsCount(state.metaAccount(), copyBytesOf(vote.view()), answer.clone())).isOk()) {
                 return Err(ServeError.NoMemory);
-            }
-            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-            if (ops.length > 0) {
-                let _ = await Async.blocking(() => runDiskOps(borrow ops));
             }
             match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
                 Ok() => {}
@@ -755,10 +797,7 @@ async fn jetStreamTask(
                 Some(j) => j,
                 null => { break; }
             };
-            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-            if (ops.length > 0) {
-                let _ = await Async.blocking(() => runDiskOps(borrow ops));
-            }
+            await jsWriteDisk(mut state);
             let out = await Async.blocking(() => restoreV1Disk(borrow job));
             match (state.restoreJobDone(job, out)) {
                 Ok() => {}
@@ -773,10 +812,7 @@ async fn jetStreamTask(
                 Some(o) => o,
                 null => { break; }
             };
-            let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-            if (ops.length > 0) {
-                let _ = await Async.blocking(() => runDiskOps(borrow ops));
-            }
+            await jsWriteDisk(mut state);
             let dir = copyText(open.dir.view());
             let name = copyText(open.name.view());
             let read = await Async.blocking(() => readRaftDir(dir.view(), name.view(), ""));
@@ -793,6 +829,7 @@ async fn jetStreamTask(
         }
         while (state.jsWatchQueue.length > 0) {
             let h = state.jsWatchQueue.remove(0);
+            await jsWriteDisk(mut state);
             let answer = match (Channel<bool>.create(1)) {
                 Ok(ch) => ch,
                 Err(_) => { return Err(ServeError.NoMemory); }
@@ -830,9 +867,10 @@ async fn jetStreamTask(
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
-        let ops = replace(mut state.diskOps, Vector<DiskOp>.create());
-        if (ops.length > 0) {
-            let _ = await Async.blocking(() => runDiskOps(borrow ops));
+        await jsWriteDisk(mut state);
+        if (state.jsDiskFault.isSome()) {
+            await jsDisabled(borrow state.jsDiskFault, borrow work, borrow commands, borrow shared);
+            return Ok();
         }
         let cmds = replace(mut state.out, Vector<Cmd>.create());
         if (cmds.length > 0) {
@@ -1021,6 +1059,7 @@ impl JetStream {
             jsMaxPending: 67108864,
             jsLameDuck: false,
             diskOps: Vector<DiskOp>.create(),
+            jsDiskFault: null,
             out: Vector<Cmd>.create(),
             jsOutcome: 0,
             jsClustered: false,

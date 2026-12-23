@@ -26,9 +26,23 @@ const FS_SEALED: u64 = 0x4000000000000000;
 /// What went wrong on disk.
 public enum DiskError {
     Io,
+    /// No space left (isOutOfSpaceErr), and not allowed (isPermissionError).
+    Full,
+    Denied,
     BadMeta,
     NoMemory,
 }
+
+fn fsFault(e: IoError) -> DiskError => match (e) {
+    IoError.StorageFull => DiskError.Full,
+    IoError.PermissionDenied => DiskError.Denied,
+    _ => DiskError.Io,
+};
+
+fn fsIo(r: Result<void, IoError>) -> Result<void, DiskError> => match (r) {
+    Ok() => Ok(),
+    Err(e) => Err(fsFault(e)),
+};
 
 fn fsPut16(out: borrow mut Vector<u8>, v: u64) -> Result<void, AllocError> {
     out.push(truncate<u8>(v))?;
@@ -169,11 +183,11 @@ fn fsMakeDirs(path: StringView) -> Result<void, DiskError> {
             _ => {
                 match (Directory.create(at.view())) {
                     Ok() => {}
-                    Err(_) => {
+                    Err(e) => {
                         // Made meanwhile, or a real failure: the next step tells.
                         match (File.kind(at.view())) {
                             Ok(Some(_)) => {}
-                            _ => { return Err(DiskError.Io); }
+                            _ => { return Err(fsFault(e)); }
                         }
                     }
                 }
@@ -213,12 +227,30 @@ public fn fsRemoveAll(path: StringView) -> Result<void, DiskError> {
 fn fsWriteFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
     var f = match (File.create(path)) {
         Ok(f) => f,
-        Err(_) => { return Err(DiskError.Io); }
+        Err(e) => { return Err(fsFault(e)); }
     };
-    return match (f.write(bytes)) {
-        Ok() => Ok(),
-        Err(_) => Err(DiskError.Io),
+    return fsIo(f.write(bytes));
+}
+
+/// A file replaced whole and synced (writeFileWithSync): written aside, its bytes on the disk before it is renamed
+/// over the old one, and the rename before this returns.
+fn fsReplaceSynced(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> {
+    var tmp = fsCopyText(path)?;
+    if (!tmp.append(".tmp").isOk()) {
+        return Err(DiskError.NoMemory);
+    }
+    var f = match (File.create(tmp.view())) {
+        Ok(f) => f,
+        Err(e) => { return Err(fsFault(e)); }
     };
+    fsIo(f.write(bytes))?;
+    fsIo(f.syncAll())?;
+    fsIo(File.rename(tmp.view(), path))?;
+    let dir = match (path.lastIndexOf("/")) {
+        Some(at) => if (at == 0) "/" else path.slice(0, at),
+        null => ".",
+    };
+    return fsIo(Directory.sync(dir));
 }
 
 /// A file replaced whole: written aside, renamed over it.
@@ -228,10 +260,7 @@ fn fsReplaceFile(path: StringView, bytes: Slice<u8>) -> Result<void, DiskError> 
         return Err(DiskError.NoMemory);
     }
     fsWriteFile(tmp.view(), bytes)?;
-    return match (File.rename(tmp.view(), path)) {
-        Ok() => Ok(),
-        Err(_) => Err(DiskError.Io),
-    };
+    return fsIo(File.rename(tmp.view(), path));
 }
 
 /// Text copied, its allocation failing as an error: a stream's name keys its records' hashes and its directory is
@@ -518,6 +547,9 @@ public enum DiskOp {
     CreateDir(String),
     /// A file written whole (a consumer's o.dat).
     WriteFile(String, Vector<u8>),
+    /// A file replaced whole and synced before anything after it: a raft group's vote, peers and snapshots, without
+    /// which a server could vote twice in a term.
+    ReplaceFile(String, Vector<u8>),
     /// A finished block compressed in place (written aside and renamed), its key when encrypted.
     CompressBlock(String, StoreKey?),
 }
@@ -572,12 +604,9 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                 }
                 var f = match (File.openAppend(path.view())) {
                     Ok(f) => f,
-                    Err(_) => { return Err(DiskError.Io); }
+                    Err(e) => { return Err(fsFault(e)); }
                 };
-                match (f.write(if (more.length > 0) more.view() else bytes.view())) {
-                    Ok() => {}
-                    Err(_) => { return Err(DiskError.Io); }
-                }
+                fsIo(f.write(if (more.length > 0) more.view() else bytes.view()))?;
             }
             DiskOp.Rewrite(msgs, blocks, keys) => {
                 // Written aside, then the marker (every new file whole), then renamed into place and the old ones
@@ -638,10 +667,7 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                     Ok(f) => f,
                     Err(_) => { return Err(DiskError.Io); }
                 };
-                match (f.writeAt(bytes.view(), *offset)) {
-                    Ok() => {}
-                    Err(_) => { return Err(DiskError.Io); }
-                }
+                fsIo(f.writeAt(bytes.view(), *offset))?;
             }
             DiskOp.RemoveDir(dir) => { fsRemoveAll(dir.view())?; }
             DiskOp.CreateDir(dir) => { fsMakeDirs(dir.view())?; }
@@ -662,6 +688,7 @@ public fn runDiskOps(ops: borrow Vector<DiskOp>) -> Result<void, DiskError> {
                 }
             }
             DiskOp.WriteFile(path, bytes) => { fsWriteFile(path.view(), bytes.view())?; }
+            DiskOp.ReplaceFile(path, bytes) => { fsReplaceSynced(path.view(), bytes.view())?; }
         }
     }
     return Ok();
