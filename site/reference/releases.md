@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.12](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.12) | 2026-12-23 | Security fix: messages on a subject that a user's `subscribe` deny list names are no longer delivered to that user. Nothing else changes from 1.0.11. | `vkuttyp/nats-ceesafe:1.0.12` |
 | [1.0.11](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.11) | 2026-12-23 | Security fix: the user and password in `--cluster` are asked of routes, and `--tlscert`, `--tlskey` and `--tlscacert` turn TLS on. Nothing else changes from 1.0.10. | `vkuttyp/nats-ceesafe:1.0.11` |
 | [1.0.10](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.10) | 2026-12-23 | Fix: JetStream stops when its store cannot be written, instead of acknowledging messages that are lost; votes, members and snapshots of replicated groups are synced to the disk; `sync: always` is refused. Nothing else changes from 1.0.9. | `vkuttyp/nats-ceesafe:1.0.10` |
 | [1.0.9](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.9) | 2026-12-22 | Security fix: a claims update no longer replaces an account's JWT with one issued before it, or with one no trusted operator key signed. Nothing else changes from 1.0.8. | `vkuttyp/nats-ceesafe:1.0.9` |
@@ -30,6 +31,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.12: `subscribe` deny lists
+
+In every earlier release, a user could receive messages on subjects that their `subscribe` deny list names: when the entry
+and the subscription only partly overlap (`foo.*.bar` and `foo.a.>`), when a reload or an account update brought the entry,
+when the entry names a queue group, and over MQTT at QoS 1 and 2 and for retained messages. Servers without such lists are
+not affected.
+
+**Upgrade every server of a cluster, and the hub of leaf nodes:** each server filters what it sends to its own clients. See
+the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.12) and the
+[advisory](https://github.com/CeeSafe/nats-ceesafe/security/advisories/GHSA-fm3j-49m4-2chp).
 
 ## 1.0.11: the `--cluster` and TLS flags
 

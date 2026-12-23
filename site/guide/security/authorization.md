@@ -56,8 +56,10 @@ For subscriptions the server compares the subscription's subject with the entrie
   allow entry `orders.>`, but `>` is not.
 - A subscription that is equal to, or inside, a deny entry is refused.
 - A wildcard subscription that only overlaps a deny entry is allowed, but messages on the denied subjects are not
-  delivered to it. This holds for MQTT clients too, with their retained messages, and for leaf nodes. A user with `subscribe: { allow: ">", deny: "a.secret" }` may subscribe to `a.*` and receives
-  `a.open`, but never `a.secret`.
+  delivered to it. This holds for MQTT clients too, with their retained messages, and for leaf nodes.
+  A user with `subscribe: { allow: ">", deny: "a.secret" }` may subscribe to `a.*` and receives `a.open`, but never
+  `a.secret`. Releases before 1.0.12 deliver some of these messages: [upgrade](/reference/releases) if you use deny
+  lists.
 
 ## Queue groups
 

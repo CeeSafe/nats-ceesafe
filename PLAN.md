@@ -7059,6 +7059,9 @@ far (0.1.0 to 1.0.11). A message on a denied subject was delivered when:
 
 Also fixed: an MQTT filter whose consumer the permissions refuse (SUBACK 128) still got QoS 0 messages.
 
+All of this is also in 1.0.12, which is 1.0.11 with nothing else (branch `release-1.0.12`): `denysub.py`, `denyreload.py`
+and `mqttdeny.py` 0 differing, while 1.0.11 differed in 15 of 35, 6 of 21 and 23 of 47.
+
 Kept difference: when the leaf node picked for a queue group is denied the message, another leaf node's member gets it;
 nats-server drops it.
 
