@@ -82,8 +82,8 @@ jetstream {
 
 In a cluster, a replicated stream has its messages on more than one server, which protects them when one machine fails. `always` protects them when all fail at once.
 
-::: warning Not in the 1.0.x releases
-`sync` works on `main`, not in 1.0.x: those releases leave all syncing of messages to the operating system. 1.0.10 refuses `sync: always` at startup, earlier ones accept it without effect.
+::: warning Since 1.1.0
+`sync` works since 1.1.0, not in 1.0.x: those releases leave all syncing of messages to the operating system. 1.0.10 refuses `sync: always` at startup, earlier ones accept it without effect.
 :::
 
 The votes, members and snapshots of replicated streams and of the cluster itself are always synced, whatever `sync` says. A reload cannot change `sync`.
@@ -164,7 +164,7 @@ Compression is set per stream, with `compression: "s2"` in the stream's configur
 
 ## Memory use of file streams
 
-This is the main limit of nats-ceesafe 1.0. **A file stream is held in memory as well as on disk.** The file store is built on the memory store's index: every message of a file stream stays in memory while it is in the stream. nats-server keeps only an index and a cache in memory.
+This is the main limit of nats-ceesafe. **A file stream is held in memory as well as on disk.** The file store is built on the memory store's index: every message of a file stream stays in memory while it is in the stream. nats-server keeps only an index and a cache in memory.
 
 The cost is about 360 bytes of memory per message for 128-byte messages. For example, 200,000 messages of 128 bytes use about 79 MB of resident memory, against 43 MB for nats-server.
 

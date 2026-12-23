@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-DD | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.14. | `vkuttyp/nats-ceesafe:1.1.0` |
 | [1.0.15](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15) | 2026-12-25 | Security fix: the login of a leaf node can no longer stop the server or send messages into other accounts. Fix: a stream that was deleted and made again is no longer lost when a cluster is stopped hard. Nothing else changes from 1.0.14. | `vkuttyp/nats-ceesafe:1.0.15` |
 | [1.0.14](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14) | 2026-12-23 | Fix: messages, acknowledgements and API requests that arrive faster than JetStream handles them wait, up to nats-server's limits, instead of being dropped without a word. Nothing else changes from 1.0.13. | `vkuttyp/nats-ceesafe:1.0.14` |
 | [1.0.13](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13) | 2026-12-23 | Fix: an acknowledged message on an `interest` or `workqueue` stream of several replicas goes from every replica, and a new Raft leader leads only once its log is applied. Nothing else changes from 1.0.12. | `vkuttyp/nats-ceesafe:1.0.13` |
@@ -34,6 +35,30 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.1.0: new features {#_1-1-0-new-features}
+
+1.1.0 opens a 1.0.14 server's store as it is, and runs in one cluster with 1.0.14 servers. From an older 1.0.x, upgrade to 1.0.14 first. Upgrade a cluster one server at a time, and wait until its streams are current before the next. Both were tested, and so was going back to 1.0.14. Before you go back, remove settings and stream or consumer features that are new in 1.1.0; that was not tested.
+
+Check your file first with `nats-ceesafe -t -c <file>`, using the 1.1.0 binary. These changes can affect a server that ran well with 1.0.x:
+
+- **Settings that were accepted and ignored now work.** Look for them in your file:
+  - `cluster` and `leafnodes`: `ping_interval`, `ping_max`
+  - `cluster` and `gateway`: `connect_retries`, `connect_backoff`
+  - `gateway` and `leafnodes`: `write_deadline`, `write_timeout`
+  - `cluster`: `authorization { timeout }`
+  - `leafnodes` and its remotes: `dial_timeout`; remotes: `first_info_timeout`
+  - `jetstream`: `sync_interval`
+- **A value of the wrong type now stops the start in 26 more settings**, all values that nats-server refuses too. An example is `ping_interval: 30` in `cluster` (write `"30s"`).
+- **A client that stops reading is closed** when a write to it makes no headway for `write_deadline`, 10 seconds by default. 1.0.x set no time limit.
+- **Routes ping every 30 seconds and gateways every 15**, instead of every two minutes, so a dead link is found sooner.
+- **A listener on `0.0.0.0` accepts IPv6 connections too.** Check firewalls that cover IPv4 only.
+- **`--routes` and `--cluster` replace the file's settings.** 1.0.x added `--routes` to the file's routes. With `--cluster`, the user and password in its URL replace the cluster's `authorization`: **if the URL has none, other servers can connect as routes without a password**, as with nats-server. 1.0.14 kept the file's. Put the user and password in the URL, or leave `--cluster` out.
+- **In operator mode**, there is no system account unless the configuration or the operator's JWT names one, and a user signed by the account's own key is refused when the operator requires signing keys.
+- **A second `CONNECT` on a connection logs in again** and drops the subscriptions made before it. Client libraries send one.
+- **TLS error reasons** in the log are ceetls's words, not OpenSSL's.
+
+The [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) list what is new.
 
 ## 1.0.15: logins of leaf nodes, and a lost stream
 

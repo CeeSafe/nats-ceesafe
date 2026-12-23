@@ -5,7 +5,7 @@ loss of a server. nats-ceesafe implements clustered JetStream as nats-server 2.1
 the same API, and its servers can share a JetStream cluster with nats-server servers.
 
 ::: warning Experimental
-Clustered JetStream is marked **experimental** in 1.0.0. It is checked step by step against nats-server in mixed
+Clustered JetStream is marked **experimental**. It is checked step by step against nats-server in mixed
 clusters, and is part of every release's gates, but some parts are not implemented yet (listed at the end of this
 page). Test it with your own workload before relying on it.
 :::

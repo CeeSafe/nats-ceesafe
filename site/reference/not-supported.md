@@ -1,6 +1,6 @@
 # Not supported yet
 
-This page lists what nats-ceesafe 1.0 does not do yet, compared with nats-server 2.16. The rule the server follows
+This page lists what nats-ceesafe 1.1 does not do yet, compared with nats-server 2.16. The rule the server follows
 is that an option it cannot honour is **refused at startup**, with an error that names it, rather than accepted and
 silently ignored. A few kinds of gap cannot be refused that way, because there is nothing to configure: an endpoint
 that is not served, a request that is not answered, or behaviour that is not there yet. Those are marked as such.
@@ -116,7 +116,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | extending a JetStream over a leaf node (observer mode) | Not done; a cluster or gateway port without routes and with a leaf node remote in the system account, which nats-server clusters over the leaf node, is refused at startup |
 | `default_js_domain` | Refused as an unknown field |
 | purging an account's JetStream (`$JS.API.ACCOUNT.PURGE.<account>`, from the system account) | Not done: no answer, and nothing is removed. Delete the account's streams instead |
-| several advisories (quorum lost, out of storage, API limit, domain leader) | Not done |
+| several advisories (quorum lost, out of storage, domain leader) | Not done |
 
 ### Clustered JetStream
 
