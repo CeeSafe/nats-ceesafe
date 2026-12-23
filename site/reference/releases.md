@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.14](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14) | 2026-12-23 | Fix: messages, acknowledgements and API requests that arrive faster than JetStream handles them wait, up to nats-server's limits, instead of being dropped without a word. Nothing else changes from 1.0.13. | `vkuttyp/nats-ceesafe:1.0.14` |
 | [1.0.13](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13) | 2026-12-23 | Fix: an acknowledged message on an `interest` or `workqueue` stream of several replicas goes from every replica, and a new Raft leader leads only once its log is applied. Nothing else changes from 1.0.12. | `vkuttyp/nats-ceesafe:1.0.13` |
 | [1.0.12](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.12) | 2026-12-23 | Security fix: messages on a subject that a user's `subscribe` deny list names are no longer delivered to that user. Nothing else changes from 1.0.11. | `vkuttyp/nats-ceesafe:1.0.12` |
 | [1.0.11](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.11) | 2026-12-23 | Security fix: the user and password in `--cluster` are asked of routes, and `--tlscert`, `--tlskey` and `--tlscacert` turn TLS on. Nothing else changes from 1.0.10. | `vkuttyp/nats-ceesafe:1.0.11` |
@@ -32,6 +33,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.14: messages lost in a burst
+
+In every earlier release, work for JetStream was dropped when more than 4,096 pieces waited, without a line in the log and
+without an answer. Publishers that send many messages without waiting for JetStream's acknowledgement could lose most
+of a burst: 1.0.13 stored about 6,700 of 80,000 messages sent at once.
+
+**Upgrade if you use JetStream.** What arrives now waits, up to nats-server's limits, and past them the server logs a warning
+and answers with an error: see [When more arrives than JetStream handles](/guide/jetstream/limits#when-more-arrives-than-jetstream-handles). Messages
+that earlier releases dropped cannot be recovered. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14).
 
 ## 1.0.13: acknowledged messages on replicated streams
 

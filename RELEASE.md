@@ -20,9 +20,10 @@ whose filters are updated (branch `release-1.0.8`), on 2026-12-22 (tag `v1.0.8`,
 2026-12-23 (tag `v1.0.10`, image `vkuttyp/nats-ceesafe:1.0.10`), 1.0.11, a
 security fix for the `--cluster` and TLS flags (branch `release-1.0.11`), the same day (tag `v1.0.11`, image
 `vkuttyp/nats-ceesafe:1.0.11`), 1.0.12, a security fix for `subscribe` deny lists (branch `release-1.0.12`), the same
-day (tag `v1.0.12`, image `vkuttyp/nats-ceesafe:1.0.12`), and 1.0.13, a fix for acknowledged messages on replicated
+day (tag `v1.0.12`, image `vkuttyp/nats-ceesafe:1.0.12`), 1.0.13, a fix for acknowledged messages on replicated
 interest and work-queue streams (branch `release-1.0.13`), the same day (tag `v1.0.13`, image
-`vkuttyp/nats-ceesafe:1.0.13`). This plan says what each release holds, what has to change in the
+`vkuttyp/nats-ceesafe:1.0.13`), and 1.0.14, a fix for messages lost when more arrives than JetStream handles (branch
+`release-1.0.14`), the same day (tag `v1.0.14`, image `vkuttyp/nats-ceesafe:1.0.14`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -52,6 +53,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.11** | `--cluster`'s user and password are asked of routes, and TLS certificate flags turn TLS on (PLAN.md, after 1.0, step 109, those parts), alone. | As for 1.0.4, with `flagsec.py` and a rolling upgrade from 1.0.10, on macOS and with the published image. |
 | **1.0.12** | `subscribe` deny lists hold for every delivery (PLAN.md, after 1.0, step 111), alone. | As for 1.0.4, with the deny list probes and a cluster mixed with 1.0.11, on Linux and with the published image. |
 | **1.0.13** | Acknowledged messages go from every replica of an interest or work-queue stream, and a new Raft leader leads once its log is applied (PLAN.md, after 1.0, step 112, without its change of retention), alone. | As for 1.0.4, with `ackretain.py` and an upgrade of a 1.0.12 cluster's directories, on Linux and with the published image. |
+| **1.0.14** | Work for JetStream waits, up to nats-server's limits, instead of being dropped without a word past 4,096 pieces, and other clients are served meanwhile (PLAN.md, after 1.0, step 114), alone. | As for 1.0.4, with `queuefull.py`, `queuefull_cluster.py`, `apilim.py` and `ackretain.py`, on Linux and with the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

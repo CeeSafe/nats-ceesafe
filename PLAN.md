@@ -7185,6 +7185,13 @@ Checked on Linux, against nats-server:
   case differed once before, a 404 for a 408, with other probes running).
 - 400 unit tests with the allocation sweep: 34,428 runs, 0 failures. The 18 conformance suites: 0 differing.
 
+1.0.14 is 1.0.13 with this step and nothing else (branch `release-1.0.14`, 9106540, ceesafec v0.95.66); the router has no log
+there, so JetStream's task writes its warnings. The turns belong to the fix: without them the longer queue kept every
+other client waiting for 20 s behind 14,000 slow requests. `queuefull.py`, `queuefull_cluster.py` (CCC, CNN, NCC), `apilim.py`,
+`ackretain.py` (`COUNT=1`) and `leadermove.py` as `main`, with the published image too; `pullgone.py` as 1.0.13, but for one case
+that differed once and not in 8 more runs. One publisher with 1,000 in flight: 256,000 messages a second, 1.0.13 280,000. 245
+unit tests, the sweep with 0 failures in 18,492 runs, CI on macOS and Linux.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
