@@ -1,6 +1,6 @@
 # Signals, reload and lame duck mode
 
-The server is controlled with Unix signals, as nats-server is. There is no `--signal` flag; send signals with `kill`
+The server is controlled with Unix signals, as nats-server is. The `--signal` flag is not supported; send signals with `kill`
 and the process ID, which `pid_file` (or `-P`) can record:
 
 ```sh

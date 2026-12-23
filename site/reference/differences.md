@@ -47,6 +47,8 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
   error with the line and column before it starts logging. When the file also has an error, the warnings found before
   it are written before the error, as nats-server does. Reading stops at the error, so a warning nats-server would
   find later in the file is not written.
+- **A wrong flag** ends with status 2 and the usage on standard error; nats-server ends with 0 and the usage on standard
+  output. The usage lists this server's flags.
 - **Unsupported options** are refused with `... is not supported yet`, where nats-server would accept them.
 
 ## Configuration

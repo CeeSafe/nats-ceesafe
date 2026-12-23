@@ -89,9 +89,9 @@ See [Signals, reload and lame duck mode](/guide/running/signals).
 | `logtime_utc` | boolean | `false` | Write the time in UTC instead of local time. |
 | `log_file` / `logfile` | string | none (standard error) | Append log lines to this file instead of standard error. |
 | `max_traced_msg_len` | integer | `0` (no limit) | The longest message payload a trace line shows, cut with `...` after it. A reload can change it, with the notice `Reloaded: max_traced_msg_len = <n>`. |
-| `log_size_limit` | size | `0` (no limit) | Rotate the log file when it grows past this many bytes. |
-| `log_max_num` | integer | `0` (keep all) | The most log files to keep after rotation, the current one included. |
-| `pid_file` | string | none | Write the process ID to this file at startup. |
+| `log_size_limit` / `logfile_size_limit` | size | `0` (no limit) | Rotate the log file when it grows past this many bytes. |
+| `log_max_num` / `logfile_max_num` | integer | `0` (keep all) | The most log files to keep after rotation, the current one included. |
+| `pid_file` / `pidfile` | string | none | Write the process ID to this file at startup. |
 | `ports_file_dir` | string | none | Write a JSON file listing the listeners' URLs to this directory. |
 | `syslog` | boolean | `false` | Log to the local syslog daemon (unless `log_file` or `remote_syslog` is set). See [Logging](/guide/running/logging#syslog). |
 | `remote_syslog` | string | none | Log to a syslog server: `udp://host:port`, `tcp://host:port` or `unix:///path` (unless `log_file` is set). |
@@ -173,7 +173,7 @@ Each entry in a `users` list (in `authorization` or in an account) is a map.
 | `user` / `username` | string | The user's name. Required unless `nkey` is given. Names must be unique across all accounts. |
 | `pass` / `password` | string | The password, in clear or as a bcrypt hash. |
 | `nkey` | string | A user public nkey (it starts with `U`). An nkey user takes no name or password. |
-| `permissions` / `permission` | map | The user's [permissions](#permissions). |
+| `permissions` / `permission` / `authorization` | map | The user's [permissions](#permissions). |
 | `allowed_connection_types` / `connection_types` / `clients` | string or list | The connections the user may log in on: `STANDARD`, `WEBSOCKET`, `MQTT`, `MQTT_WS`, `LEAFNODE`, `LEAFNODE_WS`, `IN_PROCESS`, in any case. Not given: any. See [Connection types](/guide/security/authentication#connection-types). |
 | `proxy_required` | boolean | The user logs in only through a trusted proxy (see `proxies` under [Security](#security)). |
 
@@ -514,7 +514,7 @@ jetstream {
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` / `enable` | boolean | `true` | Whether JetStream runs. |
-| `store_dir` / `store` / `storedir` | string | `$TMPDIR/nats` (or `/tmp/nats`) | The storage directory. Data goes in its `jetstream` subdirectory. May be given only once. |
+| `store_dir` / `store` / `storedir` | string | `$TMPDIR/nats` (or `/tmp/nats`) | The storage directory. Data goes in its `jetstream` subdirectory. May be given only once; it may also stand outside the `jetstream` block. A directory that cannot be made or written to stops the server. |
 | `max_memory_store` / `max_mem_store` / `max_mem` | size | 75% of memory on Linux; 256 MiB elsewhere | The total memory storage. On Linux the figure is read from `/proc/meminfo`. |
 | `max_file_store` / `max_file` | size | 75% of the free disk space | The total file storage. If the free space cannot be read, 1 TiB. |
 | `domain` | string | none | The JetStream domain. It may not contain `.`, `*`, `>` or white space, and may not be `ACK`, `FC`, `SNAPSHOT` or `EVENT`. |

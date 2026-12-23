@@ -11,9 +11,9 @@ the [configuration reference](/reference/configuration).
 
 - **The configuration file first, then the flags.** The file named by `-c` is read before any other flag is applied,
   wherever `-c` appears on the line. Each flag then overrides the same setting from the file.
-- **A flag and its value are separate words.** Write `-p 4222` or `--port 4222`. The forms `-p=4222` and
-  `--port=4222` are not understood. The only flags with `=` are `-T=false` and `--logtime=false` (and their `=true`
-  forms).
+- **As nats-server reads them.** One dash or two before any name (`-port` and `--p` work too), the value as the next
+  word or after `=` (`-p 4222`, `--port=4222`). A switch needs no value; `=false` turns it off (`-D=false`). A flag given
+  twice counts once, with its last value. Numbers may be written `0x1f`, `0o17`, `0b11`.
 - **Flags are read again on reload.** A reload (SIGHUP) reads the same command line and the file again, so flags
   still win over the file. See [Signals, reload and lame duck mode](/guide/running/signals).
 
@@ -35,7 +35,9 @@ the [configuration reference](/reference/configuration).
 | `--workers` | n | The number of executor threads. Default `1`. See [Performance](/guide/operations/performance). |
 | `-v`, `--version` | | Print the version and exit with status 0. |
 
-`-v` is honoured anywhere on the line, before any other flag is checked:
+| `-h`, `--help` | | Print the flags and exit with status 0. |
+
+The words `version` and `help` do the same as the flags. All the flags are read first, so a wrong one is still an error:
 
 ```sh
 $ nats-ceesafe -v
@@ -58,23 +60,32 @@ See [Authentication](/guide/security/authentication).
 
 | Flag | Value | Meaning |
 | --- | --- | --- |
-| `--tls` | | Require TLS for client connections. |
+| `--tls` | | Require TLS for client connections. `--tls=false` turns off TLS that the file sets. |
 | `--tlscert` | file | The server certificate chain (PEM). |
 | `--tlskey` | file | Its private key (PEM). |
 | `--tlscacert` | file | The roots used to check client certificates. |
-| `--tlsverify` | | Turn TLS on and require and check client certificates. |
+| `--tlsverify` | | Require and check client certificates. |
+| `--help_tls` | | Print the `tls` block's settings and exit. |
 
-`--tlscert`, `--tlskey` and `--tlscacert` only name the files. TLS is turned on by `--tls`, `--tlsverify` or a `tls`
-block in the file. The files are read at startup, and a bad file stops the server. See [TLS](/guide/security/tls).
+Any of these flags turns TLS on, and then `--tlscert` and `--tlskey` are both needed: the flags take the place of the
+file's certificates. The files are read at startup, and a bad file stops the server. `--tlsverify=optional` is not
+supported. See [TLS](/guide/security/tls).
+
+::: warning
+Up to 1.0.10, `--tlscert`, `--tlskey` and `--tlscacert` without `--tls` or `--tlsverify` left the client port without
+TLS, and the server said nothing about it.
+:::
 
 ### Clustering
 
 | Flag | Value | Meaning |
 | --- | --- | --- |
-| `--cluster`, `--cluster_listen` | url | Accept routes at this address, such as `nats://0.0.0.0:6222`. |
-| `--routes` | urls | Servers to connect to, separated by commas, such as `nats-route://a:6222,nats-route://b:6222`. These are added to any `routes` in the file. |
+| `--cluster`, `--cluster_listen` | url | Accept routes at this address, such as `nats://0.0.0.0:6222`. A user and password in it (`nats://user:pass@…`) are what routes must present, instead of the file's. An empty one turns the cluster off. |
+| `--routes` | urls | Servers to connect to, separated by commas, such as `nats-route://a:6222,nats-route://b:6222`. These take the place of the `routes` in the file, and need a cluster address, from `--cluster` or the file. |
 | `--cluster_name` | name | The cluster's name. Without one, a name is made up. |
 | `--cluster_advertise` | host:port | The address the other servers are told to reach this one at (`cluster { advertise }`). |
+| `--no_advertise` | | Do not tell clients about the cluster's other servers. |
+| `--connect_retries` | n | How often a route learned from another server is dialed again. |
 | `--client_advertise` | host:port | The address clients are told (`client_advertise`). |
 
 See [Clusters (routes)](/guide/clustering/routes).
@@ -99,6 +110,7 @@ See [Enabling JetStream](/guide/jetstream/enabling).
 | `-DVV` | | The same as `-DV`. |
 | `-T`, `--logtime` | | Put the time on log lines (the default). `-T=true` and `--logtime=true` are the same. |
 | `-T=false`, `--logtime=false` | | Leave the time off log lines. |
+| `--logtime_utc` | | Write the time in UTC. |
 | `-l`, `--log` | file | Append the log to this file instead of standard error. |
 | `-s`, `--syslog` | | Log to the local syslog daemon. |
 | `-r`, `--remote_syslog` | URL | Log to a syslog server: `udp://host:port`, `tcp://host:port` or `unix:///path`. |
@@ -107,12 +119,12 @@ See [Enabling JetStream](/guide/jetstream/enabling).
 | `-P`, `--pid` | file | Write the process ID to this file. |
 | `--ports_file_dir` | directory | Write the listeners' URLs to a file in this directory. |
 
-There is no flag for `log_max_num` or `logtime_utc`; set them in the file. See [Logging](/guide/running/logging).
+There is no flag for `log_max_num`; set it in the file. See [Logging](/guide/running/logging).
 
 ## Other flags
 
-Any other flag of nats-server's, such as `--signal`, `--no_advertise` or `--connect_retries`,
-is not known to this server and gets the usage line.
+Two flags of nats-server's are refused, with status 1: `--signal` (`-sl`), in whose place `kill` sends the
+[signal](/guide/running/signals) to the process, and `--profile`.
 
 ## Checking a configuration
 
@@ -149,19 +161,19 @@ $ echo $?
 ## Usage line and exit status
 
 A flag the server does not know, a flag without its value, or a value that is not a number where one is needed, prints
-the usage line to standard error and exits with status 2:
+what is wrong and then the flags to standard error, and exits with status 2 (nats-server exits with 0 here):
 
 ```text
-usage: nats-ceesafe [-c file] [-a host] [-p port] [-n name] [-m http_port] [-ms https_port] [--ping_interval seconds] [--user u --pass p] [--auth token] [--tls] [--tlscert f] [--tlskey f] [--tlscacert f] [--tlsverify] [--cluster url] [--routes urls] [--cluster_name name] [--workers n] [-t [--test_reload file]]
+flag provided but not defined: -prot
+Usage: nats-ceesafe [options]
+...
 ```
-
-There is no help flag. `-h` and `--help` are unknown flags, so they print the usage line too.
 
 | Status | When |
 | --- | --- |
-| `0` | `-v`; `-t` found the configuration valid; or the server shut down normally, after a signal. |
+| `0` | `-v`, `-h` or `--help_tls`; `-t` found the configuration valid; or the server shut down normally, after a signal. |
 | `1` | A configuration error or refused setting (`nats-ceesafe: <file>: <message>`), a refused flag, TLS files that cannot be used, a log file that cannot be opened, a pid file that cannot be written, or a client port that cannot be bound. |
-| `2` | The usage line was printed. |
+| `2` | A flag could not be read. |
 | `3` | `-t --test_reload`: the configuration is valid, but changing to the other file needs a restart. |
 
 ```sh

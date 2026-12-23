@@ -6995,6 +6995,23 @@ acknowledged, one sent again after 5.3 s (nats-server 2.1 s), and the full membe
 the rest not slower. 234 unit tests, plain and with the alloc sweep, and the conformance suites with 0 differing, on macOS
 and Linux (CI), the updates suite on macOS only. The arm64 image was not run.
 
+### Step 109: the command line and other names of settings (2026-12-23, ROADMAP.md R1.3)
+
+The flags are now read as Go's `flag` package reads them (`readFlags`, cli.cee): one dash or two, `=value`, switches with
+`=false`, the last of a repeated flag, nats-server's error texts. New: `--logtime_utc`, `--no_advertise`, `--connect_retries`,
+`-h`, `--help_tls`, the words `version` and `help`. `--signal`, `--profile` and `--tlsverify=optional` are refused by name.
+In files, `logfile_size_limit`, `logfile_max_num`, `pidfile`, a top-level `store_dir` and a user's `authorization` are taken.
+Found with it, all three in the released 1.0.x too:
+
+- **`--tlscert` and `--tlskey` without `--tls` left the client port in plaintext** (checked with 1.0.10). Any TLS flag now
+  turns TLS on, and both files are needed (overrideTLS).
+- `--routes` was added to the file's routes, and `--cluster`'s user and password were not used; both now replace the file's.
+- A storage directory that is a file, or cannot be made or written to, did not stop the start; now it does, with
+  nats-server's texts (`fsStoreDirFault`).
+
+Checked: `flagsem.py`, 80 command lines on both servers (exit, texts, INFO, `/varz`, the route's INFO), 0 differing but for
+the exit status of a wrong flag (differences.md); 388 unit tests (3 new).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
