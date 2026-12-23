@@ -71,6 +71,8 @@ struct JsGroup {
     /// A new leader's first snapshot waits for its first entry to be applied (NeedSnapshot as the leadership
     /// change is acted on, once the leader's peer state committed).
     leaderSnap: bool;
+    /// When a stream's interest is next checked (interest.cee); 0 for a consumer's group.
+    interestAt: i64;
 }
 
 /// A group to start once its directory has been read (on a worker thread, by the task).
@@ -435,6 +437,10 @@ impl JetStream {
         if (open.preferred.view() == id.view() && node.term == 0) {
             node.campaignNow(now);
         }
+        let interestAt = if (open.consumer.view().length() > 0) 0i64 else now + INTEREST_CHECK_SOON + rnRandom(
+            0,
+            INTEREST_CHECK_SOON,
+        );
         let g = JsGroup {
             name: open.name,
             account: open.account,
@@ -464,6 +470,7 @@ impl JetStream {
             mig: null,
             migSubbed: false,
             leaderSnap: false,
+            interestAt: interestAt,
         };
         if (!this.jsGroups.push(g).isOk()) {
             return Err(RouterError.NoMemory);
@@ -554,6 +561,7 @@ impl JetStream {
             }
             this.jsCatchupTick(k, now)?;
             this.jsMigrationTick(k, now)?;
+            this.jsInterestTick(k, now)?;
             if (now >= this.jsGroups[k].snapAt) {
                 if (this.jsGroups[k].consumer.view().length() > 0) {
                     this.jsGroups[k].snapAt = now + JC_COMPACT_INTERVAL + rnRandom(0, SNAP_JITTER);
@@ -573,7 +581,12 @@ impl JetStream {
     public fn jsGroupsNext(borrow this) -> i64 {
         var next: i64 = 0;
         for (k in 0..this.jsGroups.length) {
-            for (d in [this.jsGroups[k].node.nextDeadline(), this.jsCatchupNext(k), this.jsMigrationNext(k)]) {
+            for (d in [
+                this.jsGroups[k].node.nextDeadline(),
+                this.jsCatchupNext(k),
+                this.jsMigrationNext(k),
+                this.jsGroups[k].interestAt,
+            ]) {
                 if (d != 0 && (next == 0 || d < next)) {
                     next = d;
                 }
@@ -634,6 +647,13 @@ impl JetStream {
         if (leader != this.jsGroups[k].leader) {
             this.jsGroupLeaderChange(k, leader)?;
             this.jsGroupSyncSub(k, leader && !this.jsGroups[k].local)?;
+            // setLeader's end: the consumers' acks the last leader did not get to.
+            if (leader && !this.jsGroupRecovering) {
+                match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+                    Some(at) => { this.jsCheckInterest(at)?; }
+                    null => {}
+                }
+            }
             this.jsGroups[k].leaderSnap = leader;
             this.jsMigrationLeaderChange(k, now)?;
         } else if (this.jsGroups[k].node.nudge) {
@@ -648,7 +668,7 @@ impl JetStream {
             }
         }
         // Another server led first: the create was its to answer.
-        if (!leader && !this.jsGroups[k].node.leaderless()) {
+        if (this.jsGroups[k].node.follows()) {
             this.jsGroups[k].responded = true;
         }
         return this.jsGroupFlush(k);
@@ -931,6 +951,7 @@ impl JetStream {
         let noErase = jsOptBool(borrow d, "no_erase");
         // A store error is no failure of the log: the client is answered with it (JSStreamMsgDeleteFailed).
         let result = this.streams[index].store.removeMsg(seq, !noErase);
+        let _ = this.streams[index].preAcks.remove(borrow seq);
         let failed: StoreError? = match (result) {
             Ok(_) => null,
             Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
@@ -1026,6 +1047,7 @@ impl JetStream {
             Err(_) => { return Err(RouterError.NoMemory); }
         };
         this.jsStoreEvents(index)?;
+        this.jsPreAcksBelow(index, this.streams[index].store.indexState().firstSeq)?;
         this.jsPurgeConsumers(index, filter.view(), true)?;
         if (!this.jsGroupAnswers(k)) {
             return Ok();
