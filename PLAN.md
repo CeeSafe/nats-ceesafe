@@ -7309,6 +7309,34 @@ The conformance suite runs against the pin, so its case of an ephemeral consumer
 A stream whose subjects are those of its account's stream import stored nothing of what came over the import, without a word;
 nats-server gives JetStream's own subscriptions the shadows a client's have. Now so does this server, over a reload of the imports
 too. In every 1.0.x. `impstream.py`: 15 cases (prefixes, mappings, narrower and wider subjects, clusters, reloads), 0 differing.
+### 1.1.0: the release gates
+
+The release build (ceesafec v0.95.91) on the Linux box (x86-64) and macOS (arm64), against nats-server at the port's commit.
+RELEASE.md's gates, on both platforms unless a line says otherwise:
+
+| Gate | Result |
+|---|---|
+| Unit tests with the allocation sweep | 400 tests; 34,411 runs (Linux) and 34,404 (macOS), 0 failures |
+| Conformance, ten passes | 18 suites, 0 differing in every pass |
+| Clients | the nats.go programs, kvcheck (277 lines) and `nsc` (258 lines) the same; the `nats` CLI (298 lines) differs in `nats server list` only |
+| Clustered JetStream | kvcheck R3 and R1 in all four mixes: 0 lines differ |
+| Raft, routes, leaf nodes, gateways, MQTT, WebSocket (macOS) | five Raft scenarios with the same logs on all three servers; every mixed layout and probe the same |
+| Data across servers | plaintext, ChaCha20 and AES, every writer and reader: the same |
+| Refused options | 53 of 53 |
+| Crash recovery | 150 kills in plaintext and 150 encrypted on each platform, 0 failures |
+| Fuzzing | 40,000 rounds for each decoder, 12 tests, no crash and no hang |
+| Upgrade from 1.0.14, one server | 21 streams and consumers, 3,949 messages, plaintext and both ciphers; up, back and restarted: nothing changed |
+| Upgrade from 1.0.14, a cluster under load | each server replaced in turn, back, and again: 0 of about 274,000 acknowledged messages missing |
+| Configuration | 2,532 files with every block setting: 70 settings newly taken; 26 values that 1.0.14 took and 1.1.0 refuses, as nats-server does |
+| Soak, 24 hours | PENDING |
+| Performance | PENDING |
+
+Load from another machine, which the performance gate asks for, was not run: there is no second machine fit for it.
+
+What went wrong in the checking, not in the server: gate scripts that name a binary by its path ran an old build until their
+paths were rewritten, and a probe that crashed was compared with the output of an earlier run and passed. The scripts now stop
+on a path that is not the build's, clear old outputs first and report a crash. Every result above is from the release build with
+fresh output.
 
 ## Later phases
 
