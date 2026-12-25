@@ -9,7 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
-| [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-DD | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.14. | `vkuttyp/nats-ceesafe:1.1.0` |
+| [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-DD | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.15. | `vkuttyp/nats-ceesafe:1.1.0` |
 | [1.0.15](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15) | 2026-12-25 | Security fix: the login of a leaf node can no longer stop the server or send messages into other accounts. Fix: a stream that was deleted and made again is no longer lost when a cluster is stopped hard. Nothing else changes from 1.0.14. | `vkuttyp/nats-ceesafe:1.0.15` |
 | [1.0.14](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14) | 2026-12-23 | Fix: messages, acknowledgements and API requests that arrive faster than JetStream handles them wait, up to nats-server's limits, instead of being dropped without a word. Nothing else changes from 1.0.13. | `vkuttyp/nats-ceesafe:1.0.14` |
 | [1.0.13](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13) | 2026-12-23 | Fix: an acknowledged message on an `interest` or `workqueue` stream of several replicas goes from every replica, and a new Raft leader leads only once its log is applied. Nothing else changes from 1.0.12. | `vkuttyp/nats-ceesafe:1.0.13` |
@@ -38,7 +38,7 @@ it was built with, and how it was checked.
 
 ## 1.1.0: new features {#_1-1-0-new-features}
 
-1.1.0 opens a 1.0.14 server's store as it is, and runs in one cluster with 1.0.14 servers. From an older 1.0.x, upgrade to 1.0.14 first. Upgrade a cluster one server at a time, and wait until its streams are current before the next. Both were tested, and so was going back to 1.0.14. Before you go back, remove settings and stream or consumer features that are new in 1.1.0; that was not tested.
+1.1.0 opens the store of a 1.0.14 or 1.0.15 server as it is, and runs in one cluster with them. From an older 1.0.x, upgrade to 1.0.15 first. Upgrade a cluster one server at a time, and wait until its streams are current before the next. Both were tested, and so was going back. Before you go back, remove settings and stream or consumer features that are new in 1.1.0; that was not tested.
 
 Check your file first with `nats-ceesafe -t -c <file>`, using the 1.1.0 binary. These changes can affect a server that ran well with 1.0.x:
 

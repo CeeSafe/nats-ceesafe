@@ -7329,7 +7329,7 @@ RELEASE.md's gates, on both platforms unless a line says otherwise:
 | Upgrade from 1.0.14, a cluster under load | each server replaced in turn, back, and again: 0 of about 82,700 acknowledged messages missing |
 | Configuration | 2,532 files with every block setting: 70 settings newly taken; 26 values that 1.0.14 took and 1.1.0 refuses, as nats-server does |
 | Soak, 24 hours (Linux) | before steps 116 to 120: two clusters of three, 100 messages a second to R3 streams: 149 kills with a nats-server as the third, 144 with nats-ceesafe alone; about 850,000 messages and keys checked at the end of each, and a sample of 9,300 after each of five leader changes: 0 failures. Memory stayed at about 1.4 GB a server from hour 5, when the streams had reached their limits |
-| Performance | PENDING |
+| Performance (`perf110.sh`, `r3lead.sh`) | core NATS as 1.0.14 or slightly faster; JetStream publishes 5 to 11% slower: file 142,000 a second (1.0.14 156,000, nats-server 160,000), memory 200,000 (212,000; 267,000), R3 76,000 with the client's server leading the stream (82,000; 107,000) and 59,000 with another (66,000; 98,000). Steps 116 to 120 cost 3 to 6% of it, spread over many functions (`memprof.sh`). Accepted for 1.1.0 |
 
 The gates ran again on 2026-12-25 after steps 116 to 120, but for the fuzzing and the soak. In one kvcheck run of eight on macOS (R1,
 `ns,ns,cs`) the first publish to a store just made got "no responders". It is a race that nats-server has too: `createpub.py` makes
