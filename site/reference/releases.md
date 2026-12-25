@@ -55,6 +55,10 @@ Check your file first with `nats-ceesafe -t -c <file>`, using the 1.1.0 binary. 
 - **A listener on `0.0.0.0` accepts IPv6 connections too.** Check firewalls that cover IPv4 only.
 - **`--routes` and `--cluster` replace the file's settings.** 1.0.x added `--routes` to the file's routes. With `--cluster`, the user and password in its URL replace the cluster's `authorization`: **if the URL has none, other servers can connect as routes without a password**, as with nats-server. 1.0.14 kept the file's. Put the user and password in the URL, or leave `--cluster` out.
 - **In operator mode**, there is no system account unless the configuration or the operator's JWT names one, and a user signed by the account's own key is refused when the operator requires signing keys.
+- **In a cluster, `/healthz` answers 503 while JetStream has no meta leader.** 1.0.x answered 200. A load balancer or Kubernetes probe that uses `/healthz` takes such a server out, or restarts it: for a liveness probe, use `/healthz?js-server-only=true`.
+- **Permissions are stricter.** A subscription wider than the user's `allow` list, such as `foo.>` with `allow: "foo.*"`, is refused. 1.0.x and nats-server up to 2.15 accept it. One wider than a `deny` entry is now let in, without the denied subjects.
+- **Leaf nodes whose cluster name has white space are refused**, as nats-server refuses them.
+- **Streams store what their account imports.** If an account imports a stream whose subjects one of its own JetStream streams has, those messages are now stored there, as with nats-server. 1.0.x left them out.
 - **A second `CONNECT` on a connection logs in again** and drops the subscriptions made before it. Client libraries send one.
 - **TLS error reasons** in the log are ceetls's words, not OpenSSL's.
 
