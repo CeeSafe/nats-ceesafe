@@ -1,0 +1,566 @@
+// The health check (monitor.go's healthz) for /healthz and the system account's HEALTHZ requests: whether clients are
+// accepted, the leaf node remotes are connected, JetStream runs and knows its meta leader, and whether an account, a
+// stream or a consumer asked for is on this server. Not checked, unlike nats-server's: whether each stream and consumer
+// was read back at the start and is current with its leader.
+
+import json.JsonValue;
+
+/// HealthzOptions.
+public struct HealthAsk {
+    public enabled: bool;
+    public enabledOnly: bool;
+    public serverOnly: bool;
+    public metaOnly: bool;
+    public leafRemotes: bool;
+    public details: bool;
+    public account: String;
+    public stream: String;
+    public consumer: String;
+}
+
+/// HealthStatus before it is written: what is wrong (nothing when healthy), as `details` list it or, without them, as
+/// its first error under `status`.
+public struct HealthSaid {
+    public code: u64;
+    public status: String;
+    public kind: String;
+    public errors: Vector<String>;
+    /// What the errors are about, for the details: the account, stream and consumer (empty: none).
+    public account: String;
+    public stream: String;
+    public consumer: String;
+}
+
+/// Where a health check that asked JetStream's task goes: /healthz's answer, or a HEALTHZ request's reply and whether
+/// that goes straight to the asker (not through an import).
+enum HealthTo {
+    Http(Channel<HealthSaid>),
+    Server(Vector<u8>, bool),
+}
+
+/// A health check waiting for JetStream's task (Router.healthWaiting).
+struct HealthWait {
+    token: u64;
+    ask: HealthAsk;
+    to: HealthTo;
+}
+
+/// JsWork.interest for a health check's account (`subject`), stream (`hdr`) and consumer (`info`): the token in `reply`.
+const JS_HEALTH: i8 = -7;
+
+/// What JetStream's task answers: the first of the three it does not have here, or that it has them all.
+const HEALTH_NO_ACCOUNT: u8 = 0;
+const HEALTH_NO_STREAM: u8 = 1;
+const HEALTH_NO_CONSUMER: u8 = 2;
+const HEALTH_FOUND: u8 = 3;
+
+public fn healthOk() -> HealthSaid => HealthSaid {
+    code: 200,
+    status: copyText("ok"),
+    kind: String.create(),
+    errors: Vector<String>.create(),
+    account: String.create(),
+    stream: String.create(),
+    consumer: String.create(),
+};
+
+fn healthBad(code: u64, status: StringView, kind: StringView, error: String) -> HealthSaid {
+    var said = healthOk();
+    said.code = code;
+    said.status = copyText(status);
+    said.kind = copyText(kind);
+    let _ = said.errors.push(error);
+    return said;
+}
+
+/// HandleHealthz's parameters, in its order; an error is the 400's text.
+public fn healthQuery(query: StringView) -> Result<HealthAsk, String> {
+    let names =
+        ["js-enabled", "js-enabled-only", "js-server-only", "js-meta-only", "leaf-remotes-connected", "details"];
+    var on = [false; 6];
+    for (i in 0..names.length) {
+        on[i] = queryBool(query, names[i]) ?? {
+            let text = queryValue(query, names[i]) ?? String.create();
+            return Err(decodeError("boolean", names[i], "ParseBool", text.view()));
+        };
+    }
+    return Ok(HealthAsk {
+        enabled: on[0],
+        enabledOnly: on[1],
+        serverOnly: on[2],
+        metaOnly: on[3],
+        leafRemotes: on[4],
+        details: on[5],
+        account: queryValue(query, "account") ?? String.create(),
+        stream: queryValue(query, "stream") ?? String.create(),
+        consumer: queryValue(query, "consumer") ?? String.create(),
+    });
+}
+
+/// HealthzEventOptions: the same from a system request's JSON.
+fn healthOptionsOf(options: (borrow JsonValue)?) -> HealthAsk {
+    var ask = HealthAsk {
+        enabled: false,
+        enabledOnly: false,
+        serverOnly: false,
+        metaOnly: false,
+        leafRemotes: false,
+        details: false,
+        account: String.create(),
+        stream: String.create(),
+        consumer: String.create(),
+    };
+    match (options) {
+        Some(o) => {
+            ask.enabled = jsonFlag(o, "js-enabled");
+            ask.enabledOnly = jsonFlag(o, "js-enabled-only");
+            ask.serverOnly = jsonFlag(o, "js-server-only");
+            ask.metaOnly = jsonFlag(o, "js-meta-only");
+            ask.leafRemotes = jsonFlag(o, "leaf-remotes-connected");
+            ask.details = jsonFlag(o, "details");
+            match (o.get("account")) {
+                Some(v) => { ask.account = copyText(v.asStr() ?? ""); }
+                null => {}
+            }
+            match (o.get("stream")) {
+                Some(v) => { ask.stream = copyText(v.asStr() ?? ""); }
+                null => {}
+            }
+            match (o.get("consumer")) {
+                Some(v) => { ask.consumer = copyText(v.asStr() ?? ""); }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return ask;
+}
+
+/// A stream asked for without its account, or a consumer without its stream.
+public fn healthMisasked(ask: borrow HealthAsk) -> HealthSaid? {
+    if (ask.account.view().length() == 0 && ask.stream.view().length() > 0) {
+        return healthBad(
+            400,
+            "error",
+            "BAD_REQUEST",
+            copyText("\"account\" must not be empty when checking stream health"),
+        );
+    }
+    if (ask.stream.view().length() == 0 && ask.consumer.view().length() > 0) {
+        return healthBad(
+            400,
+            "error",
+            "BAD_REQUEST",
+            copyText("\"stream\" must not be empty when checking consumer health"),
+        );
+    }
+    return null;
+}
+
+/// The listeners that wait for JetStream, in readyForConnections' order.
+fn healthStarting(leafnode: bool, websocket: bool, mqtt: bool) -> HealthSaid {
+    var why = copyText("failed to be ready for connections after 1ms: server");
+    if (leafnode) {
+        let _ = why.append(", leafnode");
+    }
+    if (websocket) {
+        let _ = why.append(", websocket");
+    }
+    if (mqtt) {
+        let _ = why.append(", mqtt");
+    }
+    return healthBad(500, "error", "CONNECTION", why);
+}
+
+fn healthNoJetStream() -> HealthSaid =>
+    healthBad(503, "unavailable", "JETSTREAM", copyText("JetStream not enabled"));
+
+/// /healthz as far as the monitoring port's own information answers it; null when the router has to be asked.
+public fn healthNow(info: borrow MonitorInfo, ask: borrow HealthAsk) -> HealthSaid? {
+    match (healthMisasked(ask)) {
+        Some(said) => { return said; }
+        null => {}
+    }
+    if (info.accepting.get().load() == 0) {
+        return healthStarting(info.leafnodes.port > 0, info.wsPort > 0, info.mqttPort > 0);
+    }
+    if (ask.leafRemotes && info.leafnodes.remotes.length > 0) {
+        return null;
+    }
+    if (ask.serverOnly) {
+        return healthOk();
+    }
+    if (info.jsDown.get().load() != 0) {
+        return healthNoJetStream();
+    }
+    let alone = info.cluster.port == 0 && info.gateway.port == 0;
+    if (ask.enabledOnly || ask.enabled || (alone && ask.account.view().length() == 0)) {
+        return healthOk();
+    }
+    return null;
+}
+
+/// HealthStatus as JSON: with status_code for a system request, as HTTP has its own.
+public fn healthJson(said: borrow HealthSaid, details: bool, withCode: bool) -> Result<Vector<u8>, AllocError> {
+    var b = Vector<u8>.create();
+    let failed = said.errors.length > 0;
+    b.extend("{\"status\":".bytes())?;
+    jsonText(mut b, (if (details && failed) "error" else said.status.view()).bytes())?;
+    if (withCode) {
+        b.extend(",\"status_code\":".bytes())?;
+        jsonNumber(mut b, said.code)?;
+    }
+    if (failed && !details) {
+        b.extend(",\"error\":".bytes())?;
+        jsonText(mut b, said.errors[0].view().bytes())?;
+    }
+    if (failed && details) {
+        b.extend(",\"errors\":[".bytes())?;
+        for (i in 0..said.errors.length) {
+            b.extend((if (i > 0) ",{\"type\":" else "{\"type\":").bytes())?;
+            jsonText(mut b, said.kind.view().bytes())?;
+            if (said.account.view().length() > 0) {
+                b.extend(",\"account\":".bytes())?;
+                jsonText(mut b, said.account.view().bytes())?;
+            }
+            if (said.stream.view().length() > 0) {
+                b.extend(",\"stream\":".bytes())?;
+                jsonText(mut b, said.stream.view().bytes())?;
+            }
+            if (said.consumer.view().length() > 0) {
+                b.extend(",\"consumer\":".bytes())?;
+                jsonText(mut b, said.consumer.view().bytes())?;
+            }
+            b.extend(",\"error\":".bytes())?;
+            jsonText(mut b, said.errors[i].view().bytes())?;
+            b.push(125u8)?;
+        }
+        b.push(93u8)?;
+    }
+    b.push(125u8)?;
+    return Ok(b);
+}
+
+/// /healthz's answer.
+public fn healthResponse(said: borrow HealthSaid, details: bool) -> Result<Vector<u8>, AllocError> {
+    let body = healthJson(said, details, false)?;
+    let line = if (said.code == 200) "200 OK" else if (said.code == 400) "400 Bad Request"
+        else if (said.code == 404) "404 Not Found" else if (said.code == 500) "500 Internal Server Error"
+        else "503 Service Unavailable";
+    return response(line, "application/json", body.view());
+}
+
+/// The lines HandleHealthz logs: the deprecated js-enabled, and a check that failed.
+public fn healthLines(ask: borrow HealthAsk, said: borrow HealthSaid) -> String {
+    var lines = String.create();
+    if (ask.enabled) {
+        let _ = lines.append("[WRN] Healthcheck: js-enabled deprecated, use js-enabled-only instead\n");
+    }
+    if (said.errors.length > 0) {
+        let _ = lines.append("[WRN] Healthcheck failed: ");
+        if (ask.details) {
+            let _ = lines.appendNumber(said.errors.length as u64);
+            let _ = lines.append(" errors\n");
+        } else {
+            let _ = lines.append(q(said.errors[0].view()).view());
+            let _ = lines.append("\n");
+        }
+    }
+    return lines;
+}
+
+/// What is said of an account, stream or consumer asked for that is not here.
+fn healthMissing(ask: borrow HealthAsk, found: u8) -> HealthSaid {
+    if (found == HEALTH_FOUND) {
+        return healthOk();
+    }
+    var why = copyText("JetStream ");
+    let account = q(ask.account.view());
+    if (found == HEALTH_NO_ACCOUNT) {
+        let _ = why.append("account ");
+        let _ = why.append(account.view());
+        let _ = why.append(" not found");
+        var said = healthBad(404, "unavailable", "ACCOUNT", why);
+        said.account = copyText(ask.account.view());
+        return said;
+    }
+    if (found == HEALTH_NO_CONSUMER) {
+        let _ = why.append("consumer ");
+        let _ = why.append(q(ask.consumer.view()).view());
+        let _ = why.append(" not found for ");
+    }
+    let _ = why.append("stream ");
+    let _ = why.append(q(ask.stream.view()).view());
+    let _ = why.append(if (found == HEALTH_NO_STREAM) " not found on account " else " on account ");
+    let _ = why.append(account.view());
+    var said = healthBad(404, "unavailable", if (found == HEALTH_NO_STREAM) "STREAM" else "CONSUMER", why);
+    said.account = copyText(ask.account.view());
+    said.stream = copyText(ask.stream.view());
+    if (found == HEALTH_NO_CONSUMER) {
+        said.consumer = copyText(ask.consumer.view());
+    }
+    return said;
+}
+
+/// disconnectedLeafRemotes' text for a remote that is not connected: its account, and its URLs without passwords.
+public fn leafRemoteDown(remote: borrow LeafRemote) -> String {
+    var s = copyText("leafnode remote for account ");
+    let _ = s.append(q(if (remote.account.view().length() > 0) remote.account.view() else "$G").view());
+    let _ = s.append(" (urls=[");
+    for (u in 0..remote.urls.length) {
+        if (u > 0) {
+            let _ = s.append(" ");
+        }
+        let _ = s.append(q(redactedUrl(remote.urls[u].view()).view()).view());
+    }
+    let _ = s.append("]) is not connected");
+    return s;
+}
+
+impl Router {
+    /// The leaf node remotes, for the health check.
+    public fn setLeafRemotes(borrow mut this, remotes: borrow Vector<LeafRemote>) -> Result<void, AllocError> {
+        for (i in 0..remotes.length) {
+            this.leafDown.push(leafRemoteDown(borrow remotes[i]))?;
+        }
+        return Ok();
+    }
+
+    /// JetStream is clustered: the health check wants a meta leader.
+    public fn hasMetaGroup(borrow mut this) {
+        this.jsMetaGroup = true;
+    }
+
+    /// disconnectedLeafRemotes: the texts of the remotes without a connection, sorted.
+    fn leafsDown(borrow this) -> Result<Vector<String>, AllocError> {
+        var out = Vector<String>.create();
+        for (r in 0..this.leafDown.length) {
+            var up = false;
+            for (i in 0..this.leafs.length) {
+                match (this.conns.get(borrow this.leafs[i])) {
+                    Some(c) => {
+                        match (borrow c.leafAbout) {
+                            Some(a) => { up = up || a.remote == truncate<i64>(r); }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            if (!up) {
+                out.push(copyText(this.leafDown[r].view()))?;
+                var j = out.length - 1;
+                while (j > 0 && out[j].view().compare(out[j - 1].view()) < 0) {
+                    out.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    /// The health check from readyForConnections on, or null when JetStream's task has to look for the account.
+    fn healthHere(borrow this, ask: borrow HealthAsk) -> Result<HealthSaid?, AllocError> {
+        if (ask.leafRemotes) {
+            let down = this.leafsDown()?;
+            if (down.length > 0) {
+                var said = healthOk();
+                said.code = 503;
+                said.status = copyText("unavailable");
+                said.kind = copyText("CONNECTION");
+                said.errors = down;
+                return Ok(Some(said));
+            }
+        }
+        if (ask.serverOnly) {
+            return Ok(Some(healthOk()));
+        }
+        if (this.jsGone) {
+            return Ok(Some(healthNoJetStream()));
+        }
+        if (this.jsWork.isNull() || ask.enabledOnly || ask.enabled) {
+            return Ok(Some(healthOk()));
+        }
+        if (this.jsMetaGroup) {
+            let led = match (borrow this.jsReport) {
+                Some(r) => match (borrow r.meta) {
+                    Some(g) => g.leader.length > 0,
+                    null => false,
+                },
+                null => false,
+            };
+            if (!led) {
+                return Ok(Some(healthBad(
+                    503,
+                    "unavailable",
+                    "JETSTREAM",
+                    copyText("JetStream has not established contact with a meta leader"),
+                )));
+            }
+            if (ask.metaOnly) {
+                return Ok(Some(healthOk()));
+            }
+        }
+        if (ask.account.view().length() == 0) {
+            return Ok(Some(healthOk()));
+        }
+        return Ok(null);
+    }
+
+    /// A health check, answered at once or when JetStream's task has looked for what it names.
+    fn healthRequest(borrow mut this, ask: HealthAsk, to: HealthTo) -> Result<void, RouterError> {
+        match (this.healthHere(borrow ask)) {
+            Ok(Some(said)) => { return this.healthDeliver(borrow ask, to, said); }
+            Ok(null) => {}
+            Err(_) => { return Err(RouterError.NoMemory); }
+        }
+        let token = this.jszNext;
+        this.jszNext += 1;
+        var reply = String.create();
+        if (reply.appendNumber(token).isErr()) {
+            return Err(RouterError.NoMemory);
+        }
+        let work = JsWork {
+            api: false,
+            interest: JS_HEALTH,
+            account: 0,
+            subject: copyBytesOf(ask.account.view().bytes()),
+            reply: copyBytesOf(reply.view().bytes()),
+            hdr: copyBytesOf(ask.stream.view().bytes()),
+            body: Vector<u8>.create(),
+            via: Vector<u8>.create(),
+            info: copyBytesOf(ask.consumer.view().bytes()),
+            path: 0,
+            tiers: Vector<JsTier>.create(),
+            trace: 0,
+            traceOnly: false,
+            noListener: false,
+            pending: null,
+        };
+        if (!this.healthWaiting.push(HealthWait { token: token, ask: ask, to: to }).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsHand(work);
+    }
+
+    /// JetStream's task's answer to a health check.
+    fn healthAnswer(borrow mut this, token: u64, found: u8) -> Result<void, RouterError> {
+        for (i in 0..this.healthWaiting.length) {
+            if (this.healthWaiting[i].token == token) {
+                let wait = this.healthWaiting.remove(i);
+                let said = healthMissing(borrow wait.ask, found);
+                return this.healthDeliver(borrow wait.ask, wait.to, said);
+            }
+        }
+        return Ok();
+    }
+
+    /// JetStream stopped: the checks that wait for its task are told so.
+    fn healthStopped(borrow mut this) -> Result<void, RouterError> {
+        while (this.healthWaiting.length > 0) {
+            let wait = this.healthWaiting.remove(0);
+            this.healthDeliver(borrow wait.ask, wait.to, healthNoJetStream())?;
+        }
+        return Ok();
+    }
+
+    fn healthDeliver(
+        borrow mut this,
+        ask: borrow HealthAsk,
+        to: HealthTo,
+        said: HealthSaid,
+    ) -> Result<void, RouterError> {
+        match (to) {
+            HealthTo.Http(answer) => { let _ = answer.trySend(said); }
+            HealthTo.Server(reply, direct) => {
+                let data = match (healthJson(borrow said, ask.details, true)) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                let body = match (this.wrapped("data", data.view())) {
+                    Ok(b) => b,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                this.jszPublish(reply.view(), direct, body)?;
+            }
+        }
+        return Ok();
+    }
+}
+
+impl JetStream {
+    /// Whether the account, stream and consumer of a health check are on this server. In a cluster: assigned to it. On
+    /// one server nats-server looks in the store's directory, so a stream in memory is not found there.
+    fn jsHealth(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let token: u64 = match ((StringView.fromUtf8(w.reply.view()) ?? "").parseInt<u64>()) {
+            Some(t) => t,
+            null => 0,
+        };
+        let found = if (this.jsClustered) this.jsHealthAssigned(w)? else this.jsHealthStored(w);
+        if (!this.out.push(Cmd.HealthFound(token, found)).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return Ok();
+    }
+
+    fn jsHealthStored(borrow this, w: borrow JsWork) -> u8 {
+        let account = this.jsAccountNamed(w.subject.view()) ?? { return HEALTH_NO_ACCOUNT; };
+        if (account as usize >= this.jsAccounts.length || !this.jsAccounts[account as usize]) {
+            return HEALTH_NO_ACCOUNT;
+        }
+        if (w.hdr.length == 0) {
+            return HEALTH_FOUND;
+        }
+        for (s in 0..this.streams.length) {
+            if (this.streams[s].account == account && this.streams[s].cfg.name.view().bytes() == w.hdr.view() &&
+                !jsMemoryStorage(borrow this.streams[s].cfg)) {
+                return if (w.info.length == 0 || this.consumerIndex(s, w.info.view()).isSome()) HEALTH_FOUND
+                    else HEALTH_NO_CONSUMER;
+            }
+        }
+        return HEALTH_NO_STREAM;
+    }
+
+    fn jsHealthAssigned(borrow this, w: borrow JsWork) -> Result<u8, RouterError> {
+        var known = false;
+        for (i in 0..this.metaStreams.length) {
+            known = known || this.metaStreams[i].account.view() == w.subject.view();
+        }
+        if (!known) {
+            return Ok(HEALTH_NO_ACCOUNT);
+        }
+        if (w.hdr.length == 0) {
+            return Ok(HEALTH_FOUND);
+        }
+        let at = metaStreamAt(borrow this.metaStreams, w.subject.view(), w.hdr.view()) ?? {
+            return Ok(HEALTH_NO_STREAM);
+        };
+        if (!this.jsPeerAmong(this.metaStreams[at].peers())?) {
+            return Ok(HEALTH_NO_STREAM);
+        }
+        if (w.info.length == 0) {
+            return Ok(HEALTH_FOUND);
+        }
+        for (c in 0..this.metaStreams[at].consumers.length) {
+            if (this.metaStreams[at].consumers[c].name.view() == w.info.view() &&
+                this.jsPeerAmong(this.metaStreams[at].consumers[c].peers())?) {
+                return Ok(HEALTH_FOUND);
+            }
+        }
+        return Ok(HEALTH_NO_CONSUMER);
+    }
+
+    fn jsPeerAmong(borrow this, given: Result<Vector<Vector<u8>>, AllocError>) -> Result<bool, RouterError> {
+        let peers = match (given) {
+            Ok(p) => p,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let me = this.jsPeerId();
+        for (p in peers.iter()) {
+            if (p.view() == me.view()) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+}

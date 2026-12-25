@@ -74,7 +74,29 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **The limits on what waits for JetStream** are nats-server's, but nats-server handles streams side by side and API
   requests with several workers, so it reaches them later under the same load.
 
+## Fixes from later versions of nats-server
+
+nats-ceesafe follows a development version of nats-server 2.16.0. It also has these later fixes, so it differs from
+nats-server versions without them:
+
+- **Subscribe permissions.** A subscription wider than what a user may hear (`foo.>` with `allow: ["foo.*"]`) is refused.
+  One wider than a `deny` entry is let in, and the denied subjects are left out of what it receives.
+- **Isolated leaf nodes** (`isolate_leafnode_interest`) receive nothing that another leaf node published.
+- **Leaf node cluster names** with white space, and the cluster name `_`, are refused.
+- **Queue groups in a cluster.** When a queue member leaves while a message is on its way to it, the message goes on to a
+  member on another server.
+- **Consumers.** The delay of a `-NAK` counts from the time it arrives, also with `backoff`. A purge keeps the redeliveries
+  of the messages it leaves. Taking the filter away from one of several work-queue consumers is refused (10099).
+  Creating the same ephemeral consumer again under its name, with the `create` action, is not an error.
+- **Auth callout.** The signer of an encrypted answer is checked too. A user JWT that is not valid is refused at once.
+- **`-t`** creates no resolver directory and stores no `resolver_preload` accounts.
+- **Several operators** may name the same system account, and each of them may delete accounts. If they name different
+  ones, the server does not start: `system_account in operator JWTs must be identical`.
+
 ## Logging
+
+- **Control characters** in names that clients and other servers give are escaped in log lines (`\n`), so that nobody
+  can write a log line of their own.
 
 - **Refused clients are logged as nats-server logs them**: `authentication error - User "bob"` for a failed login,
   `Publish Violation - Subject "orders.secret"` and `Subscription Violation - Subject "...", SID 1` for a permissions
@@ -84,8 +106,9 @@ afresh at each start, and `xkey` the server's curve key, as on nats-server.
 - **The JetStream cluster's health check** at start says only `JetStream has not established contact with a meta
   leader`. A restarted server that already knows its leader by then writes nothing there, where nats-server goes on
   to check its streams and consumers (`JetStream stream '...' is not current`).
-- **`/healthz` checks less than nats-server's**: that clients are accepted and that JetStream runs, not whether the
-  cluster has a meta leader or whether streams and consumers are current.
+- **`/healthz` checks less than nats-server's**: that clients are accepted, that JetStream runs and has a meta leader,
+  that leaf node remotes are connected and that a named account, stream or consumer is here, but not whether every
+  stream was read back at the start, or whether streams and consumers are current with their leaders.
 - **"error opening file"** for a log file that cannot be opened has no date in front, nor do syslog's fatal errors
   (`error connecting to syslog: ...`, `error invalid network type: ...`).
 - **Traced output.** `->>` lines are written by a relay task and can sit a line or two away, relative to the `<<-`

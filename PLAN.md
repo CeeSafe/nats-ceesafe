@@ -7221,6 +7221,85 @@ differing. For what the change touches, against nats-server: tracing (`msgtrace.
 `mappings.py` 17, `denysub.py` 35, `varzreload.py` 19, `ackretain.py`, and step 114's floods and clusters: 0 differing.
 `sysreqctl.py` differs as before this step: that nats-server's INFO has a `git_commit`.
 
+### After 1.0, step 116: a consumer's checks, and `/healthz`'s parameters (2026-12-25)
+
+A search for what is left against `4d45963` found three checks of a consumer's configuration that this server left out, and more
+beside them:
+
+- **Refused as nats-server refuses them:** 10153 (an inactive threshold above the server's limit), 10095, 10108, 10132 and 10135.
+  Consumers that an older version accepted are kept over an upgrade.
+- **`/healthz` and `$SYS.REQ.SERVER.*.HEALTHZ`** take `js-enabled-only`, `js-server-only`, `js-meta-only`, `account`, `stream`,
+  `consumer` and `details`, and answer 404 and 503 as nats-server does (`health.cee`). **In a cluster without a meta leader
+  `/healthz` now answers 503**, where it answered 200. What it does not do yet: R3.7.
+
+`healthparams.py`: 585 cases in a cluster, 0 differing. `consumerchecks.py`: 213 cases, 0 differing.
+
+### After 1.0, step 117: nats-server's commits since the pin, and its advisories (2026-12-25, ROADMAP.md R7.1)
+
+Read: the 205 commits of `4d45963..164418744` and the 30 advisories published since 2026-09-01. Most commits are tests, CI,
+dependencies and releases. The others, by what they mean here (first the area, then the commits):
+
+| | applies | faster only | waits for something not supported here |
+|---|---|---|---|
+| Routes, leaf nodes, gateways | `40e1db89b` `c72706016` `be12462d5` `cbea9a159` `52aafab52` `b21ad241c` | `b3390ef94` `9e7d031c7` `7c237eb0e` `4a1d9a82e` `bfffcc8ba` `7c96e2168` | `d1092aa03` `fc4fe38c9` `e7eb9e64c` |
+| JetStream and Raft | `3663b6b55` `09192f93d` `0aefde134` `30c8ee3ec` `24b64feca` `0ad52e1f5` `1829a6b7d` `3d5c24fb7` `f9fc00c88` `fec259bfd` `d672918c8` `66b81d87a` `e41b1118d` `4586b5476` `0fee07f9f` `5aa7fa4ef` `70f23706e` `db1a59601` | `77fdfca94` `77e919d61` `fc093c090` `674356a09` `18d7d1c76` `8e09df6c4` `dfa654563` | `6175cbaba` `a3f2120aa` `053ba5e0f` (message schedules) |
+| Accounts and logins | `538537448` `83c4e4110` `49777e3bd` `5779f53ed` `e0888c0d4` `33c953cf0` `54a16494c` `4ac7748c7` `223bb853f` `dbd73bd3b` `140f68511` | `0a9c84f47` | `e4b398436` `c0850727a` (post-quantum keys, R7.4) `5255d2b61` `d438580c9` `1bd5cea1b` `09828bdef` `79d889626` `1987f17fa` `5117a0ba4` `f792da531` `14e8294e4` `84ee26564` `4e8bc9622` `c66905461` `a4eeaa9e6` |
+
+These do not apply, since the fault is not in this server: `e0b8409dd` `893d4578e` `b7423c08f` `fe4df977b` `f6654b628` `941347097`
+`cfa472d31` `2829f94bf` `d568002fe` `b15e29e83` `646d848e9` `c9092a7d9` `b8746b10e` `2f74b65a2` `6c48cade1` `0ec3ef3a0` `5688336fe`
+`deb5959ce` `6ffafd319` `c5ca79acc`, and the rest of the accounts' commits.
+
+**Advisories:** GHSA-h9r4 applies (step 118). GHSA-mf72 (`pinned_certs`), GHSA-8xmc and GHSA-65q4 (OCSP) wait with options that are
+refused here. The other 26 do not apply.
+
+### After 1.0, step 118: security faults, and one that lost a stream (2026-12-25)
+
+Found with step 117, each shown on `main` and on **the released 1.0.14**:
+
+- **A leaf node's login could stop the server.** A subject that is not valid (`a..b`, `a.>.b`, `.a`) in a leaf user's JWT permissions
+  or, without any JWT, in the `deny_pub` of a leaf's CONNECT ended the router with `out of memory`. Any leaf login was enough, and
+  none where the leaf node port has no authentication. An account's `default_permissions` with `a.>.b` did the same. nats-server
+  survives all of these. Now such a user's login is refused with the jwt library's text, and an entry that is no subject is left out of a
+  list without taking the others with it. `badperms.py`: 1.0.14 stops in 25 of 117 cases, now in none.
+- **A leaf's cluster name was written into the routes' protocol as it came**, so a name with line ends wrote lines of its own there.
+  Names with white space and the name `_` are refused, on both sides of the connection (`52aafab52`).
+- **A message refused to a leaf node left its origin behind**, and later messages published here did not reach that leaf's cluster.
+- **A stream or a consumer deleted and made again was lost** when the servers of a cluster were killed and started: the log's old
+  removal, read again, removed the new one with its messages. It takes a stream of one replica. A removal is now ignored when what it
+  finds was made after it (`3663b6b55`). `recreated.py`: 1.0.14 has 0 of 7 messages after the restart, nats-server and this server 7.
+
+### After 1.0, step 119: nats-server's other fixes since the pin (2026-12-25, ROADMAP.md R7.2)
+
+nats-server at the pin has most of these faults too, so here this server follows its `main`:
+
+- **Permissions:** `SUB foo.>` no longer passes `allow: ["foo.*"]`, and with `deny: ["foo.*"]` it is let in and filtered (`0aefde134`).
+- **Links:** a queue message whose member has left goes on to another server's member, marked `-` or `/` for servers of route protocol
+  4 (`b21ad241c`); an isolated leaf node hears no other leaf node (`be12462d5`); `leafnode_urls: []` with `no_advertise`, without which
+  a leaf of nats-server before 2.15 does not connect (`40e1db89b`); a route's late write counts once (`cbea9a159`).
+- **Consumers:** `last_per_subject` passes over messages that are gone; a NAK counts from now, with `backoff` too; many NAKs no longer
+  put off redeliveries; a purge keeps the redeliveries of what stays; a filter taken away beside another consumer of a work queue is
+  refused (10099); making the same consumer twice is no error; a delivery that reached nobody is made again; stale pending
+  messages go from every replica.
+- **Streams and Raft:** a purge with `keep` is replayed after a crash; a restore is not called stalled while it stores; a term
+  older than the snapshot's is raised; the `$JSC.R` reply names this server's domain.
+- **Logins:** an encrypted auth callout answer's signer is checked, and a signing key with a role does not sign answers (`83c4e4110`); a
+  JWT that fails is refused at once, where a callout is configured too (`49777e3bd`); any operator's key deletes accounts, and operators may
+  share a system account but not name different ones (`538537448`); `-t` writes nothing into the resolver's directory (`5779f53ed`); control characters in
+  names that clients give are escaped in log lines.
+
+Left out: `c72706016`, `33c953cf0`'s quotes around every name, `dbd73bd3b` and `140f68511` change only texts, and come when the pin
+moves (R7.5). An operator's expiry (`54a16494c`, `4ac7748c7`, `223bb853f`) is R7.6.
+
+`upstream1.py` and `upstream2.py` run each case on the pin, on nats-server's `main` and here. All but one are as on `main`: a push
+consumer with `ack_policy: none` whose subscriber leaves in the write that publishes loses that message here each time; on
+nats-server it depends on which of its tasks is first.
+
+### After 1.0, step 120: streams take what their account imports (2026-12-25)
+
+A stream whose subjects are those of its account's stream import stored nothing of what came over the import, without a word;
+nats-server gives JetStream's own subscriptions the shadows a client's have. Now so does this server, over a reload of the imports
+too. In every 1.0.x. `impstream.py`: 15 cases (prefixes, mappings, narrower and wider subjects, clusters, reloads), 0 differing.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

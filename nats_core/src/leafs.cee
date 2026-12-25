@@ -495,7 +495,7 @@ public fn leafJsRules(
         if (system) {
             var from = String.create();
             from.append("System account connected from ")?;
-            from.append(remoteServer)?;
+            appendPrintable(mut from, remoteServer);
             r.notices.push(from)?;
             r.notices.push(copyTextOk("JetStream not extended, domains differ")?)?;
             for (d in all) {
@@ -524,7 +524,7 @@ public fn leafJsRules(
         jsonText(mut q, remote.bytes())?;
         r.systemNotice.append(StringView.fromUtf8(q.view()) ?? "")?;
         r.systemNotice.append(" as System Account connected from server ")?;
-        r.systemNotice.append(remoteServer)?;
+        appendPrintable(mut r.systemNotice, remoteServer);
     } else {
         for (d in client) {
             r.both.push(copyTextOk(d)?)?;
@@ -755,6 +755,9 @@ fn leafInfoJson(
             jsonText(mut out, routed[i].view().bytes())?;
         }
         out.push(93u8)?;
+    } else {
+        // Leaf nodes of nats-server before 2.15 take an INFO without the list for another port's, and leave.
+        out.extend(",\"leafnode_urls\":[]".bytes())?;
     }
     out.extend("} \r\n".bytes())?; // generateInfoJSON: "INFO %s \r\n"
     return Ok(out);
@@ -1544,6 +1547,24 @@ async fn leafAuthTimedOut(
     await leafDebug(borrow shared.logger, address, tag, id, "Authentication Timeout");
 }
 
+/// Why a leaf node connection may not name its cluster `name`: it goes, as it is, into the lines sent to routes (LS+,
+/// LMSG), so what ends or splits a line must not be in it; `_` stands for a leaf without a cluster.
+fn leafClusterRefusal(name: Slice<u8>) -> StringView? {
+    for (i in 0..name.length) {
+        if (name[i] == 32u8 || name[i] == 9u8 || name[i] == 13u8 || name[i] == 10u8) {
+            return Some("cluster name cannot contain spaces");
+        }
+    }
+    return if (name == "_".bytes()) Some("cluster name is reserved") else null;
+}
+
+async fn refuseLeafCluster(wire: borrow mut RouteWire, level: u64, why: StringView) {
+    var line = copyText("-ERR '");
+    let _ = line.append(why);
+    let _ = line.append("'\r\n");
+    let _ = await routeSend(wire, level, line.view().bytes());
+}
+
 /// saveClosedClient for an accepted leaf that did not get in: the router never had it.
 async fn leafNotIn(
     address: borrow Result<SocketAddress, IoError>,
@@ -2074,14 +2095,32 @@ async fn leafAcceptedBody(
     }
     // The leaf's cluster (remoteCluster): interest and messages from it are not sent back into it.
     var leafCluster = Vector<u8>.create();
+    var leafUser = String.create();
     match (Json.parse(connect.view())) {
         Ok(doc) => {
             match (doc.get("cluster")) {
                 Some(v) => { let _ = leafCluster.extend((v.asStr() ?? "").bytes()); }
                 null => {}
             }
+            leafUser = leafField(borrow doc, "user");
         }
         Err(_) => {}
+    }
+    match (leafClusterRefusal(leafCluster.view())) {
+        Some(why) => {
+            var line = copyText(why);
+            let _ = line.append(" - Account:");
+            let _ = line.append(accountName.view());
+            if (leafUser.view().length() > 0) {
+                let _ = line.append(" - user:");
+                appendPrintable(mut line, leafUser.view());
+            }
+            await linkLine(borrow shared.get().logger, "[ERR] ", borrow address, tag, id, line.view());
+            await refuseLeafCluster(mut wire, level, why);
+            end.reason = copyText(closedText(CLOSED_PROTOCOL));
+            return Ok();
+        }
+        null => {}
     }
     let isolated = shared.get().leafnodes.isolate || match (Json.parse(connect.view())) {
         Ok(doc) => jsonFlag(borrow doc, "isolate"),
@@ -2226,6 +2265,7 @@ async fn leafAcceptedBody(
             compression: settled,
             websocket: false,
             proto: leafProto,
+            remote: -1,
             login: leafLoginAs(connectText.view(), borrow grant),
         },
         startNs,
@@ -3423,6 +3463,22 @@ async fn leafSolicitedBody(
         Some(v) => { let _ = hubCluster.extend((v.asStr() ?? "").bytes()); }
         null => {}
     }
+    match (leafClusterRefusal(hubCluster.view())) {
+        Some(why) => {
+            await linkLine(
+                borrow shared.get().logger,
+                "[ERR] ",
+                borrow address,
+                if (overWs) "lid_ws" else "lid",
+                id,
+                why,
+            );
+            await refuseLeafCluster(mut wire, level, why);
+            end.reason = copyText(closedText(CLOSED_PROTOCOL));
+            return Ok(reconnect);
+        }
+        null => {}
+    }
     let nonce = match (hubInfo.get("nonce")) {
         Some(v) => copyText(v.asStr() ?? ""),
         null => String.create(),
@@ -3556,6 +3612,7 @@ async fn leafSolicitedBody(
             Some(x) => x.asI64() ?? 0,
             null => 0,
         },
+        remote: truncate<i64>(index),
         login: null,
     };
     let link = LeafLink {

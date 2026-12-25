@@ -217,29 +217,26 @@ public fn setUpOperator(options: borrow mut ServerOptions) -> Result<void, ConfE
     if (options.trustedKeys.length > 0) {
         return Err(opError("conflicting options for 'TrustedKeys' and 'TrustedOperators'", ""));
     }
-    // The system account: with one operator, its JWT's when the config names none (opts.go). Then
-    // validateTrustedOperators: a named one must be an operator's when any operator names one; and one there must be
-    // for a directory resolver, whose requests are the system account's.
-    if (operators.length == 1 && options.systemAccount.view().length() == 0) {
-        let named = operatorText(borrow operators[0], "system_account");
-        if (named.view().length() > 0) {
-            pushed(options.systemAccount.append(named.view()))?;
+    // The system account (opts.go, then validateTrustedOperators): the one the config names, else the one the operators
+    // do. Operators may share it, and must agree on it and with the config.
+    var agreed = String.create();
+    for (i in 0..operators.length) {
+        let named = operatorText(borrow operators[i], "system_account");
+        if (named.view().length() == 0) {
+            continue;
         }
+        if (agreed.view().length() > 0 && agreed.view() != named.view()) {
+            return Err(opError("system_account in operator JWTs must be identical", ""));
+        }
+        agreed = named;
     }
-    if (options.systemAccount.view().length() > 0) {
-        var foundSys = false;
-        var foundNonEmpty = false;
-        for (i in 0..operators.length) {
-            let named = operatorText(borrow operators[i], "system_account");
-            foundNonEmpty = foundNonEmpty || named.view().length() > 0;
-            foundSys = foundSys || named.view() == options.systemAccount.view();
-        }
-        if (foundNonEmpty && !foundSys) {
-            return Err(opError("system_account in config and operator JWT must be identical", ""));
-        }
-    } else if (directory) {
-        // nats-server checks the first operator only, and with several operators and none named it crashes when the
-        // resolver starts; this server refuses them all alike.
+    if (options.systemAccount.view().length() == 0) {
+        pushed(options.systemAccount.append(agreed.view()))?;
+    } else if (agreed.view().length() > 0 && agreed.view() != options.systemAccount.view()) {
+        return Err(opError("system_account in config and operator JWT must be identical", ""));
+    }
+    // One there must be for a directory resolver, whose requests are the system account's.
+    if (options.systemAccount.view().length() == 0 && directory) {
         return Err(opError(
             "using nats based account resolver - the system account needs to be specified in configuration or the operator jwt",
             "",
@@ -610,11 +607,40 @@ public fn saveIfNewer(dir: StringView, key: StringView, text: StringView) -> Res
 /// it, in name order, into storedKeys and storedJwts.
 fn storeDirectory(options: borrow mut ServerOptions) -> Result<void, ConfError> {
     let dir = ownText(options.resolverDir.view());
+    if (options.checkConfig) {
+        return checkDirectory(mut options, dir.view());
+    }
     makeDirectories(dir.view())?;
     for (i in 0..options.preloadKeys.length) {
         let _ = saveIfNewer(dir.view(), options.preloadKeys[i].view(), options.preloadJwts[i].view())?;
     }
     return readDirectory(mut options);
+}
+
+/// storeDirectory when the configuration is only checked: the directory may be a running server's, so nothing is made
+/// or written. The accounts are those stored there and the preloads it does not have.
+fn checkDirectory(options: borrow mut ServerOptions, dir: StringView) -> Result<void, ConfError> {
+    options.storedKeys.clear();
+    options.storedJwts.clear();
+    options.auth.storedKeys.clear();
+    match (File.kind(dir)) {
+        Ok(Some(PathKind.Directory)) => { readDirectory(mut options)?; }
+        Ok(Some(_)) => { return Err(opError("error creating the resolver directory ", dir)); }
+        _ => {}
+    }
+    for (i in 0..options.preloadKeys.length) {
+        var known = false;
+        for (k in 0..options.storedKeys.length) {
+            known = known || options.storedKeys[k].view() == options.preloadKeys[i].view();
+        }
+        if (!known) {
+            let key = ownText(options.preloadKeys[i].view());
+            pushed(options.auth.storedKeys.push(keyText(key.view())?))?;
+            pushed(options.storedKeys.push(key))?;
+            pushed(options.storedJwts.push(ownText(options.preloadJwts[i].view())))?;
+        }
+    }
+    return Ok();
 }
 
 /// The JWT accounts after $G, their links and the system account's imports, from the preloads or the directory's
@@ -1240,6 +1266,14 @@ public fn userTerms(
             }
         }
         null => {
+            match (permissionsIssue(nats)) {
+                Some(why) => {
+                    var e = copyText("User JWT no longer valid: ");
+                    let _ = e.append(why.view());
+                    return Err(e);
+                }
+                null => {}
+            }
             t.permissions = match (jwtPermissions(nats)) {
                 Ok(p) => p,
                 Err(_) => { return Err(copyText("out of memory")); }
@@ -1308,16 +1342,6 @@ public struct Delegation {
     public callout: CalloutConfig;
     public authUser: bool;
 }
-
-/// The callout's view of a login that was refused before the client was bound to its account: the request then goes to
-/// the account the client is in, $G, which answers nothing in operator mode.
-public fn unboundCallout() -> CalloutConfig => CalloutConfig {
-    issuer: copyText("$G"),
-    account: copyText("$G"),
-    authUsers: Vector<String>.create(),
-    xkey: String.create(),
-    allowedAccounts: Vector<String>.create(),
-};
 
 /// The account whose auth callout decides about a user JWT (acc.hasExternalAuth in processClientOrLeafAuthentication):
 /// the one it names, once the JWT is valid, has the proxy it requires, and the account can be looked up. Whether the
@@ -2302,9 +2326,9 @@ fn applyDelete(options: borrow mut ServerOptions, body: StringView) -> ClaimOutc
             var trusted = false;
             match (borrow options.auth.operator) {
                 Some(t) => {
-                    trusted = !t.strict && t.key.view() == g.issuer.view();
-                    for (k in 0..t.signingKeys.length) {
-                        trusted = trusted || t.signingKeys[k].view() == g.issuer.view();
+                    // getOperatorKeys: any of the operators', a strict one's signing keys only.
+                    for (k in 0..t.trusted.length) {
+                        trusted = trusted || t.trusted[k].view() == g.issuer.view();
                     }
                 }
                 null => {}
@@ -2318,6 +2342,10 @@ fn applyDelete(options: borrow mut ServerOptions, body: StringView) -> ClaimOutc
                 failure = ownText("not self signed");
             } else if (!trusted) {
                 failure = ownText("not trusted");
+            } else if (g.notBefore > nowSeconds()) {
+                failure = ownText("delete claim is not yet valid");
+            } else if (g.expires > 0 && nowSeconds() >= g.expires) {
+                failure = ownText("delete claim is expired");
             } else {
                 let list = match (g.claims.get("nats")) {
                     Some(n) => n.get("accounts"),

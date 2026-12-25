@@ -907,6 +907,8 @@ public enum Cmd {
     LeafAbout(u64, Box<LeafzAbout>),
     /// The leaf cluster the route's next interest or message came from (its LS+, LS- or LMSG).
     RouteOrigin(u64, Vector<u8>),
+    /// The route's next message is not for plain subscribers.
+    RouteSkipPlain(u64),
     /// JetStream's: an answer published in an account (no reply), and a stream's subject subscribed or not.
     JsPublish(u32, Vector<u8>, Vector<u8>),
     /// A consumer's delivery or status: account, the subject it is routed by, the reply, the header's length (-1
@@ -976,6 +978,9 @@ public enum Cmd {
     /// Whether an account has as many connections as its limit allows, but for one (account, limit, connection).
     AccountFull(u32, i64, u64, Channel<bool>),
     JszDetail(u64, JszExtra),
+    /// /healthz, when the router has to be asked, and JetStream's task's part of an answer (the check's token).
+    Health(HealthAsk, Channel<HealthSaid>),
+    HealthFound(u64, u8),
     /// A gateway connection is up: outbound (true) or inbound, and the remote gateway's name.
     GatewayUp(u64, bool, Vector<u8>, Vector<u8>, bool, bool, GatewayTraceInfo),
     /// A line for each other server, on its first pool connection (forEachRemote: forwardNewGatewayToLocalCluster,
@@ -1195,6 +1200,8 @@ struct Conn {
     protocol: i64;
     /// A route, gateway or leaf whose proto is MsgTraceProto (3) or up (msgTraceSupport).
     traceable: bool;
+    /// A route whose proto is RouteProtoSkipPlainSubs (4) or up.
+    skipsPlain: bool;
     /// An outbound gateway's remote server name (c.gw.remoteName), for trace events.
     gwServer: Vector<u8>;
 }
@@ -1226,7 +1233,7 @@ struct Subscription {
     /// the subscription it shadows. 0 for a client's own subscription.
     importOf: u32;
     parent: u32;
-    /// A client subscription's shadows.
+    /// The shadows of a client's subscription, or of one of JetStream's.
     shadows: Vector<u32>;
     /// A route's queue subscription: how many members it stands for (its RS+ weight); 1 otherwise.
     weight: i64;
@@ -1741,6 +1748,8 @@ public struct Router {
     /// The origin cluster the next route operation carries, the one of the interest being noted, and the one of
     /// the message being delivered (a leaf's cluster, or a route's LMSG's).
     pendingOrigin: Vector<u8>;
+    /// The message being taken from a route is for the queue groups it names only.
+    skipPlain: bool;
     /// no_header_support: no connection here has headers, and a message to a link without them leaves them out.
     noHeaders: bool;
     /// no_fast_producer_stall (1), which a reload changes; null until the server gives it.
@@ -1830,6 +1839,13 @@ public struct Router {
     jsOn: Vector<bool>;
     /// /jsz requests waiting for JetStream's task's details, by token.
     jszWaiting: Vector<JszWait>;
+    /// Health checks waiting for JetStream's task (health.cee), what each leaf node remote's says when it is not
+    /// connected, and whether JetStream has a meta group.
+    healthWaiting: Vector<HealthWait>;
+    leafDown: Vector<String>;
+    jsMetaGroup: bool;
+    /// Whether the last publish reached anybody.
+    reached: bool;
     /// handleDuplicateRoute's flags for a route not yet up (1: solicited, 2: configured), by its pool key.
     routeAdopted: HashMap<Vector<u8>, u64>;
     jszNext: u64;
@@ -2009,6 +2025,7 @@ public struct Router {
             fromLeaf: 0,
             interestSource: 0,
             pendingOrigin: Vector<u8>.create(),
+            skipPlain: false,
             noHeaders: false,
             noStall: null,
             deliverAs: Vector<u8>.create(),
@@ -2067,6 +2084,10 @@ public struct Router {
             jsWork: null,
             jsOn: Vector<bool>.create(),
             jszWaiting: Vector<JszWait>.create(),
+            healthWaiting: Vector<HealthWait>.create(),
+            leafDown: Vector<String>.create(),
+            jsMetaGroup: false,
+            reached: false,
             routeAdopted: HashMap<Vector<u8>, u64>.create(),
             jszNext: 1,
             jsImport: false,
@@ -3190,6 +3211,166 @@ public struct Router {
         return Ok();
     }
 
+    /// A message from a route, a gateway or a leaf node.
+    fn routedMsg(
+        borrow mut this,
+        id: u64,
+        account: Slice<u8>,
+        subject: Vector<u8>,
+        reply: Vector<u8>?,
+        queues: Vector<Vector<u8>>,
+        hdr: i64,
+        message: Vector<u8>,
+    ) -> Result<void, RouterError> {
+        match (this.accountNamed(account)) {
+            Some(a) => {
+                let leaf = this.isLeaf(id);
+                let gw = this.isGateway(id);
+                let given = replace(mut this.pendingOrigin, Vector<u8>.create());
+                this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
+                // initMsgTrace: a traced message's ingress here, or the message is skipped.
+                if (!this.traceRouted(id, a, subject.view(), hdr, message.view())?) {
+                    return Ok();
+                }
+                // leafMsgAllowed: what a hub may not send here is dropped; a leaf that sends what its user
+                // may not is closed, and nothing after it is taken.
+                let ended = leaf && match (this.conns.get(borrow id)) {
+                    Some(c) => c.closing,
+                    null => true,
+                };
+                if (leaf && !ended && this.leafTooLarge(id, message.length)?) {
+                    this.trace = null;
+                    return Ok();
+                }
+                // Not sent on, without a word. (nats-server adds these denies to what the hub sends the leaf,
+                // but not to this check, so such a message gets through there.)
+                if (leaf && !ended && match (this.conns.get(borrow id)) {
+                    Some(c) => leafGuarded(c.leafGuard, subject.view()),
+                    null => false,
+                }) {
+                    this.trace = null;
+                    return Ok();
+                }
+                if (ended || (leaf && !this.leafAllows(id, subject.view(), false))) {
+                    this.trace = null;
+                    if (!ended && !this.isSpoke(id)) {
+                        this.leafViolation(id, subject.view(), true)?;
+                    }
+                    return Ok();
+                }
+                // bindLeafClientInfoHeader: a leaf speaks only for the account it is bound to.
+                var bound: Vector<u8>? = null;
+                var boundHdr = hdr;
+                if (leaf && reply.isSome() && hdr > 0 && a != this.system) {
+                    match (bindLeafInfo(hdr, message.view(), this.names[a as usize].view().bytes())) {
+                        Ok(Some(b)) => {
+                            boundHdr = b.hdr;
+                            bound = b.message;
+                        }
+                        Ok(null) => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
+                }
+                let body = match (borrow bound) {
+                    Some(b) => b.view(),
+                    null => message.view(),
+                };
+                this.fromRoute = !leaf && !gw;
+                this.fromLeaf = if (leaf) id else 0;
+                this.fromGateway = if (gw) id else 0;
+                this.routedQueues = queues;
+                // selectMappedSubject: a leaf's message to this domain's API, mapped.
+                // selectMappedSubject: a leaf's message to this domain's API, mapped.
+                let domainMapped = if (leaf) this.jsDomainMapped(a, subject.view())? else null;
+                // And the account's own mappings, for a leaf's message.
+                let mappedSubject =
+                    if (domainMapped.isSome() || !leaf) domainMapped else match (this.mappings.select(
+                        a,
+                        subject.view(),
+                        this.mappingCluster.view(),
+                    )) {
+                        Ok(m) => m,
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    };
+                // handleGatewayReply: a reply routed back to this cluster is the subject after its prefix
+                // (before service imports' responses are looked up).
+                let s = match (borrow mappedSubject) {
+                    Some(m) => m.view(),
+                    null => subject.view(),
+                };
+                // addSubjectMappingEvent, for a leaf's message.
+                if (mappedSubject.isSome() && this.trace.isSome()) {
+                    var e = Vector<u8>.create();
+                    if (!mappingEvent(mut e, nowNs(), s).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    this.traceEvent(borrow e)?;
+                }
+                // A mapping whose weights left no destination: lost.
+                if (s.length == 0) {
+                    this.trace = null;
+                    return Ok();
+                }
+                let ours = isGatewayReply(s) && this.gwHash.length > 0 && s[5..11] == this.gwHash.view();
+                // From a gateway, for another server of this cluster (getRouteByHash): to its route, as it
+                // came.
+                let elsewhere = if (ours && gw && s[12..18] != this.gwServerHash.view()) this.routeByHash(
+                    s[12..18],
+                    a,
+                ) else null;
+                // A JetStream delivery: `$JS.ACK...@<shown>` routes by the subject it came with and shows the
+                // one after the `@` (processMsgResults).
+                var jsDeliver = Vector<u8>.create();
+                var jsAck = Vector<u8>.create();
+                let split = match (borrow reply) {
+                    Some(r) => match (jsAckDeliverIdx(r.view())) {
+                        Some(at) => {
+                            let ok = jsAck.extend(r.view()[0..at]).isOk() &&
+                                jsDeliver.extend(r.view()[at + 1..r.length]).isOk();
+                            if (!ok) {
+                                return Err(RouterError.NoMemory);
+                            }
+                            true
+                        }
+                        null => false,
+                    },
+                    null => false,
+                };
+                let done = match (elsewhere) {
+                    Some(route) => this.forwardTo(route, a, s, reply, boundHdr, body),
+                    null => {
+                        if (split) {
+                            this.deliverAs = jsDeliver;
+                            let sent = this.publishIn(
+                                id,
+                                a,
+                                s,
+                                Some(jsAck),
+                                boundHdr,
+                                body,
+                            );
+                            this.deliverAs = Vector<u8>.create();
+                            sent
+                        } else {
+                            this.publishIn(
+                                id,
+                                a,
+                                if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
+                                reply,
+                                boundHdr,
+                                body,
+                            )
+                        }
+                    }
+                };
+                done?;
+                this.traceEnd()?;
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
     /// canImport: whether this server sends a route interest in the subject.
     fn canImport(borrow mut this, subject: Slice<u8>) -> bool => match (borrow mut this.routePerms) {
         Some(p) => p.canPublish(subject),
@@ -3388,14 +3569,18 @@ public struct Router {
                 return Err(RouterError.NoMemory);
             }
             if (t.queues.length > 0) {
+                // From a route to a route: a member that left had it sent on.
+                let again = this.fromRoute && this.isRoute(t.conn);
                 match (useReply) {
                     Some(r) => {
-                        if (!line.extend("+ ".bytes()).isOk() || !line.extend(r).isOk() || !line.push(32u8).isOk()) {
+                        if (!line.extend(
+                            (if (again) "- " else "+ ").bytes(),
+                        ).isOk() || !line.extend(r).isOk() || !line.push(32u8).isOk()) {
                             return Err(RouterError.NoMemory);
                         }
                     }
                     null => {
-                        if (!line.extend("| ".bytes()).isOk()) {
+                        if (!line.extend((if (again) "/ " else "| ").bytes()).isOk()) {
                             return Err(RouterError.NoMemory);
                         }
                     }
@@ -3751,6 +3936,7 @@ public struct Router {
                 c.lastUtc = !peer.didSolicit;
                 c.headers = !this.noHeaders && peer.headers;
                 c.traceable = peer.proto >= 3;
+                c.skipsPlain = peer.proto >= 4;
                 c.lnoc = peer.lnoc;
                 c.noPool = !pooled;
                 c.poolIdx = peer.poolIdx;
@@ -4143,7 +4329,7 @@ public struct Router {
                 }
                 if (c.spoke) {
                     return routed || match (borrow mut c.leafPerms) {
-                        Some(p) => p.canSubscribe(inner, null),
+                        Some(p) => p.canReceive(inner),
                         null => true,
                     };
                 }
@@ -4548,6 +4734,19 @@ public struct Router {
         let _ = this.sendRouteTargets(account, subject, replyView, hdr, message)?;
         return Ok();
     }
+
+    /// Whether the route's other side reads the markers of a message for queue groups only.
+    fn skipsPlain(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
+        Some(c) => c.skipsPlain,
+        null => false,
+    };
+
+    /// isIsolatedLeafDelivery: an isolated leaf node hears nothing that another leaf node sent.
+    fn keptFromIsolated(borrow this, conn: u64) -> bool => (this.fromLeaf != 0 || this.msgOrigin.length > 0) &&
+        match (this.conns.get(borrow conn)) {
+            Some(c) => c.isolated,
+            null => false,
+        };
 
     fn routeLnoc(borrow this, conn: u64) -> bool => match (this.conns.get(borrow conn)) {
         Some(c) => c.lnoc,
@@ -7133,12 +7332,31 @@ public struct Router {
             return Ok(out);
         }
         if (kind == SERVER_HEALTHZ) {
+            // HealthzEventOptions; answered when JetStream's task has looked for what they name.
+            let given: (borrow JsonValue)? = match (borrow options) {
+                Some(o) => Some(o),
+                null => null,
+            };
+            let ask = healthOptionsOf(given);
             let starting = this.jsWork.isSome() && !this.jsGone && !this.jsReported();
-            let health =
-                if (starting) "{\"status\":\"error\",\"status_code\":500,\"error\":\"failed to be ready for connections after 1ms: server\"}"
-                    else if (this.jsGone) "{\"status\":\"unavailable\",\"status_code\":503,\"error\":\"JetStream not enabled\"}"
-                    else "{\"status\":\"ok\",\"status_code\":200}";
-            return Ok(this.wrapped("data", health.bytes())?);
+            let early = match (healthMisasked(borrow ask)) {
+                Some(said) => Some(said),
+                null => if (starting) Some(healthStarting(false, false, false)) else null,
+            };
+            match (early) {
+                Some(said) => {
+                    let body = healthJson(borrow said, ask.details, true)?;
+                    return Ok(this.wrapped("data", body.view())?);
+                }
+                null => {}
+            }
+            let direct = !(req.reply.length > 4 && req.reply.view()[0..4] == "_R_.".bytes());
+            var reply = Vector<u8>.create();
+            reply.extend(req.reply.view())?;
+            if (!this.healthRequest(ask, HealthTo.Server(reply, direct)).isOk()) {
+                return Err(AllocError.OutOfMemory);
+            }
+            return Ok(null);
         }
         let id = match (borrow this.sysInfo) {
             Some(info) => copyText(info.id.view()),
@@ -8160,6 +8378,7 @@ public struct Router {
                     gwReplies: Vector<GwReply>.create(),
                     protocol: 0,
                     traceable: false,
+                    skipsPlain: false,
                     gwServer: Vector<u8>.create(),
                     buf: Vector<u8>.create(),
                     live: true,
@@ -8337,8 +8556,9 @@ public struct Router {
             Cmd.SlowWrite(id, first) => {
                 match (this.conns.get(borrow id)) {
                     Some(c) => {
-                        this.slowConsumers += 1;
+                        // A route's write that stays late counts once.
                         if (!c.route || first) {
+                            this.slowConsumers += 1;
                             this.slowByKind[connKind(c)] += 1;
                         }
                         // handleWriteTimeout counts it on c.acc, which routes and gateways do not have.
@@ -8431,15 +8651,22 @@ public struct Router {
             }
             Cmd.LeafExpired(id) => { this.leafExpired(id)?; }
             Cmd.RouteOrigin(_, origin) => { this.pendingOrigin = origin; }
+            Cmd.RouteSkipPlain(_) => { this.skipPlain = true; }
             Cmd.JsPublish(account, subject, body) => {
                 this.publishIn(SYSTEM_CONN, account, subject.view(), null, -1, body.view())?;
             }
             Cmd.JsMsg(account, subject, reply, hdr, message, shown) => {
+                // A consumer's delivery, which its consumer hears of when it reaches nobody.
+                let delivery = shown.length > 0 && startsWith(reply.view(), "$JS.ACK.");
+                let ack = if (delivery) copyBytesOf(reply.view()) else Vector<u8>.create();
                 this.deliverAs = shown;
                 let r: Vector<u8>? = if (reply.length > 0) reply else null;
                 let sent = this.publishIn(SYSTEM_CONN, account, subject.view(), r, hdr, message.view());
                 this.deliverAs = Vector<u8>.create();
                 sent?;
+                if (delivery && !this.reached) {
+                    this.tellNotDelivered(account, ack, subject.view());
+                }
             }
             Cmd.JsOwnAnswer(account, subject, hdr, message) => {
                 // Through an import it reaches the requester with no reply at all.
@@ -8518,6 +8745,7 @@ public struct Router {
             Cmd.JsDown => {
                 this.jsReport = null;
                 this.jsGone = true;
+                this.healthStopped()?;
             }
             Cmd.JszWith(q, answer) => { this.jszRequest(q, JszTo.Http(answer))?; }
             Cmd.LeafCount(account, answer) => {
@@ -8552,6 +8780,8 @@ public struct Router {
                 let _ = answer.trySend(body);
             }
             Cmd.JszDetail(token, extra) => { this.jszAnswer(token, borrow extra)?; }
+            Cmd.Health(ask, answer) => { this.healthRequest(ask, HealthTo.Http(answer))?; }
+            Cmd.HealthFound(token, found) => { this.healthAnswer(token, found)?; }
             Cmd.Jsz(raft, account, group, answer) => {
                 let body = this.jszBody(raft, account.view(), group.view());
                 let _ = answer.trySend(body);
@@ -8576,7 +8806,8 @@ public struct Router {
             Cmd.JsUnsub(account, subject) => {
                 for (i in 0..this.subs.length) {
                     let s = borrow this.subs[i];
-                    if (s.used && s.conn == SYSTEM_CONN && s.handler == JS_STREAM && s.account == account &&
+                    if (s.used &&
+                        s.conn == SYSTEM_CONN && s.handler == JS_STREAM && s.importOf == 0 && s.account == account &&
                         s.subject.view() == subject.view()) {
                         this.endSubscription(truncate<u32>(i));
                         break;
@@ -8804,157 +9035,15 @@ public struct Router {
             }
             Cmd.RouteUnsub(id, account, subject, queue) => { this.remoteUnsub(id, account.view(), subject, queue); }
             Cmd.RoutedMsg(id, account, subject, reply, queues, hdr, message) => {
-                match (this.accountNamed(account.view())) {
-                    Some(a) => {
-                        let leaf = this.isLeaf(id);
-                        let gw = this.isGateway(id);
-                        let given = replace(mut this.pendingOrigin, Vector<u8>.create());
-                        this.msgOrigin = if (leaf) this.leafClusterOf(id) else given;
-                        // initMsgTrace: a traced message's ingress here, or the message is skipped.
-                        if (!this.traceRouted(id, a, subject.view(), hdr, message.view())?) {
-                            return Ok();
-                        }
-                        // leafMsgAllowed: what a hub may not send here is dropped; a leaf that sends what its user
-                        // may not is closed, and nothing after it is taken.
-                        let ended = leaf && match (this.conns.get(borrow id)) {
-                            Some(c) => c.closing,
-                            null => true,
-                        };
-                        if (leaf && !ended && this.leafTooLarge(id, message.length)?) {
-                            this.trace = null;
-                            return Ok();
-                        }
-                        // Not sent on, without a word. (nats-server adds these denies to what the hub sends the leaf,
-                        // but not to this check, so such a message gets through there.)
-                        if (leaf && !ended && match (this.conns.get(borrow id)) {
-                            Some(c) => leafGuarded(c.leafGuard, subject.view()),
-                            null => false,
-                        }) {
-                            this.trace = null;
-                            return Ok();
-                        }
-                        if (ended || (leaf && !this.leafAllows(id, subject.view(), false))) {
-                            this.trace = null;
-                            if (!ended && !this.isSpoke(id)) {
-                                this.leafViolation(id, subject.view(), true)?;
-                            }
-                            return Ok();
-                        }
-                        // bindLeafClientInfoHeader: a leaf speaks only for the account it is bound to.
-                        var bound: Vector<u8>? = null;
-                        var boundHdr = hdr;
-                        if (leaf && reply.isSome() && hdr > 0 && a != this.system) {
-                            match (bindLeafInfo(hdr, message.view(), this.names[a as usize].view().bytes())) {
-                                Ok(Some(b)) => {
-                                    boundHdr = b.hdr;
-                                    bound = b.message;
-                                }
-                                Ok(null) => {}
-                                Err(_) => { return Err(RouterError.NoMemory); }
-                            }
-                        }
-                        let body = match (borrow bound) {
-                            Some(b) => b.view(),
-                            null => message.view(),
-                        };
-                        this.fromRoute = !leaf && !gw;
-                        this.fromLeaf = if (leaf) id else 0;
-                        this.fromGateway = if (gw) id else 0;
-                        this.routedQueues = queues;
-                        // selectMappedSubject: a leaf's message to this domain's API, mapped.
-                        // selectMappedSubject: a leaf's message to this domain's API, mapped.
-                        let domainMapped = if (leaf) this.jsDomainMapped(a, subject.view())? else null;
-                        // And the account's own mappings, for a leaf's message.
-                        let mappedSubject =
-                            if (domainMapped.isSome() || !leaf) domainMapped else match (this.mappings.select(
-                                a,
-                                subject.view(),
-                                this.mappingCluster.view(),
-                            )) {
-                                Ok(m) => m,
-                                Err(_) => { return Err(RouterError.NoMemory); }
-                            };
-                        // handleGatewayReply: a reply routed back to this cluster is the subject after its prefix
-                        // (before service imports' responses are looked up).
-                        let s = match (borrow mappedSubject) {
-                            Some(m) => m.view(),
-                            null => subject.view(),
-                        };
-                        // addSubjectMappingEvent, for a leaf's message.
-                        if (mappedSubject.isSome() && this.trace.isSome()) {
-                            var e = Vector<u8>.create();
-                            if (!mappingEvent(mut e, nowNs(), s).isOk()) {
-                                return Err(RouterError.NoMemory);
-                            }
-                            this.traceEvent(borrow e)?;
-                        }
-                        // A mapping whose weights left no destination: lost.
-                        if (s.length == 0) {
-                            this.trace = null;
-                            return Ok();
-                        }
-                        let ours = isGatewayReply(s) && this.gwHash.length > 0 && s[5..11] == this.gwHash.view();
-                        // From a gateway, for another server of this cluster (getRouteByHash): to its route, as it
-                        // came.
-                        let elsewhere = if (ours && gw && s[12..18] != this.gwServerHash.view()) this.routeByHash(
-                            s[12..18],
-                            a,
-                        ) else null;
-                        // A JetStream delivery: `$JS.ACK...@<shown>` routes by the subject it came with and shows the
-                        // one after the `@` (processMsgResults).
-                        var jsDeliver = Vector<u8>.create();
-                        var jsAck = Vector<u8>.create();
-                        let split = match (borrow reply) {
-                            Some(r) => match (jsAckDeliverIdx(r.view())) {
-                                Some(at) => {
-                                    let ok = jsAck.extend(r.view()[0..at]).isOk() &&
-                                        jsDeliver.extend(r.view()[at + 1..r.length]).isOk();
-                                    if (!ok) {
-                                        return Err(RouterError.NoMemory);
-                                    }
-                                    true
-                                }
-                                null => false,
-                            },
-                            null => false,
-                        };
-                        let done = match (elsewhere) {
-                            Some(route) => this.forwardTo(route, a, s, reply, boundHdr, body),
-                            null => {
-                                if (split) {
-                                    this.deliverAs = jsDeliver;
-                                    let sent = this.publishIn(
-                                        id,
-                                        a,
-                                        s,
-                                        Some(jsAck),
-                                        boundHdr,
-                                        body,
-                                    );
-                                    this.deliverAs = Vector<u8>.create();
-                                    sent
-                                } else {
-                                    this.publishIn(
-                                        id,
-                                        a,
-                                        if (ours) s[GATEWAY_REPLY_OFFSET..s.length] else s,
-                                        reply,
-                                        boundHdr,
-                                        body,
-                                    )
-                                }
-                            }
-                        };
-                        this.fromRoute = false;
-                        this.fromLeaf = 0;
-                        this.fromGateway = 0;
-                        this.msgOrigin.clear();
-                        this.routedQueues.clear();
-                        done?;
-                        this.traceEnd()?;
-                    }
-                    null => {}
-                }
+                let done = this.routedMsg(id, account.view(), subject, reply, queues, hdr, message);
+                // Whatever became of it: what is published next came from no link.
+                this.fromRoute = false;
+                this.fromLeaf = 0;
+                this.fromGateway = 0;
+                this.msgOrigin.clear();
+                this.routedQueues.clear();
+                this.skipPlain = false;
+                done?;
             }
             Cmd.ClaimAnswer(reply, account, message, failure) => {
                 // respondToUpdate: ServerAPIClaimUpdateResponse, data or error, sent as a system message.
@@ -9169,6 +9258,7 @@ public struct Router {
             }
             let hasQueue = s.hasQueue;
             let conn = s.conn;
+            let handler = s.handler;
             let q: Slice<u8>? = if (hasQueue) queueCopy.view() else null;
             match (this.accounts[exporter as usize].insert(subjectCopy.view(), q, shadow)) {
                 Ok() => {
@@ -9190,7 +9280,7 @@ public struct Router {
                 sid: sidCopy,
                 max: 0,
                 delivered: 0,
-                handler: 0,
+                handler: handler,
                 importOf: truncate<u32>(k + 1),
                 parent: slot,
                 shadows: Vector<u32>.create(),
@@ -9672,17 +9762,23 @@ public struct Router {
 
     /// processMsgResults in one account: to its subscriptions that match, and one member of each queue group.
     /// A message that came through a service import does not go on to stream imports (shadows).
-    /// A message for a subscription of the server's own, queued to be answered after this publish.
+    /// A message for a subscription of the server's own, queued to be answered after this publish. Over a shadow it is
+    /// the shadowed subscription's, in its account and on the subject its import maps it to.
     fn queueInternal(
         borrow mut this,
-        slot: u32,
-        account: u32,
-        subject: Slice<u8>,
+        shadow: u32,
+        given: u32,
+        published: Slice<u8>,
         reply: Slice<u8>?,
         hdr: i64,
         message: Slice<u8>,
         from: u64,
     ) -> Result<void, RouterError> {
+        var mapped = Vector<u8>.create();
+        let isShadow = this.shadowTarget(shadow, published, mut mapped)?;
+        let slot = if (isShadow) this.subs[shadow as usize].parent else shadow;
+        let account = if (isShadow) this.subs[slot as usize].account else given;
+        let subject = if (isShadow) mapped.view() else published;
         var req = InternalRequest {
             kind: this.subs[slot as usize].handler,
             subject: Vector<u8>.create(),
@@ -9804,7 +9900,8 @@ public struct Router {
         var delivered = false;
         var mapped = Vector<u8>.create();
         let plain = result.psubs();
-        for (i in 0..plain.length) {
+        let skipPlain = replace(mut this.skipPlain, false);
+        for (i in 0..(if (skipPlain) 0 else plain.length)) {
             let slot = plain[i];
             if (this.subs[slot as usize].handler == JS_API &&
                 ((subject.length > 26 && subject[0..26] == "$JS.API.CONSUMER.MSG.NEXT.".bytes()) ||
@@ -9814,7 +9911,7 @@ public struct Router {
                 continue;
             }
             if (this.subs[slot as usize].handler != 0) {
-                if (this.noIcb) {
+                if (this.noIcb || (imported && this.subs[slot as usize].importOf != 0) || !this.shadowLive(slot)) {
                     continue;
                 }
                 // The system client's: answered after this publish (sendInternalResponse).
@@ -9844,7 +9941,9 @@ public struct Router {
                 // A route's message does not go up to a hub (a spoke connection), but for a service reply.
                 // isLeafEcho: never back into the leaf cluster the message came from.
                 let echo = this.msgOrigin.length > 0 && this.leafClusterOf(conn).view() == this.msgOrigin.view();
-                let upFromRoute = echo || (this.fromRoute && this.isSpoke(conn) &&
+                let upFromRoute = echo || (!imported && this.keptFromIsolated(
+                    conn,
+                )) || (this.fromRoute && this.isSpoke(conn) &&
                     !(subject.length > 4 && subject[0..4] == "_R_.".bytes()));
                 if (conn != this.fromLeaf && !upFromRoute && !(imported && this.subs[slot as usize].importOf != 0) &&
                     this.shadowLive(slot)) {
@@ -9942,6 +10041,9 @@ public struct Router {
             // A leaf's member (over a leaf connection, or a route's with a leaf origin) gets it only when no member
             // here or over a plain route did (processMsgResults' rsub).
             var leafMember: u32? = null;
+            // Another server's member, for a message from a route when no member here or over a leaf connection takes
+            // it: one that left while the message was on its way.
+            var routeMember: u32? = null;
             var groupDone = false;
             for (k in 0..members.length) {
                 let m = members[(start + k) % members.length];
@@ -9954,7 +10056,17 @@ public struct Router {
                 let viaLeaf = this.isLeaf(this.subs[m as usize].conn);
                 if (viaLeaf || this.isRoute(this.subs[m as usize].conn)) {
                     let fromSpoke = this.isSpoke(this.fromLeaf);
-                    if ((!viaLeaf && (this.fromRoute || fromSpoke)) ||
+                    if (!viaLeaf && this.fromRoute) {
+                        // Only to a server that knows to leave out its plain subscribers, which had it already.
+                        if (routeMember.isNull() && this.skipsPlain(this.subs[m as usize].conn)) {
+                            routeMember = m;
+                        }
+                        continue;
+                    }
+                    if (viaLeaf && !imported && this.keptFromIsolated(this.subs[m as usize].conn)) {
+                        continue;
+                    }
+                    if ((!viaLeaf && fromSpoke) ||
                         (viaLeaf && this.subs[m as usize].conn == this.fromLeaf) ||
                         (viaLeaf && this.fromRoute && this.isSpoke(this.subs[m as usize].conn))) {
                         continue;
@@ -10042,7 +10154,7 @@ public struct Router {
                     break;
                 }
             }
-            match (leafMember) {
+            match (leafMember ?? routeMember) {
                 Some(m) => {
                     if (!groupDone) {
                         var name = Vector<u8>.create();
@@ -10202,6 +10314,7 @@ public struct Router {
             this.serving = false;
             served?;
         }
+        this.reached = delivered;
         return Ok();
     }
 

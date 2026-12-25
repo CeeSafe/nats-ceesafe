@@ -1180,31 +1180,35 @@ impl JetStream {
         if (maxp > 0 && c.pending.length >= maxp) {
             return Err(JsNextErr.MaxAckPending);
         }
-        if (c.lss.length > 0) {
-            let seq = c.lss[0];
-            if (c.lss.length == 1) {
-                c.sseq = c.lssResume;
-                c.lss = Vector<u64>.create();
-                if (c.group && !c.stSkipped(c.sseq).isOk()) {
+        // A listed message that was deleted since is passed over for the next.
+        while (this.streams[stream].consumers[index].lss.length > 0) {
+            let listed = borrow mut this.streams[stream].consumers[index];
+            let seq = listed.lss[0];
+            if (listed.lss.length == 1) {
+                listed.sseq = listed.lssResume;
+                listed.lss = Vector<u64>.create();
+                if (listed.group && !listed.stSkipped(listed.sseq).isOk()) {
                     return Err(JsNextErr.NoMemory);
                 }
             } else {
-                let _ = c.lss.remove(0);
-                c.sseq = seq;
+                let _ = listed.lss.remove(0);
+                listed.sseq = seq;
             }
-            c.sseq += 1;
-            return match (this.streams[stream].store.loadMsg(seq)) {
-                Ok(m) => Ok(JsNext { msg: m, dc: 1 }),
-                Err(StoreError.NoMemory) => Err(JsNextErr.NoMemory),
-                Err(StoreError.Eof) => Err(JsNextErr.Eof),
-                Err(_) => Err(JsNextErr.NotFound),
-            };
+            listed.sseq += 1;
+            match (this.streams[stream].store.loadMsg(seq)) {
+                Ok(m) => { return Ok(JsNext { msg: m, dc: 1 }); }
+                Err(StoreError.NoMemory) => { return Err(JsNextErr.NoMemory); }
+                Err(StoreError.NotFound) => {}
+                Err(StoreError.Deleted) => {}
+                Err(StoreError.Eof) => { return Err(JsNextErr.Eof); }
+                Err(_) => { return Err(JsNextErr.NotFound); }
+            }
         }
-        let filters = match (consumerFilters(borrow c.cfg)) {
+        let filters = match (consumerFilters(borrow this.streams[stream].consumers[index].cfg)) {
             Ok(f) => f,
             Err(_) => { return Err(JsNextErr.NoMemory); }
         };
-        let fseq = c.sseq;
+        let fseq = this.streams[stream].consumers[index].sseq;
         var sseq: u64 = 0;
         var got: Result<StoredMsg, StoreError> = Err(StoreError.Eof);
         if (filters.length <= 1) {
@@ -1571,9 +1575,9 @@ impl JetStream {
         return false;
     }
 
-    /// processAck: $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>.
-    fn jsAck(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
-        let subject = w.subject.view();
+    /// What an ack subject names, $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>
+    /// (or with the domain and the account's hash first), when it is here.
+    fn jsAckOf(borrow this, account: u32, subject: Slice<u8>) -> Result<JsAckRef?, RouterError> {
         var tokens = Vector<Slice<u8>>.create();
         var s: usize = 0;
         for (i in 0..subject.length + 1) {
@@ -1585,20 +1589,52 @@ impl JetStream {
             }
         }
         if ((tokens.length != 9 && tokens.length < 11) || tokens[0] != "$JS".bytes() || tokens[1] != "ACK".bytes()) {
-            return Ok();
+            return Ok(null);
         }
         let offset: usize = if (tokens.length >= 11) 4 else 2;
-        let stream = match (this.streamIndex(w.account, tokens[offset])) {
-            Some(i) => i,
-            null => { return Ok(); }
-        };
-        let index = match (this.consumerIndex(stream, tokens[offset + 1])) {
-            Some(i) => i,
-            null => { return Ok(); }
-        };
-        let dc = jsDecimal(tokens[offset + 2]) ?? 0;
-        let sseq = jsDecimal(tokens[offset + 3]) ?? 0;
-        let dseq = jsDecimal(tokens[offset + 4]) ?? 0;
+        let stream = this.streamIndex(account, tokens[offset]) ?? { return Ok(null); };
+        let index = this.consumerIndex(stream, tokens[offset + 1]) ?? { return Ok(null); };
+        return Ok(Some(JsAckRef {
+            stream: stream,
+            index: index,
+            dc: jsDecimal(tokens[offset + 2]) ?? 0,
+            sseq: jsDecimal(tokens[offset + 3]) ?? 0,
+            dseq: jsDecimal(tokens[offset + 4]) ?? 0,
+        }));
+    }
+
+    /// didNotDeliver: a delivery that reached nobody is counted back, and waits to be sent again: to the next request,
+    /// or, for a push consumer without interest left (`heard` false), once somebody listens again. With interest left
+    /// it failed for another reason, and the ack wait keeps it from being tried in a loop.
+    fn jsNotDelivered(borrow mut this, w: borrow JsWork, heard: bool) -> Result<void, RouterError> {
+        let a = this.jsAckOf(w.account, w.subject.view())? ?? { return Ok(); };
+        let c = borrow mut this.streams[a.stream].consumers[a.index];
+        if (c.follower) {
+            return Ok();
+        }
+        c.decDeliveryCount(a.sseq);
+        if (!c.isPull() && heard) {
+            return Ok();
+        }
+        // One that cannot be sent again is left to the ack wait, which sees to the maximum of deliveries.
+        let maxed = !c.isPull() && c.maxdc() > 0 && jcGet(borrow c.rdc, a.sseq) + 1 >= c.maxdc();
+        if (jpIndex(borrow c.pending, a.sseq).isNull() || maxed || c.onRdq(a.sseq)) {
+            return Ok();
+        }
+        if (!c.rdq.push(a.sseq).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsGather(w.account, a.stream, a.index);
+    }
+
+    /// processAck.
+    fn jsAck(borrow mut this, w: borrow JsWork) -> Result<void, RouterError> {
+        let a = this.jsAckOf(w.account, w.subject.view())? ?? { return Ok(); };
+        let stream = a.stream;
+        let index = a.index;
+        let dc = a.dc;
+        let sseq = a.sseq;
+        let dseq = a.dseq;
         let account = w.account;
         let reply = w.reply.view();
         let msg = w.body.view();
@@ -1769,14 +1805,25 @@ impl JetStream {
                     c.removeFromRdq(sseq);
                     match (jpIndex(borrow c.pending, sseq)) {
                         Some(i) => {
-                            c.pending[i].ts = now - c.cfg.ackWait + d;
+                            // Due when its deadline, the one checkPending uses for this delivery, has passed.
+                            var deadline = c.cfg.ackWait;
+                            let l = c.cfg.backoff.length;
+                            if (l > 0) {
+                                let redelivered = jcGet(borrow c.rdc, sseq);
+                                deadline = c.cfg.backoff[if (redelivered >= l as u64) l - 1 else truncate<usize>(
+                                    redelivered,
+                                )];
+                            }
+                            c.pending[i].ts = now - deadline + d;
                             let pd = c.pending[i].dseq;
                             let pts = c.pending[i].ts;
                             if (!c.stDelivered(pd, sseq, dc, pts, now).isOk()) {
                                 return Err(RouterError.NoMemory);
                             }
-                            if (c.ptmrAt != 0) {
-                                c.ptmrAt = now + 10000000;
+                            // The timer is pulled in to when it is due, and never put off.
+                            let due = now + (if (d > 10000000) d else 10000000);
+                            if (c.ptmrAt > due) {
+                                c.ptmrAt = due;
                             }
                         }
                         null => {}
@@ -1822,24 +1869,21 @@ impl JetStream {
                 let p = c.pending.remove(i);
                 jcRemove(mut c.rdc, seq);
                 c.removeFromRdq(seq);
-                shouldUpdate = true;
-                if (seq > c.asflr) {
-                    c.asflr = seq;
-                }
-                if (p.dseq > c.adflr) {
-                    c.adflr = p.dseq;
+                c.moveAckFloor(p.dseq, seq);
+                if (c.group) {
+                    // The group's other members let go of it too.
+                    c.stAcks(p.dseq, seq, true, now);
+                } else {
+                    shouldUpdate = true;
                 }
                 continue;
             }
             let elapsed = now - c.pending[i].ts;
             var deadline = ttl;
             if (l > 0) {
-                var dc = truncate<usize>(jcGet(borrow c.rdc, seq));
-                var nbi = dc + 1;
-                if (dc + 1 >= l) {
-                    dc = l - 1;
-                    nbi = dc;
-                }
+                let redelivered = jcGet(borrow c.rdc, seq);
+                let dc = if (redelivered >= (l - 1) as u64) l - 1 else truncate<usize>(redelivered);
+                let nbi = if (dc + 1 < l) dc + 1 else dc;
                 deadline = c.cfg.backoff[dc];
                 if (c.cfg.backoff[nbi] < next) {
                     next = c.cfg.backoff[nbi];
@@ -2573,4 +2617,13 @@ fn jsParseGoDuration(text: Slice<u8>) -> i64? {
     }
     let n = checkedTruncate<i64>(total) ?? 0;
     return if (neg) 0 - n else n;
+}
+
+/// An ack subject's consumer (its place) and numbers.
+struct JsAckRef {
+    stream: usize;
+    index: usize;
+    dc: u64;
+    sseq: u64;
+    dseq: u64;
 }

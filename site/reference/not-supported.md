@@ -115,13 +115,14 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | message scheduling | Not done |
 | extending a JetStream over a leaf node (observer mode) | Not done; a cluster or gateway port without routes and with a leaf node remote in the system account, which nats-server clusters over the leaf node, is refused at startup |
 | `default_js_domain` | Refused as an unknown field |
+| purging an account's JetStream (`$JS.API.ACCOUNT.PURGE.<account>`, from the system account) | Not done: no answer, and nothing is removed. Delete the account's streams instead |
 | several advisories (quorum lost, out of storage, API limit, domain leader) | Not done |
 
 ### Clustered JetStream
 
 | Feature | Status |
 |---|---|
-| stream moves (changing a stream's placement), cancelling a move | Not done |
+| stream moves (changing a stream's placement), cancelling a move | Not done; `$JS.API.STREAM.CANCEL_MOVE.*` and `$JS.API.ACCOUNT.STREAM.CANCEL_MOVE.*.*` get no answer, on a single server too |
 | changing a stream's retention in a cluster | Not done: the update gets no answer and changes nothing; on a single server it works |
 
 ## Monitoring and system requests

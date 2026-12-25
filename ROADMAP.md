@@ -14,7 +14,7 @@ the remaining work. PLAN.md stays the record of each step and what was run to ch
 - The commits on nats-server's `main` since the one this port follows.
 
 **Parity with what.** The port follows nats-server commit `4d45963` (2026-11-26), a development version of 2.16.0.
-No 2.16.0 has been released: the newest releases are 2.15.4 and 2.14.11. On 2026-12-22 `main` was 188 commits further
+No 2.16.0 has been released: the newest releases are 2.15.4 and 2.14.11. On 2026-12-25 `main` was 205 commits further
 on. So there are two targets: the gaps against the pinned commit (R1 to R6), and the moving `main` (R7).
 
 **Sizes** are in PLAN.md steps, and are judgements, not measurements: S is one step, M two or three, L four or more.
@@ -29,7 +29,7 @@ on. So there are two targets: the gaps against the pinned commit (R1 to R6), and
 | R4 | Security: resolvers, TLS, OCSP | 1.4.0 |
 | R5 | Operations: reload, monitoring, logs, MQTT, WebSocket | with 1.2.0 to 1.4.0, as steps between larger ones |
 | R6 | Storage and routing: the disk-backed file store, more than one router task | 2.0.0 |
-| R7 | Following nats-server to 2.16.0 | R7.1 now; the rest before parity with 2.16.0 is claimed |
+| R7 | Following nats-server to 2.16.0 | R7.1 and R7.2 done before 1.1.0; the rest before parity with 2.16.0 is claimed |
 
 1.0.x has had fixes only, so steps 38 to 104 have not been in a release. 1.1.0 needs nothing from R2: it is `main`
 with R1 done and the release gates passed.
@@ -92,6 +92,8 @@ nats-server, and mixed clusters pass the 24-hour soak with moves in it.
 | R3.4 | A group reset after three failed catch-ups; ephemeral consumers that lose every peer; a removed meta leader hands over first | M |
 | R3.5 | JetStream over a leaf node: observer mode, `extension_hint`, `default_js_domain`, `jetstream_cluster_migrate` | L |
 | R3.6 | The limits and tuning: `max_outstanding_catchup`, `max_buffered_size`, `max_buffered_msgs`, `request_queue_limit`, `info_queue_limit`, `meta_compact*`, `cluster_traffic` | M |
+| R3.7 | `/healthz`'s checks of each stream and consumer: read back at the start, and current with its leader (the parameters are done, step 116) | S |
+| R3.8 | `$JS.API.ACCOUNT.PURGE.<account>`, found on 2026-12-25; `CANCEL_MOVE`'s answer on a single server | S |
 
 ## R4: security
 
@@ -140,22 +142,14 @@ starting.
 
 | # | Work | Size |
 |---|---|---|
-| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Done as a list in PLAN.md. Read nats-server's security advisories with them | S |
-| R7.2 | The fixes that apply, each with a case that shows it | M |
+| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Read nats-server's security advisories with them. **Done up to `1644187`** on 2026-12-25 (PLAN.md step 117) | S |
+| R7.2 | The fixes that apply, each with a case that shows it. **Done** for that list (PLAN.md steps 118 and 119), but for R7.6 and changes of texts only | M |
 | R7.3 | `feature_flags` (`js_ack_fc_v2`, `js_api_reply_v2`, `js_snapshot_sources`), which matter when servers of different versions share a cluster | M |
 | R7.4 | Post-quantum authentication (ML-DSA and X-Wing nkeys and JWTs, `allowed_algorithms`), new after the pinned commit. ceetls has neither ML-DSA nor ML-KEM | L |
-| R7.5 | Move the pin to 2.16.0 when it is released; run every gate against it | M |
+| R7.5 | Move the pin to 2.16.0 when it is released; run every gate against it. With it the changed texts: `c72706016`, the quotes of `33c953cf0`, `dbd73bd3b`, `140f68511` | M |
+| R7.6 | An operator JWT's expiry: at the start, on a reload (`54a16494c`, `4ac7748c7`), and `/healthz`'s check of the operators (`223bb853f`) | S |
 
-By their titles and messages, these should be read first. None has been tried against this server:
-
-- **Messages:** `b21ad24` (a possible duplicate delivery over routes), `893d457` (a queue message lost when a
-  subscriber through a stream import leaves), `fe4df97` (interest removed twice), `be12462` (isolated leaf nodes).
-- **Consumers:** `0ad52e1` and `5688336` (stalled redeliveries), `1829a6b` (a NAK's delay), `30c8ee3`
-  (last per subject), `24b64fe` (work-queue filters on update).
-- **File store:** `cfa472d` (compressed blocks cut short), `2829f94` (encrypted blocks after a corrupt record).
-- **Accounts:** `f121885` (a reload brings back deleted accounts), `f4b84e9` and `d1aece4` (imports after a reload).
-
-From then on, repeat R7.1 at the start of each milestone, so the distance does not grow unseen.
+Repeat R7.1 at the start of each milestone, so the distance does not grow unseen.
 
 ## Proposed to stay out
 

@@ -1839,15 +1839,16 @@ fn latencyField(
     return Ok();
 }
 
-/// A query parameter's value, as url.Values.Get gives it (without decoding escapes).
+/// A query parameter's value, as url.Values.Get gives it; one with a broken escape is left out (url.ParseQuery).
 fn queryValue(query: StringView, key: StringView) -> String? {
     for (part in query.split("&")) {
         match (part.indexOf("=")) {
             Some(at) => {
                 if (part.sliceTo(at) == key) {
-                    var v = String.create();
-                    let _ = v.append(part.sliceFrom(at + 1));
-                    return v;
+                    match (queryUnescape(part.sliceFrom(at + 1))) {
+                        Some(v) => { return v; }
+                        null => {}
+                    }
                 }
             }
             null => {
@@ -1858,6 +1859,32 @@ fn queryValue(query: StringView, key: StringView) -> String? {
         }
     }
     return null;
+}
+
+/// url.QueryUnescape: `%xx` and `+`; null for a broken escape.
+public fn queryUnescape(text: StringView) -> String? {
+    let b = text.bytes();
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < b.length) {
+        var c = b[i];
+        if (c == 37u8) {
+            if (i + 2 >= b.length) {
+                return null;
+            }
+            let high = hexDigit(b[i + 1]) ?? { return null; };
+            let low = hexDigit(b[i + 2]) ?? { return null; };
+            c = high * 16 + low;
+            i += 2;
+        } else if (c == 43u8) {
+            c = 32u8;
+        }
+        if (!out.push(c).isOk()) {
+            return null;
+        }
+        i += 1;
+    }
+    return copyText(StringView.fromUtf8(out.view()) ?? "");
 }
 
 /// strconv.ParseBool, as decodeBool uses it; an absent value is false.
@@ -1888,62 +1915,48 @@ fn queryBool(query: StringView, key: StringView) -> bool? {
 fn badRequest(message: borrow String) -> Result<Vector<u8>, AllocError> =>
     response("400 Bad Request", "text/plain; charset=utf-8", message.view().bytes());
 
-/// HandleHealthz for what this server checks: that it accepts clients (readyForConnections; not while JetStream reads
-/// its streams back) and that JetStream, once on, runs (NewJSNotEnabledError). `js-server-only` leaves the second out;
-/// `details` lists what is wrong. The other options are read, as nats-server refuses a value that is no boolean.
-fn healthz(info: borrow MonitorInfo, query: StringView) -> Result<Vector<u8>, AllocError> {
-    let names =
-        ["js-enabled", "js-enabled-only", "js-server-only", "js-meta-only", "leaf-remotes-connected", "details"];
-    var serverOnly = false;
-    var details = false;
-    for (i in 0..names.length) {
-        let on = queryBool(query, names[i]) ?? {
-            let text = queryValue(query, names[i]) ?? String.create();
-            let why = decodeError("boolean", names[i], "ParseBool", text.view());
-            return badRequest(borrow why);
-        };
-        serverOnly = serverOnly || (on && names[i] == "js-server-only");
-        details = details || (on && names[i] == "details");
-    }
-    if (info.accepting.get().load() == 0) {
-        // The listeners that wait for JetStream, in readyForConnections' order.
-        var why = String.create();
-        why.append("failed to be ready for connections after 1ms: server")?;
-        if (info.leafnodes.port > 0) {
-            why.append(", leafnode")?;
+/// /healthz (HandleHealthz, health.cee): answered here as far as it can be, else by the router; and its log lines.
+async fn healthOf(
+    info: borrow MonitorInfo,
+    logger: borrow Logger,
+    commands: borrow Channel<Batch>,
+    query: StringView,
+) -> Result<Result<Vector<u8>, AllocError>, ServeError> {
+    let ask = match (healthQuery(query)) {
+        Ok(a) => a,
+        Err(m) => { return Ok(badRequest(borrow m)); }
+    };
+    let said = match (healthNow(info, borrow ask)) {
+        Some(s) => s,
+        null => {
+            let reply = match (Channel<HealthSaid>.create(1)) {
+                Ok(c) => c,
+                Err(_) => { return Err(ServeError.NoMemory); }
+            };
+            let again = match (healthQuery(query)) {
+                Ok(a) => a,
+                Err(m) => { return Ok(badRequest(borrow m)); }
+            };
+            var cmds = Vector<Cmd>.create();
+            match (cmds.push(Cmd.Health(again, reply.clone()))) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+            match (await commands.sendAsync(Batch { from: 0, cmds: cmds })) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.Closed); }
+            }
+            match (await reply.recvAsync()?) {
+                Some(s) => s,
+                null => { return Err(ServeError.Closed); }
+            }
         }
-        if (info.wsPort > 0) {
-            why.append(", websocket")?;
-        }
-        if (info.mqttPort > 0) {
-            why.append(", mqtt")?;
-        }
-        return unhealthy("500 Internal Server Error", "error", "CONNECTION", why.view(), details);
+    };
+    let lines = healthLines(borrow ask, borrow said);
+    if (lines.view().length() > 0) {
+        await logTo(logger, lines.view());
     }
-    if (!serverOnly && info.jsDown.get().load() != 0) {
-        return unhealthy("503 Service Unavailable", "unavailable", "JETSTREAM", "JetStream not enabled", details);
-    }
-    return response("200 OK", "application/json", "{\"status\":\"ok\"}".bytes());
-}
-
-fn unhealthy(
-    code: StringView,
-    status: StringView,
-    kind: StringView,
-    why: StringView,
-    details: bool,
-) -> Result<Vector<u8>, AllocError> {
-    var b = Vector<u8>.create();
-    b.extend("{\"status\":".bytes())?;
-    jsonText(mut b, (if (details) "error" else status).bytes())?;
-    if (details) {
-        b.extend(",\"errors\":[{\"type\":".bytes())?;
-        jsonText(mut b, kind.bytes())?;
-    }
-    b.extend(",\"error\":".bytes())?;
-    jsonText(mut b, why.bytes())?;
-    b.extend((if (details) "}]}" else "}").bytes())?;
-    return response(code, "application/json", b.view());
+    return Ok(healthResponse(borrow said, ask.details));
 }
 
 fn response(status: StringView, contentType: StringView, body: Slice<u8>) -> Result<Vector<u8>, AllocError> {
@@ -2506,6 +2519,7 @@ async fn serveRequest(
     wire: MonitorWire,
     info: Arc<MonitorInfo>,
     commands: Channel<Batch>,
+    shared: Arc<Shared>,
 ) -> Result<void, ServeError> {
     var stream = wire;
     var head = Vector<u8>.create();
@@ -2588,7 +2602,7 @@ async fn serveRequest(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
     } else if (path == "/healthz") {
-        healthz(info.get(), query)
+        await healthOf(info.get(), borrow shared.get().logger, borrow commands, query)?
     } else if (path == "/varz") {
         let s = await snapshotOf(borrow commands, false, false, false)?;
         match (varzJson(info.get(), borrow s, now, true)) {
@@ -2719,6 +2733,7 @@ async fn monitorLoop(
         };
         let sharedHere = shared.clone();
         await set.spawnSend(async move () => {
+            let sharedServe = sharedHere.clone();
             let wire = match (config) {
                 Some(c) => match (await monitorHandshake(stream, c, sharedHere)) {
                     Some(w) => w,
@@ -2727,7 +2742,7 @@ async fn monitorLoop(
                 null => MonitorWire.Plain(stream),
             };
             // A failed request ends that request only.
-            let _ = await serveRequest(wire, infoHere, mine);
+            let _ = await serveRequest(wire, infoHere, mine, sharedServe);
             return Ok();
         })?;
     }
