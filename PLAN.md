@@ -7328,7 +7328,7 @@ RELEASE.md's gates, on both platforms unless a line says otherwise:
 | Upgrade from 1.0.14, one server | 21 streams and consumers, 3,949 messages, plaintext and both ciphers; up, back and restarted: nothing changed |
 | Upgrade from 1.0.14, a cluster under load | each server replaced in turn, back, and again: 0 of about 274,000 acknowledged messages missing |
 | Configuration | 2,532 files with every block setting: 70 settings newly taken; 26 values that 1.0.14 took and 1.1.0 refuses, as nats-server does |
-| Soak, 24 hours | PENDING |
+| Soak, 24 hours (Linux) | two clusters of three, 100 messages a second to R3 streams: 149 kills with a nats-server as the third, 144 with nats-ceesafe alone; about 850,000 messages and keys checked at the end of each, and a sample of 9,300 after each of five leader changes: 0 failures. Memory stayed at about 1.4 GB a server from hour 5, when the streams had reached their limits |
 | Performance | PENDING |
 
 Load from another machine, which the performance gate asks for, was not run: there is no second machine fit for it.
