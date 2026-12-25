@@ -7268,6 +7268,12 @@ Found with step 117, each shown on `main` and on **the released 1.0.14**:
   removal, read again, removed the new one with its messages. It takes a stream of one replica. A removal is now ignored when what it
   finds was made after it (`3663b6b55`). `recreated.py`: 1.0.14 has 0 of 7 messages after the restart, nats-server and this server 7.
 
+1.0.15 is 1.0.14 with these fixes and nothing else (branch `release-1.0.15`, 8c34d7f, ceesafec v0.95.66), released on 2026-12-25. Not in
+it: `SUB foo.>` past `allow: ["foo.*"]` (step 119) and the stream imports (step 120). With 1.0.14, a cluster name with an `RMSG` line in
+it delivered a message to another account's client on another server (`injmsg.py`); 1.0.15 refuses it. `leaflogin_image.py` shows both
+faults on the published 1.0.14 image and neither on 1.0.15's. 248 unit tests, the sweep with 0 failures in 18,688 runs, CI on macOS and
+Linux.
+
 ### After 1.0, step 119: nats-server's other fixes since the pin (2026-12-25, ROADMAP.md R7.2)
 
 nats-server at the pin has most of these faults too, so here this server follows its `main`:

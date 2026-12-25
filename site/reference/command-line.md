@@ -41,7 +41,7 @@ The words `version` and `help` do the same as the flags. All the flags are read 
 
 ```sh
 $ nats-ceesafe -v
-nats-ceesafe: v1.0.14 (NATS server 2.16.0)
+nats-ceesafe: v1.0.15 (NATS server 2.16.0)
 ```
 
 The version in brackets is the nats-server version this server follows and advertises to clients.

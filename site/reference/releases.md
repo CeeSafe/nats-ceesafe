@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.0.15](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15) | 2026-12-25 | Security fix: the login of a leaf node can no longer stop the server or send messages into other accounts. Fix: a stream that was deleted and made again is no longer lost when a cluster is stopped hard. Nothing else changes from 1.0.14. | `vkuttyp/nats-ceesafe:1.0.15` |
 | [1.0.14](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14) | 2026-12-23 | Fix: messages, acknowledgements and API requests that arrive faster than JetStream handles them wait, up to nats-server's limits, instead of being dropped without a word. Nothing else changes from 1.0.13. | `vkuttyp/nats-ceesafe:1.0.14` |
 | [1.0.13](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.13) | 2026-12-23 | Fix: an acknowledged message on an `interest` or `workqueue` stream of several replicas goes from every replica, and a new Raft leader leads only once its log is applied. Nothing else changes from 1.0.12. | `vkuttyp/nats-ceesafe:1.0.13` |
 | [1.0.12](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.12) | 2026-12-23 | Security fix: messages on a subject that a user's `subscribe` deny list names are no longer delivered to that user. Nothing else changes from 1.0.11. | `vkuttyp/nats-ceesafe:1.0.12` |
@@ -33,6 +34,21 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.0.15: logins of leaf nodes, and a lost stream
+
+In every earlier 1.0.x release:
+
+- **A leaf node could stop the server** by logging in with a subject that is not valid, such as `a..b`, in its permissions.
+- **A leaf node could send messages into other accounts** on the other servers of a cluster, with line ends in its cluster name.
+- **A stream with one replica that was deleted and made again could come back empty** after all servers of a cluster were stopped
+  hard, as by a power cut.
+
+**Upgrade if you accept leaf nodes, or run JetStream in a cluster.** Without authentication on the leaf node port, anyone who can
+reach it can use the first two. If you cannot upgrade, let only leaf nodes you trust reach that port.
+
+A leaf node whose cluster name has a space no longer connects: give it a name without one. See the
+[release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15).
 
 ## 1.0.14: messages lost in a burst
 
