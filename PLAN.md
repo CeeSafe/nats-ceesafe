@@ -7316,20 +7316,25 @@ RELEASE.md's gates, on both platforms unless a line says otherwise:
 
 | Gate | Result |
 |---|---|
-| Unit tests with the allocation sweep | 400 tests; 34,411 runs (Linux) and 34,404 (macOS), 0 failures |
-| Conformance, ten passes | 18 suites, 0 differing in every pass |
+| Unit tests with the allocation sweep | 413 tests; 35,273 runs (Linux) and 35,260 (macOS), 0 failures; one test since, 93 runs, 0 failures (macOS) |
+| Conformance | 18 suites, 0 differing: ten passes on Linux, one on macOS (`js` with step 119's corrected case) |
 | Clients | the nats.go programs, kvcheck (277 lines) and `nsc` (258 lines) the same; the `nats` CLI (298 lines) differs in `nats server list` only |
-| Clustered JetStream | kvcheck R3 and R1 in all four mixes: 0 lines differ |
+| Clustered JetStream | kvcheck R3 and R1 in all four mixes: 0 lines differ, but for one publish on macOS (below) |
 | Raft, routes, leaf nodes, gateways, MQTT, WebSocket (macOS) | five Raft scenarios with the same logs on all three servers; every mixed layout and probe the same |
 | Data across servers | plaintext, ChaCha20 and AES, every writer and reader: the same |
 | Refused options | 53 of 53 |
 | Crash recovery | 150 kills in plaintext and 150 encrypted on each platform, 0 failures |
-| Fuzzing | 40,000 rounds for each decoder, 12 tests, no crash and no hang |
+| Fuzzing | 40,000 rounds for each decoder, 12 tests, no crash and no hang (before steps 116 to 120, not repeated) |
 | Upgrade from 1.0.14, one server | 21 streams and consumers, 3,949 messages, plaintext and both ciphers; up, back and restarted: nothing changed |
-| Upgrade from 1.0.14, a cluster under load | each server replaced in turn, back, and again: 0 of about 274,000 acknowledged messages missing |
+| Upgrade from 1.0.14, a cluster under load | each server replaced in turn, back, and again: 0 of about 82,700 acknowledged messages missing |
 | Configuration | 2,532 files with every block setting: 70 settings newly taken; 26 values that 1.0.14 took and 1.1.0 refuses, as nats-server does |
-| Soak, 24 hours (Linux) | two clusters of three, 100 messages a second to R3 streams: 149 kills with a nats-server as the third, 144 with nats-ceesafe alone; about 850,000 messages and keys checked at the end of each, and a sample of 9,300 after each of five leader changes: 0 failures. Memory stayed at about 1.4 GB a server from hour 5, when the streams had reached their limits |
+| Soak, 24 hours (Linux) | before steps 116 to 120: two clusters of three, 100 messages a second to R3 streams: 149 kills with a nats-server as the third, 144 with nats-ceesafe alone; about 850,000 messages and keys checked at the end of each, and a sample of 9,300 after each of five leader changes: 0 failures. Memory stayed at about 1.4 GB a server from hour 5, when the streams had reached their limits |
 | Performance | PENDING |
+
+The gates ran again on 2026-12-25 after steps 116 to 120, but for the fuzzing and the soak. In one kvcheck run of eight on macOS (R1,
+`ns,ns,cs`) the first publish to a store just made got "no responders". It is a race that nats-server has too: `createpub.py` makes
+a stream of one replica and publishes at once, 2,500 times. With nats-server alone 23 found nobody listening, with this server
+holding the stream 7, with this server alone none.
 
 Load from another machine, which the performance gate asks for, was not run: there is no second machine fit for it.
 
