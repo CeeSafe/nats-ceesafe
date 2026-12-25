@@ -7294,6 +7294,10 @@ moves (R7.5). An operator's expiry (`54a16494c`, `4ac7748c7`, `223bb853f`) is R7
 consumer with `ack_policy: none` whose subscriber leaves in the write that publishes loses that message here each time; on
 nats-server it depends on which of its tasks is first.
 
+The conformance suite runs against the pin, so its case of an ephemeral consumer made again with the action `create`, which
+`fec259bfd` lets through, now asks for another configuration: both servers answer 10148. The same request again is a unit test
+(`anEphemeralConsumersDefaultsAreCompared`).
+
 ### After 1.0, step 120: streams take what their account imports (2026-12-25)
 
 A stream whose subjects are those of its account's stream import stored nothing of what came over the import, without a word;
