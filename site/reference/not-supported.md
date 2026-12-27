@@ -109,7 +109,7 @@ nats-ceesafe: server.conf: tls 'cipher_suites' is not supported yet
 | the `flow_control` ack policy | Refused (API) |
 | `consumer` in a stream's sources or mirror | Refused (API) |
 | a stream `placement` on a single server | Refused (API); a cluster places by it |
-| a stream's `allow_msg_counter`, `allow_msg_schedules` | Refused (API) at create and update: `stream allow_msg_counter is not supported yet`. A stream stored with one (by nats-server) still loads, and its publishes that use the feature are refused: a message with a `Nats-Incr` or `Nats-Schedule` header with `message counters is disabled` (10168) or `message schedules is disabled` (10188), as on any stream without the setting |
+| a stream's `allow_msg_schedules` | Refused (API) at create and update: `stream allow_msg_schedules is not supported yet`. A stream stored with it (by nats-server) still loads, and a message with a `Nats-Schedule` header is refused with `message schedules is disabled` (10188), as on any stream without the setting |
 | a stream's `persist_mode: async` | Accepted; every publish is stored before its acknowledgement, which is the stronger guarantee |
 | message scheduling | Not done |
 | extending a JetStream over a leaf node (observer mode) | Not done; a cluster or gateway port without routes and with a leaf node remote in the system account, which nats-server clusters over the leaf node, is refused at startup |

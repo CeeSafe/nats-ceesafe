@@ -1,0 +1,579 @@
+// Message counters (PLAN.md, after 1.1.0, step 123; stream.go's getMessageIncr, CounterValue and CounterSources,
+// processJetStreamMsg's counter part, jetstream_batching.go's checkMsgHeadersPreClusteredProposal). A stream with
+// `allow_msg_counter` takes only messages with a Nats-Incr header and no body: each adds its increment to the last
+// value of its subject, and is stored with the new value as its body, {"val":"<value>"}. The values are integers of
+// any size (big.Int). A message a source brings carries the origin's value: what it adds is the difference from the
+// value last seen from that origin's subject, and the stream keeps every origin's value in a Nats-Counter-Sources
+// header. A replicated stream's leader adds to the value of what it has proposed but not yet applied.
+
+import json.Json;
+
+/// A big.Int: its sign and its decimal digits (ASCII), most significant first, without leading zeros: none for zero.
+struct BigDec {
+    neg: bool;
+    digits: Vector<u8>;
+}
+
+fn bigZero() -> BigDec => BigDec { neg: false, digits: Vector<u8>.create() };
+
+fn bigCopy(b: borrow BigDec) -> Result<BigDec, AllocError> {
+    var d = Vector<u8>.create();
+    d.extend(b.digits.view())?;
+    return Ok(BigDec { neg: b.neg, digits: d });
+}
+
+/// big.Int.SetString(s, 10): the value of the sign and the digits that lead `s` (zero when none do), and whether
+/// they are all of it. A text that is not all digits is no number, but nats-server keeps what it read of it.
+fn bigScan(s: Slice<u8>) -> Result<(BigDec, bool), AllocError> {
+    var i: usize = 0;
+    var neg = false;
+    if (s.length > 0 && (s[0] == 43u8 || s[0] == 45u8)) {
+        neg = s[0] == 45u8;
+        i = 1;
+    }
+    var digits = Vector<u8>.create();
+    var count: usize = 0;
+    while (i < s.length && s[i] >= 48u8 && s[i] <= 57u8) {
+        if (digits.length > 0 || s[i] != 48u8) {
+            digits.push(s[i])?;
+        }
+        count += 1;
+        i += 1;
+    }
+    let ok = count > 0 && i == s.length;
+    let negative = neg && digits.length > 0;
+    return Ok((BigDec { neg: negative, digits: digits }, ok));
+}
+
+/// big.Int.String.
+fn bigText(b: borrow BigDec) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    if (b.digits.length == 0) {
+        out.push(48u8)?;
+        return Ok(out);
+    }
+    if (b.neg) {
+        out.push(45u8)?;
+    }
+    out.extend(b.digits.view())?;
+    return Ok(out);
+}
+
+/// The order of two magnitudes: -1, 0 or 1.
+fn magCompare(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    if (a.length != b.length) {
+        return if (a.length < b.length) -1 else 1;
+    }
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return if (a[i] < b[i]) -1 else 1;
+        }
+    }
+    return 0;
+}
+
+/// Digits gathered least significant first, turned around and without leading zeros.
+fn magFinish(rev: borrow Vector<u8>) -> Result<Vector<u8>, AllocError> {
+    var n = rev.length;
+    while (n > 0 && rev[n - 1] == 48u8) {
+        n -= 1;
+    }
+    var out = Vector<u8>.create();
+    while (n > 0) {
+        n -= 1;
+        out.push(rev[n])?;
+    }
+    return Ok(out);
+}
+
+fn magAdd(a: Slice<u8>, b: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var rev = Vector<u8>.create();
+    var carry: u8 = 0;
+    var i: usize = 0;
+    while (i < a.length || i < b.length || carry > 0) {
+        var d = carry;
+        if (i < a.length) {
+            d += a[a.length - 1 - i] - 48u8;
+        }
+        if (i < b.length) {
+            d += b[b.length - 1 - i] - 48u8;
+        }
+        rev.push(48u8 + d % 10u8)?;
+        carry = d / 10u8;
+        i += 1;
+    }
+    return magFinish(borrow rev);
+}
+
+/// a - b, with a at least b.
+fn magSub(a: Slice<u8>, b: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var rev = Vector<u8>.create();
+    var borrowed: u8 = 0;
+    for (i in 0..a.length) {
+        var take = borrowed;
+        if (i < b.length) {
+            take += b[b.length - 1 - i] - 48u8;
+        }
+        var d = a[a.length - 1 - i] - 48u8;
+        if (d < take) {
+            d += 10u8;
+            borrowed = 1;
+        } else {
+            borrowed = 0;
+        }
+        rev.push(48u8 + (d - take))?;
+    }
+    return magFinish(borrow rev);
+}
+
+/// a + b (b negated when `negate`).
+fn bigAdd(a: borrow BigDec, b: borrow BigDec, negate: bool) -> Result<BigDec, AllocError> {
+    let bneg = if (negate) !b.neg && b.digits.length > 0 else b.neg;
+    if (a.neg == bneg) {
+        let d = magAdd(a.digits.view(), b.digits.view())?;
+        let neg = a.neg && d.length > 0;
+        return Ok(BigDec { neg: neg, digits: d });
+    }
+    let order = magCompare(a.digits.view(), b.digits.view());
+    if (order == 0) {
+        return Ok(bigZero());
+    }
+    if (order > 0) {
+        return Ok(BigDec { neg: a.neg, digits: magSub(a.digits.view(), b.digits.view())? });
+    }
+    return Ok(BigDec { neg: bneg, digits: magSub(b.digits.view(), a.digits.view())? });
+}
+
+/// json.Unmarshal into a CounterValue: the "val" text ("" for none), or null when the body is none (the counter
+/// is broken).
+fn counterValueOf(body: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    var val = Vector<u8>.create();
+    let doc = match (Json.parse(body)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(null); }
+    };
+    if (doc.isNull()) {
+        return Ok(Some(val));
+    }
+    let obj = doc.asObject() ?? { return Ok(null); };
+    var broken = false;
+    for (i in 0..obj.length()) {
+        if (jsLowerEq(obj.keyAt(i), "val")) {
+            let v = obj.valueAt(i);
+            match (v.asStr()) {
+                Some(s) => {
+                    val.clear();
+                    val.extend(s.bytes())?;
+                }
+                null => {
+                    if (!v.isNull()) {
+                        broken = true;
+                    }
+                }
+            }
+        }
+    }
+    return Ok(if (broken) null else Some(val));
+}
+
+/// One origin's value in a Nats-Counter-Sources header (CounterSources: stream, then subject, then the value).
+struct CounterSource {
+    stream: Vector<u8>;
+    subject: Vector<u8>;
+    value: Vector<u8>;
+}
+
+fn bytesOrder(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    var i: usize = 0;
+    while (i < a.length && i < b.length) {
+        if (a[i] != b[i]) {
+            return if (a[i] < b[i]) -1 else 1;
+        }
+        i += 1;
+    }
+    if (a.length == b.length) {
+        return 0;
+    }
+    return if (a.length < b.length) -1 else 1;
+}
+
+/// An origin's value set: the sources stay in the order json.Marshal writes a map's keys in.
+fn counterSourceSet(
+    sources: borrow mut Vector<CounterSource>,
+    stream: Slice<u8>,
+    subject: Slice<u8>,
+    value: Slice<u8>,
+) -> Result<void, AllocError> {
+    var at = sources.length;
+    for (i in 0..sources.length) {
+        var order = bytesOrder(sources[i].stream.view(), stream);
+        if (order == 0) {
+            order = bytesOrder(sources[i].subject.view(), subject);
+        }
+        if (order == 0) {
+            sources[i].value.clear();
+            sources[i].value.extend(value)?;
+            return Ok();
+        }
+        if (order > 0) {
+            at = i;
+            break;
+        }
+    }
+    var s = CounterSource {
+        stream: Vector<u8>.create(),
+        subject: Vector<u8>.create(),
+        value: Vector<u8>.create(),
+    };
+    s.stream.extend(stream)?;
+    s.subject.extend(subject)?;
+    s.value.extend(value)?;
+    sources.insert(at, s)?;
+    return Ok();
+}
+
+/// An origin's value ("" for none).
+fn counterSourceValue<region r>(
+    sources: borrow(r) Vector<CounterSource>,
+    stream: Slice<u8>,
+    subject: Slice<u8>,
+) -> Slice<r, u8> {
+    for (i in 0..sources.length) {
+        if (sources[i].stream.view() == stream && sources[i].subject.view() == subject) {
+            return sources[i].value.view();
+        }
+    }
+    return "".bytes();
+}
+
+/// json.Unmarshal of a Nats-Counter-Sources header, or null when it is none (the counter is broken).
+fn counterSourcesOf(text: Slice<u8>) -> Result<Vector<CounterSource>?, AllocError> {
+    var out = Vector<CounterSource>.create();
+    let doc = match (Json.parse(text)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(null); }
+    };
+    if (doc.isNull()) {
+        return Ok(Some(out));
+    }
+    let streams = doc.asObject() ?? { return Ok(null); };
+    for (i in 0..streams.length()) {
+        let inner = streams.valueAt(i);
+        if (inner.isNull()) {
+            continue;
+        }
+        let subjects = inner.asObject() ?? { return Ok(null); };
+        for (j in 0..subjects.length()) {
+            let v = subjects.valueAt(j);
+            let value = match (v.asStr()) {
+                Some(s) => s.bytes(),
+                null => {
+                    if (!v.isNull()) {
+                        return Ok(null);
+                    }
+                    "".bytes()
+                }
+            };
+            counterSourceSet(mut out, streams.keyAt(i).bytes(), subjects.keyAt(j).bytes(), value)?;
+        }
+    }
+    return Ok(Some(out));
+}
+
+/// json.Marshal of the sources (a map's keys in order).
+fn counterSourcesJson(sources: borrow Vector<CounterSource>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(123u8)?;
+    for (i in 0..sources.length) {
+        let s = borrow sources[i];
+        let first = i == 0 || sources[i - 1].stream.view() != s.stream.view();
+        if (first) {
+            if (i > 0) {
+                out.extend("},".bytes())?;
+            }
+            jsonText(mut out, s.stream.view())?;
+            out.extend(":{".bytes())?;
+        } else {
+            out.push(44u8)?;
+        }
+        jsonText(mut out, s.subject.view())?;
+        out.push(58u8)?;
+        jsonText(mut out, s.value.view())?;
+    }
+    if (sources.length > 0) {
+        out.push(125u8)?;
+    }
+    out.push(125u8)?;
+    return Ok(out);
+}
+
+/// client.setHeader: `key`'s value replaced where it is, or `key: value` added at the header's end.
+fn setHeaderValue(hdr: Slice<u8>, key: Slice<u8>, value: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    match (headerKeyIndex(key, hdr)) {
+        Some(start) => {
+            var valStart = start + key.length + 1;
+            if (valStart < hdr.length && hdr[valStart] == 32u8) {
+                valStart += 1;
+            }
+            var valEnd = valStart;
+            while (valEnd < hdr.length && hdr[valEnd] != 13u8) {
+                valEnd += 1;
+            }
+            if (valEnd >= hdr.length) {
+                out.extend(hdr)?;
+                return Ok(out);
+            }
+            out.extend(hdr[0..valStart])?;
+            out.extend(value)?;
+            out.extend(hdr[valEnd..hdr.length])?;
+            return Ok(out);
+        }
+        null => {}
+    }
+    let crlf = hdr.length >= 2 && hdr[hdr.length - 2] == 13u8 && hdr[hdr.length - 1] == 10u8;
+    out.extend(if (crlf) hdr[0..hdr.length - 2] else hdr)?;
+    out.extend(key)?;
+    out.extend(": ".bytes())?;
+    out.extend(value)?;
+    if (crlf) {
+        out.extend("\r\n".bytes())?;
+    }
+    out.extend("\r\n".bytes())?;
+    return Ok(out);
+}
+
+/// getMessageIncr and the checks of a message with an increment (processJetStreamMsg's and
+/// checkMsgHeadersPreClusteredProposal's): none, the error that refuses the message, or the increment.
+enum IncrCheck {
+    Absent,
+    Refused(JsError),
+    Value(BigDec),
+}
+
+fn jsIncrCheck(hdr: Slice<u8>, allow: bool, payload: usize, sourced: bool) -> Result<IncrCheck, AllocError> {
+    let v = sliceHeader("Nats-Incr".bytes(), hdr) ?? { return Ok(IncrCheck.Absent); };
+    if (v.length == 0) {
+        return Ok(IncrCheck.Absent);
+    }
+    let (incr, ok) = bigScan(v)?;
+    if (!ok) {
+        return Ok(IncrCheck.Refused(jsError(400, 10171, "message counter increment is invalid")));
+    }
+    if (!sourced) {
+        if (!allow) {
+            return Ok(IncrCheck.Refused(jsError(400, 10168, "message counters is disabled")));
+        }
+        if (payload > 0) {
+            return Ok(IncrCheck.Refused(jsError(400, 10170, "message counter has payload")));
+        }
+        let keys = [
+            "Nats-Rollup",
+            "Nats-Expected-Stream",
+            "Nats-Expected-Last-Msg-Id",
+            "Nats-Expected-Last-Subject-Sequence-Subject",
+            "Nats-Expected-Last-Sequence",
+            "Nats-Expected-Last-Subject-Sequence",
+        ];
+        for (i in 0..keys.length) {
+            if ((sliceHeader(keys[i].bytes(), hdr) ?? "".bytes()).length > 0) {
+                return Ok(IncrCheck.Refused(jsError(400, 10171, "message counter increment is invalid")));
+            }
+        }
+    }
+    return Ok(IncrCheck.Value(incr));
+}
+
+fn counterMissing() -> JsError => jsError(400, 10169, "message counter increment is missing");
+
+fn counterBroken() -> JsError => jsError(400, 10172, "message counter is broken");
+
+/// A subject's counter as proposed or staged and not yet applied (msgCounterRunningTotal): its value, its sources,
+/// and how many proposals made it.
+struct CounterTotal {
+    subject: Vector<u8>;
+    total: BigDec;
+    sources: Vector<CounterSource>;
+    ops: u64;
+}
+
+fn counterSourcesCopy(sources: borrow Vector<CounterSource>) -> Result<Vector<CounterSource>, AllocError> {
+    var out = Vector<CounterSource>.create();
+    for (s in sources.iter()) {
+        counterSourceSet(mut out, s.stream.view(), s.subject.view(), s.value.view())?;
+    }
+    return Ok(out);
+}
+
+/// What the counter step makes of a message: refused, or its header and body as stored.
+enum CounterStep {
+    Refused(JsError),
+    Applied(Vector<u8>, Vector<u8>),
+}
+
+impl JetStream {
+    /// The counter step: the message with its increment added to its subject's counter. The counter is the one a
+    /// batch staged (`staged`, also for one proposal), else the one a group's leader has in flight, else the
+    /// subject's last message. What the step makes is staged.
+    fn jsCounterStep(
+        borrow mut this,
+        index: usize,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        incr: borrow BigDec,
+        staged: borrow mut Vector<CounterTotal>,
+        group: usize?,
+    ) -> Result<CounterStep, AllocError> {
+        var total = bigZero();
+        var sources = Vector<CounterSource>.create();
+        var ops: u64 = 0;
+        var at: usize? = null;
+        for (i in 0..staged.length) {
+            if (staged[i].subject.view() == subject) {
+                at = Some(i);
+            }
+        }
+        match (at) {
+            Some(i) => {
+                total = bigCopy(borrow staged[i].total)?;
+                sources = counterSourcesCopy(borrow staged[i].sources)?;
+                ops = staged[i].ops;
+            }
+            null => {
+                var held = false;
+                match (group) {
+                    Some(g) => {
+                        for (c in this.jsGroups[g].counters.iter()) {
+                            if (c.subject.view() == subject) {
+                                total = bigCopy(borrow c.total)?;
+                                sources = counterSourcesCopy(borrow c.sources)?;
+                                ops = c.ops;
+                                held = true;
+                            }
+                        }
+                    }
+                    null => {}
+                }
+                if (!held) {
+                    match (this.streams[index].store.loadLastMsg(subject)) {
+                        Ok(sm) => {
+                            let val = counterValueOf(sm.msg.view())? ?? {
+                                return Ok(CounterStep.Refused(counterBroken()));
+                            };
+                            let ncs = sliceHeader("Nats-Counter-Sources".bytes(), sm.hdr.view()) ?? "".bytes();
+                            if (ncs.length > 0) {
+                                sources = counterSourcesOf(ncs)? ?? {
+                                    return Ok(CounterStep.Refused(counterBroken()));
+                                };
+                            }
+                            let (t, _) = bigScan(val.view())?;
+                            total = t;
+                        }
+                        Err(StoreError.NoMemory) => { return Err(AllocError.OutOfMemory); }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        var add = bigCopy(incr)?;
+        var outHdr = Vector<u8>.create();
+        outHdr.extend(hdr)?;
+        let srchdr = sliceHeader("Nats-Stream-Source".bytes(), hdr) ?? "".bytes();
+        if (srchdr.length > 0) {
+            // A sourced message: what it adds is its origin's value less the one last seen from there.
+            var fields = Vector<Slice<u8>>.create();
+            var from: usize = 0;
+            for (i in 0..srchdr.length + 1) {
+                if (i == srchdr.length || srchdr[i] == 32u8) {
+                    fields.push(srchdr[from..i])?;
+                    from = i + 1;
+                }
+            }
+            let origStream = fields[0];
+            let origSubj = if (fields.length >= 5) fields[4] else subject;
+            let val = counterValueOf(msg)? ?? { return Ok(CounterStep.Refused(counterBroken())); };
+            let (sourcedValue, _) = bigScan(val.view())?;
+            let (previous, _) = bigScan(counterSourceValue(borrow sources, origStream, origSubj))?;
+            let text = bigText(borrow sourcedValue)?;
+            counterSourceSet(mut sources, origStream, origSubj, text.view())?;
+            add = bigAdd(borrow sourcedValue, borrow previous, true)?;
+            outHdr = setHeaderValue(hdr, "Nats-Incr".bytes(), bigText(borrow add)?.view())?;
+        }
+        total = bigAdd(borrow total, borrow add, false)?;
+        var body = Vector<u8>.create();
+        body.extend("{\"val\":\"".bytes())?;
+        body.extend(bigText(borrow total)?.view())?;
+        body.extend("\"}".bytes())?;
+        if (sources.length > 0) {
+            outHdr = setHeaderValue(
+                outHdr.view(),
+                "Nats-Counter-Sources".bytes(),
+                counterSourcesJson(borrow sources)?.view(),
+            )?;
+        }
+        // The new value may be longer than the stream or the server takes.
+        var maxSize = match (borrow this.jsLive) {
+            Some(s) => s.get().maxPayload,
+            null => MAX_PAYLOAD,
+        };
+        let maxMsgSize = this.streams[index].cfg.maxMsgSize;
+        if (maxMsgSize >= 0 && maxMsgSize < maxSize) {
+            maxSize = maxMsgSize;
+        }
+        let hdrLen = truncate<i64>(outHdr.length);
+        if (hdrLen > maxSize || truncate<i64>(body.length) > maxSize - hdrLen) {
+            return Ok(CounterStep.Refused(jsError(400, 10054, "message size exceeds maximum allowed")));
+        }
+        let made = CounterTotal { subject: Vector<u8>.create(), total: total, sources: sources, ops: ops + 1 };
+        match (at) {
+            Some(i) => {
+                staged[i].total = made.total;
+                staged[i].sources = made.sources;
+                staged[i].ops = made.ops;
+            }
+            null => {
+                var m = made;
+                m.subject.extend(subject)?;
+                staged.push(m)?;
+            }
+        }
+        return Ok(CounterStep.Applied(outHdr, body));
+    }
+
+    /// batchStagedDiff.commit: the counters a proposal staged are the group's in flight.
+    fn jsCounterCommit(borrow mut this, g: usize, staged: Vector<CounterTotal>) -> Result<void, AllocError> {
+        var rest = staged;
+        while (rest.length > 0) {
+            let c = rest.remove(0);
+            var found = false;
+            for (i in 0..this.jsGroups[g].counters.length) {
+                if (this.jsGroups[g].counters[i].subject.view() == c.subject.view()) {
+                    this.jsGroups[g].counters[i].total = bigCopy(borrow c.total)?;
+                    this.jsGroups[g].counters[i].sources = counterSourcesCopy(borrow c.sources)?;
+                    this.jsGroups[g].counters[i].ops = c.ops;
+                    found = true;
+                }
+            }
+            if (!found) {
+                this.jsGroups[g].counters.push(c)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// A proposal applied: one less in flight for its subject's counter.
+    fn jsCounterSettle(borrow mut this, g: usize, subject: Slice<u8>) {
+        for (i in 0..this.jsGroups[g].counters.length) {
+            if (this.jsGroups[g].counters[i].subject.view() == subject) {
+                if (this.jsGroups[g].counters[i].ops > 0) {
+                    this.jsGroups[g].counters[i].ops -= 1;
+                }
+                if (this.jsGroups[g].counters[i].ops == 0) {
+                    let _ = this.jsGroups[g].counters.remove(i);
+                }
+                return;
+            }
+        }
+    }
+}

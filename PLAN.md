@@ -7430,6 +7430,36 @@ sends them in a Go map's order), and pauses where a replicated store races the n
 both servers). `atomicbatch.py` again: R1 808 the same, 4 by the timeout advisory's timing as before; `replicas` 120
 the same. Unit tests: the reply's parsing (taken apart, off the pattern, other replies, an import's), 419 on macOS.
 
+### After 1.1.0, step 123: message counters (2026-12-27, ROADMAP.md R2.3)
+
+**Step 123: `allow_msg_counter` (counter.cee; stream.go's getMessageIncr, CounterValue and CounterSources,
+processJetStreamMsg's counter part, jetstream_batching.go's checkMsgHeadersPreClusteredProposal).** No longer refused
+at create and update (the configuration rules were there: discard new, TTLs, schedules, limits retention, mirrors, no
+change by an update). A Nats-Incr is checked where nats-server checks it (invalid 10171 before disabled 10168, a body
+10170, a roll-up or an expected header 10171; a sourced message is not checked but for being a number), a missing one
+10169 after the other header checks, and the increment is added to the subject's last value: big.Int arithmetic on
+decimal text (bigScan keeps what leads a text that is no number, as SetString leaves it), the body `{"val":"N"}`,
+encoding/json's reading of the stored value ("val" in any case, null) and of Nats-Counter-Sources, written back as a
+Go map (keys in order). A sourced message adds its origin's value less the one last seen from that origin's subject
+(the fifth field of Nats-Stream-Source), its Nats-Incr set to that difference (setHeader: in place, or at the end).
+The new value is checked against `max_msg_size` and the server's `max_payload` (10054). On one server in jsProcess;
+on a replicated stream's leader in jsPropose (split at the step: jsProposeChecked), with the totals it has proposed
+and not yet applied (clusteredCounterTotal: one per subject, settled as applied, forgotten at a leader change); in an
+atomic batch in jsBatchCheck, on the batch's staged totals, the messages stored or proposed as the step made them.
+A counter stream's PubAck carries "val" (not a batch's, not a duplicate's).
+
+That also fixes a fault of every released version: a replicated stream's leader kept what it had in flight under the
+subject the stream stores (after its `subject_transform`) and settled it under the published subject, so with a
+transform it was never settled. With nats-ceesafe leading, every publish with Nats-Expected-Last-Subject-Sequence after
+the first was refused (10164), and `discard: new` limits were reached early. `inflightmap.py` (new): an R3 stream with
+a transform, the leader on each server: 1.1.2 18 differences in csc and nsc, the new build 45 the same.
+
+Checked: `counter.py` (new) against nats-server: one server 61 the same; clusters of nats-ceesafe alone and mixed both
+ways, R1 streams 202 + 101 and R3 streams (also `replicas`: the leader on each server, 22 increments in flight, a
+batch, every copy) 303 the same. The probe leaves out the token that ends Nats-Stream-Source (random), and sorts what
+two sources bring (they interleave as they come, on both servers). Unit tests: the increment checks, the arithmetic,
+the value's and the sources' JSON, setHeader.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

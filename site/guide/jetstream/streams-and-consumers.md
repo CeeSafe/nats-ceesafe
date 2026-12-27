@@ -108,7 +108,7 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 
 | Field | What happens |
 |---|---|
-| `allow_msg_counter`, `allow_msg_schedules` | `true` is refused: `stream allow_msg_counter is not supported yet`. A stream nats-server stored with one still loads, and a message with a `Nats-Incr` or `Nats-Schedule` header is refused (`message counters is disabled`, 10168; `message schedules is disabled`, 10188). |
+| `allow_msg_schedules` | `true` is refused: `stream allow_msg_schedules is not supported yet`. A stream nats-server stored with it still loads, and a message with a `Nats-Schedule` header is refused (`message schedules is disabled`, 10188). |
 | `pedantic` (in a stream or consumer request) | Taken, as in nats-server: a value the server would set or change for you is refused with `pedantic mode: ...` (error code 10157), such as `max_msgs: -2`, a `max_age` below the default duplicate window with no `duplicate_window`, or a consumer without `max_ack_pending` on a stream whose `consumer_limits` set one. |
 
 ### Publishing headers
@@ -201,6 +201,35 @@ sent to the replicas and they have not yet stored. Then it sends the whole batch
 replica stores all of it or none of it. A batch being held is dropped when the stream's leader changes, without an
 advisory, as on nats-server. The next message of that batch is answered with `atomic publish batch is incomplete`,
 and the publisher sends the batch again.
+
+### Message counters
+
+A stream with `allow_msg_counter` keeps a counter for each subject, as nats-server does. A publish carries the
+amount to add in a `Nats-Incr` header and has no body. The amount can be negative, and the counter can be any size
+(it is not limited to 64 bits). The stream stores the message with the new total as its body, `{"val":"42"}`, and
+the PubAck gives the total too: `{"stream":"HITS","seq":7,"val":"42"}`. The last message of a subject is its
+counter: read it with a direct get or `last_by_subj`.
+
+| Publish | Answer |
+|---|---|
+| no `Nats-Incr` (or an empty one) | `message counter increment is missing` (10169) |
+| a `Nats-Incr` that is not a whole number | `message counter increment is invalid` (10171) |
+| a body | `message counter has payload` (10170) |
+| `Nats-Incr` with `Nats-Rollup` or a `Nats-Expected-…` header | `message counter increment is invalid` (10171) |
+| a new total that makes the message larger than `max_msg_size` or `max_payload` | `message size exceeds maximum allowed` (10054) |
+| `Nats-Incr` on a stream without `allow_msg_counter` | `message counters is disabled` (10168) |
+
+A counter stream cannot use `discard: new`, message TTLs, schedules or a retention other than `limits`, cannot be a
+mirror, and the setting cannot be changed by an update. Counters work in atomic and fast batches, where each
+message adds to the total the batch has reached.
+
+A counter stream that sources other counter streams adds them up. For each message a source brings, it adds the
+difference between the origin's value and the one it last saw from that origin's subject, and it keeps every
+origin's value in a `Nats-Counter-Sources` header, such as `{"ORDERS":{"orders.eu":"12"}}`. A stream without counters
+that sources a counter stream stores its messages as they are.
+
+On a stream of several replicas, the leader adds each increment to the total of what it has sent to the replicas and
+they have not yet stored, so increments published quickly one after another all count.
 
 ## Consumer configuration
 

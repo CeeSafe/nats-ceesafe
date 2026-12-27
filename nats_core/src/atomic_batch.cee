@@ -53,6 +53,15 @@ struct BatchDiff {
     bytes: u64;
     expected: Vector<BatchExpected>;
     count: u64;
+    /// A counter stream's: the running totals, and each message as the counter step made it.
+    counters: Vector<CounterTotal>;
+    counted: Vector<BatchCounted>;
+}
+
+/// A counter stream's batch message, with its value and sources.
+struct BatchCounted {
+    hdr: Vector<u8>;
+    msg: Vector<u8>;
 }
 
 fn newBatchDiff() -> BatchDiff => BatchDiff {
@@ -61,6 +70,8 @@ fn newBatchDiff() -> BatchDiff => BatchDiff {
     bytes: 0,
     expected: Vector<BatchExpected>.create(),
     count: 0,
+    counters: Vector<CounterTotal>.create(),
+    counted: Vector<BatchCounted>.create(),
 };
 
 /// Nats-Batch-Commit: absent, "1", "eob", or anything else.
@@ -114,27 +125,6 @@ fn batchWithCommit(hdr: Slice<u8>) -> Result<Vector<u8>, AllocError> {
     }
     out.extend("Nats-Batch-Commit: 1\r\n\r\n".bytes())?;
     return Ok(out);
-}
-
-/// getMessageIncr on a stream without counters: nothing for no value, else the increment is invalid (not a decimal
-/// number) or counters are disabled.
-fn jsIncrError(hdr: Slice<u8>) -> JsError? {
-    let v = sliceHeader("Nats-Incr".bytes(), hdr) ?? { return null; };
-    if (v.length == 0) {
-        return null;
-    }
-    var from: usize = 0;
-    if (v[0] == 43u8 || v[0] == 45u8) {
-        from = 1;
-    }
-    var valid = from < v.length;
-    for (i in from..v.length) {
-        if (v[i] < 48u8 || v[i] > 57u8) {
-            valid = false;
-        }
-    }
-    return if (valid) Some(jsError(400, 10168, "message counters is disabled"))
-        else Some(jsError(400, 10171, "message counter increment is invalid"));
 }
 
 /// A batch that a stop cut short while it was written: the sequences at the store's end that belong to one batch
@@ -548,8 +538,11 @@ impl JetStream {
             let m = borrow b.msgs[k];
             let last = k + 1 == b.msgs.length;
             var committed = Vector<u8>.create();
+            let counted = k < diff.counted.length;
+            let given = if (counted) diff.counted[k].hdr.view() else m.hdr.view();
+            let body = if (counted) diff.counted[k].msg.view() else m.msg.view();
             if (last && eob) {
-                committed = match (batchWithCommit(m.hdr.view())) {
+                committed = match (batchWithCommit(given)) {
                     Ok(h) => h,
                     Err(_) => {
                         done = Err(RouterError.NoMemory);
@@ -557,14 +550,14 @@ impl JetStream {
                     }
                 };
             }
-            let hdr = if (last && eob) committed.view() else m.hdr.view();
+            let hdr = if (last && eob) committed.view() else given;
             done = this.jsProcess(
                 index,
                 account,
                 m.subject.view(),
                 if (last) reply else "".bytes(),
                 hdr,
-                m.msg.view(),
+                body,
                 0,
                 0,
                 false,
@@ -598,18 +591,21 @@ impl JetStream {
             let m = borrow b.msgs[k];
             let last = k + 1 == b.msgs.length;
             var committed = Vector<u8>.create();
+            let counted = k < diff.counted.length;
+            let base = if (counted) diff.counted[k].hdr.view() else m.hdr.view();
+            let body = if (counted) diff.counted[k].msg.view() else m.msg.view();
             if (last && eob) {
-                committed = match (batchWithCommit(m.hdr.view())) {
+                committed = match (batchWithCommit(base)) {
                     Ok(h) => h,
                     Err(_) => { return Err(RouterError.NoMemory); }
                 };
             }
-            let hdr = if (last && eob) committed.view() else m.hdr.view();
+            let hdr = if (last && eob) committed.view() else base;
             let inner = match (encodeStreamMsg(
                 m.subject.view(),
                 if (last) reply else "".bytes(),
                 hdr,
-                m.msg.view(),
+                body,
                 start + truncate<u64>(k),
                 now,
                 false,
@@ -635,6 +631,9 @@ impl JetStream {
             return Ok();
         }
         this.jsGroups[g].clseq = start + truncate<u64>(b.msgs.length);
+        if (!this.jsCounterCommit(g, diff.counters).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
         for (f in diff.inflight.iter()) {
             var found = false;
             for (i in 0..this.jsGroups[g].inflight.length) {
@@ -669,18 +668,25 @@ impl JetStream {
         diff: borrow mut BatchDiff,
         base: u64,
         subject: Slice<u8>,
-        hdr: Slice<u8>,
-        msg: Slice<u8>,
+        given: Slice<u8>,
+        body: Slice<u8>,
         now: i64,
         group: usize?,
     ) -> Result<JsError?, RouterError> {
+        var countedHdr = Vector<u8>.create();
+        var countedMsg = Vector<u8>.create();
+        var hdr = given;
+        var msg = body;
+        var incr: BigDec? = null;
         if (hdr.length > 0) {
             if (hdr.length > 65535) {
                 return Ok(Some(jsError(400, 10097, "header size exceeds maximum allowed of 64k")));
             }
-            match (jsIncrError(hdr)) {
-                Some(e) => { return Ok(Some(e)); }
-                null => {}
+            match (jsIncrCheck(hdr, this.streams[index].cfg.allowMsgCounter, msg.length, false)) {
+                Ok(IncrCheck.Absent) => {}
+                Ok(IncrCheck.Refused(e)) => { return Ok(Some(e)); }
+                Ok(IncrCheck.Value(v)) => { incr = Some(v); }
+                Err(_) => { return Err(RouterError.NoMemory); }
             }
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
@@ -734,6 +740,22 @@ impl JetStream {
             if (jsHeader(hdr, "Nats-Stream-Source")?.length > 0) {
                 return Ok(Some(jsError(400, 10227, "message stream source header is not allowed")));
             }
+        }
+        // A counter's increment, on the batch's running total (or what the leader has in flight).
+        if (this.streams[index].cfg.allowMsgCounter) {
+            let v = incr ?? { return Ok(Some(counterMissing())); };
+            match (this.jsCounterStep(index, subject, hdr, msg, borrow v, mut diff.counters, group)) {
+                Ok(CounterStep.Applied(h, m)) => {
+                    countedHdr = h;
+                    countedMsg = m;
+                }
+                Ok(CounterStep.Refused(e)) => { return Ok(Some(e)); }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+            hdr = countedHdr.view();
+            msg = countedMsg.view();
+        }
+        if (hdr.length > 0) {
             // Expected last sequence: the stream's with the batch's messages so far, and only on the first.
             match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
                 Some(want) => {
@@ -913,6 +935,10 @@ impl JetStream {
                     return Ok(Some(jsError(503, 10077, "maximum messages per subject exceeded")));
                 }
             }
+        }
+        if (this.streams[index].cfg.allowMsgCounter &&
+            !diff.counted.push(BatchCounted { hdr: countedHdr, msg: countedMsg }).isOk()) {
+            return Err(RouterError.NoMemory);
         }
         return Ok(null);
     }

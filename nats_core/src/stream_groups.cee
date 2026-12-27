@@ -44,6 +44,8 @@ struct JsGroup {
     clseq: u64;
     clfs: u64;
     inflight: Vector<JsInflight>;
+    /// The counters the leader has proposed and not yet applied (clusteredCounterTotal).
+    counters: Vector<CounterTotal>;
     pendingIds: Vector<Vector<u8>>;
     responded: bool;
     reqSubject: Vector<u8>;
@@ -530,6 +532,7 @@ impl JetStream {
             clseq: 0,
             clfs: 0,
             inflight: Vector<JsInflight>.create(),
+            counters: Vector<CounterTotal>.create(),
             pendingIds: Vector<Vector<u8>>.create(),
             responded: open.responded,
             reqSubject: open.reqSubject,
@@ -1101,10 +1104,24 @@ impl JetStream {
         borrow mut this,
         k: usize,
         index: usize,
-        subject: Slice<u8>,
+        published: Slice<u8>,
         hdr: Slice<u8>,
         msg: Slice<u8>,
     ) -> Result<void, RouterError> {
+        // The leader keeps them under the subject the stream stores (csubject).
+        var mapped = copyBytesOf(published);
+        match (borrow this.streams[index].itr) {
+            Some(tr) => {
+                match (tr.matchSubject(published)) {
+                    Ok(Some(m)) => { mapped = m; }
+                    Ok(null) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+            null => {}
+        }
+        let subject = mapped.view();
+        this.jsCounterSettle(k, subject);
         let file = !jsMemoryStorage(borrow this.streams[index].cfg);
         let size = sgMsgSize(file, subject.length, hdr.length, msg.length);
         var i: usize = 0;
@@ -1311,6 +1328,7 @@ impl JetStream {
         this.jsGroups[k].leader = leader;
         this.jsGroups[k].clseq = 0;
         this.jsGroups[k].inflight.clear();
+        this.jsGroups[k].counters.clear();
         this.jsGroups[k].pendingIds.clear();
         // The preferred member's restore: the stream's leader work waits for its end (restoreClustered).
         if (leader && !this.jsGroupRecovering && this.restoreOnLeader(k)?) {
@@ -1617,6 +1635,7 @@ impl JetStream {
             this.jsGroups[k].clseq = lseq + clfs;
         }
         var msgId = Vector<u8>.create();
+        var incr: BigDec? = null;
         if (hdr.length > 0) {
             if (hdr.length > 65535) {
                 return this.jsPubFail(
@@ -1626,9 +1645,11 @@ impl JetStream {
                     jsError(400, 10097, "header size exceeds maximum allowed of 64k"),
                 );
             }
-            match (if (!sourced) jsIncrError(hdr) else null) {
-                Some(e) => { return this.jsPubFail(account, reply, index, e); }
-                null => {}
+            match (jsIncrCheck(hdr, this.streams[index].cfg.allowMsgCounter, msg.length, sourced)) {
+                Ok(IncrCheck.Absent) => {}
+                Ok(IncrCheck.Refused(e)) => { return this.jsPubFail(account, reply, index, e); }
+                Ok(IncrCheck.Value(v)) => { incr = Some(v); }
+                Err(_) => { return Err(RouterError.NoMemory); }
             }
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (expectedStream.length > 0 && expectedStream.view() != this.streams[index].cfg.name.view().bytes()) {
@@ -1696,6 +1717,50 @@ impl JetStream {
                     jsError(400, 10227, "message stream source header is not allowed"),
                 );
             }
+        }
+        // A counter's increment is applied here, before the sequence checks (checkMsgHeadersPreClusteredProposal).
+        var staged = Vector<CounterTotal>.create();
+        if (this.streams[index].cfg.allowMsgCounter) {
+            let v = incr ?? { return this.jsPubFail(account, reply, index, counterMissing()); };
+            match (this.jsCounterStep(index, subject, hdr, msg, borrow v, mut staged, Some(k))) {
+                Ok(CounterStep.Applied(h, m)) => {
+                    return this.jsProposeChecked(
+                        k,
+                        index,
+                        published,
+                        reply,
+                        h.view(),
+                        m.view(),
+                        sourced,
+                        subject,
+                        msgId,
+                        staged,
+                    );
+                }
+                Ok(CounterStep.Refused(e)) => { return this.jsPubFail(account, reply, index, e); }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+        }
+        return this.jsProposeChecked(k, index, published, reply, hdr, msg, sourced, subject, msgId, staged);
+    }
+
+    /// jsPropose's checks after the counter step, then the proposal.
+    fn jsProposeChecked(
+        borrow mut this,
+        k: usize,
+        index: usize,
+        published: Slice<u8>,
+        reply: Slice<u8>,
+        hdr: Slice<u8>,
+        msg: Slice<u8>,
+        sourced: bool,
+        subject: Slice<u8>,
+        msgId: Vector<u8>,
+        staged: Vector<CounterTotal>,
+    ) -> Result<void, RouterError> {
+        let account = this.streams[index].account;
+        let clfs = this.jsGroups[k].clfs;
+        if (hdr.length > 0) {
             match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
                 Some(want) => {
                     let mlseq = this.jsGroups[k].clseq - clfs;
@@ -1839,6 +1904,9 @@ impl JetStream {
             }
         }
         if (msgId.length > 0 && !this.jsGroups[k].pendingIds.push(msgId).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!this.jsCounterCommit(k, staged).isOk()) {
             return Err(RouterError.NoMemory);
         }
         return this.jsGroupDrain(k);

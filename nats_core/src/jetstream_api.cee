@@ -581,6 +581,8 @@ public struct JetStream {
     /// the batch's, and what became of it is jsFastResult.
     jsFast: FastBatchInfo?;
     jsFastResult: FastOutcome;
+    /// A counter stream's message: its value, which its PubAck gives ("val").
+    jsCounterVal: Vector<u8>;
     jsFollowing: bool;
     /// A stream dropped without advisories (removeStream's stop): none of its own or its consumers'.
     jsNoAdvisory: bool;
@@ -1498,6 +1500,7 @@ impl JetStream {
             jsBatchCount: 0,
             jsFast: null,
             jsFastResult: FastOutcome.Done,
+            jsCounterVal: Vector<u8>.create(),
             jsFollowing: false,
             jsNoAdvisory: false,
             jsPeerRemoves: Vector<PeerRemoveReply>.create(),
@@ -2116,20 +2119,13 @@ impl JetStream {
             // A cluster places with it (createGroupForStream).
             given.unsupported.clear();
         }
-        // Settings a request may carry that this server would keep but not carry out (atomic and batched publishes,
-        // counters, schedules): refused here, not at decoding, so a stream read back from a store still loads.
-        if (given.unsupported.view().length() == 0) {
-            let unapplied: StringView? = if (given.allowMsgCounter) Some("allow_msg_counter")
-                else if (given.allowSchedules) Some("allow_msg_schedules") else null;
-            match (unapplied) {
-                Some(u) => {
-                    given.unsupported = match (jsDup(u)) {
-                        Ok(t) => t,
-                        Err(_) => { return Err(jsNoMemory()); }
-                    };
-                }
-                null => {}
-            }
+        // A setting a request may carry that this server would keep but not carry out (schedules): refused here,
+        // not at decoding, so a stream read back from a store still loads.
+        if (given.unsupported.view().length() == 0 && given.allowSchedules) {
+            given.unsupported = match (jsDup("allow_msg_schedules")) {
+                Ok(t) => t,
+                Err(_) => { return Err(jsNoMemory()); }
+            };
         }
         // The account's streams, which a mirror or a source looks at: a cluster's assignments (checkStreamCfg's
         // getStream), as an origin may be on other servers only.
@@ -3115,6 +3111,8 @@ impl JetStream {
             (!this.jsBatched || duplicate || (out.extend(",\"batch\":".bytes()).isOk() &&
                 jsonText(mut out, this.jsBatchId.view()).isOk() && out.extend(",\"count\":".bytes()).isOk() &&
                 jsonNumber(mut out, this.jsBatchCount).isOk())) &&
+            (this.jsBatched || duplicate || !this.streams[index].cfg.allowMsgCounter ||
+                (out.extend(",\"val\":".bytes()).isOk() && jsonText(mut out, this.jsCounterVal.view()).isOk())) &&
             out.extend(if (duplicate) ",\"duplicate\": true}".bytes() else "}".bytes()).isOk();
         if (!ok) {
             return Err(RouterError.NoMemory);
@@ -3336,20 +3334,24 @@ impl JetStream {
         published: Slice<u8>,
         reply: Slice<u8>,
         given: Slice<u8>,
-        msg: Slice<u8>,
+        body: Slice<u8>,
         lseq: u64,
         ts: i64,
         sourced: bool,
         transform: bool,
     ) -> Result<void, RouterError> {
         this.jsOutcome = OUT_STORED;
+        // A counter's message as stored: its value, and its sources (the counter step below).
+        var countedHdr = Vector<u8>.create();
+        var countedMsg = Vector<u8>.create();
+        var msg = body;
         // The client information an import added is not stored (processJetStreamMsg removes Nats-Request-Info): a
         // fast batch's message, and one a leader proposed with it, still has it here.
         let unwrapped = match (withoutRequestInfo(given)) {
             Ok(h) => h,
             Err(_) => { return Err(RouterError.NoMemory); }
         };
-        let hdr = match (borrow unwrapped) {
+        var hdr = match (borrow unwrapped) {
             Some(h) => h.view(),
             null => given,
         };
@@ -3419,10 +3421,15 @@ impl JetStream {
         var msgId = Vector<u8>.create();
         var rollupSub = false;
         var rollupAll = false;
+        var incr: BigDec? = null;
         if (hdr.length > 0) {
-            match (if (checks && !sourced) jsIncrError(hdr) else null) {
-                Some(e) => { return this.jsPubFail(account, reply, index, e); }
-                null => {}
+            if (checks) {
+                match (jsIncrCheck(hdr, this.streams[index].cfg.allowMsgCounter, msg.length, sourced)) {
+                    Ok(IncrCheck.Absent) => {}
+                    Ok(IncrCheck.Refused(e)) => { return this.jsPubFail(account, reply, index, e); }
+                    Ok(IncrCheck.Value(v)) => { incr = Some(v); }
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
             }
             let expectedStream = jsHeader(hdr, "Nats-Expected-Stream")?;
             if (checks && expectedStream.length > 0 &&
@@ -3535,6 +3542,35 @@ impl JetStream {
                     return this.jsPubFail(account, reply, index, jsError(500, 10111, d.view()));
                 }
             }
+        }
+        // A counter: the increment applied to the subject's last value (or a batch's staged one).
+        if (checks && this.streams[index].cfg.allowMsgCounter) {
+            let v = incr ?? { return this.jsPubFail(account, reply, index, counterMissing()); };
+            var staged = Vector<CounterTotal>.create();
+            match (this.jsCounterStep(index, subject, hdr, msg, borrow v, mut staged, null)) {
+                Ok(CounterStep.Applied(h, m)) => {
+                    countedHdr = h;
+                    countedMsg = m;
+                    hdr = countedHdr.view();
+                    msg = countedMsg.view();
+                }
+                Ok(CounterStep.Refused(e)) => { return this.jsPubFail(account, reply, index, e); }
+                Err(_) => { return Err(RouterError.NoMemory); }
+            }
+            if (hdr.length > 65535) {
+                return this.jsPubFail(
+                    account,
+                    reply,
+                    index,
+                    jsError(400, 10097, "header size exceeds maximum allowed of 64k"),
+                );
+            }
+        }
+        if (this.streams[index].cfg.allowMsgCounter) {
+            this.jsCounterVal = match (counterValueOf(msg)) {
+                Ok(v) => v ?? Vector<u8>.create(),
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
         }
         // A stream with no group of its own: this server's limits are checked here (a group's leader checks before
         // proposing).
