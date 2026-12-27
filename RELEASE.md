@@ -26,7 +26,7 @@ interest and work-queue streams (branch `release-1.0.13`), the same day (tag `v1
 `release-1.0.14`), the same day (tag `v1.0.14`, image `vkuttyp/nats-ceesafe:1.0.14`), 1.0.15, a
 security fix for the logins of leaf nodes (branch `release-1.0.15`), on 2026-12-25 (tag `v1.0.15`, image
 `vkuttyp/nats-ceesafe:1.0.15`), and 1.1.0, `main` with steps 1 to 120
-after 1.0, on 2026-12-DD (tag `v1.1.0`, image `vkuttyp/nats-ceesafe:1.1.0`). This plan says what each release holds, what has to change in the
+after 1.0, on 2026-12-27 (tag `v1.1.0`, image `vkuttyp/nats-ceesafe:1.1.0`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
