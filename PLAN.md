@@ -7366,8 +7366,14 @@ batchApply):
 - **A leader change** drops the batches being staged, without an advisory (unsubscribeToStream's deleteAtomicBatches);
   found by the probe, and true of nats-server's own clusters.
 
-Before this step, a follower here dropped a nats-server leader's batch entries without a word: a stream with
-`allow_atomic` and replicas that nats-server made in a mixed cluster lost every batch on this server's copy.
+**A fault of the released 1.1.0, found on the way.** Its follower dropped a nats-server leader's batch entries without a word,
+and then every later message of the stream failed on its copy, which stopped where the first batch began. It takes a stream of
+several replicas with `allow_atomic` that nats-server made, as in a move from nats-server to this server one server at a time
+(1.1.0 refuses to make one, also as a peer of a nats-server meta leader). Made leader, 1.1.0 then served the short copy and
+gave new messages sequences the other replicas had already used, and the copies stayed apart. `batchloss110.py`: three
+nats-servers make the stream and take a batch, s1 is replaced on the same store, two batches and a message more: 1.1.0's copy
+has 2 messages of 8, and as leader it stores the next one as sequence 3; on `main` all three have 8, then 9. 1.0.15 does not
+load such a stream at all (no copy on that server, the others go on).
 
 Checked: `atomicbatch.py`'s new part `replicas` (an R3 stream with its leader on each server in turn, batches of each kind,
 refused ones, every server's own copy from `/jsz`, a follower stopped during a batch, a leader moved while one is staged):
