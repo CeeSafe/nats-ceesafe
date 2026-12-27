@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.1.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.1) | 2026-12-27 | Fix: in a cluster with nats-server, a stream of several replicas with `allow_atomic` keeps the same messages on every server; such streams can now be made here too. Nothing else changes from 1.1.0. | `vkuttyp/nats-ceesafe:1.1.1` |
 | [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-27 | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.15. | `vkuttyp/nats-ceesafe:1.1.0` |
 | [1.0.15](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15) | 2026-12-25 | Security fix: the login of a leaf node can no longer stop the server or send messages into other accounts. Fix: a stream that was deleted and made again is no longer lost when a cluster is stopped hard. Nothing else changes from 1.0.14. | `vkuttyp/nats-ceesafe:1.0.15` |
 | [1.0.14](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.14) | 2026-12-23 | Fix: messages, acknowledgements and API requests that arrive faster than JetStream handles them wait, up to nats-server's limits, instead of being dropped without a word. Nothing else changes from 1.0.13. | `vkuttyp/nats-ceesafe:1.0.14` |
@@ -35,6 +36,16 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.1.1: atomic batches on replicated streams
+
+In 1.1.0, in a cluster with nats-server, a stream of several replicas with `allow_atomic` that nats-server made lost every atomic
+batch on the nats-ceesafe server's copy, without a word, and that copy then took no more messages. As the stream's leader, 1.1.0
+served the short copy and gave new messages sequences the other servers had already used. 1.0.x does not load such a stream.
+
+**Upgrade if a nats-ceesafe 1.1.0 server shares a cluster with nats-server and you use atomic batch publish.** A copy that 1.1.0
+left behind is not repaired by the upgrade: the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.1)
+say how to find and replace it.
 
 ## 1.1.0: new features {#_1-1-0-new-features}
 

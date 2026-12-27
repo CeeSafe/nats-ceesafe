@@ -7375,6 +7375,11 @@ nats-servers make the stream and take a batch, s1 is replaced on the same store,
 has 2 messages of 8, and as leader it stores the next one as sequence 3; on `main` all three have 8, then 9. 1.0.15 does not
 load such a stream at all (no copy on that server, the others go on).
 
+1.1.1 is 1.1.0 with this step alone (branch `release-1.1.1`, 83243c1, ceesafec v0.95.91), released on 2026-12-27. Checked: unit
+tests and the sweep on macOS and Linux, the 18 suites on Linux and in CI on both, `atomicbatch.py` (`replicas` 120 the same; R1 805,
+and 7 that differ only by when one timeout advisory comes), `batchloss110.py` with `REPAIR` (a copy that 1.1.0 left behind, removed
+and copied again from the leader, memory and file streams), and the published image's binary on Linux.
+
 Checked: `atomicbatch.py`'s new part `replicas` (an R3 stream with its leader on each server in turn, batches of each kind,
 refused ones, every server's own copy from `/jsz`, a follower stopped during a batch, a leader moved while one is staged):
 120 cases the same as nats-server's own cluster in clusters of nats-ceesafe alone and mixed both ways. With `REPLICAS=3`

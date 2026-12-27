@@ -26,7 +26,8 @@ interest and work-queue streams (branch `release-1.0.13`), the same day (tag `v1
 `release-1.0.14`), the same day (tag `v1.0.14`, image `vkuttyp/nats-ceesafe:1.0.14`), 1.0.15, a
 security fix for the logins of leaf nodes (branch `release-1.0.15`), on 2026-12-25 (tag `v1.0.15`, image
 `vkuttyp/nats-ceesafe:1.0.15`), and 1.1.0, `main` with steps 1 to 120
-after 1.0, on 2026-12-27 (tag `v1.1.0`, image `vkuttyp/nats-ceesafe:1.1.0`). This plan says what each release holds, what has to change in the
+after 1.0, on 2026-12-27 (tag `v1.1.0`, image `vkuttyp/nats-ceesafe:1.1.0`), and 1.1.1, a fix for atomic batches on replicated
+streams in clusters with nats-server (branch `release-1.1.1`), the same day (tag `v1.1.1`, image `vkuttyp/nats-ceesafe:1.1.1`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -59,6 +60,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.0.14** | Work for JetStream waits, up to nats-server's limits, instead of being dropped without a word past 4,096 pieces, and other clients are served meanwhile (PLAN.md, after 1.0, step 114), alone. | As for 1.0.4, with `queuefull.py`, `queuefull_cluster.py`, `apilim.py` and `ackretain.py`, on Linux and with the published image. |
 | **1.0.15** | A leaf node's login cannot stop the server or write lines into the routes; a stream deleted and made again is kept when a cluster is stopped hard; a refused message leaves no origin behind (PLAN.md, after 1.0, step 118), alone. | As for 1.0.4, with `badperms.py`, `upstream1.py` and `recreated.py`, on macOS, and `leaflogin_image.py` with the published image. |
 | **1.1.0** | `main` after 1.0, steps 1 to 120 (PLAN.md; ROADMAP.md, R1): new features, and every fix of 1.0.1 to 1.0.15. | The every-release gates and those added for 1.0, with an upgrade in place from 1.0.14 and back, on one server and in a cluster (`upgrade110.py`, `upgradekeys.py`). |
+| **1.1.1** | Atomic batches on replicated streams (PLAN.md, after 1.1.0, step 121), alone. | Unit tests and the alloc sweep on macOS and Linux, the conformance suites on Linux and in CI on both; the batch probes (`atomicbatch.py`, `batchloss110.py` with the repair of a 1.1.0 copy) on macOS; the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on
