@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.1.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.2) | 2026-12-27 | Fix: in a cluster with nats-server, a replicated stream's copy on this server no longer keeps the client information a service import with `share` adds (`Nats-Request-Info`). Nothing else changes from 1.1.1. | `vkuttyp/nats-ceesafe:1.1.2` |
 | [1.1.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.1) | 2026-12-27 | Fix: in a cluster with nats-server, a stream of several replicas with `allow_atomic` keeps the same messages on every server; such streams can now be made here too. Nothing else changes from 1.1.0. | `vkuttyp/nats-ceesafe:1.1.1` |
 | [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-27 | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.15. | `vkuttyp/nats-ceesafe:1.1.0` |
 | [1.0.15](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.0.15) | 2026-12-25 | Security fix: the login of a leaf node can no longer stop the server or send messages into other accounts. Fix: a stream that was deleted and made again is no longer lost when a cluster is stopped hard. Nothing else changes from 1.0.14. | `vkuttyp/nats-ceesafe:1.0.15` |
@@ -36,6 +37,17 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.1.2: an import's client information on replicated streams
+
+A service import with `share: true` adds the requester's client information to a request, in a `Nats-Request-Info`
+header, which a stream removes before it stores the message. In a cluster with nats-server, a nats-ceesafe server kept
+the header on its copy of the messages a nats-server leader had sent it: that copy was larger than the others (and
+`max_bytes` removed different messages there), and messages read from it carried the header.
+
+**Upgrade if nats-ceesafe shares a cluster with nats-server and a replicated stream captures a service import with
+`share: true`.** Messages stored earlier keep the header; the [release notes](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.2)
+say how to replace such a copy.
 
 ## 1.1.1: atomic batches on replicated streams
 

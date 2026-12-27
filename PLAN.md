@@ -7418,6 +7418,8 @@ message; nats-ceesafe stored it. Its copy of such a message differed from the ot
 `max_bytes`, in what the limits remove), and kept the requester's client information. `reqinfo.py`: an R3 stream
 capturing an imported service, a request with each server leading, each copy read as leader: 1.1.1 keeps the header on
 nats-ceesafe's copies of the messages a nats-server led (5 differences in nsc and csc), the new build 22 the same.
+1.1.2 is 1.1.1 with this fix alone (branch `release-1.1.2`, eacad73), released on 2026-12-27: unit tests, the sweep and the
+18 suites on Linux, CI on both, `reqinfo.py` 22 the same, and the published image's binary.
 
 Checked: `fastbatch.py` (new) against nats-server: on one server 91 cases the same; in clusters of nats-ceesafe alone
 and mixed both ways, R1 streams 255 and R3 streams 258 the same, `replicas` (an R3 stream with its leader on each
