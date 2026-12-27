@@ -7,8 +7,9 @@
 // gap or with too many messages; an advisory says so. The limits are `jetstream { limits { batch { ... } } }`.
 //
 // nats-server stages a file stream's batch on disk; here it is staged in memory, as a turn of JetStream stores the
-// whole batch. A replicated stream's batch (one proposal of all its entries) is not done: `allow_atomic` is refused
-// with more than one replica.
+// whole batch. A replicated stream's leader checks the batch with what its group has in flight and proposes all its
+// messages together (batchMsgOp, the last one batchCommitMsgOp); every member applies them once the last is read
+// from the log, or none of them (stream_groups.cee, PLAN.md, after 1.0, step 121).
 
 /// streamMaxBatchTimeout, streamMaxAtomicBatchInflightPerStream, streamMaxAtomicBatchInflightTotal and
 /// streamMaxAtomicBatchSize: what holds without a limit in the configuration.
@@ -382,8 +383,7 @@ impl JetStream {
         ) > maxSize || truncate<i64>(msg.length) > maxSize - truncate<i64>(given.length))) {
             return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
         }
-        // A replicated stream takes no batches here (one stored by nats-server may have the setting).
-        if (!this.streams[index].cfg.allowAtomic || this.jsReplicated(index).isSome()) {
+        if (!this.streams[index].cfg.allowAtomic) {
             return this.jsPubFail(account, reply, index, jsError(400, 10174, "atomic publish is disabled"));
         }
         if (id.length > 64) {
@@ -520,7 +520,19 @@ impl JetStream {
         eob: bool,
     ) -> Result<void, RouterError> {
         let now = truncate<i64>(nowNs());
-        let base = this.streams[index].store.lastSeqNow();
+        // A replicated stream: checked after what its leader has proposed, then proposed.
+        let group = this.jsProposing(index);
+        var base = this.streams[index].store.lastSeqNow();
+        match (group) {
+            Some(g) => {
+                let clfs = this.jsGroups[g].clfs;
+                if (this.jsGroups[g].clseq == 0 || this.jsGroups[g].clseq < base + clfs) {
+                    this.jsGroups[g].clseq = base + clfs;
+                }
+                base = this.jsGroups[g].clseq - clfs;
+            }
+            null => {}
+        }
         var diff = newBatchDiff();
         for (k in 0..b.msgs.length) {
             let m = borrow b.msgs[k];
@@ -544,10 +556,14 @@ impl JetStream {
                     jsError(400, 10177, "atomic publish unsupported header used: Nats-Expected-Last-Msg-Id"),
                 );
             }
-            match (this.jsBatchCheck(index, mut diff, base, mapped.view(), m.hdr.view(), m.msg.view(), now)?) {
+            match (this.jsBatchCheck(index, mut diff, base, mapped.view(), m.hdr.view(), m.msg.view(), now, group)?) {
                 Some(e) => { return this.jsPubFail(account, reply, index, e); }
                 null => {}
             }
+        }
+        match (group) {
+            Some(g) => { return this.jsBatchPropose(g, index, reply, b, eob, diff, now); }
+            null => {}
         }
         // Stored: the checks are done (canConsistencyCheck false), and only the last message answers.
         this.jsBatched = true;
@@ -590,9 +606,89 @@ impl JetStream {
         return done;
     }
 
-    /// checkMsgHeadersPreClusteredProposal for a message of a batch on a stream that is not replicated: the error
-    /// that refuses the batch, or null with the message added to `diff`. `base` is the stream's last sequence
-    /// before the batch, `subject` the subject it is stored under.
+    /// The batch proposed as one append entry, each message after the one before it (clseq); what it adds is in
+    /// flight until it is applied (batchStagedDiff.commit). Only the last message carries the reply.
+    fn jsBatchPropose(
+        borrow mut this,
+        g: usize,
+        index: usize,
+        reply: Slice<u8>,
+        b: AtomicBatch,
+        eob: bool,
+        diff: BatchDiff,
+        now: i64,
+    ) -> Result<void, RouterError> {
+        let start = this.jsGroups[g].clseq;
+        var entries = Vector<Vector<u8>>.create();
+        for (k in 0..b.msgs.length) {
+            let m = borrow b.msgs[k];
+            let last = k + 1 == b.msgs.length;
+            var committed = Vector<u8>.create();
+            if (last && eob) {
+                committed = match (batchWithCommit(m.hdr.view())) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+            }
+            let hdr = if (last && eob) committed.view() else m.hdr.view();
+            let inner = match (encodeStreamMsg(
+                m.subject.view(),
+                if (last) reply else "".bytes(),
+                hdr,
+                m.msg.view(),
+                start + truncate<u64>(k),
+                now,
+                false,
+            )) {
+                Ok(e) => e,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            let entry = match (encodeBatchMsg(b.id.view(), truncate<u64>(k) + 1, last, inner.view())) {
+                Ok(e) => e,
+                Err(_) => { return Err(RouterError.NoMemory); }
+            };
+            if (!entries.push(entry).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        // ProposeMulti: none of it when this server no longer leads.
+        let proposed = match (this.jsGroups[g].node.proposeMulti(entries, now)) {
+            Ok(p) => p,
+            Err(RaftError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => false,
+        };
+        if (!proposed) {
+            return Ok();
+        }
+        this.jsGroups[g].clseq = start + truncate<u64>(b.msgs.length);
+        for (f in diff.inflight.iter()) {
+            var found = false;
+            for (i in 0..this.jsGroups[g].inflight.length) {
+                if (this.jsGroups[g].inflight[i].subject.view() == f.subject.view()) {
+                    this.jsGroups[g].inflight[i].ops += f.ops;
+                    this.jsGroups[g].inflight[i].bytes += f.bytes;
+                    found = true;
+                }
+            }
+            if (!found) {
+                let n = JsInflight { subject: batchCopy(f.subject.view())?, ops: f.ops, bytes: f.bytes };
+                if (!this.jsGroups[g].inflight.push(n).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        for (id in diff.ids.iter()) {
+            if (!this.jsGroups[g].pendingIds.push(batchCopy(id.view())?).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
+        }
+        return this.jsGroupDrain(g);
+    }
+
+    /// checkMsgHeadersPreClusteredProposal for a message of a batch: the error that refuses the batch, or null with
+    /// the message added to `diff`. `base` is the stream's last sequence before the batch (for a replicated stream,
+    /// after what its leader has proposed), `subject` the subject it is stored under, `group` a replicated stream's
+    /// group, whose messages in flight count too.
     fn jsBatchCheck(
         borrow mut this,
         index: usize,
@@ -602,6 +698,7 @@ impl JetStream {
         hdr: Slice<u8>,
         msg: Slice<u8>,
         now: i64,
+        group: usize?,
     ) -> Result<JsError?, RouterError> {
         if (hdr.length > 0) {
             if (hdr.length > 65535) {
@@ -645,6 +742,17 @@ impl JetStream {
                     }
                     null => {}
                 }
+                // An id proposed but not yet applied (staged with no sequence).
+                match (group) {
+                    Some(g) => {
+                        for (p in this.jsGroups[g].pendingIds.iter()) {
+                            if (p.view() == msgId.view()) {
+                                return Ok(Some(jsError(409, 10158, "duplicate message id is in process")));
+                            }
+                        }
+                    }
+                    null => {}
+                }
                 if (!diff.ids.push(msgId).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
@@ -671,7 +779,10 @@ impl JetStream {
                 Some(want) => {
                     let seqSubj = if (forSubject.length > 0) forSubject.view() else subject;
                     // A subject the batch already writes to cannot be checked.
-                    if (batchSubjectAt(borrow diff.inflight, seqSubj).isSome()) {
+                    if (batchSubjectAt(
+                        borrow diff.inflight,
+                        seqSubj,
+                    ).isSome() || this.jsGroupHasInflight(group, seqSubj)) {
                         return Ok(Some(jsError(400, 10164, "wrong last sequence")));
                     }
                     var cached: u64? = null;
@@ -786,6 +897,15 @@ impl JetStream {
                     msgs += f.ops;
                     bytes += f.bytes;
                 }
+                match (group) {
+                    Some(g) => {
+                        for (f in this.jsGroups[g].inflight.iter()) {
+                            msgs += f.ops;
+                            bytes += f.bytes;
+                        }
+                    }
+                    null => {}
+                }
                 if (maxMsgs > 0 && msgs > truncate<u64>(maxMsgs)) {
                     return Ok(Some(jsError(503, 10077, "maximum messages exceeded")));
                 }
@@ -805,12 +925,33 @@ impl JetStream {
                         held = t.state.msgs;
                     }
                 }
+                match (group) {
+                    Some(g) => {
+                        for (f in this.jsGroups[g].inflight.iter()) {
+                            if (f.subject.view() == subject) {
+                                held += f.ops;
+                            }
+                        }
+                    }
+                    null => {}
+                }
                 if (held + diff.inflight[at].ops > truncate<u64>(maxPer)) {
                     return Ok(Some(jsError(503, 10077, "maximum messages per subject exceeded")));
                 }
             }
         }
         return Ok(null);
+    }
+
+    /// Whether a replicated stream's leader has proposed a message to `subject` that is not yet applied.
+    fn jsGroupHasInflight(borrow this, group: usize?, subject: Slice<u8>) -> bool {
+        let g = group ?? { return false; };
+        for (f in this.jsGroups[g].inflight.iter()) {
+            if (f.subject.view() == subject) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// NewJSAtomicPublishTooLargeBatchError: the limit it names.

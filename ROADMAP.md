@@ -23,7 +23,7 @@ on. So there are two targets: the gaps against the pinned commit (R1 to R6), and
 
 | Milestone | Holds | Release |
 |---|---|---|
-| R1 | Safety, and options that are accepted but do nothing | 1.0.9 (R1.1), 1.0.10 (parts of R1.2), then 1.1.0 from `main` |
+| R1 | Safety, and options that are accepted but do nothing | 1.0.9 (R1.1), 1.0.10 (parts of R1.2), then 1.1.0 from `main` (released 2026-12-27) |
 | R2 | The JetStream features that are still refused | 1.2.0 |
 | R3 | Clustered JetStream: the rest | 1.3.0 |
 | R4 | Security: resolvers, TLS, OCSP | 1.4.0 |
@@ -69,7 +69,7 @@ clusters of three. In this order, because the later ones use the earlier:
 
 | # | Work | Needs | Size |
 |---|---|---|---|
-| R2.1 | `allow_atomic` with replicas: a batch's Raft entries, applied whole or not at all (batchMsgOp, batchCommitMsgOp) | step 104 | M |
+| R2.1 | **Done (step 121).** `allow_atomic` with replicas: a batch's Raft entries, applied whole or not at all (batchMsgOp, batchCommitMsgOp) | step 104 | M |
 | R2.2 | `allow_batched`: fast batch publish, its flow control replies and errors | R2.1 | M |
 | R2.3 | `allow_msg_counter`: counters, and their totals through sources (`Nats-Counter-Sources`) | | M |
 | R2.4 | `allow_msg_schedules`: `@at`, `@every` and cron, time zones, targets, sources, rollups, recovery | the zone names of step 67 (`zoneinfo.cee`) | L |
@@ -142,7 +142,7 @@ starting.
 
 | # | Work | Size |
 |---|---|---|
-| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Read nats-server's security advisories with them. **Done up to `1644187`** on 2026-12-25 (PLAN.md step 117) | S |
+| R7.1 | **Read the commits since `4d45963`** and sort them: applies here, does not apply, or waits. Read nats-server's security advisories with them. **Done up to `1644187`** on 2026-12-25 (PLAN.md step 117); at the start of R2, on 2026-12-27, nats-server had no commit or advisory since | S |
 | R7.2 | The fixes that apply, each with a case that shows it. **Done** for that list (PLAN.md steps 118 and 119), but for R7.6 and changes of texts only | M |
 | R7.3 | `feature_flags` (`js_ack_fc_v2`, `js_api_reply_v2`, `js_snapshot_sources`), which matter when servers of different versions share a cluster | M |
 | R7.4 | Post-quantum authentication (ML-DSA and X-Wing nkeys and JWTs, `allowed_algorithms`), new after the pinned commit. ceetls has neither ML-DSA nor ML-KEM | L |
@@ -169,7 +169,7 @@ in the same commit. The key probe behind this roadmap should become a gate too: 
 
 ## Decisions for the owner
 
-1. **1.1.0 soon** (recommended), after R1, rather than holding `main` until R2 is done.
+1. **1.1.0 soon**, after R1, rather than holding `main` until R2 is done. Decided: 1.1.0 was released on 2026-12-27.
 2. **R6.1 earlier?** If users have large file streams, it should come before R3.
 3. **R7.4, post-quantum authentication:** follow it for 2.16.0, or list it as not supported.
 4. **The list of what stays out.**

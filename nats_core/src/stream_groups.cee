@@ -14,6 +14,9 @@ const OP_STREAM_MSG: u8 = 4;
 const OP_PURGE_STREAM: u8 = 5;
 const OP_DELETE_MSG: u8 = 6;
 const OP_COMPRESSED_STREAM_MSG: u8 = 14;
+/// batchMsgOp and batchCommitMsgOp: a message of an atomic batch (atomic_batch.cee), and its last one.
+const OP_BATCH_MSG: u8 = 16;
+const OP_BATCH_COMMIT_MSG: u8 = 17;
 /// compressThreshold: a message's subject, reply, header and payload past this are compressed in the log.
 const COMPRESS_THRESHOLD: usize = 8192;
 /// A message's raw size in a memory store and a file store (memStoreMsgSizeRaw, fileStoreMsgSizeRaw), for discard
@@ -73,6 +76,83 @@ struct JsGroup {
     leaderSnap: bool;
     /// When a stream's interest is next checked (interest.cee); 0 for a consumer's group.
     interestAt: i64;
+    /// The atomic batch whose entries the log has given so far, applied once its commit comes (batchApply).
+    batch: GroupBatch;
+}
+
+/// batchApply: the batch being read from the log, its count of entries, their messages (each from its inner op),
+/// and the applied index before the entry that holds its first message; `pending` while one is being read.
+struct GroupBatch {
+    pending: bool;
+    id: Vector<u8>;
+    count: u64;
+    msgs: Vector<Vector<u8>>;
+    maxApplied: u64;
+}
+
+fn newGroupBatch() -> GroupBatch => GroupBatch {
+    pending: false,
+    id: Vector<u8>.create(),
+    count: 0,
+    msgs: Vector<Vector<u8>>.create(),
+    maxApplied: 0,
+};
+
+/// encodeStreamMsgAllowCompressAndBatch's batch part: the op, the batch id with its length, the message's place in
+/// the batch (a uvarint), then the message as encodeStreamMsg gives it (its own op first).
+fn encodeBatchMsg(id: Slice<u8>, seq: u64, commit: bool, inner: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var b = Vector<u8>.create();
+    b.push(if (commit) OP_BATCH_COMMIT_MSG else OP_BATCH_MSG)?;
+    let il = if (id.length > 65535) 65535 else id.length;
+    sgPut(mut b, truncate<u64>(il), 2)?;
+    b.extend(id[0..il])?;
+    var v = seq;
+    while (v >= 128) {
+        b.push(truncate<u8>(v & 127) | 128u8)?;
+        v = v >> 7;
+    }
+    b.push(truncate<u8>(v))?;
+    b.extend(inner)?;
+    return Ok(b);
+}
+
+/// decodeBatchMsg (past the op): the batch id, the message's place, and the message with its own op; null for an
+/// entry too short.
+struct BatchEntry {
+    id: Vector<u8>;
+    seq: u64;
+    inner: Vector<u8>;
+}
+
+fn decodeBatchMsg(buf: Slice<u8>) -> Result<BatchEntry?, AllocError> {
+    if (buf.length < 2) {
+        return Ok(null);
+    }
+    let il = truncate<usize>(rfGet(buf, 0, 2));
+    var at: usize = 2;
+    if (buf.length - at < il) {
+        return Ok(null);
+    }
+    var e = BatchEntry { id: Vector<u8>.create(), seq: 0, inner: Vector<u8>.create() };
+    e.id.extend(buf[at..at + il])?;
+    at += il;
+    var shift: u64 = 0;
+    var done = false;
+    while (at < buf.length && shift < 64) {
+        let c = buf[at];
+        at += 1;
+        e.seq = e.seq | (((c & 127u8) as u64) << shift);
+        if ((c & 128u8) == 0) {
+            done = true;
+            break;
+        }
+        shift += 7;
+    }
+    if (!done || at >= buf.length) {
+        return Ok(null);
+    }
+    e.inner.extend(buf[at..buf.length])?;
+    return Ok(Some(e));
 }
 
 /// A group to start once its directory has been read (on a worker thread, by the task).
@@ -471,6 +551,7 @@ impl JetStream {
             migSubbed: false,
             leaderSnap: false,
             interestAt: interestAt,
+            batch: newGroupBatch(),
         };
         if (!this.jsGroups.push(g).isOk()) {
             return Err(RouterError.NoMemory);
@@ -733,10 +814,22 @@ impl JetStream {
                 this.jsGroupHold(k, c.index, c.entries.view())?;
                 continue;
             }
+            // An empty entry ends a batch being read without its commit.
+            if (c.entries.length == 0) {
+                this.jsBatchReject(k);
+            }
             var held = false;
             for (j in 0..c.entries.length) {
                 let e = borrow c.entries[j];
-                if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
+                // Anything but a batch's own entries ends a batch being read without its commit.
+                let batchOp = e.kind == ENTRY_NORMAL && e.data.length > 0 &&
+                    (e.data[0] == OP_BATCH_MSG || e.data[0] == OP_BATCH_COMMIT_MSG);
+                if (!batchOp) {
+                    this.jsBatchReject(k);
+                }
+                if (batchOp) {
+                    this.jsBatchApplyEntry(k, c.index, e.data.view())?;
+                } else if (e.kind == ENTRY_NORMAL && e.data.length > 0) {
                     this.jsGroupApply(k, e.data.view())?;
                 } else if (e.kind == ENTRY_ADD_PEER || e.kind == ENTRY_REMOVE_PEER) {
                     // While migrating, react quickly to peer add/remove entries.
@@ -751,13 +844,132 @@ impl JetStream {
                 }
             }
             if (!held) {
-                last = c.index;
+                // A batch read in part is applied again from its first entry after a restart (Processed).
+                last = if (this.jsGroups[k].batch.pending) this.jsGroups[k].batch.maxApplied else c.index;
             }
         }
         if (last > 0) {
             this.jsGroups[k].node.appliedTo(last);
         }
         return Ok();
+    }
+
+    /// rejectBatchState: the batch being read is given up, its entries counted as failed (clfs).
+    fn jsBatchReject(borrow mut this, k: usize) {
+        if (!this.jsGroups[k].batch.pending) {
+            return;
+        }
+        this.jsGroups[k].clfs += this.jsGroups[k].batch.count;
+        this.jsGroups[k].batch = newGroupBatch();
+    }
+
+    /// applyStreamEntries for batchMsgOp and batchCommitMsgOp: each message of a batch held until its last comes,
+    /// then all applied in order; a gap, or a batch started again, gives it up.
+    fn jsBatchApplyEntry(borrow mut this, k: usize, ceIndex: u64, data: Slice<u8>) -> Result<void, RouterError> {
+        let commit = data[0] == OP_BATCH_COMMIT_MSG;
+        let e = match (decodeBatchMsg(data[1..data.length])) {
+            Ok(Some(b)) => b,
+            Ok(null) => { return Ok(); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        // Another batch: the one before it was abandoned.
+        if (this.jsGroups[k].batch.pending && this.jsGroups[k].batch.id.view() != e.id.view()) {
+            this.jsBatchReject(k);
+        }
+        if (e.seq == 1) {
+            this.jsBatchReject(k);
+            this.jsGroups[k].batch.maxApplied = if (ceIndex > 0) ceIndex - 1 else 0;
+        }
+        if (!this.jsGroups[k].batch.pending) {
+            this.jsGroups[k].batch.pending = true;
+            this.jsGroups[k].batch.id = e.id;
+        }
+        // skipBatchIfRecovering: a replay that starts inside a batch the stream has already.
+        if (this.jsGroupRecovering && e.seq > 1 && this.jsGroups[k].batch.count == 0) {
+            if (this.jsBatchApplied(k, e.inner.view())?) {
+                this.jsGroups[k].batch = newGroupBatch();
+                return Ok();
+            }
+        }
+        this.jsGroups[k].batch.count += 1;
+        if (e.seq != this.jsGroups[k].batch.count) {
+            this.jsBatchReject(k);
+            return Ok();
+        }
+        if (!this.jsGroups[k].batch.msgs.push(e.inner).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        if (!commit) {
+            return Ok();
+        }
+        let done = replace(mut this.jsGroups[k].batch, newGroupBatch());
+        let index = match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        // The last message's PubAck names the batch and its count (processJetStreamMsg, from its headers).
+        this.jsBatched = true;
+        this.jsBatchId = done.id;
+        this.jsBatchCount = done.count;
+        var r: Result<void, RouterError> = Ok();
+        for (m in done.msgs.iter()) {
+            r = this.jsApplyInner(k, index, m.view());
+            if (r.isErr()) {
+                break;
+            }
+        }
+        this.jsBatched = false;
+        this.jsBatchId.clear();
+        this.jsBatchCount = 0;
+        return r;
+    }
+
+    /// A batch's message, by its own op (streamMsgOp or compressedStreamMsgOp).
+    fn jsApplyInner(borrow mut this, k: usize, index: usize, inner: Slice<u8>) -> Result<void, RouterError> {
+        if (inner.length == 0) {
+            return Ok();
+        }
+        if (inner[0] == OP_STREAM_MSG) {
+            return this.jsApplyMsg(k, index, inner[1..inner.length]);
+        }
+        if (inner[0] == OP_COMPRESSED_STREAM_MSG) {
+            var plain = Vector<u8>.create();
+            match (s2DecodeBlock(inner[1..inner.length], 64 * 1024 * 1024, mut plain)) {
+                Ok() => {}
+                Err(_) => { return Ok(); }
+            }
+            return this.jsApplyMsg(k, index, plain.view());
+        }
+        return Ok();
+    }
+
+    /// Whether a batch's message is one the stream has already (its sequence, less the failed ones, below the
+    /// stream's last).
+    fn jsBatchApplied(borrow mut this, k: usize, inner: Slice<u8>) -> Result<bool, RouterError> {
+        let index = match (this.streamIndex(this.jsGroups[k].account, this.jsGroups[k].stream.view().bytes())) {
+            Some(i) => i,
+            null => { return Ok(false); }
+        };
+        if (inner.length == 0) {
+            return Ok(false);
+        }
+        var plain = Vector<u8>.create();
+        if (inner[0] == OP_COMPRESSED_STREAM_MSG) {
+            match (s2DecodeBlock(inner[1..inner.length], 64 * 1024 * 1024, mut plain)) {
+                Ok() => {}
+                Err(_) => { return Ok(false); }
+            }
+        } else if (!plain.extend(inner[1..inner.length]).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let e = match (decodeStreamMsg(plain.view())) {
+            Ok(Some(m)) => m,
+            Ok(null) => { return Ok(false); }
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let last = this.streams[index].store.lastSeqNow();
+        let clfs = this.jsGroups[k].clfs;
+        return Ok(e.lseq >= clfs && e.lseq - clfs < last);
     }
 
     fn jsGroupHold(borrow mut this, k: usize, index: u64, entries: Slice<RaftEntry>) -> Result<void, RouterError> {
@@ -1112,6 +1324,8 @@ impl JetStream {
         // are the new leader's to see again (the store's ResetState).
         this.jsSyncStop(index)?;
         this.streams[index].sdmPending.clear();
+        // The batches being staged go without an advisory (unsubscribeToStream's deleteAtomicBatches).
+        this.jsBatchesDropped(index);
         if (!leader) {
             if (this.streams[index].subscribed) {
                 this.jsSubscribe(account, borrow subjects, null)?;

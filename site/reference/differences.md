@@ -197,11 +197,12 @@ nats-server versions without them:
 
 ## JetStream
 
-- **An atomic batch cut short by a stop.** nats-server stages a file stream's batch on disk; when the server is
+- **An atomic batch cut short by a stop, on a stream of one replica.** nats-server stages a file stream's batch on disk; when the server is
   stopped while it writes a committed batch, it writes the rest at the next start. nats-ceesafe holds a batch in memory
   and writes it at once. If a stop still cuts the write short, it removes the batch's messages at the next start
   (`Removed a partial batch write for stream ...`). Either way a batch is there whole or not at all; the publisher,
-  who got no acknowledgement, sends it again.
+  who got no acknowledgement, sends it again. On a stream of several replicas the difference does not arise: a
+  batch whose write a stop cut short is applied again from the stream's log at the next start, by both servers.
 - **The first update of a consumer after a restart.** nats-server applies it but answers with the configuration from
   before it; nats-ceesafe answers with the new one.
 - **A start time with an offset of 24 hours or 60 minutes** (`+24:00`, `-01:60`) is refused as not a time. Go reads

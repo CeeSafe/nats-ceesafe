@@ -7343,6 +7343,43 @@ paths were rewritten, and a probe that crashed was compared with the output of a
 on a path that is not the build's, clear old outputs first and report a crash. Every result above is from the release build with
 fresh output.
 
+### After 1.1.0, step 121: atomic batches on replicated streams (2026-12-27, ROADMAP.md R2.1)
+
+R2 starts with R7.1 again: nats-server had no commit on `main` and no advisory since step 117 read them up to `1644187`.
+
+A stream of several replicas now takes `allow_atomic` (it was refused at create and update, and a replicated stream stored
+with it by nats-server answered a batch with 10174). As on nats-server (processJetStreamAtomicBatchMsg, applyStreamEntries,
+batchApply):
+
+- **The leader** stages the batch as before, and at the commit checks every message after what it has proposed and not yet
+  applied: the expected last sequence counts from `clseq - clfs`, an expected subject sequence is refused for a subject in
+  flight, a message id proposed but not applied is `duplicate message id is in process` (10158), and `discard: new` and
+  `discard_new_per_subject` count what is in flight. Then all of the batch goes in one append entry (ProposeMulti): each
+  message as nats-server's encodeStreamMsgAllowCompressAndBatch writes it, op 16 (batchMsgOp) or 17 for the last
+  (batchCommitMsgOp), the id with its length, the place as a uvarint, then the message with its own op (compressed past
+  8 KiB). Only the last carries the reply. What the batch adds is in flight until it is applied.
+- **Every member** holds a batch's entries as the log gives them, also across append entries, and applies them in order when
+  the commit entry comes; the PubAck names the batch and its count. A gap, a batch started again, another entry or an
+  empty one in between gives the held batch up and counts its entries as failed (clfs), so sequences stay in step. While a
+  batch is held, the applied index stays before its first entry (Processed), so a restart applies it again from the log; a
+  replay that starts inside a batch the stream has already skips it (skipBatchIfRecovering).
+- **A leader change** drops the batches being staged, without an advisory (unsubscribeToStream's deleteAtomicBatches);
+  found by the probe, and true of nats-server's own clusters.
+
+Before this step, a follower here dropped a nats-server leader's batch entries without a word: a stream with
+`allow_atomic` and replicas that nats-server made in a mixed cluster lost every batch on this server's copy.
+
+Checked: `atomicbatch.py`'s new part `replicas` (an R3 stream with its leader on each server in turn, batches of each kind,
+refused ones, every server's own copy from `/jsz`, a follower stopped during a batch, a leader moved while one is staged):
+120 cases the same as nats-server's own cluster in clusters of nats-ceesafe alone and mixed both ways. With `REPLICAS=3`
+the other parts on R3 streams: basics 204, checks 246, limits 48, all the same; on R1 808 the same, and 4 that differ by
+when one timeout advisory comes (ten seconds after its batch, it falls in the step before or after; both servers send
+it). `batchkill.py`: an R3 file stream under batches of 1 to 20 messages, a server killed with SIGKILL every 3 to 9
+seconds, then every server's copy read as leader: 64 kills in clusters of nats-ceesafe alone and mixed both ways, about
+9,000 acknowledged batches, none missing and none broken. A killed leader gives 503 (no responders) until a new one is
+elected, on both servers alike (37 and 57 batches here, 105 and 18 on nats-server, with the leader placed the same way).
+Unit tests: the batch entry's layout and round trip; 416 on Linux, and the allocation sweep with 0 failures in 35,414 runs.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

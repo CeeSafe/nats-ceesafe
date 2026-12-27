@@ -78,7 +78,7 @@ Acknowledged message
 | `allow_direct` | Answer direct gets (below). |
 | `mirror_direct` | On a mirror, answer direct gets for the origin stream. |
 | `sealed` | Set by an update. A sealed stream takes no more messages, deletes or purges, and cannot be unsealed. |
-| `allow_atomic` | Accept atomic batches ([below](#atomic-batch-publish)). Only on a stream of one replica. |
+| `allow_atomic` | Accept atomic batches ([below](#atomic-batch-publish)). |
 | `allow_msg_ttl` | Accept the `Nats-TTL` header, a per-message time to live. Once on, it cannot be turned off. |
 | `subject_delete_marker_ttl` | When `max_age` removes the last message of a subject, store a delete marker for it that lives this long. At least 1 second. Turns on `allow_msg_ttl` and `allow_rollup_hdrs`. |
 
@@ -109,7 +109,6 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 | Field | What happens |
 |---|---|
 | `allow_msg_counter`, `allow_msg_schedules` | `true` is refused: `stream allow_msg_counter is not supported yet`. A stream nats-server stored with one still loads, and a message with a `Nats-Incr` or `Nats-Schedule` header is refused (`message counters is disabled`, 10168; `message schedules is disabled`, 10188). |
-| `allow_atomic` with `num_replicas` above 1 | Refused: `stream allow_atomic with replicas is not supported yet`. On a stream of one replica it is done ([atomic batch publish](#atomic-batch-publish)). |
 | `allow_batched` | `true` is refused: `stream allow_batched is not supported yet`. A fast batch message (a publish whose reply subject ends in `.$FI`) is answered `batch publish is disabled` (10205), as nats-server answers on a stream without the setting. |
 | `pedantic` (in a stream or consumer request) | Taken, as in nats-server: a value the server would set or change for you is refused with `pedantic mode: ...` (error code 10157), such as `max_msgs: -2`, a `max_age` below the default duplicate window with no `duplicate_window`, or a consumer without `max_ack_pending` on a stream whose `consumer_limits` set one. |
 
@@ -160,6 +159,12 @@ batch message with `atomic publish is disabled` (10174). The server's limits for
 [limits](/guide/jetstream/limits#atomic-batches).
 
 A batch being held is kept in memory, and is lost when the server stops.
+
+On a stream of several replicas, the stream's leader holds the batch and checks it at the commit, with what it has
+sent to the replicas and they have not yet stored. Then it sends the whole batch to the replicas at once, and each
+replica stores all of it or none of it. A batch being held is dropped when the stream's leader changes, without an
+advisory, as on nats-server. The next message of that batch is answered with `atomic publish batch is incomplete`,
+and the publisher sends the batch again.
 
 ## Consumer configuration
 
