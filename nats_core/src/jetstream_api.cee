@@ -273,6 +273,8 @@ struct JsStream {
     lastMsgId: Vector<u8>;
     /// The atomic batches being staged (atomic_batch.cee).
     batches: Vector<AtomicBatch>;
+    /// The fast batches being published (fast_batch.cee).
+    fast: Vector<FastBatch>;
     consumers: Vector<JsConsumer>;
     /// A file stream's directory (null for memory storage).
     disk: StreamDisk?;
@@ -575,6 +577,10 @@ public struct JetStream {
     jsBatched: bool;
     jsBatchId: Vector<u8>;
     jsBatchCount: u64;
+    /// A fast batch's message being stored, proposed or applied (fast_batch.cee): its PubAck and its errors are
+    /// the batch's, and what became of it is jsFastResult.
+    jsFast: FastBatchInfo?;
+    jsFastResult: FastOutcome;
     jsFollowing: bool;
     /// A stream dropped without advisories (removeStream's stop): none of its own or its consumers'.
     jsNoAdvisory: bool;
@@ -1490,6 +1496,8 @@ impl JetStream {
             jsBatched: false,
             jsBatchId: Vector<u8>.create(),
             jsBatchCount: 0,
+            jsFast: null,
+            jsFastResult: FastOutcome.Done,
             jsFollowing: false,
             jsNoAdvisory: false,
             jsPeerRemoves: Vector<PeerRemoveReply>.create(),
@@ -2111,8 +2119,7 @@ impl JetStream {
         // Settings a request may carry that this server would keep but not carry out (atomic and batched publishes,
         // counters, schedules): refused here, not at decoding, so a stream read back from a store still loads.
         if (given.unsupported.view().length() == 0) {
-            let unapplied: StringView? = if (given.allowBatched) Some("allow_batched")
-                else if (given.allowMsgCounter) Some("allow_msg_counter")
+            let unapplied: StringView? = if (given.allowMsgCounter) Some("allow_msg_counter")
                 else if (given.allowSchedules) Some("allow_msg_schedules") else null;
             match (unapplied) {
                 Some(u) => {
@@ -2371,6 +2378,7 @@ impl JetStream {
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
             batches: Vector<AtomicBatch>.create(),
+            fast: Vector<FastBatch>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
             itr: itr,
@@ -2563,6 +2571,10 @@ impl JetStream {
         // A stream that no longer takes atomic batches drops the ones being staged.
         if (!this.streams[index].cfg.allowAtomic) {
             this.jsBatchesDropped(index);
+        }
+        // And one that no longer takes fast batches, those being published (deleteFastBatches).
+        if (!this.streams[index].cfg.allowBatched) {
+            this.streams[index].fast.clear();
         }
         this.jsWriteMeta(index)?;
         if (sized) {
@@ -3053,6 +3065,12 @@ impl JetStream {
             }
             this.jsTraceError(s.view().bytes())?;
         }
+        // A fast batch's message: the batch reports it (fastBatchMsgFailed), or, applied, nothing does.
+        if (this.jsFast.isSome()) {
+            // A message id in process is errMsgIdDuplicate there: a duplicate, without a sequence.
+            this.jsFastResult = if (e.errCode == 10158) FastOutcome.Duplicate(0) else FastOutcome.Failed(e);
+            return Ok();
+        }
         if (reply.length == 0 || this.streams[index].cfg.noAck) {
             return Ok();
         }
@@ -3077,6 +3095,14 @@ impl JetStream {
         seq: u64,
         duplicate: bool,
     ) -> Result<void, RouterError> {
+        // A fast batch's message: its batch is answered (fastBatchRegisterSequences).
+        if (this.jsFast.isSome()) {
+            if (duplicate) {
+                this.jsFastResult = FastOutcome.Duplicate(seq);
+                return Ok();
+            }
+            return this.jsFastStored(index, reply, seq);
+        }
         if (reply.length == 0 || this.streams[index].cfg.noAck) {
             return Ok();
         }
@@ -3180,13 +3206,29 @@ impl JetStream {
             Some(h) => h.view(),
             null => req.hdr.view(),
         };
-        // A message of a fast batch (getFastBatch: its reply ends in .$FI), which no stream takes here.
-        if (batchFastReply(req.reply.view())) {
-            if (this.jsFollower(index)) {
-                return Ok();
+        // A message of a fast batch (getFastBatch: its reply ends in .$FI, or the reply an import's requester gave
+        // does), with the header as published: the client information an import added goes when it is stored.
+        let fast = match (fastBatchOf(req.reply.view(), req.hdr.view())) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (fast) {
+            FastReply.NotFast => {}
+            _ => {
+                if (this.jsFollower(index)) {
+                    return Ok();
+                }
+                this.jsTraceStream(index, published, false)?;
+                return this.jsFastMsg(
+                    index,
+                    account,
+                    published,
+                    req.reply.view(),
+                    req.hdr.view(),
+                    req.body.view(),
+                    fast,
+                );
             }
-            this.jsTraceStream(index, published, false)?;
-            return this.jsFastBatch(index, account, req.reply.view(), hdr, req.body.view());
         }
         // A message of an atomic batch (getBatchId), which only a stream's leader takes.
         let batchId = jsHeader(hdr, "Nats-Batch-Id")?;
@@ -3293,7 +3335,7 @@ impl JetStream {
         account: u32,
         published: Slice<u8>,
         reply: Slice<u8>,
-        hdr: Slice<u8>,
+        given: Slice<u8>,
         msg: Slice<u8>,
         lseq: u64,
         ts: i64,
@@ -3301,6 +3343,16 @@ impl JetStream {
         transform: bool,
     ) -> Result<void, RouterError> {
         this.jsOutcome = OUT_STORED;
+        // The client information an import added is not stored (processJetStreamMsg removes Nats-Request-Info): a
+        // fast batch's message, and one a leader proposed with it, still has it here.
+        let unwrapped = match (withoutRequestInfo(given)) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        let hdr = match (borrow unwrapped) {
+            Some(h) => h.view(),
+            null => given,
+        };
         // The stream's subject transform: a subject its source matches is stored as mapped.
         var mapped = Vector<u8>.create();
         if (!mapped.extend(published).isOk()) {
@@ -3985,6 +4037,7 @@ impl JetStream {
             dedupe: Vector<DedupeEntry>.create(),
             lastMsgId: Vector<u8>.create(),
             batches: Vector<AtomicBatch>.create(),
+            fast: Vector<FastBatch>.create(),
             consumers: Vector<JsConsumer>.create(),
             disk: disk,
             itr: itr,

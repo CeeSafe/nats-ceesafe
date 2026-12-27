@@ -109,7 +109,6 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 | Field | What happens |
 |---|---|
 | `allow_msg_counter`, `allow_msg_schedules` | `true` is refused: `stream allow_msg_counter is not supported yet`. A stream nats-server stored with one still loads, and a message with a `Nats-Incr` or `Nats-Schedule` header is refused (`message counters is disabled`, 10168; `message schedules is disabled`, 10188). |
-| `allow_batched` | `true` is refused: `stream allow_batched is not supported yet`. A fast batch message (a publish whose reply subject ends in `.$FI`) is answered `batch publish is disabled` (10205), as nats-server answers on a stream without the setting. |
 | `pedantic` (in a stream or consumer request) | Taken, as in nats-server: a value the server would set or change for you is refused with `pedantic mode: ...` (error code 10157), such as `max_msgs: -2`, a `max_age` below the default duplicate window with no `duplicate_window`, or a consumer without `max_ack_pending` on a stream whose `consumer_limits` set one. |
 
 ### Publishing headers
@@ -156,6 +155,43 @@ more messages than the server allows (`atomic publish batch is too large: 1000`,
 not come in time. The server then publishes an advisory on `$JS.EVENT.ADVISORY.STREAM.BATCH_ABANDONED.<stream>` with
 the batch and a reason (`timeout`, `large`, `incomplete` or `unsupported`). A stream without `allow_atomic` answers a
 batch message with `atomic publish is disabled` (10174). The server's limits for batches are in
+[limits](/guide/jetstream/limits#atomic-batches).
+
+### Fast batch publish
+
+A stream with `allow_batched` takes a batch of messages as fast as the publisher sends them, and stores each as it
+comes, as nats-server does. Unlike an atomic batch, a fast batch is not all or nothing: what was stored before a
+failure stays. The batch is described by each message's reply subject, not by headers:
+
+```
+<prefix>.<batch id>.<flow>.<gap mode>.<batch sequence>.<operation>.$FI
+```
+
+| Part | Value |
+|---|---|
+| `<prefix>` | Any subject the publisher listens on, such as an inbox. The answers come on each message's reply subject. |
+| `<batch id>` | The batch's name, at most 64 bytes. |
+| `<flow>` | How often the publisher wants flow control: every this many messages, at most 65535 (10 when it is not a number above 0). The server starts at no more than 500, and at 1 when the stream has other batches in flight, then doubles or halves it as the batches come and go. |
+| `<gap mode>` | `fail`: a missing message ends the batch. `ok`: the batch goes on past it. |
+| `<batch sequence>` | 1, 2, 3 and so on. |
+| `<operation>` | `0` starts the batch (sequence 1), `1` adds a message, `2` adds the last message, `3` ends the batch without a message, `4` is a ping. |
+
+The stream answers on the reply subject:
+
+| Answer | When |
+|---|---|
+| `{"type":"ack","seq":0,"msgs":10}` | To the first message: the flow the batch starts with. Then each time the stored messages pass a flow's worth: `seq` is the last stored one, `msgs` the flow from now on. A ping is answered with the last of these again. |
+| `{"type":"gap","last_seq":3,"seq":5}` | A message did not come in order. With `fail`, the batch ends there. |
+| `{"type":"err","seq":4,"error":{...}}` | A message was not stored, with the reason a publish would get (a wrong expected sequence, `discard: new`, and so on). With `fail`, the batch ends there. A duplicate `Nats-Msg-Id` is skipped without an answer. |
+| a PubAck with `"batch"` and `"count"` | The commit, once all the batch's messages are stored: `{"stream":"ORDERS","seq":41,"batch":"b1","count":20}`. A batch that ends at a gap or an error is answered this way too, with what it stored. |
+
+The batch's first message is answered as a publish would be when it fails with `fail`, and its PubAck names the batch.
+A stream without `allow_batched` answers `batch publish is disabled` (10205); a reply subject off the pattern is
+answered `batch publish pattern is invalid` (10206), a longer id `batch publish ID is invalid` (10207), and a
+message of a batch the stream does not know (one not started with sequence 1, or one that has ended or timed out)
+`batch publish ID unknown` (10208). A batch whose next message does not come within the timeout is dropped without
+an advisory. A stream of several replicas keeps the batch on each server, so that a new leader tells the publisher
+where the batch stands, with a flow control message, and the batch goes on. The server's limits for batches are in
 [limits](/guide/jetstream/limits#atomic-batches).
 
 A batch being held is kept in memory, and is lost when the server stops.

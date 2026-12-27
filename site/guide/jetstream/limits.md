@@ -53,15 +53,16 @@ Streams and consumers keep the values they were created with. A configuration re
 
 ### Atomic batches
 
-The `batch` block bounds [atomic batch publish](/guide/jetstream/streams-and-consumers#atomic-batch-publish), as in
-nats-server. A setting left out, or not above zero, keeps its default.
+The `batch` block bounds [atomic batch publish](/guide/jetstream/streams-and-consumers#atomic-batch-publish) and
+[fast batch publish](/guide/jetstream/streams-and-consumers#fast-batch-publish), as in nats-server. A setting left out,
+or not above zero, keeps its default; the two kinds of batch have their own defaults, and a setting applies to both.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `max_msgs` | 1000 | The messages one batch may have. A longer one is given up: `atomic publish batch is too large: 500` (400, 10199). |
-| `max_inflight_per_stream` | 50 | The batches one stream holds at a time, waiting for their commit. One more is refused: `atomic publish too many inflight` (429, 10210). |
-| `max_inflight_total` | 1000 | The same for all the streams of the server together. |
-| `timeout` | `10s` | How long a batch waits for its next message. After that it is given up, with an advisory. |
+| `max_msgs` | 1000 | The messages one atomic batch may have. A longer one is given up: `atomic publish batch is too large: 500` (400, 10199). A fast batch has no such limit. |
+| `max_inflight_per_stream` | 50 atomic, 1000 fast | The batches one stream holds at a time. One more is refused: `atomic publish too many inflight` (429, 10210), or `batch publish too many inflight` (429, 10211). |
+| `max_inflight_total` | 1000 atomic, 50000 fast | The same for all the streams of the server together. |
+| `timeout` | `10s` | How long a batch waits for its next message. After that it is given up: an atomic batch with an advisory, a fast batch without one. |
 
 A reload may change them; the new values hold for the messages that come afterwards. `/jsz` and `/varz` show them as
 `max_batch_size`, `max_batch_inflight_per_stream`, `max_batch_inflight_total` and `max_batch_timeout` (nanoseconds).

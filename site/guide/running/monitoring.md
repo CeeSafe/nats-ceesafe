@@ -35,10 +35,12 @@ The log confirms it:
 `http_base_path` serves every endpoint under a prefix, as nats-server does: with `http_base_path: /mon`, `/varz` is
 at `/mon/varz` and the index page is at `/mon`. Anything outside the prefix is `404`.
 
-The monitor speaks plain HTTP only. `https` and `https_port` are not supported yet and stop the server at startup:
+`https: "127.0.0.1:8222"` or `https_port: 8222` (`-ms` on the command line) serves the monitor over HTTPS instead, with the
+certificate and key of the top-level `tls` block; see [TLS](/guide/security/tls). HTTP and HTTPS ports together, or HTTPS
+without a `tls` block, stop the server at startup, as on nats-server:
 
 ```text
-nats-ceesafe: nats.conf: 'https_port' is not supported yet
+[FTL] Can't start monitoring: TLS cert and key required for HTTPS
 ```
 
 The monitor has no authentication of its own, so it can reveal client addresses, names and subjects. Bind it to

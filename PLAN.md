@@ -7391,6 +7391,43 @@ seconds, then every server's copy read as leader: 64 kills in clusters of nats-c
 elected, on both servers alike (37 and 57 batches here, 105 and 18 on nats-server, with the leader placed the same way).
 Unit tests: the batch entry's layout and round trip; 416 on Linux, and the allocation sweep with 0 failures in 35,414 runs.
 
+### After 1.1.0, step 122: fast batch publish (2026-12-27, ROADMAP.md R2.2)
+
+**Step 122: `allow_batched` (fast_batch.cee; stream.go's getFastBatch and processJetStreamFastBatchMsg,
+jetstream_batching.go's fastBatch).** No longer refused at create and update. A message whose reply subject is
+`<prefix>.<id>.<flow>.<gap mode>.<batch seq>.<operation>.$FI` (or, through a service import, whose Nats-Request-Info
+`reply` is) goes through processJetStreamFastBatchMsg's checks in its order (trace-only, sealed, server limits, max
+message size, disabled 10205, pattern 10206, id over 64 bytes 10207, unknown batch 10208, 429 10211 past
+`max_inflight_per_stream`/`max_inflight_total` with the fast defaults 1000 and 50,000, Nats-Required-Api-Level 10185 and
+its header removed), then a ping, the gap check (forward and backward; `ok` goes on past a forward gap), the commit (2)
+and the end of batch (3), the first message's flow answer, and the message stored (R1: jsProcess) or proposed (R>1:
+jsPropose) as an ordinary message with the batch's reply. jsPubAck and jsPubFail hand a fast batch's outcome back
+instead of answering (jsFast, jsFastResult): stored, it is registered (fastBatchRegisterSequences: flow control by
+checkFlowControl, the commit's PubAck with the batch and its count once the last message is stored, also after
+skipped duplicates); refused, fastBatchMsgFailed (the first message without gaps answered as a publish is; else
+{"type":"err"} and the batch goes on or commits). A message id in process (10158) is errMsgIdDuplicate there, a
+duplicate, skipped without an answer. Every member of a replicated stream registers what it applies (the reply says
+it is a batch's); a new leader resets each batch and sends the publisher a flow message (setLeader's fastBatchReset).
+A batch goes without a word after `timeout` with no message (default 10 s), when the stream stops taking fast
+batches, and with its stream. jsProcess now removes Nats-Request-Info itself (the fast batch's header arrives as
+published, with it).
+
+That also fixes a fault of every released 1.x in mixed clusters: a nats-server leader proposes a message that came
+through a service import with `share` with its Nats-Request-Info, and nats-server removes it when it stores the
+message; nats-ceesafe stored it. Its copy of such a message differed from the others in bytes (and so, under
+`max_bytes`, in what the limits remove), and kept the requester's client information. `reqinfo.py`: an R3 stream
+capturing an imported service, a request with each server leading, each copy read as leader: 1.1.1 keeps the header on
+nats-ceesafe's copies of the messages a nats-server led (5 differences in nsc and csc), the new build 22 the same.
+
+Checked: `fastbatch.py` (new) against nats-server: on one server 91 cases the same; in clusters of nats-ceesafe alone
+and mixed both ways, R1 streams 255 and R3 streams 258 the same, `replicas` (an R3 stream with its leader on each
+server in turn, gaps, errors, duplicates, pings, every copy, the leader moved during a batch) 90 the same, `limits`
+(two batches per stream at most, a 3 s timeout) 20 the same. On the way the probe needed: a moment after creating a
+no-ack stream in a cluster (nats-server's leader listened later), the new leader's flow messages sorted (nats-server
+sends them in a Go map's order), and pauses where a replicated store races the next message (both orders happen on
+both servers). `atomicbatch.py` again: R1 808 the same, 4 by the timeout advisory's timing as before; `replicas` 120
+the same. Unit tests: the reply's parsing (taken apart, off the pattern, other replies, an import's), 419 on macOS.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

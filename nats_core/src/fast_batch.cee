@@ -1,0 +1,738 @@
+// Fast batch publish (PLAN.md, after 1.1.0, step 122; stream.go's getFastBatch and processJetStreamFastBatchMsg,
+// jetstream_batching.go's fastBatch). A stream with `allow_batched` takes messages whose reply subject is
+// <prefix>.<id>.<flow>.<gap mode>.<batch seq>.<operation>.$FI: each is stored (or proposed) as it comes, as an
+// ordinary message whose reply is that subject, and the stream answers on the reply now and then: flow control
+// ({"type":"ack"}), the gaps it sees ({"type":"gap"}) and the messages it could not store ({"type":"err"}). The
+// commit (operation 2, or 3 for an end of batch that is no message) is answered with a PubAck that carries the batch
+// and its count once all the batch's messages are stored. A replicated stream's members follow the batch from the
+// reply of each message they apply, so that a new leader can tell the publisher where it stands.
+
+import json.Json;
+
+/// streamDefaultMaxFastBatchInflightPerStream and streamDefaultMaxFastBatchInflightTotal.
+const FAST_INFLIGHT_PER_STREAM: i64 = 1000;
+const FAST_INFLIGHT_TOTAL: i64 = 50000;
+
+/// FastBatch: a fast batch message's reply subject, taken apart.
+struct FastBatchInfo {
+    id: Vector<u8>;
+    seq: u64;
+    flow: u64;
+    ping: bool;
+    gapOk: bool;
+    commit: bool;
+    commitEob: bool;
+}
+
+/// getFastBatch: not a fast batch's reply, one that does not follow the pattern, or the batch's details.
+enum FastReply {
+    NotFast,
+    Invalid,
+    Batch(FastBatchInfo),
+}
+
+/// fastBatch: a batch being published to a stream, as its leader (or a member) knows it.
+struct FastBatch {
+    id: Vector<u8>;
+    /// When the batch is given up without a message, 0 once it commits (its timer stopped).
+    expires: i64;
+    /// The highest batch sequence seen, the last stored stream sequence, the last stored batch sequence and the
+    /// one the last flow control message gave.
+    lseq: u64;
+    sseq: u64;
+    pseq: u64;
+    fseq: u64;
+    pending: u64;
+    ackMessages: u64;
+    maxAckMessages: u64;
+    reply: Vector<u8>;
+    gapOk: bool;
+    commit: bool;
+}
+
+/// What the store or the proposal made of a fast batch's message: stored (or proposed), refused, or a duplicate of
+/// the message stored at a sequence.
+enum FastOutcome {
+    Done,
+    Failed(JsError),
+    Duplicate(u64),
+}
+
+/// parseUint64: digits only, within 64 bits.
+fn fastUint(text: Slice<u8>) -> u64? {
+    if (text.length == 0) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (i in 0..text.length) {
+        let c = text[i];
+        if (c < 48u8 || c > 57u8) {
+            return null;
+        }
+        let digit = (c - 48u8) as u64;
+        if (n > 1844674407370955161 || (n == 1844674407370955161 && digit > 5)) {
+            return null;
+        }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+/// The last '.' in `s` before `end`.
+fn fastLastDot(s: Slice<u8>, end: usize) -> usize? {
+    var i = end;
+    while (i > 0) {
+        i -= 1;
+        if (s[i] == 46u8) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn fastSuffixed(reply: Slice<u8>) -> bool =>
+    reply.length > 4 && reply[reply.length - 4..reply.length] == ".$FI".bytes();
+
+/// The reply an import's requester gave (Nats-Request-Info's "reply"), empty when there is none.
+fn fastImportedReply(hdr: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    let info = sliceHeader("Nats-Request-Info".bytes(), hdr) ?? { return Ok(out); };
+    let doc = match (Json.parse(info)) {
+        Ok(d) => d,
+        Err(_) => { return Ok(out); }
+    };
+    match (doc.get("reply")) {
+        Some(v) => {
+            match (v.asStr()) {
+                Some(s) => { out.extend(s.bytes())?; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// getFastBatch: a reply subject as a fast batch's, or, for a reply an import made (a service reply), the one in
+/// the client information the import added.
+fn fastBatchOf(given: Slice<u8>, hdr: Slice<u8>) -> Result<FastReply, AllocError> {
+    var imported = Vector<u8>.create();
+    var reply = given;
+    if (!fastSuffixed(reply)) {
+        if (reply.length <= 3 || reply[0..4] != "_R_.".bytes()) {
+            return Ok(FastReply.NotFast);
+        }
+        imported = fastImportedReply(hdr)?;
+        if (!fastSuffixed(imported.view())) {
+            return Ok(FastReply.NotFast);
+        }
+        reply = imported.view();
+    }
+    let n = reply.length - 4;
+    let o = fastLastDot(reply, n) ?? { return Ok(FastReply.Invalid); };
+    // The operation: 0 start, 1 append, 2 commit, 3 commit as an end of batch, 4 ping.
+    let op = fastUint(reply[o + 1..n]) ?? { return Ok(FastReply.Invalid); };
+    if (op > 4) {
+        return Ok(FastReply.Invalid);
+    }
+    let ping = op == 4;
+    let commitEob = op == 3;
+    let commit = commitEob || op == 2;
+    var p = o;
+    let o2 = fastLastDot(reply, o) ?? { return Ok(FastReply.Invalid); };
+    let seq = fastUint(reply[o2 + 1..p]) ?? { return Ok(FastReply.Invalid); };
+    if (seq == 0 || seq == 18446744073709551615) {
+        return Ok(FastReply.Invalid);
+    }
+    p = o2;
+    if ((seq == 1 && commitEob) || (op == 0 && seq != 1) || (op == 1 && seq <= 1)) {
+        return Ok(FastReply.Invalid);
+    }
+    let o3 = fastLastDot(reply, o2) ?? { return Ok(FastReply.Invalid); };
+    let mode = reply[o3 + 1..p];
+    if (mode != "fail".bytes() && mode != "ok".bytes()) {
+        return Ok(FastReply.Invalid);
+    }
+    let gapOk = mode == "ok".bytes();
+    p = o3;
+    let o4 = fastLastDot(reply, o3) ?? { return Ok(FastReply.Invalid); };
+    // The flow (parseInt64: not a number, or not above 0, is 10; at most 65535).
+    var flow: u64 = 10;
+    match (fastUint(reply[o4 + 1..p])) {
+        Some(a) => {
+            if (a > 65535) {
+                flow = 65535;
+            } else if (a > 0) {
+                flow = a;
+            }
+        }
+        null => {
+            let text = reply[o4 + 1..p];
+            var digits = text.length > 0;
+            for (i in 0..text.length) {
+                if (text[i] < 48u8 || text[i] > 57u8) {
+                    digits = false;
+                }
+            }
+            // Digits beyond 64 bits.
+            if (digits) {
+                flow = 65535;
+            }
+        }
+    }
+    p = o4;
+    let o5 = fastLastDot(reply, o4) ?? { return Ok(FastReply.Invalid); };
+    var id = Vector<u8>.create();
+    id.extend(reply[o5 + 1..p])?;
+    return Ok(
+        FastReply.Batch(
+            FastBatchInfo {
+                id: id,
+                seq: seq,
+                flow: flow,
+                ping: ping,
+                gapOk: gapOk,
+                commit: commit,
+                commitEob: commitEob,
+            },
+        ),
+    );
+}
+
+impl JetStream {
+    /// The fast batch `id` of the stream at `index`.
+    fn jsFastAt(borrow this, index: usize, id: Slice<u8>) -> usize? {
+        for (i in 0..this.streams[index].fast.length) {
+            if (this.streams[index].fast[i].id.view() == id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// globalInflightFastBatches.
+    fn jsFastInflight(borrow this) -> usize {
+        var n: usize = 0;
+        for (s in 0..this.streams.length) {
+            n += this.streams[s].fast.length;
+        }
+        return n;
+    }
+
+    /// newFastBatch: registered, then its flow set.
+    fn jsFastNew(borrow mut this, index: usize, id: Slice<u8>, gapOk: bool, flow: u64) -> Result<usize, RouterError> {
+        let b = FastBatch {
+            id: batchCopy(id)?,
+            expires: truncate<i64>(nowNs()) + this.jsBatchTimeout(),
+            lseq: 0,
+            sseq: 0,
+            pseq: 0,
+            fseq: 0,
+            pending: 0,
+            ackMessages: 0,
+            maxAckMessages: flow,
+            reply: Vector<u8>.create(),
+            gapOk: gapOk,
+            commit: false,
+        };
+        if (!this.streams[index].fast.push(b).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+        let at = this.streams[index].fast.length - 1;
+        this.jsFastInit(index, at);
+        return Ok(at);
+    }
+
+    /// fastBatchInit: what the publisher asked for, up to 500, when it is the stream's only batch; else 1.
+    fn jsFastInit(borrow mut this, index: usize, at: usize) {
+        let max = this.streams[index].fast[at].maxAckMessages;
+        var ack: u64 = if (max < 500) max else 500;
+        if (this.streams[index].fast.length > 1) {
+            ack = 1;
+        }
+        this.streams[index].fast[at].ackMessages = ack;
+    }
+
+    /// resetCleanupTimer: a batch that has not committed waits for its next message again.
+    fn jsFastTouch(borrow mut this, index: usize, at: usize) {
+        if (!this.streams[index].fast[at].commit) {
+            this.streams[index].fast[at].expires = truncate<i64>(nowNs()) + this.jsBatchTimeout();
+        }
+    }
+
+    /// A message on the reply subject, whatever the stream's no_ack (the stream's outq).
+    fn jsFastSend(borrow mut this, index: usize, reply: Slice<u8>, body: Vector<u8>) -> Result<void, RouterError> {
+        if (reply.length == 0) {
+            return Ok();
+        }
+        let account = this.streams[index].account;
+        return this.jsSend(account, reply, body, Counted.Uncounted);
+    }
+
+    /// sendFlowControl: BatchFlowAck.
+    fn jsFastFlow(borrow mut this, index: usize, at: usize, seq: u64, reply: Slice<u8>) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        let ok = out.extend("{\"type\":\"ack\",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() &&
+            out.extend(",\"msgs\":".bytes()).isOk() &&
+            jsonNumber(mut out, this.streams[index].fast[at].ackMessages).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsFastSend(index, reply, out);
+    }
+
+    /// BatchFlowGap: the sequence expected next, and the one that came.
+    fn jsFastGap(borrow mut this, index: usize, reply: Slice<u8>, last: u64, seq: u64) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        let ok = out.extend("{\"type\":\"gap\",\"last_seq\":".bytes()).isOk() && jsonNumber(mut out, last).isOk() &&
+            out.extend(",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsFastSend(index, reply, out);
+    }
+
+    /// The stream's PubAck (its pubAck prefix) for a batch: the sequence, the batch and the count; `duplicate` as
+    /// a message whose id the stream has already.
+    fn jsFastPubAck(
+        borrow mut this,
+        index: usize,
+        reply: Slice<u8>,
+        seq: u64,
+        id: Slice<u8>,
+        count: u64,
+        duplicate: bool,
+    ) -> Result<void, RouterError> {
+        var out = Vector<u8>.create();
+        let ok = out.extend("{\"stream\":".bytes()).isOk() &&
+            jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
+            (this.jsDomain.view() == "_" || (out.extend(",\"domain\":".bytes()).isOk() &&
+                jsonText(mut out, this.jsDomain.view().bytes()).isOk())) &&
+            out.extend(",\"seq\":".bytes()).isOk() && jsonNumber(mut out, seq).isOk() &&
+            (!duplicate || out.extend(",\"duplicate\": true".bytes()).isOk()) &&
+            out.extend(",\"batch\":".bytes()).isOk() && jsonText(mut out, id).isOk() &&
+            out.extend(",\"count\":".bytes()).isOk() && jsonNumber(mut out, count).isOk() && out.push(125u8).isOk();
+        if (!ok) {
+            return Err(RouterError.NoMemory);
+        }
+        return this.jsFastSend(index, reply, out);
+    }
+
+    /// checkFlowControl: once the stored sequence is a flow's worth past the last flow message, the next one, its
+    /// flow doubled or halved towards 500 shared between the stream's batches (and at most the publisher's).
+    fn jsFastCheckFlow(borrow mut this, index: usize, at: usize, reply: Slice<u8>) -> Result<bool, RouterError> {
+        let am = this.streams[index].fast[at].ackMessages;
+        if (am == 0) {
+            return Ok(false);
+        }
+        let pseq = this.streams[index].fast[at].pseq;
+        let fseq = this.streams[index].fast[at].fseq;
+        if (pseq < fseq + am) {
+            return Ok(false);
+        }
+        let steps = (pseq - fseq) / am;
+        this.streams[index].fast[at].fseq = fseq + steps * am;
+        var max: u64 = 500 / (this.streams[index].fast.length as u64);
+        if (max < 1) {
+            max = 1;
+        }
+        if (max > this.streams[index].fast[at].maxAckMessages) {
+            max = this.streams[index].fast[at].maxAckMessages;
+        }
+        var ack = am;
+        if (ack < max) {
+            ack *= 2;
+            if (ack > max) {
+                ack = max;
+            }
+        } else if (ack > max) {
+            ack /= 2;
+            if (ack <= max) {
+                ack = max;
+            }
+        }
+        this.streams[index].fast[at].ackMessages = ack;
+        let seq = this.streams[index].fast[at].fseq;
+        this.jsFastFlow(index, at, seq, reply)?;
+        return Ok(true);
+    }
+
+    /// fastBatchCommit: the batch ends here. When all of it is stored, the PubAck goes now and the batch with it
+    /// (true); else it waits for the last stored message.
+    fn jsFastCommit(borrow mut this, index: usize, at: usize, reply: Slice<u8>) -> Result<bool, RouterError> {
+        this.streams[index].fast[at].commit = true;
+        this.streams[index].fast[at].expires = 0;
+        if (this.streams[index].fast[at].lseq != this.streams[index].fast[at].pseq) {
+            return Ok(false);
+        }
+        let b = this.streams[index].fast.remove(at);
+        this.jsFastPubAck(index, reply, b.sseq, b.id.view(), b.lseq, false)?;
+        return Ok(true);
+    }
+
+    /// fastBatchMsgFailed: a message that was not stored. The batch's first, without gaps allowed, is answered as
+    /// a publish is and ends the batch; else the error is reported, and the batch goes on (gaps allowed) or commits.
+    fn jsFastFailed(
+        borrow mut this,
+        index: usize,
+        at: usize,
+        info: borrow FastBatchInfo,
+        reply: Slice<u8>,
+        failed: FastOutcome,
+    ) -> Result<void, RouterError> {
+        let dseq: u64 = match (borrow failed) {
+            FastOutcome.Duplicate(s) => *s,
+            _ => 0,
+        };
+        let duplicate = match (borrow failed) {
+            FastOutcome.Duplicate(_) => true,
+            _ => false,
+        };
+        if (!info.gapOk && this.streams[index].fast[at].lseq == 1) {
+            let _ = this.streams[index].fast.remove(at);
+            if (duplicate && dseq > 0) {
+                return this.jsFastPubAck(index, reply, dseq, info.id.view(), info.seq, true);
+            }
+            let refused = match (failed) {
+                FastOutcome.Failed(e) => Some(e),
+                FastOutcome.Duplicate(_) => Some(jsError(409, 10158, "duplicate message id is in process")),
+                FastOutcome.Done => null,
+            };
+            match (refused) {
+                Some(e) => {
+                    var out = Vector<u8>.create();
+                    var tmp = Vector<u8>.create();
+                    let ok = out.push(123u8).isOk() && writeApiError(mut tmp, borrow e).isOk() &&
+                        out.extend(tmp.view()[1..tmp.length]).isOk() &&
+                        out.extend(",\"stream\":".bytes()).isOk() &&
+                        jsonText(mut out, this.streams[index].cfg.name.view().bytes()).isOk() &&
+                        out.extend(",\"seq\":0}".bytes()).isOk();
+                    if (!ok) {
+                        return Err(RouterError.NoMemory);
+                    }
+                    return this.jsFastSend(index, reply, out);
+                }
+                null => { return Ok(); }
+            }
+        }
+        match (borrow failed) {
+            FastOutcome.Failed(e) => {
+                var out = Vector<u8>.create();
+                let ok = out.extend("{\"type\":\"err\",\"seq\":".bytes()).isOk() &&
+                    jsonNumber(mut out, info.seq).isOk() && writeApiError(mut out, e).isOk() && out.push(125u8).isOk();
+                if (!ok) {
+                    return Err(RouterError.NoMemory);
+                }
+                this.jsFastSend(index, reply, out)?;
+            }
+            _ => {}
+        }
+        if (info.gapOk && !info.commit) {
+            return Ok();
+        }
+        if (!duplicate) {
+            this.streams[index].fast[at].lseq -= 1;
+            if (this.streams[index].fast[at].pending == 0) {
+                this.streams[index].fast[at].pseq = this.streams[index].fast[at].lseq;
+            }
+        }
+        let _ = this.jsFastCommit(index, at, reply)?;
+        return Ok();
+    }
+
+    /// fastBatchRegisterSequences: a stored message of a fast batch. A member that does not lead keeps where the
+    /// batch is; the leader counts it stored, and answers the commit once the batch's last message is stored
+    /// (true: the caller sends the PubAck) or sends flow control.
+    fn jsFastRegister(
+        borrow mut this,
+        index: usize,
+        reply: Slice<u8>,
+        streamSeq: u64,
+        leader: bool,
+        info: borrow FastBatchInfo,
+    ) -> Result<bool, RouterError> {
+        let found = this.jsFastAt(index, info.id.view());
+        if (found.isNull() || !leader) {
+            if (info.commit) {
+                match (found) {
+                    Some(at) => { let _ = this.streams[index].fast.remove(at); }
+                    null => {}
+                }
+                return Ok(false);
+            }
+            let at = match (found) {
+                Some(a) => {
+                    this.jsFastTouch(index, a);
+                    a
+                }
+                null => this.jsFastNew(index, info.id.view(), info.gapOk, info.flow)?,
+            };
+            this.streams[index].fast[at].sseq = streamSeq;
+            this.streams[index].fast[at].pseq = info.seq;
+            this.streams[index].fast[at].lseq = info.seq;
+            this.streams[index].fast[at].reply = batchCopy(reply)?;
+            return Ok(false);
+        }
+        let at = found ?? { return Ok(false); };
+        this.streams[index].fast[at].reply = batchCopy(reply)?;
+        if (this.streams[index].fast[at].pending > 0) {
+            this.streams[index].fast[at].pending -= 1;
+        }
+        this.streams[index].fast[at].sseq = streamSeq;
+        var skipped = false;
+        if (this.streams[index].fast[at].pending == 0) {
+            skipped = true;
+            this.streams[index].fast[at].pseq = this.streams[index].fast[at].lseq;
+        } else {
+            this.streams[index].fast[at].pseq = info.seq;
+        }
+        if (this.streams[index].fast[at].lseq == this.streams[index].fast[at].pseq &&
+            this.streams[index].fast[at].commit) {
+            let b = this.streams[index].fast.remove(at);
+            if (skipped) {
+                // Duplicates skipped ahead: the PubAck with the batch's highest sequence.
+                this.jsFastPubAck(index, reply, b.sseq, info.id.view(), b.lseq, false)?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let _ = this.jsFastCheckFlow(index, at, reply)?;
+        return Ok(false);
+    }
+
+    /// The message of a fast batch that jsProcess has just stored at `seq` (instead of its PubAck): registered,
+    /// and the PubAck with the batch when it commits.
+    fn jsFastStored(borrow mut this, index: usize, reply: Slice<u8>, seq: u64) -> Result<void, RouterError> {
+        let info = match (replace(mut this.jsFast, null)) {
+            Some(i) => i,
+            null => { return Ok(); }
+        };
+        let leader = !this.jsQuiet;
+        let commit = this.jsFastRegister(index, reply, seq, leader, borrow info);
+        this.jsFast = Some(info);
+        if (commit? && leader && reply.length > 0 && !this.streams[index].cfg.noAck) {
+            let held = replace(mut this.jsFast, null) ?? { return Ok(); };
+            let r = this.jsFastPubAck(index, reply, seq, held.id.view(), held.seq, false);
+            this.jsFast = Some(held);
+            return r;
+        }
+        return Ok();
+    }
+
+    /// fastBatchReset, for each of the stream's batches, when this server becomes its leader: a batch is taken up
+    /// from what was stored, and the publisher told where it stands.
+    fn jsFastLeading(borrow mut this, index: usize) -> Result<void, RouterError> {
+        let now = truncate<i64>(nowNs());
+        var at: usize = 0;
+        while (at < this.streams[index].fast.length) {
+            if (!this.streams[index].fast[at].commit && this.streams[index].fast[at].expires <= now) {
+                let _ = this.streams[index].fast.remove(at);
+                continue;
+            }
+            this.jsFastInit(index, at);
+            this.streams[index].fast[at].expires = now + this.jsBatchTimeout();
+            this.streams[index].fast[at].commit = false;
+            this.streams[index].fast[at].pending = 0;
+            let p = this.streams[index].fast[at].pseq;
+            this.streams[index].fast[at].fseq = p;
+            this.streams[index].fast[at].lseq = p;
+            let reply = copyBytesOf(this.streams[index].fast[at].reply.view());
+            this.jsFastFlow(index, at, p, reply.view())?;
+            at += 1;
+        }
+        return Ok();
+    }
+
+    /// The cleanup timers: a batch whose next message did not come in time goes, without a word.
+    fn jsFastDue(borrow mut this, now: i64) {
+        for (s in 0..this.streams.length) {
+            var i: usize = 0;
+            while (i < this.streams[s].fast.length) {
+                let at = this.streams[s].fast[i].expires;
+                if (at == 0 || at > now) {
+                    i += 1;
+                    continue;
+                }
+                let _ = this.streams[s].fast.remove(i);
+            }
+        }
+    }
+
+    /// processJetStreamFastBatchMsg: a message of a fast batch (or one whose reply looks like one) for the stream
+    /// at `index`, which this server leads.
+    fn jsFastMsg(
+        borrow mut this,
+        index: usize,
+        account: u32,
+        published: Slice<u8>,
+        reply: Slice<u8>,
+        given: Slice<u8>,
+        msg: Slice<u8>,
+        fast: FastReply,
+    ) -> Result<void, RouterError> {
+        this.jsOutcome = OUT_STORED;
+        if (this.jsTraceOnly) {
+            return this.jsTraceError("batch publish does not support trace-only messages".bytes());
+        }
+        if (this.streams[index].cfg.sealed) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10109, "invalid operation on sealed stream"));
+        }
+        if (this.jsServerFull(jsMemoryStorage(borrow this.streams[index].cfg))) {
+            return this.jsPubFail(account, reply, index, jsError(503, 10023, "insufficient resources"));
+        }
+        let maxSize = this.streams[index].cfg.maxMsgSize;
+        if (maxSize >= 0 && (truncate<i64>(
+            given.length,
+        ) > maxSize || truncate<i64>(msg.length) > maxSize - truncate<i64>(given.length))) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10054, "message size exceeds maximum allowed"));
+        }
+        if (!this.streams[index].cfg.allowBatched) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10205, "batch publish is disabled"));
+        }
+        let info = match (fast) {
+            FastReply.Batch(i) => i,
+            _ => {
+                return this.jsPubFail(account, reply, index, jsError(400, 10206, "batch publish pattern is invalid"));
+            }
+        };
+        if (info.id.length > 64) {
+            return this.jsPubFail(account, reply, index, jsError(400, 10207, "batch publish ID is invalid"));
+        }
+        let now = truncate<i64>(nowNs());
+        this.batchesDue(now)?;
+        var at = match (this.jsFastAt(index, info.id.view())) {
+            Some(i) => i,
+            null => {
+                // A batch starts at its first message, not with a ping.
+                if (info.seq != 1 || info.ping) {
+                    return this.jsPubFail(account, reply, index, jsError(400, 10208, "batch publish ID unknown"));
+                }
+                let perStream = batchLimit(this.srvLimits.maxBatchInflightPerStream, FAST_INFLIGHT_PER_STREAM);
+                let total = batchLimit(this.srvLimits.maxBatchInflightTotal, FAST_INFLIGHT_TOTAL);
+                if (this.streams[index].fast.length + 1 > truncate<usize>(perStream) ||
+                    this.jsFastInflight() + 1 > truncate<usize>(total)) {
+                    return this.jsPubFail(
+                        account,
+                        reply,
+                        index,
+                        jsError(429, 10211, "batch publish too many inflight"),
+                    );
+                }
+                this.jsFastNew(index, info.id.view(), info.gapOk, info.flow)?
+            }
+        };
+        // Nats-Required-Api-Level: refused above this server's, and never stored.
+        var lowered = Vector<u8>.create();
+        var useLowered = false;
+        match (sliceHeader("Nats-Required-Api-Level".bytes(), given)) {
+            Some(level) if (level.length > 0) => {
+                if (directLevelTooHigh(given)) {
+                    let _ = this.streams[index].fast.remove(at);
+                    return this.jsPubFail(
+                        account,
+                        reply,
+                        index,
+                        jsError(412, 10185, "JetStream minimum api level required"),
+                    );
+                }
+                lowered = match (syncDropHeader(given, "Nats-Required-Api-Level".bytes(), false)) {
+                    Ok(h) => h,
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                };
+                useLowered = true;
+            }
+            _ => {}
+        }
+        let hdr = if (useLowered) lowered.view() else given;
+        this.jsFastTouch(index, at);
+        // A ping: where the batch stands, and a gap if messages before it did not come.
+        if (info.ping) {
+            var flow = true;
+            let lseq = this.streams[index].fast[at].lseq;
+            if (info.seq > lseq) {
+                this.jsFastGap(index, reply, lseq + 1, info.seq + 1)?;
+                if (this.streams[index].fast[at].gapOk) {
+                    this.streams[index].fast[at].lseq = info.seq;
+                    if (this.streams[index].fast[at].pending == 0) {
+                        this.streams[index].fast[at].pseq = info.seq;
+                    }
+                    flow = !this.jsFastCheckFlow(index, at, reply)?;
+                } else if (this.jsFastCommit(index, at, reply)?) {
+                    flow = false;
+                }
+            }
+            if (flow) {
+                let f = this.streams[index].fast[at].fseq;
+                this.jsFastFlow(index, at, f, reply)?;
+            }
+            return Ok();
+        }
+        // Committing (after an error): the publisher waits for the PubAck.
+        if (this.streams[index].fast[at].commit) {
+            return Ok();
+        }
+        this.streams[index].fast[at].lseq += 1;
+        let lseq = this.streams[index].fast[at].lseq;
+        if (lseq != info.seq) {
+            this.jsFastGap(index, reply, lseq, info.seq)?;
+            if (this.streams[index].fast[at].gapOk && info.seq > lseq) {
+                this.streams[index].fast[at].lseq = info.seq;
+            } else {
+                this.streams[index].fast[at].lseq = lseq - 1;
+                let _ = this.jsFastCommit(index, at, reply)?;
+                return Ok();
+            }
+        }
+        if (info.commit) {
+            if (info.commitEob) {
+                this.streams[index].fast[at].lseq -= 1;
+                if (this.streams[index].fast[at].pending == 0) {
+                    this.streams[index].fast[at].pseq = this.streams[index].fast[at].lseq;
+                }
+            }
+            let done = this.jsFastCommit(index, at, reply)?;
+            if (info.commitEob || done) {
+                return Ok();
+            }
+        }
+        // The first message answers with the flow the batch starts with, unless it commits at once.
+        if (info.seq == 1 && !info.commit && reply.length > 0 && !this.streams[index].cfg.noAck) {
+            this.jsFastFlow(index, at, 0, reply)?;
+        }
+        this.streams[index].fast[at].pending += 1;
+        // Stored here, or proposed to the stream's group; its answers come back as an outcome.
+        this.jsFast = Some(info);
+        this.jsFastResult = FastOutcome.Done;
+        let r = match (this.jsReplicated(index)) {
+            Some(k) if (!this.jsGroups[k].local) => this.jsPropose(k, index, published, reply, hdr, msg, false),
+            _ => this.jsProcess(index, account, published, reply, hdr, msg, 0, 0, false, true),
+        };
+        let sent = replace(mut this.jsFast, null) ?? { return r; };
+        let outcome = replace(mut this.jsFastResult, FastOutcome.Done);
+        r?;
+        // The batch may have ended while the message was stored.
+        at = this.jsFastAt(index, sent.id.view()) ?? { return Ok(); };
+        match (outcome) {
+            FastOutcome.Done => {}
+            FastOutcome.Duplicate(dseq) => {
+                if (this.streams[index].fast[at].pending > 0) {
+                    this.streams[index].fast[at].pending -= 1;
+                }
+                if (this.streams[index].fast[at].pending == 0) {
+                    this.streams[index].fast[at].pseq = sent.seq;
+                    let _ = this.jsFastCheckFlow(index, at, reply)?;
+                }
+                if (sent.commit) {
+                    this.jsFastFailed(index, at, borrow sent, reply, FastOutcome.Duplicate(dseq))?;
+                }
+            }
+            FastOutcome.Failed(e) => {
+                if (this.streams[index].fast[at].pending > 0) {
+                    this.streams[index].fast[at].pending -= 1;
+                }
+                this.jsFastFailed(index, at, borrow sent, reply, FastOutcome.Failed(e))?;
+            }
+        }
+        return Ok();
+    }
+}

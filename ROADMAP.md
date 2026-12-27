@@ -70,7 +70,7 @@ clusters of three. In this order, because the later ones use the earlier:
 | # | Work | Needs | Size |
 |---|---|---|---|
 | R2.1 | **Done (step 121).** `allow_atomic` with replicas: a batch's Raft entries, applied whole or not at all (batchMsgOp, batchCommitMsgOp) | step 104 | M |
-| R2.2 | `allow_batched`: fast batch publish, its flow control replies and errors | R2.1 | M |
+| R2.2 | **Done (step 122).** `allow_batched`: fast batch publish, its flow control replies and errors | R2.1 | M |
 | R2.3 | `allow_msg_counter`: counters, and their totals through sources (`Nats-Counter-Sources`) | | M |
 | R2.4 | `allow_msg_schedules`: `@at`, `@every` and cron, time zones, targets, sources, rollups, recovery | the zone names of step 67 (`zoneinfo.cee`) | L |
 | R2.5 | The `flow_control` ack policy | | M |
