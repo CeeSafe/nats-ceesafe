@@ -7518,6 +7518,8 @@ step 124's two roll-up fixes (`Nats-Rollup` in any case, roll-ups purge only whe
 Checked: `tools/release/rollup114.py` (every case of the value, in a publish and in atomic batches; a source into
 streams with and without `allow_rollup_hdrs`, memory and file): 232 same on a single server and in clusters of three,
 174 with REPLICAS=3. 1.1.3: 115 and 80 differ.
+1.1.4 (branch `release-1.1.4`, c34c074) was released on 2026-12-28: unit tests, the sweep and the 18 suites on Linux,
+CI on both, `rollup114.py` and `atomicbatch.py` the same, and the published image's binary (232 and 174 the same).
 
 ## Later phases
 

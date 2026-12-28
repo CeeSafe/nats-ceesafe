@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.1.4](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.4) | 2026-12-28 | Fix: `Nats-Rollup` is read in any case (`SUB`, `All`), and a roll-up that comes from a source purges only where the stream allows roll-ups; on a replicated stream it no longer stops the source. Nothing else changes from 1.1.3. | `vkuttyp/nats-ceesafe:1.1.4` |
 | [1.1.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.3) | 2026-12-28 | Fix: a replicated stream with a `subject_transform` that this server leads no longer refuses `Nats-Expected-Last-Subject-Sequence` after the first message, nor reaches `discard: new` limits early. Nothing else changes from 1.1.2. | `vkuttyp/nats-ceesafe:1.1.3` |
 | [1.1.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.2) | 2026-12-27 | Fix: in a cluster with nats-server, a replicated stream's copy on this server no longer keeps the client information a service import with `share` adds (`Nats-Request-Info`). Nothing else changes from 1.1.1. | `vkuttyp/nats-ceesafe:1.1.2` |
 | [1.1.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.1) | 2026-12-27 | Fix: in a cluster with nats-server, a stream of several replicas with `allow_atomic` keeps the same messages on every server; such streams can now be made here too. Nothing else changes from 1.1.0. | `vkuttyp/nats-ceesafe:1.1.1` |
@@ -38,6 +39,16 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.1.4: roll-ups
+
+nats-server reads `Nats-Rollup` in any case; nats-ceesafe refused `SUB` and `All` (`rollup value invalid`, 10111).
+A message with `Nats-Rollup` that a stream sources from another purged the stream's subject (or the stream) even where
+the stream does not allow roll-ups, and on a stream of several replicas it was refused (`rollup not permitted`), which
+stopped the source. nats-server stores it, and purges only where the stream has `allow_rollup_hdrs`. This was so in
+every release before this one.
+
+**Upgrade if clients publish with `Nats-Rollup`, or a stream sources from a stream that takes roll-ups.**
 
 ## 1.1.3: replicated streams with a subject transform
 
