@@ -7462,6 +7462,24 @@ batch, every copy) 303 the same. The probe leaves out the token that ends Nats-S
 two sources bring (they interleave as they come, on both servers). Unit tests: the increment checks, the arithmetic,
 the value's and the sources' JSON, setHeader.
 
+### After 1.1.0, step 124: message schedules (ROADMAP.md R2.4)
+
+In parts: 124a Go's time as schedules use it, 124b schedules on one server, 124c on replicated streams.
+
+**Step 124a: Go's time (gotime.cee; 2026-12-28).** time.Parse with RFC3339/RFC3339Nano as Go's general parser takes
+them (an hour of one digit, a comma before the fraction, offsets up to 24:60, the day checked against the month,
+UnixNano wrapping outside its years), Format with RFC3339Nano, a wall clock time in a zone (Date's normalization and
+its choice in a gap or an overlap, with zoneinfo.cee's zones), and nats-server's cron.go (getField, getRange with
+names, steps and the star bit, dayMatches, the five-year limit) and parseMsgSchedule (@at, @every of a second at
+least, the predefined names, zones refused for @at and @every, a repeating schedule that would have fired already
+fires once from now). Not used yet.
+
+Checked: unit tests, and 12,225 vectors that nats-server's own cron.go and Go's time computed (`tools/release/gotime`:
+61 patterns, ten zones among them New York, London, Lord Howe and Chatham, timestamps at their changes, two `now`s; and
+25 RFC 3339 texts): all the same (the test reads the file NATS_GOTIME_VECTORS names). The vectors print a one-off
+@at's time with the offset it was given, which nats-server never writes (its Nats-Schedule-Next is "purge"); only its
+time is compared.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

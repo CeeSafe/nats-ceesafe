@@ -1,0 +1,620 @@
+// Go's time as message schedules use it (PLAN.md, after 1.1.0, step 124a): time.Parse with RFC3339 and
+// RFC3339Nano (the general parser, which takes more than the fast one), Format with RFC3339Nano, a wall clock time
+// in a zone (time.Date, AddDate, Hour and so on), and nats-server's cron.go and parseMsgSchedule (scheduler.go).
+// Times are Unix nanoseconds; a zone is a TimeZone (zoneinfo.cee), UTC when a schedule names none.
+
+const GO_NS_PER_SECOND: i64 = 1000000000;
+
+/// A time's wall clock fields in a zone.
+struct GoCivil {
+    year: i64;
+    month: i64;
+    day: i64;
+    hour: i64;
+    minute: i64;
+    second: i64;
+    weekday: i64;
+}
+
+fn goLeap(y: i64) -> bool => y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+
+/// daysIn: the days of a month (1 to 12) of a year.
+fn goDaysIn(month: i64, year: i64) -> i64 {
+    if (month == 2) {
+        return if (goLeap(year)) 29 else 28;
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) {
+        return 30;
+    }
+    return 31;
+}
+
+fn goFloorDiv(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    return if ((a % b != 0) && ((a < 0) != (b < 0))) q - 1 else q;
+}
+
+fn goFloorMod(a: i64, b: i64) -> i64 => a - goFloorDiv(a, b) * b;
+
+/// The days from 1970-01-01 to a date (month 1 to 12).
+fn goDaysFromCivil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if (month <= 2) year - 1 else year;
+    let era = goFloorDiv(y, 400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// The date of a day counted from 1970-01-01: year, month, day.
+fn goCivilFromDays(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = goFloorDiv(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if (mp < 10) mp + 3 else mp - 9;
+    let y = yoe + era * 400 + (if (m <= 2) 1 else 0);
+    return (y, m, d);
+}
+
+/// Time.In(zone) and its fields, for a time in Unix seconds.
+fn goCivil(zone: borrow TimeZone, unix: i64) -> GoCivil {
+    let local = unix + zone.offsetAt(unix);
+    let days = goFloorDiv(local, 86400);
+    let secs = local - days * 86400;
+    let (y, m, d) = goCivilFromDays(days);
+    return GoCivil {
+        year: y,
+        month: m,
+        day: d,
+        hour: secs / 3600,
+        minute: secs % 3600 / 60,
+        second: secs % 60,
+        weekday: goFloorMod(days + 4, 7),
+    };
+}
+
+/// time.Date(year, month, day, hour, minute, second, 0, zone) in Unix seconds: the month and the rest normalized
+/// as Go does, the wall clock time taken in the zone (a time in a gap or an overlap as Go takes it).
+fn goDate(zone: borrow TimeZone, year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    var y = year;
+    var m = month - 1;
+    y += goFloorDiv(m, 12);
+    m = goFloorMod(m, 12);
+    let secs = hour * 3600 + minute * 60 + second;
+    let d = goDaysFromCivil(y, m + 1, 1) + day - 1 + goFloorDiv(secs, 86400);
+    return zone.instant(d, goFloorMod(secs, 86400));
+}
+
+/// getnum: one or two digits (two when `fixed`), from `at`; the value and where it ends.
+fn goGetnum(s: Slice<u8>, at: usize, fixed: bool) -> (i64, usize)? {
+    if (at >= s.length || s[at] < 48u8 || s[at] > 57u8) {
+        return null;
+    }
+    if (at + 1 >= s.length || s[at + 1] < 48u8 || s[at + 1] > 57u8) {
+        if (fixed) {
+            return null;
+        }
+        return Some(((s[at] - 48u8) as i64, at + 1));
+    }
+    return Some((((s[at] - 48u8) as i64) * 10 + ((s[at + 1] - 48u8) as i64), at + 2));
+}
+
+/// time.Parse(time.RFC3339, s) and time.Parse(time.RFC3339Nano, s), which take the same texts: the time in Unix
+/// nanoseconds, or null where Go gives an error.
+public fn goParseRfc3339(s: Slice<u8>) -> i64? {
+    // 2006: four characters, the first a digit, all of them a number (atoi).
+    if (s.length < 4 || s[0] < 48u8 || s[0] > 57u8) {
+        return null;
+    }
+    var year: i64 = 0;
+    for (i in 0..4) {
+        if (s[i] < 48u8 || s[i] > 57u8) {
+            return null;
+        }
+        year = year * 10 + (s[i] - 48u8) as i64;
+    }
+    var at: usize = 4;
+    if (at >= s.length || s[at] != 45u8) {
+        return null;
+    }
+    let (month, a1) = goGetnum(s, at + 1, true) ?? { return null; };
+    if (month <= 0 || month > 12) {
+        return null;
+    }
+    if (a1 >= s.length || s[a1] != 45u8) {
+        return null;
+    }
+    let (day, a2) = goGetnum(s, a1 + 1, true) ?? { return null; };
+    if (a2 >= s.length || s[a2] != 84u8) {
+        return null;
+    }
+    let (hour, a3) = goGetnum(s, a2 + 1, false) ?? { return null; };
+    if (hour >= 24) {
+        return null;
+    }
+    if (a3 >= s.length || s[a3] != 58u8) {
+        return null;
+    }
+    let (minute, a4) = goGetnum(s, a3 + 1, true) ?? { return null; };
+    if (minute >= 60) {
+        return null;
+    }
+    if (a4 >= s.length || s[a4] != 58u8) {
+        return null;
+    }
+    let (second, a5) = goGetnum(s, a4 + 1, true) ?? { return null; };
+    if (second >= 60) {
+        return null;
+    }
+    at = a5;
+    // A fraction: a period or a comma and digits, at most nine of them counted.
+    var nsec: i64 = 0;
+    if (at + 1 < s.length && (s[at] == 46u8 || s[at] == 44u8) && s[at + 1] >= 48u8 && s[at + 1] <= 57u8) {
+        var n = at + 1;
+        var digits: usize = 0;
+        while (n < s.length && s[n] >= 48u8 && s[n] <= 57u8) {
+            if (digits < 9) {
+                nsec = nsec * 10 + (s[n] - 48u8) as i64;
+                digits += 1;
+            }
+            n += 1;
+        }
+        while (digits < 9) {
+            nsec *= 10;
+            digits += 1;
+        }
+        at = n;
+    }
+    // Z07:00: Z, or a sign, two digits, a colon and two digits.
+    var offset: i64 = 0;
+    if (at < s.length && s[at] == 90u8) {
+        at += 1;
+    } else {
+        if (s.length - at < 6 || s[at + 3] != 58u8) {
+            return null;
+        }
+        let (hr, _) = goGetnum(s, at + 1, true) ?? { return null; };
+        let (mm, _) = goGetnum(s, at + 4, true) ?? { return null; };
+        if (hr > 24 || mm > 60) {
+            return null;
+        }
+        offset = (hr * 60 + mm) * 60;
+        if (s[at] == 45u8) {
+            offset = -offset;
+        } else if (s[at] != 43u8) {
+            return null;
+        }
+        at += 6;
+    }
+    if (at != s.length) {
+        return null;
+    }
+    if (day < 1 || day > goDaysIn(month, year)) {
+        return null;
+    }
+    let utc = goDaysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
+    // UnixNano: a time outside the years it can hold wraps, as in Go.
+    return Some(utc.wrappingMul(GO_NS_PER_SECOND).wrappingAdd(nsec));
+}
+
+fn goPad(out: borrow mut String, v: i64, width: usize) -> Result<void, AllocError> {
+    var digits = String.create();
+    digits.appendNumber(v)?;
+    var n = digits.view().length();
+    while (n < width) {
+        out.append("0")?;
+        n += 1;
+    }
+    return out.append(digits.view());
+}
+
+/// Time.Format(time.RFC3339Nano) of a time (Unix nanoseconds) at a zone's offset: the fraction without trailing
+/// zeros, Z for an offset of zero.
+public fn goFormatRfc3339Nano(ns: i64, offset: i64) -> Result<String, AllocError> {
+    let secs = goFloorDiv(ns, GO_NS_PER_SECOND);
+    let frac = ns - secs * GO_NS_PER_SECOND;
+    let local = secs + offset;
+    let days = goFloorDiv(local, 86400);
+    let sod = local - days * 86400;
+    let (y, m, d) = goCivilFromDays(days);
+    var out = String.create();
+    goPad(mut out, y, 4)?;
+    out.append("-")?;
+    goPad(mut out, m, 2)?;
+    out.append("-")?;
+    goPad(mut out, d, 2)?;
+    out.append("T")?;
+    goPad(mut out, sod / 3600, 2)?;
+    out.append(":")?;
+    goPad(mut out, sod % 3600 / 60, 2)?;
+    out.append(":")?;
+    goPad(mut out, sod % 60, 2)?;
+    if (frac > 0) {
+        var f = frac;
+        var width: usize = 9;
+        while (f % 10 == 0) {
+            f /= 10;
+            width -= 1;
+        }
+        out.append(".")?;
+        goPad(mut out, f, width)?;
+    }
+    if (offset == 0) {
+        out.append("Z")?;
+    } else {
+        let a = if (offset < 0) -offset else offset;
+        out.append(if (offset < 0) "-" else "+")?;
+        goPad(mut out, a / 3600, 2)?;
+        out.append(":")?;
+        goPad(mut out, a % 3600 / 60, 2)?;
+    }
+    return Ok(out);
+}
+
+/// Round(time.Second) of a time in Unix nanoseconds (half a second goes up).
+fn goRoundSecond(ns: i64) -> i64 {
+    let r = goFloorMod(ns, GO_NS_PER_SECOND);
+    return if (r + r < GO_NS_PER_SECOND) ns - r else ns.wrappingAdd(GO_NS_PER_SECOND - r);
+}
+
+/// A cron field's bounds and names (cron.go's bounds).
+struct CronBounds {
+    min: u64;
+    max: u64;
+    names: u8;
+}
+
+const CRON_STAR_BIT: u64 = 0x8000000000000000u64;
+
+/// strconv.Atoi, for a cron number: a sign, then decimal digits that fit an int.
+fn cronAtoi(s: Slice<u8>) -> i64? {
+    var i: usize = 0;
+    var neg = false;
+    if (s.length > 0 && (s[0] == 43u8 || s[0] == 45u8)) {
+        neg = s[0] == 45u8;
+        i = 1;
+    }
+    if (i == s.length) {
+        return null;
+    }
+    var v: u64 = 0;
+    while (i < s.length) {
+        if (s[i] < 48u8 || s[i] > 57u8) {
+            return null;
+        }
+        v = v * 10 + (s[i] - 48u8) as u64;
+        if (v > 9223372036854775808u64) {
+            return null;
+        }
+        i += 1;
+    }
+    if (neg) {
+        return Some(0 - truncate<i64>(v - 1) - 1);
+    }
+    if (v > 9223372036854775807u64) {
+        return null;
+    }
+    return Some(truncate<i64>(v));
+}
+
+fn cronLower(c: u8) -> u8 => if (c >= 65u8 && c <= 90u8) c + 32u8 else c;
+
+fn cronNameIs(s: Slice<u8>, name: StringView) -> bool {
+    let n = name.bytes();
+    if (s.length != n.length) {
+        return false;
+    }
+    for (i in 0..s.length) {
+        if (cronLower(s[i]) != n[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// parseIntOrName: a month's or a weekday's name (any case), else mustParseInt.
+fn cronIntOrName(s: Slice<u8>, names: u8) -> u64? {
+    if (names == 1u8) {
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        for (i in 0..months.length) {
+            if (cronNameIs(s, months[i])) {
+                return Some(truncate<u64>(i + 1));
+            }
+        }
+    } else if (names == 2u8) {
+        let days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+        for (i in 0..days.length) {
+            if (cronNameIs(s, days[i])) {
+                return Some(truncate<u64>(i));
+            }
+        }
+    }
+    let n = cronAtoi(s) ?? { return null; };
+    if (n < 0) {
+        return null;
+    }
+    return Some(truncate<u64>(n));
+}
+
+fn cronSplit(s: Slice<u8>, sep: u8) -> Result<Vector<Slice<u8>>, AllocError> {
+    var out = Vector<Slice<u8>>.create();
+    var from: usize = 0;
+    for (i in 0..s.length + 1) {
+        if (i == s.length || s[i] == sep) {
+            out.push(s[from..i])?;
+            from = i + 1;
+        }
+    }
+    return Ok(out);
+}
+
+/// getRange: the bits of `number | number [ "-" number ] [ "/" number ]` (or * or ?), or null for an error.
+fn cronRange(expr: Slice<u8>, r: borrow CronBounds) -> Result<u64?, AllocError> {
+    let rangeAndStep = cronSplit(expr, 47u8)?;
+    let lowAndHigh = cronSplit(rangeAndStep[0], 45u8)?;
+    let singleDigit = lowAndHigh.length == 1;
+    var start: u64 = 0;
+    var end: u64 = 0;
+    var extra: u64 = 0;
+    if (lowAndHigh[0] == "*".bytes() || lowAndHigh[0] == "?".bytes()) {
+        start = r.min;
+        end = r.max;
+        extra = CRON_STAR_BIT;
+    } else {
+        start = cronIntOrName(lowAndHigh[0], r.names) ?? { return Ok(null); };
+        if (lowAndHigh.length == 1) {
+            end = start;
+        } else if (lowAndHigh.length == 2) {
+            end = cronIntOrName(lowAndHigh[1], r.names) ?? { return Ok(null); };
+        } else {
+            return Ok(null);
+        }
+    }
+    var step: u64 = 1;
+    if (rangeAndStep.length == 2) {
+        let n = cronAtoi(rangeAndStep[1]) ?? { return Ok(null); };
+        if (n < 0) {
+            return Ok(null);
+        }
+        step = truncate<u64>(n);
+        if (singleDigit) {
+            end = r.max;
+        }
+        if (step > 1) {
+            extra = 0;
+        }
+    } else if (rangeAndStep.length > 2) {
+        return Ok(null);
+    }
+    if (start < r.min || end > r.max || start > end || step == 0) {
+        return Ok(null);
+    }
+    var bits: u64 = 0;
+    var i = start;
+    while (i <= end) {
+        bits = bits | (1u64 << i);
+        i += step;
+    }
+    return Ok(Some(bits | extra));
+}
+
+/// getField: the bits of a comma-separated list of ranges (empty ones left out), or null for an error.
+fn cronField(field: Slice<u8>, r: CronBounds) -> Result<u64?, AllocError> {
+    var bits: u64 = 0;
+    let parts = cronSplit(field, 44u8)?;
+    for (i in 0..parts.length) {
+        if (parts[i].length == 0) {
+            continue;
+        }
+        let b = cronRange(parts[i], borrow r)? ?? { return Ok(null); };
+        bits = bits | b;
+    }
+    return Ok(Some(bits));
+}
+
+fn cronSpace(c: u8) -> bool => c == 32u8 || (c >= 9u8 && c <= 13u8);
+
+/// strings.Fields, for ASCII white space.
+fn cronFields(s: Slice<u8>) -> Result<Vector<Slice<u8>>, AllocError> {
+    var out = Vector<Slice<u8>>.create();
+    var i: usize = 0;
+    while (i < s.length) {
+        while (i < s.length && cronSpace(s[i])) {
+            i += 1;
+        }
+        let from = i;
+        while (i < s.length && !cronSpace(s[i])) {
+            i += 1;
+        }
+        if (i > from) {
+            out.push(s[from..i])?;
+        }
+    }
+    return Ok(out);
+}
+
+fn cronBit(bits: u64, v: i64) -> bool => (bits & (1u64 << truncate<u64>(v))) != 0;
+
+/// dayMatches.
+fn cronDayMatches(dom: u64, dow: u64, c: borrow GoCivil) -> bool {
+    let domMatch = cronBit(dom, c.day);
+    let dowMatch = cronBit(dow, c.weekday);
+    if ((dom & CRON_STAR_BIT) != 0 || (dow & CRON_STAR_BIT) != 0) {
+        return domMatch && dowMatch;
+    }
+    return domMatch || dowMatch;
+}
+
+/// parseCron: the next time (Unix seconds) after `ts` (Unix nanoseconds) that a six-field pattern fires in the
+/// zone, or null for an error (also when none is within five years).
+fn cronNext(pattern: Slice<u8>, zone: borrow TimeZone, ts: i64) -> Result<i64?, AllocError> {
+    let fields = cronFields(pattern)?;
+    if (fields.length != 6) {
+        return Ok(null);
+    }
+    let second = cronField(fields[0], CronBounds { min: 0, max: 59, names: 0 })? ?? { return Ok(null); };
+    let minute = cronField(fields[1], CronBounds { min: 0, max: 59, names: 0 })? ?? { return Ok(null); };
+    let hour = cronField(fields[2], CronBounds { min: 0, max: 23, names: 0 })? ?? { return Ok(null); };
+    let dom = cronField(fields[3], CronBounds { min: 1, max: 31, names: 0 })? ?? { return Ok(null); };
+    let month = cronField(fields[4], CronBounds { min: 1, max: 12, names: 1 })? ?? { return Ok(null); };
+    let dow = cronField(fields[5], CronBounds { min: 0, max: 6, names: 2 })? ?? { return Ok(null); };
+    // The upcoming second.
+    var next = goFloorDiv(ts, GO_NS_PER_SECOND) + 1;
+    var truncated = false;
+    let yearLimit = goCivil(zone, next).year + 5;
+    loop {
+        var c = goCivil(zone, next);
+        if (c.year > yearLimit) {
+            return Ok(null);
+        }
+        var wrap = false;
+        while (!cronBit(month, c.month)) {
+            if (!truncated) {
+                truncated = true;
+                next = goDate(zone, c.year, c.month, 1, 0, 0, 0);
+                c = goCivil(zone, next);
+            }
+            next = goDate(zone, c.year, c.month + 1, c.day, c.hour, c.minute, c.second);
+            c = goCivil(zone, next);
+            if (c.month == 1) {
+                wrap = true;
+                break;
+            }
+        }
+        if (wrap) {
+            continue;
+        }
+        while (!cronDayMatches(dom, dow, borrow c)) {
+            if (!truncated) {
+                truncated = true;
+                next = goDate(zone, c.year, c.month, c.day, 0, 0, 0);
+                c = goCivil(zone, next);
+            }
+            next = goDate(zone, c.year, c.month, c.day + 1, c.hour, c.minute, c.second);
+            c = goCivil(zone, next);
+            if (c.day == 1) {
+                wrap = true;
+                break;
+            }
+        }
+        if (wrap) {
+            continue;
+        }
+        while (!cronBit(hour, c.hour)) {
+            if (!truncated) {
+                truncated = true;
+                next = goDate(zone, c.year, c.month, c.day, c.hour, 0, 0);
+                c = goCivil(zone, next);
+            }
+            next += 3600;
+            c = goCivil(zone, next);
+            if (c.hour == 0) {
+                wrap = true;
+                break;
+            }
+        }
+        if (wrap) {
+            continue;
+        }
+        while (!cronBit(minute, c.minute)) {
+            if (!truncated) {
+                truncated = true;
+                next = goFloorDiv(next, 60) * 60;
+                c = goCivil(zone, next);
+            }
+            next += 60;
+            c = goCivil(zone, next);
+            if (c.minute == 0) {
+                wrap = true;
+                break;
+            }
+        }
+        if (wrap) {
+            continue;
+        }
+        while (!cronBit(second, c.second)) {
+            if (!truncated) {
+                truncated = true;
+            }
+            next += 1;
+            c = goCivil(zone, next);
+            if (c.second == 0) {
+                wrap = true;
+                break;
+            }
+        }
+        if (wrap) {
+            continue;
+        }
+        return Ok(Some(next));
+    }
+}
+
+/// What parseMsgSchedule makes of a pattern: invalid, none (an empty pattern), or the time it fires next (Unix
+/// nanoseconds), whether it repeats, and the offset its time is written with (Nats-Schedule-Next).
+enum MsgSchedule {
+    Invalid,
+    None,
+    Next(i64, bool, i64),
+}
+
+/// parseMsgSchedule: `@at <RFC 3339>`, `@every <duration>` (a second at least), the predefined names, or a cron
+/// pattern of six fields in `zone`; `zoned` is whether the message named a zone, which @at and @every do not take.
+/// A repeating schedule that would have fired already (after a restart) fires once, from `now`.
+fn parseMsgSchedule(
+    pattern: Slice<u8>,
+    zone: borrow TimeZone,
+    zoned: bool,
+    ts: i64,
+    now: i64,
+) -> Result<MsgSchedule, AllocError> {
+    if (pattern.length == 0) {
+        return Ok(MsgSchedule.None);
+    }
+    let at = "@at ".bytes();
+    if (pattern.length >= at.length && pattern[0..at.length] == at) {
+        if (zoned) {
+            return Ok(MsgSchedule.Invalid);
+        }
+        let t = goParseRfc3339(pattern[at.length..pattern.length]) ?? { return Ok(MsgSchedule.Invalid); };
+        return Ok(MsgSchedule.Next(t, false, 0));
+    }
+    let every = "@every ".bytes();
+    if (pattern.length >= every.length && pattern[0..every.length] == every) {
+        if (zoned) {
+            return Ok(MsgSchedule.Invalid);
+        }
+        let d = parseGoDuration(pattern[every.length..pattern.length]) ?? { return Ok(MsgSchedule.Invalid); };
+        if (d < GO_NS_PER_SECOND) {
+            return Ok(MsgSchedule.Invalid);
+        }
+        // Time.Add cannot overflow, UnixNano wraps: a time past what it holds is not before now.
+        var next = goRoundSecond(ts).wrappingAdd(d);
+        if (goRoundSecond(ts).checkedAdd(d).isSome() && next < now) {
+            next = goRoundSecond(now).wrappingAdd(d);
+        }
+        return Ok(MsgSchedule.Next(next, true, 0));
+    }
+    var cron = pattern;
+    if (pattern == "@yearly".bytes() || pattern == "@annually".bytes()) {
+        cron = "0 0 0 1 1 *".bytes();
+    } else if (pattern == "@monthly".bytes()) {
+        cron = "0 0 0 1 * *".bytes();
+    } else if (pattern == "@weekly".bytes()) {
+        cron = "0 0 0 * * 0".bytes();
+    } else if (pattern == "@daily".bytes() || pattern == "@midnight".bytes()) {
+        cron = "0 0 0 * * *".bytes();
+    } else if (pattern == "@hourly".bytes()) {
+        cron = "0 0 * * * *".bytes();
+    }
+    var next = cronNext(cron, zone, ts)? ?? { return Ok(MsgSchedule.Invalid); };
+    if (next * GO_NS_PER_SECOND < now) {
+        next = cronNext(cron, zone, goRoundSecond(now))? ?? { return Ok(MsgSchedule.Invalid); };
+    }
+    return Ok(MsgSchedule.Next(next * GO_NS_PER_SECOND, true, zone.offsetAt(next)));
+}

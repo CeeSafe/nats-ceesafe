@@ -1,0 +1,165 @@
+// Tests of Go's time as message schedules use it (PLAN.md, after 1.1.0, step 124a): RFC 3339, cron and
+// parseMsgSchedule against what Go gives. The full set (about 12,000 cases that nats-server's own cron.go computed,
+// with zones and their changes) is read from the file NATS_GOTIME_VECTORS names, when it is set.
+
+fn rfcParsed(s: StringView) -> i64 => goParseRfc3339(s.bytes()) ?? -1;
+
+@test
+fn rfc3339IsParsedAsGoParsesIt() -> Result<void, TestFailure> {
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00Z") == 1798452000000000000, "plain")?;
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00.123+05:30") == 1798432200123000000, "a fraction and an offset")?;
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00,5-03:00") == 1798462800500000000, "a comma")?;
+    Check.isTrue(rfcParsed("2026-12-28T1:00:00Z") == 1798419600000000000, "an hour of one digit")?;
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00+24:00") == 1798365600000000000, "an offset of 24 hours")?;
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00+05:60") == 1798430400000000000, "an offset of 60 minutes")?;
+    Check.isTrue(rfcParsed("2026-12-28T10:00:00.1234567891Z") == 1798452000123456789, "nine digits counted")?;
+    Check.isTrue(rfcParsed("2024-02-29T10:00:00Z") == 1709200800000000000, "a leap day")?;
+    Check.isTrue(rfcParsed("0000-01-01T00:00:00Z") == -6826986978871345152, "wrapped, as UnixNano is")?;
+    let bad = ["2026-12-28T10:00:00", "2026-12-28T10:00:00+0530", "2026-02-29T10:00:00Z", "2026-12-28T24:00:00Z",
+               "2026-12-28T10:00:60Z", "2026-13-01T00:00:00Z", "2026-12-28T10:00:00+25:00", "2026-12-28T10:00:00.Z",
+               "2026-12-28T10:00:00Zx", "2026-12-28 10:00:00Z", "+026-12-28T10:00:00Z", "2026-1-28T10:00:00Z"];
+    for (i in 0..bad.length) {
+        Check.isTrue(goParseRfc3339(bad[i].bytes()).isNull(), "refused")?;
+    }
+    return Ok();
+}
+
+fn formatted(ns: i64, offset: i64) -> String => goFormatRfc3339Nano(ns, offset)!;
+
+@test
+fn rfc3339NanoIsWrittenAsGoWritesIt() -> Result<void, TestFailure> {
+    Check.isTrue(formatted(1798452001500000000, 0).view() == "2026-12-28T10:00:01.5Z", "a fraction")?;
+    Check.isTrue(formatted(1798529400000000000, -18000).view() == "2026-12-29T02:30:00-05:00", "an offset")?;
+    Check.isTrue(formatted(1798452000000000001, 19800).view() == "2026-12-28T15:30:00.000000001+05:30", "a nanosecond")?;
+    return Ok();
+}
+
+/// One vector: pattern|zone|ts|now|result, the result "invalid", "none" or "<ns> <repeat> <RFC3339Nano>".
+fn vectorDiffers(line: Slice<u8>) -> Result<bool, TestFailure> {
+    var parts = Vector<Slice<u8>>.create();
+    var from: usize = 0;
+    for (i in 0..line.length + 1) {
+        if (i == line.length || line[i] == 124u8) {
+            parts.push(line[from..i])!;
+            from = i + 1;
+        }
+    }
+    if (parts.length != 5) {
+        return Err(TestFailure.create("a vector of five fields"));
+    }
+    let name = StringView.fromUtf8(parts[1]) ?? "";
+    let zoned = name != "-";
+    let zone = if (zoned) loadZone(name)! else builtInZone("UTC") ?? { return Err(TestFailure.create("UTC")); };
+    let ts = jsDecimalSigned(parts[2]) ?? 0;
+    let now = jsDecimalSigned(parts[3]) ?? 0;
+    var got = String.create();
+    match (parseMsgSchedule(parts[0], borrow zone, zoned, ts, now)!) {
+        MsgSchedule.Invalid => { got.append("invalid")!; }
+        MsgSchedule.None => { got.append("none")!; }
+        MsgSchedule.Next(ns, repeat, offset) => {
+            got.appendNumber(ns)!;
+            got.append(if (repeat) " true " else " false ")!;
+            got.append(goFormatRfc3339Nano(ns, offset)!.view())!;
+        }
+    }
+    // A one-off schedule's time is never written (its Nats-Schedule-Next is "purge"): Go keeps the offset it was
+    // given, which only the generator's Format shows.
+    var want = parts[4];
+    var mine = got.view().bytes();
+    let oneOff = " false ".bytes();
+    for (i in 0..want.length) {
+        if (i + oneOff.length <= want.length && want[i..i + oneOff.length] == oneOff) {
+            want = want[0..i];
+            if (mine.length > i) {
+                mine = mine[0..i];
+            }
+            break;
+        }
+    }
+    if (mine != want) {
+        var e = String.from("differs: ")!;
+        e.append(StringView.fromUtf8(line) ?? "")!;
+        e.append(" got ")!;
+        e.append(got.view())!;
+        Console.writeLine(e.view());
+        return Ok(true);
+    }
+    return Ok(false);
+}
+
+fn jsDecimalSigned(s: Slice<u8>) -> i64? {
+    if (s.length > 0 && s[0] == 45u8) {
+        let v = jsDecimal(s[1..s.length]) ?? { return null; };
+        return Some(0 - truncate<i64>(v));
+    }
+    let v = jsDecimal(s) ?? { return null; };
+    return Some(truncate<i64>(v));
+}
+
+@test
+fn schedulesFireWhenGoSaysTheyDo() -> Result<void, TestFailure> {
+    let lines = [
+        "0 30 2 * * *|America/New_York|1798452000250000000|1767225600000000000|1798529400000000000 true 2026-12-29T02:30:00-05:00",
+        "0 30 2 * * *|America/New_York|1772953199000000000|1767225600000000000|1773037800000000000 true 2026-03-09T02:30:00-04:00",
+        "@every 1.5s|-|1798452000250000000|1767225600000000000|1798452001500000000 true 2026-12-28T10:00:01.5Z",
+        "@every 1.5s|-|1798452000250000000|1813062896700000000|1813062898500000000 true 2027-06-15T12:34:58.5Z",
+        "@every 500ms|-|1798452000250000000|1767225600000000000|invalid",
+        "@at 2026-03-08T02:30:00Z|UTC|1798452000250000000|1767225600000000000|invalid",
+        "|-|1798452000250000000|1767225600000000000|none",
+        "0 0 0 30 2 *|-|1798452000250000000|1767225600000000000|invalid",
+        "* * * * *|-|1798452000250000000|1767225600000000000|invalid",
+    ];
+    for (i in 0..lines.length) {
+        Check.isTrue(!vectorDiffers(lines[i].bytes())?, "as Go")?;
+    }
+    return Ok();
+}
+
+@test
+fn everyVectorFromGo() -> Result<void, TestFailure> {
+    let path = Environment.variable("NATS_GOTIME_VECTORS") ?? { return Ok(); };
+    let text = readFileText(path) ?? { return Err(TestFailure.create("the vectors file")); };
+    var differ: u64 = 0;
+    var cases: u64 = 0;
+    var from: usize = 0;
+    let t = text.view();
+    for (i in 0..t.length) {
+        if (t[i] == 10u8) {
+            let line = t[from..i];
+            from = i + 1;
+            if (line.length >= 2 && line[0] == 80u8 && line[1] == 124u8) {
+                // P|text|ns or invalid
+                let rest = line[2..line.length];
+                var bar: usize = rest.length;
+                var k = rest.length;
+                while (k > 0) {
+                    k -= 1;
+                    if (rest[k] == 124u8) {
+                        bar = k;
+                        break;
+                    }
+                }
+                let want = rest[bar + 1..rest.length];
+                let got = goParseRfc3339(rest[0..bar]);
+                let same = match (got) {
+                    Some(ns) => jsDecimalSigned(want) == Some(ns),
+                    null => want == "invalid".bytes(),
+                };
+                if (!same) {
+                    Console.writeLine(StringView.fromUtf8(line) ?? "");
+                    differ += 1;
+                }
+            } else if (vectorDiffers(line)?) {
+                differ += 1;
+            }
+            cases += 1;
+        }
+    }
+    var e = String.from("vectors: ")!;
+    e.appendNumber(cases)!;
+    e.append(", differing ")!;
+    e.appendNumber(differ)!;
+    Console.writeLine(e.view());
+    Check.isTrue(differ == 0, "every vector as Go")?;
+    return Ok();
+}
