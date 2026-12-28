@@ -7507,6 +7507,18 @@ build: 1472 same, 0 differ, then 1466 and 6 differ, then the firing part 5 times
 was nats-server's, never ours: under load, its memory stream's `@every 1s` with a TTL and a rollup sometimes fires
 nothing within 3.6 s, also in a cluster of nats-server alone (cs).
 
+### After 1.1.0, step 125: roll-ups that come from a source (2026-12-28, 1.1.4)
+
+A replicated stream's leader refused a sourced message's `Nats-Rollup` with `rollup not permitted` (10111) when the
+stream does not allow roll-ups, so the source stopped at that message; nats-server checks the permission only for
+messages that are not sourced (checkMsgHeadersPreClusteredProposal), and the stream then stores the message without
+purging (allowRollupPurge, step 124). A stream of one replica was already right. 1.1.4 is 1.1.3 with this fix and
+step 124's two roll-up fixes (`Nats-Rollup` in any case, roll-ups purge only where allowed).
+
+Checked: `tools/release/rollup114.py` (every case of the value, in a publish and in atomic batches; a source into
+streams with and without `allow_rollup_hdrs`, memory and file): 232 same on a single server and in clusters of three,
+174 with REPLICAS=3. 1.1.3: 115 and 80 differ.
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,
