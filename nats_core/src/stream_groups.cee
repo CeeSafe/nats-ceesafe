@@ -29,6 +29,8 @@ struct JsInflight {
     subject: Vector<u8>;
     ops: u64;
     bytes: u64;
+    /// Whether the last message proposed on the subject is a schedule.
+    schedule: bool;
 }
 
 /// A replicated stream's group on this server: its name, the stream, the node; whether this server leads it (as
@@ -1340,6 +1342,7 @@ impl JetStream {
             Some(i) => i,
             null => { return Ok(); }
         };
+        this.jsSchedulesReset(index);
         var subjects = Vector<String>.create();
         for (s in this.streams[index].cfg.subjects.iter()) {
             if (!subjects.push(copyText(s.view())).isOk()) {
@@ -1751,7 +1754,7 @@ impl JetStream {
         index: usize,
         published: Slice<u8>,
         reply: Slice<u8>,
-        hdr: Slice<u8>,
+        given: Slice<u8>,
         msg: Slice<u8>,
         sourced: bool,
         subject: Slice<u8>,
@@ -1760,6 +1763,10 @@ impl JetStream {
     ) -> Result<void, RouterError> {
         let account = this.streams[index].account;
         let clfs = this.jsGroups[k].clfs;
+        // A schedule's header with the Nats-Rollup: sub its checks added, and whether it is one.
+        var rolledHdr = Vector<u8>.create();
+        var hdr = given;
+        var hasSchedule = false;
         if (hdr.length > 0) {
             match (jsDecimal(jsHeader(hdr, "Nats-Expected-Last-Sequence")?.view())) {
                 Some(want) => {
@@ -1818,18 +1825,29 @@ impl JetStream {
                     }
                 }
             }
-            if (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next")) {
-                return this.jsPubFail(account, reply, index, jsError(400, 10188, "message schedules is disabled"));
+            if (!sourced) {
+                var known: bool? = null;
+                match (schedulePurged(hdr)) {
+                    Some(scheduler) => {
+                        for (f in this.jsGroups[k].inflight.iter()) {
+                            if (f.subject.view() == scheduler) {
+                                known = Some(f.schedule);
+                            }
+                        }
+                    }
+                    null => {}
+                }
+                match (this.jsScheduleCheck(index, subject, hdr, known)?) {
+                    SchedCheck.Pass(s) => { hasSchedule = s; }
+                    SchedCheck.Refused(e) => { return this.jsPubFail(account, reply, index, e); }
+                    SchedCheck.Rolled(h) => {
+                        rolledHdr = h;
+                        hdr = rolledHdr.view();
+                        hasSchedule = true;
+                    }
+                }
             }
-            if (jsHasHeader(hdr, "Nats-Scheduler")) {
-                return this.jsPubFail(
-                    account,
-                    reply,
-                    index,
-                    jsError(400, 10212, "message schedules invalid scheduler"),
-                );
-            }
-            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            let rollup = jsRollup(hdr)?;
             if (rollup.length > 0) {
                 if (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge) {
                     return this.jsPubFail(account, reply, index, jsError(500, 10111, "rollup not permitted"));
@@ -1894,11 +1912,12 @@ impl JetStream {
             if (this.jsGroups[k].inflight[i].subject.view() == subject) {
                 this.jsGroups[k].inflight[i].ops += 1;
                 this.jsGroups[k].inflight[i].bytes += size;
+                this.jsGroups[k].inflight[i].schedule = hasSchedule;
                 found = true;
             }
         }
         if (!found) {
-            let f = JsInflight { subject: copyBytesOf(subject), ops: 1, bytes: size };
+            let f = JsInflight { subject: copyBytesOf(subject), ops: 1, bytes: size, schedule: hasSchedule };
             if (!this.jsGroups[k].inflight.push(f).isOk()) {
                 return Err(RouterError.NoMemory);
             }

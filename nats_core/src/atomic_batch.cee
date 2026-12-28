@@ -38,6 +38,8 @@ struct BatchSubject {
     subject: Vector<u8>;
     ops: u64;
     bytes: u64;
+    /// Whether the batch's last message on the subject is a schedule.
+    schedule: bool;
 }
 
 /// batchExpectedPerSubject: a subject's last sequence, as an earlier message of the batch found it.
@@ -640,11 +642,17 @@ impl JetStream {
                 if (this.jsGroups[g].inflight[i].subject.view() == f.subject.view()) {
                     this.jsGroups[g].inflight[i].ops += f.ops;
                     this.jsGroups[g].inflight[i].bytes += f.bytes;
+                    this.jsGroups[g].inflight[i].schedule = f.schedule;
                     found = true;
                 }
             }
             if (!found) {
-                let n = JsInflight { subject: batchCopy(f.subject.view())?, ops: f.ops, bytes: f.bytes };
+                let n = JsInflight {
+                    subject: batchCopy(f.subject.view())?,
+                    ops: f.ops,
+                    bytes: f.bytes,
+                    schedule: f.schedule,
+                };
                 if (!this.jsGroups[g].inflight.push(n).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
@@ -675,6 +683,8 @@ impl JetStream {
     ) -> Result<JsError?, RouterError> {
         var countedHdr = Vector<u8>.create();
         var countedMsg = Vector<u8>.create();
+        var rolledHdr = Vector<u8>.create();
+        var hasSchedule = false;
         var hdr = given;
         var msg = body;
         var incr: BigDec? = null;
@@ -820,15 +830,40 @@ impl JetStream {
                     }
                 }
             }
-            if (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next")) {
-                return Ok(Some(jsError(400, 10188, "message schedules is disabled")));
+            // A purge's scheduler subject: the batch's own messages first, then the leader's in flight.
+            var known: bool? = null;
+            match (schedulePurged(hdr)) {
+                Some(scheduler) => {
+                    match (batchSubjectAt(borrow diff.inflight, scheduler)) {
+                        Some(i) => { known = Some(diff.inflight[i].schedule); }
+                        null => {
+                            match (group) {
+                                Some(g) => {
+                                    for (f in this.jsGroups[g].inflight.iter()) {
+                                        if (f.subject.view() == scheduler) {
+                                            known = Some(f.schedule);
+                                        }
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                    }
+                }
+                null => {}
             }
-            if (jsHasHeader(hdr, "Nats-Scheduler")) {
-                return Ok(Some(jsError(400, 10212, "message schedules invalid scheduler")));
+            match (this.jsScheduleCheck(index, subject, hdr, known)?) {
+                SchedCheck.Pass(sch) => { hasSchedule = sch; }
+                SchedCheck.Refused(e) => { return Ok(Some(e)); }
+                SchedCheck.Rolled(h) => {
+                    rolledHdr = h;
+                    hdr = rolledHdr.view();
+                    hasSchedule = true;
+                }
             }
             // A rollup: of the subject only on its first message in the batch, of the stream only on the batch's
             // first.
-            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            let rollup = jsRollup(hdr)?;
             if (rollup.length > 0) {
                 if (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge) {
                     return Ok(Some(jsError(500, 10111, "rollup not permitted")));
@@ -862,9 +897,10 @@ impl JetStream {
                 at = i;
                 diff.inflight[i].ops += 1;
                 diff.inflight[i].bytes += size;
+                diff.inflight[i].schedule = hasSchedule;
             }
             null => {
-                let s = BatchSubject { subject: batchCopy(subject)?, ops: 1, bytes: size };
+                let s = BatchSubject { subject: batchCopy(subject)?, ops: 1, bytes: size, schedule: hasSchedule };
                 if (!diff.inflight.push(s).isOk()) {
                     return Err(RouterError.NoMemory);
                 }
@@ -936,9 +972,12 @@ impl JetStream {
                 }
             }
         }
-        if (this.streams[index].cfg.allowMsgCounter &&
-            !diff.counted.push(BatchCounted { hdr: countedHdr, msg: countedMsg }).isOk()) {
-            return Err(RouterError.NoMemory);
+        // The message as stored: a counter's, a schedule's with its rollup.
+        if (this.streams[index].cfg.allowMsgCounter || this.streams[index].cfg.allowSchedules) {
+            let kept = BatchCounted { hdr: copyBytesOf(hdr), msg: copyBytesOf(msg) };
+            if (!diff.counted.push(kept).isOk()) {
+                return Err(RouterError.NoMemory);
+            }
         }
         return Ok(null);
     }

@@ -7480,6 +7480,33 @@ Checked: unit tests, and 12,225 vectors that nats-server's own cron.go and Go's 
 @at's time with the offset it was given, which nats-server never writes (its Nats-Schedule-Next is "purge"); only its
 time is compared.
 
+**Steps 124b and 124c: schedules on one server and on replicated streams (schedules.cee; 2026-12-28).** The
+publish checks of processJetStreamMsg and checkMsgHeadersPreClusteredProposal, shared by the single, clustered and
+atomic batch paths (in their order: disabled 10188, pattern 10189, zone 10223, TTL 10191, rollups 10192, TTL disabled
+10166, target 10190, source 10203, scheduler 10212 with what is in flight; a schedule stored with Nats-Rollup: sub);
+the stores' trackMsgSchedule on every store path (publish, replicated apply, catch-up, restore); recovery that
+applies every message of a file stream (6175cba), a memory stream turning schedules on taking those it holds; the
+timer of resetTimer (a quarter of a second at least, an earlier deadline kept); getScheduledMessages with main's
+fixes (the subject's last message holds the schedule, any other message replaces it: a3f2120; a load error keeps it:
+053ba5e); the fired message's headers; the purge of a one-off; a replicated stream's leader proposes, its followers
+keep the schedule in flight until the message is applied, a leader change clears that. Time zones: the JetStream task
+may not read files, so the system's zones are read once with Async.blocking, the first time a stream has schedules
+(a kept difference in site/reference/differences.md). Two older differences fixed on the way: Nats-Rollup is
+lowercased (getRollup: `SUB` rolls up), and a sourced or replicated message's rollup purges only where the stream
+allows roll-ups and purges (allowRollupPurge).
+
+Checked: unit tests (schedule_tests.cee), and `tools/release/schedule.py` against nats-server's main branch
+(tools/bin/nats-server-main, built from origin/main 164418744, which has the three fixes): config, every check on
+memory and file streams with and without the setting, firing (@at past and future, @every with a TTL and a rollup,
+cron in Asia/Kolkata, sources, a missing source, replaced, deleted and purged schedules, a schedule replaced by
+another's message), a restart of a file stream with @every, @at and a zoned cron, atomic batches: 1456 same on a
+single server and in clusters of three (all ours, and mixed both ways), 1092 with REPLICAS=3. Against the pinned
+nats-server the replaced-by-another case differs, as a3f2120 says. In a cluster a stream takes messages a moment
+after it is made, on both servers; the probe waits for that (ready()). On the Linux box, with the pinned compiler's
+build: 1472 same, 0 differ, then 1466 and 6 differ, then the firing part 5 times, one with 2 differ. Every difference
+was nats-server's, never ours: under load, its memory stream's `@every 1s` with a TTL and a rollup sometimes fires
+nothing within 3.6 s, also in a cluster of nats-server alone (cs).
+
 ## Later phases
 
 2. **Security and operations:** accounts with imports and exports, JWT, nkeys, TLS, the full monitoring endpoints,

@@ -108,7 +108,6 @@ nats stream add ORDERS_COPY --mirror ORDERS --defaults
 
 | Field | What happens |
 |---|---|
-| `allow_msg_schedules` | `true` is refused: `stream allow_msg_schedules is not supported yet`. A stream nats-server stored with it still loads, and a message with a `Nats-Schedule` header is refused (`message schedules is disabled`, 10188). |
 | `pedantic` (in a stream or consumer request) | Taken, as in nats-server: a value the server would set or change for you is refused with `pedantic mode: ...` (error code 10157), such as `max_msgs: -2`, a `max_age` below the default duplicate window with no `duplicate_window`, or a consumer without `max_ack_pending` on a stream whose `consumer_limits` set one. |
 
 ### Publishing headers
@@ -230,6 +229,52 @@ that sources a counter stream stores its messages as they are.
 
 On a stream of several replicas, the leader adds each increment to the total of what it has sent to the replicas and
 they have not yet stored, so increments published quickly one after another all count.
+
+### Message schedules
+
+A stream with `allow_msg_schedules` sends messages at set times, as nats-server does. A schedule is a message with a
+`Nats-Schedule` header, published to a subject of its own; it says when, and `Nats-Schedule-Target` says the subject of
+the stream the messages go to. The last message of the subject is its schedule: another message there replaces it
+(also one that another schedule sends), and deleting it, or purging its subject, ends it.
+
+| `Nats-Schedule` | Fires |
+|---|---|
+| `@at 2027-01-01T09:00:00Z` | once, at that time (at once when it has passed) |
+| `@every 30s` | every so long, a second at least (a Go duration) |
+| `0 30 9 * * MON-FRI` | at the times a cron pattern of six fields matches: second, minute, hour, day of the month, month, day of the week (names, ranges, lists, steps, `*` and `?`) |
+| `@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly` | as the cron patterns for them |
+
+More headers shape what is sent:
+
+| Header | |
+|---|---|
+| `Nats-Schedule-Time-Zone` | the zone a cron pattern is read in, such as `Europe/Paris` (not for `@at` or `@every`) |
+| `Nats-Schedule-Source` | send the last message of this subject instead of the schedule's own body and headers |
+| `Nats-Schedule-TTL` | the TTL of the messages sent (needs `allow_msg_ttl`) |
+| `Nats-Schedule-Rollup: sub` | each message sent rolls up the target subject |
+
+A message sent has the schedule's body and headers (or the source's) without the `Nats-Schedule…` headers,
+`Nats-Expected-…` headers, `Nats-Msg-Id`, `Nats-TTL` and `Nats-Rollup`, and with `Nats-Scheduler` (the schedule's
+subject) and `Nats-Schedule-Next`: the next time it fires, or `purge` for an `@at`. A one-off schedule is purged once
+its message is stored. A client can purge a schedule the same way, publishing `Nats-Schedule-Next: purge` with
+`Nats-Scheduler` naming it.
+
+| Publish | Answer |
+|---|---|
+| a pattern that is not one of these | `message schedules pattern is invalid` (10189) |
+| a zone that is empty or unknown | `message schedules time zone is invalid` (10223) |
+| a zone with `@at` or `@every` | `message schedules pattern is invalid` (10189) |
+| no target, the schedule's own subject, a wildcard, or a subject outside the stream | `message schedules target is invalid` (10190) |
+| a source that is the target, the schedule's subject, a wildcard or outside the stream | `message schedules source is invalid` (10203) |
+| a `Nats-Schedule-TTL` that is not a TTL | `message schedules invalid per-message TTL` (10191) |
+| a `Nats-Schedule-Rollup` other than `sub`, or a `Nats-Rollup` other than `sub` | `message schedules invalid rollup` (10192) |
+| `Nats-Schedule-Next` other than `purge`, or `Nats-Scheduler` without it, or naming a subject whose last message is not a schedule | `message schedules invalid scheduler` (10212) |
+| any of these on a stream without `allow_msg_schedules` | `message schedules is disabled` (10188) |
+
+A schedule is stored with `Nats-Rollup: sub`, so it replaces the subject's earlier messages. A stream with schedules
+cannot use `discard: new`, be a mirror or source other streams, or turn the setting off; it allows roll-ups (unless
+`pedantic`). On a stream of several replicas the leader sends the messages. A file stream that restarts goes on with
+its schedules.
 
 ## Consumer configuration
 

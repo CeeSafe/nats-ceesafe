@@ -1,0 +1,692 @@
+// Message schedules (PLAN.md, after 1.1.0, step 124b; ROADMAP.md R2.4): a stream with allow_msg_schedules keeps,
+// for each subject whose last message is a schedule (Nats-Schedule), when it fires next; at that time a copy of
+// the schedule's message (or of its source subject's last message) goes to its target, as scheduler.go's
+// getScheduledMessages and the stores' trackMsgSchedule do them, with nats-server's later fixes (a3f2120: any other
+// message replaces a schedule; 053ba5e: a load error keeps it; 6175cba: recovery applies every message).
+
+/// A schedule (MsgSchedule): the subject that holds it, its message's sequence, when it fires next (Unix
+/// nanoseconds); in flight from when it fired until its message is stored, or a leader change.
+struct MsgSched {
+    subject: Vector<u8>;
+    seq: u64;
+    ts: i64;
+    inflight: bool;
+}
+
+/// A fired schedule's message (inMsg): the schedule's sequence, the target, the header and body.
+struct SchedFired {
+    seq: u64;
+    target: Vector<u8>;
+    hdr: Vector<u8>;
+    msg: Vector<u8>;
+}
+
+/// The timer's shortest wait (resetTimer).
+const SCHED_MIN_WAIT: i64 = 250000000;
+
+/// What a message's headers make of its schedule (nextMessageSchedule): none, an invalid pattern, an invalid zone,
+/// or when it fires, whether it repeats and the offset its next time is written with.
+enum SchedOf {
+    None,
+    PatternInvalid,
+    ZoneInvalid,
+    Next(i64, bool, i64),
+}
+
+/// The publish checks' answer: on, with whether the message is a schedule; refused; or on with the header that
+/// Nats-Rollup: sub was added to (a schedule).
+enum SchedCheck {
+    Pass(bool),
+    Refused(JsError),
+    Rolled(Vector<u8>),
+}
+
+/// IsValidPublishSubject.
+fn validPublishSubject(s: Slice<u8>) -> bool => isValidSubject(s) && isValidLiteralSubject(s);
+
+/// nextMessageSchedule: the zone (Nats-Schedule-Time-Zone: present but empty, or a zone Go does not know, is
+/// invalid) and the pattern (Nats-Schedule) of a message stored at `ts`.
+fn messageSchedule(hdr: Slice<u8>, ts: i64, now: i64, zones: borrow Vector<NamedZone>) -> Result<SchedOf, AllocError> {
+    if (hdr.length == 0) {
+        return Ok(SchedOf.None);
+    }
+    var zone = builtInZone("UTC") ?? { return Ok(SchedOf.ZoneInvalid); };
+    var zoned = false;
+    match (sliceHeader("Nats-Schedule-Time-Zone".bytes(), hdr)) {
+        Some(name) => {
+            if (name.length == 0) {
+                return Ok(SchedOf.ZoneInvalid);
+            }
+            let text = StringView.fromUtf8(name) ?? { return Ok(SchedOf.ZoneInvalid); };
+            zoned = true;
+            match (builtInZone(text)) {
+                Some(z) => { zone = z; }
+                null => {
+                    let k = zoneNamed(zones, name) ?? { return Ok(SchedOf.ZoneInvalid); };
+                    let pattern = sliceHeader("Nats-Schedule".bytes(), hdr) ?? "".bytes();
+                    return match (parseMsgSchedule(pattern, borrow zones[k].zone, true, ts, now)?) {
+                        MsgSchedule.Invalid => Ok(SchedOf.PatternInvalid),
+                        MsgSchedule.None => Ok(SchedOf.None),
+                        MsgSchedule.Next(at, repeat, offset) => Ok(SchedOf.Next(at, repeat, offset)),
+                    };
+                }
+            }
+        }
+        null => {}
+    }
+    let pattern = sliceHeader("Nats-Schedule".bytes(), hdr) ?? "".bytes();
+    return match (parseMsgSchedule(pattern, borrow zone, zoned, ts, now)?) {
+        MsgSchedule.Invalid => Ok(SchedOf.PatternInvalid),
+        MsgSchedule.None => Ok(SchedOf.None),
+        MsgSchedule.Next(at, repeat, offset) => Ok(SchedOf.Next(at, repeat, offset)),
+    };
+}
+
+/// getMessageScheduleTTL: the TTL as written (none, or one parseMessageTTL takes), or null for an invalid one.
+fn scheduleTtl(hdr: Slice<u8>) -> Slice<u8>? {
+    let ttl = sliceHeader("Nats-Schedule-TTL".bytes(), hdr) ?? "".bytes();
+    if (ttl.length == 0) {
+        return Some("".bytes());
+    }
+    if (parseMessageTtl(ttl).isNull()) {
+        return null;
+    }
+    return Some(ttl);
+}
+
+/// The subject a client's message asks to purge the schedule of (Nats-Schedule-Next: purge with Nats-Scheduler),
+/// for the checks that look at what is in flight.
+fn schedulePurged(hdr: Slice<u8>) -> Slice<u8>? {
+    let next = sliceHeader("Nats-Schedule-Next".bytes(), hdr) ?? { return null; };
+    if (next != "purge".bytes()) {
+        return null;
+    }
+    let scheduler = sliceHeader("Nats-Scheduler".bytes(), hdr) ?? { return null; };
+    return if (scheduler.length > 0) Some(scheduler) else null;
+}
+
+/// getRollup: Nats-Rollup, lowercased (Go's strings.ToLower; only its ASCII letters here).
+fn jsRollup(hdr: Slice<u8>) -> Result<Vector<u8>, RouterError> {
+    var out = Vector<u8>.create();
+    for (c in (sliceHeader("Nats-Rollup".bytes(), hdr) ?? "".bytes()).iter()) {
+        let b = if (c >= 65u8 && c <= 90u8) c + 32u8 else c;
+        if (!out.push(b).isOk()) {
+            return Err(RouterError.NoMemory);
+        }
+    }
+    return Ok(out);
+}
+
+fn schedErr(code: u64, text: StringView) -> SchedCheck => SchedCheck.Refused(jsError(400, code, text));
+
+/// The header of a fired schedule's message: without the schedule's and the expectations' headers, its id, TTL
+/// and rollup; with Nats-Scheduler, Nats-Schedule-Next (purge for one that does not repeat) and the schedule's
+/// TTL and rollup.
+fn scheduleHeader(
+    given: Slice<u8>,
+    scheduler: Slice<u8>,
+    next: i64,
+    repeat: bool,
+    offset: i64,
+    ttl: Slice<u8>,
+    rollup: Slice<u8>,
+) -> Result<Vector<u8>, AllocError> {
+    var h = syncDropHeader(given, "Nats-Schedule".bytes(), true)?;
+    h = syncDropHeader(h.view(), "Nats-Expected-".bytes(), true)?;
+    h = syncDropHeader(h.view(), "Nats-Msg-Id".bytes(), false)?;
+    h = syncDropHeader(h.view(), "Nats-TTL".bytes(), false)?;
+    h = syncDropHeader(h.view(), "Nats-Rollup".bytes(), false)?;
+    h = syncGenHeader(h.view(), "Nats-Scheduler".bytes(), scheduler)?;
+    if (repeat) {
+        let at = goFormatRfc3339Nano(next, offset)?;
+        h = syncGenHeader(h.view(), "Nats-Schedule-Next".bytes(), at.view().bytes())?;
+    } else {
+        h = syncGenHeader(h.view(), "Nats-Schedule-Next".bytes(), "purge".bytes())?;
+    }
+    if (ttl.length > 0) {
+        h = syncGenHeader(h.view(), "Nats-TTL".bytes(), ttl)?;
+    }
+    if (rollup.length > 0) {
+        h = syncGenHeader(h.view(), "Nats-Rollup".bytes(), rollup)?;
+    }
+    return Ok(h);
+}
+
+impl JetStream {
+    /// The message scheduling checks of processJetStreamMsg and checkMsgHeadersPreClusteredProposal, for a
+    /// message that is not sourced. `known`, for a purge's scheduler subject in flight: whether its last message
+    /// is a schedule (null: the store's last message tells).
+    fn jsScheduleCheck(
+        borrow mut this,
+        index: usize,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        known: bool?,
+    ) -> Result<SchedCheck, RouterError> {
+        let allow = this.streams[index].cfg.allowSchedules;
+        let now = truncate<i64>(nowNs());
+        var hasSchedule = false;
+        var rolled: Vector<u8>? = null;
+        let of = match (messageSchedule(hdr, now, now, borrow this.zones)) {
+            Ok(o) => o,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (of) {
+            SchedOf.PatternInvalid => {
+                return Ok(
+                    if (allow) schedErr(10189, "message schedules pattern is invalid")
+                        else schedErr(10188, "message schedules is disabled"),
+                );
+            }
+            SchedOf.ZoneInvalid => {
+                return Ok(
+                    if (allow) schedErr(10223, "message schedules time zone is invalid")
+                        else schedErr(10188, "message schedules is disabled"),
+                );
+            }
+            SchedOf.None => {}
+            SchedOf.Next(_, _, _) => {
+                hasSchedule = true;
+                if (!allow) {
+                    return Ok(schedErr(10188, "message schedules is disabled"));
+                }
+                let ttl = scheduleTtl(hdr) ?? {
+                    return Ok(schedErr(10191, "message schedules invalid per-message TTL"));
+                };
+                let rollup = sliceHeader("Nats-Schedule-Rollup".bytes(), hdr) ?? "".bytes();
+                if (rollup.length > 0 && rollup != "sub".bytes()) {
+                    return Ok(schedErr(10192, "message schedules invalid rollup"));
+                }
+                if (ttl.length > 0 && !this.streams[index].cfg.allowMsgTtl) {
+                    this.jsTraceError("message TTL disabled".bytes())?;
+                    return Ok(schedErr(10166, "per-message TTL is disabled"));
+                }
+                let target = sliceHeader("Nats-Schedule-Target".bytes(), hdr) ?? "".bytes();
+                if (target.length == 0 || !validPublishSubject(target) || target == subject) {
+                    return Ok(schedErr(10190, "message schedules target is invalid"));
+                }
+                let source = sliceHeader("Nats-Schedule-Source".bytes(), hdr) ?? "".bytes();
+                if (source.length > 0 && (source == target || source == subject || !validPublishSubject(source))) {
+                    return Ok(schedErr(10203, "message schedules source is invalid"));
+                }
+                var targetIn = false;
+                var sourceIn = false;
+                for (s in this.streams[index].cfg.subjects.iter()) {
+                    if (subjectsCollide(s.view().bytes(), target)) {
+                        targetIn = true;
+                    }
+                    if (source.length > 0 && subjectsCollide(s.view().bytes(), source)) {
+                        sourceIn = true;
+                    }
+                }
+                if (!targetIn) {
+                    return Ok(schedErr(10190, "message schedules target is invalid"));
+                }
+                if (source.length > 0 && !sourceIn) {
+                    return Ok(schedErr(10203, "message schedules source is invalid"));
+                }
+                // A schedule rolls its subject up: Nats-Rollup: sub, added when it has none.
+                match (sliceHeader("Nats-Rollup".bytes(), hdr)) {
+                    Some(r) => {
+                        if (r.length == 0) {
+                            rolled = match (syncGenHeader(hdr, "Nats-Rollup".bytes(), "sub".bytes())) {
+                                Ok(h) => Some(h),
+                                Err(_) => { return Err(RouterError.NoMemory); }
+                            };
+                        } else if (!jsLowerEq(StringView.fromUtf8(r) ?? "", "sub")) {
+                            return Ok(schedErr(10192, "message schedules invalid rollup"));
+                        }
+                    }
+                    null => {
+                        rolled = match (syncGenHeader(hdr, "Nats-Rollup".bytes(), "sub".bytes())) {
+                            Ok(h) => Some(h),
+                            Err(_) => { return Err(RouterError.NoMemory); }
+                        };
+                    }
+                }
+            }
+        }
+        let checked = match (borrow rolled) {
+            Some(h) => h.view(),
+            null => hdr,
+        };
+        match (sliceHeader("Nats-Schedule-Next".bytes(), checked)) {
+            Some(next) => {
+                if (next.length > 0) {
+                    // A client may only purge a schedule, naming it with Nats-Scheduler.
+                    if (next != "purge".bytes()) {
+                        return Ok(schedErr(10212, "message schedules invalid scheduler"));
+                    }
+                    let scheduler = sliceHeader("Nats-Scheduler".bytes(), checked) ?? "".bytes();
+                    if (scheduler.length == 0 || scheduler == subject || !validPublishSubject(scheduler)) {
+                        return Ok(schedErr(10212, "message schedules invalid scheduler"));
+                    }
+                    if (!allow) {
+                        return Ok(schedErr(10188, "message schedules is disabled"));
+                    }
+                    // The subject's last message must be a schedule, or there be none.
+                    let invalid = match (known) {
+                        Some(isSchedule) => !isSchedule,
+                        null => match (this.streams[index].store.loadLastMsg(scheduler)) {
+                            Ok(sm) => (sliceHeader("Nats-Schedule".bytes(), sm.hdr.view()) ?? "".bytes()).length == 0,
+                            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                            Err(_) => false,
+                        },
+                    };
+                    if (invalid) {
+                        return Ok(schedErr(10212, "message schedules invalid scheduler"));
+                    }
+                } else if ((sliceHeader("Nats-Scheduler".bytes(), checked) ?? "".bytes()).length > 0) {
+                    return Ok(schedErr(10212, "message schedules invalid scheduler"));
+                }
+            }
+            null => {
+                if ((sliceHeader("Nats-Scheduler".bytes(), checked) ?? "".bytes()).length > 0) {
+                    return Ok(schedErr(10212, "message schedules invalid scheduler"));
+                }
+            }
+        }
+        return Ok(match (rolled) {
+            Some(h) => SchedCheck.Rolled(h),
+            null => SchedCheck.Pass(hasSchedule),
+        });
+    }
+
+    /// resetTimer: the stream's next run at its earliest schedule, a quarter of a second away at least, unless one
+    /// comes sooner already (or it runs).
+    fn jsScheduleTimer(borrow mut this, index: usize, now: i64) {
+        var next: i64 = 0;
+        var any = false;
+        for (s in this.streams[index].schedules.iter()) {
+            if (!any || s.ts < next) {
+                next = s.ts;
+                any = true;
+            }
+        }
+        if (!any) {
+            this.streams[index].schedAt = 0;
+            return;
+        }
+        let wait = if (next - now < SCHED_MIN_WAIT) SCHED_MIN_WAIT else next - now;
+        let deadline = now + wait;
+        let current = this.streams[index].schedAt;
+        if (current > 0 && deadline > current) {
+            return;
+        }
+        this.streams[index].schedAt = deadline;
+    }
+
+    fn jsScheduleFind(borrow this, index: usize, subject: Slice<u8>) -> usize? {
+        for (k in 0..this.streams[index].schedules.length) {
+            if (this.streams[index].schedules[k].subject.view() == subject) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// init: a subject's schedule, in place of the one it had.
+    fn jsScheduleInit(
+        borrow mut this,
+        index: usize,
+        seq: u64,
+        subject: Slice<u8>,
+        ts: i64,
+    ) -> Result<void, RouterError> {
+        match (this.jsScheduleFind(index, subject)) {
+            Some(k) => {
+                this.streams[index].schedules[k].seq = seq;
+                this.streams[index].schedules[k].ts = ts;
+                this.streams[index].schedules[k].inflight = false;
+            }
+            null => {
+                let s = MsgSched { subject: copyBytesOf(subject), seq: seq, ts: ts, inflight: false };
+                if (!this.streams[index].schedules.push(s).isOk()) {
+                    return Err(RouterError.NoMemory);
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// trackMsgSchedule, for a message stored: a schedule is kept (any other message replaces its subject's), and a
+    /// fired one's Nats-Schedule-Next moves its schedule on. `timer` false while a stream is read back.
+    fn jsTrackSchedule(
+        borrow mut this,
+        index: usize,
+        seq: u64,
+        subject: Slice<u8>,
+        hdr: Slice<u8>,
+        ts: i64,
+        timer: bool,
+    ) -> Result<void, RouterError> {
+        if (!this.streams[index].cfg.allowSchedules) {
+            return Ok();
+        }
+        let now = truncate<i64>(nowNs());
+        let of = match (messageSchedule(hdr, ts, now, borrow this.zones)) {
+            Ok(o) => o,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        match (of) {
+            SchedOf.Next(at, _, _) => {
+                this.jsScheduleInit(index, seq, subject, at)?;
+                if (timer) {
+                    this.jsScheduleTimerUnlessRunning(index, now);
+                }
+            }
+            _ => {
+                match (this.jsScheduleFind(index, subject)) {
+                    Some(k) => { let _ = this.streams[index].schedules.remove(k); }
+                    null => {}
+                }
+            }
+        }
+        let next = sliceHeader("Nats-Schedule-Next".bytes(), hdr) ?? "".bytes();
+        if (next.length > 0 && next != "purge".bytes()) {
+            let scheduler = sliceHeader("Nats-Scheduler".bytes(), hdr) ?? "".bytes();
+            match (goParseRfc3339(next)) {
+                Some(at) => {
+                    if (scheduler.length > 0) {
+                        match (this.jsScheduleFind(index, scheduler)) {
+                            Some(k) => {
+                                this.streams[index].schedules[k].ts = at;
+                                this.streams[index].schedules[k].inflight = false;
+                                if (timer) {
+                                    this.jsScheduleTimerUnlessRunning(index, now);
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok();
+    }
+
+    fn jsScheduleTimerUnlessRunning(borrow mut this, index: usize, now: i64) {
+        if (!this.streams[index].schedRunning) {
+            this.jsScheduleTimer(index, now);
+        }
+    }
+
+    /// recoverMsgSchedulingState: a file stream applies every message it holds as when it was stored (a fired
+    /// schedule keeps its next time); a memory stream that turns schedules on takes the schedules it holds.
+    fn jsRecoverSchedules(borrow mut this, index: usize) -> Result<void, RouterError> {
+        this.streams[index].schedules = Vector<MsgSched>.create();
+        this.streams[index].schedAt = 0;
+        if (!this.streams[index].cfg.allowSchedules) {
+            return Ok();
+        }
+        let every = !jsMemoryStorage(borrow this.streams[index].cfg);
+        let now = truncate<i64>(nowNs());
+        var seq: u64 = 0;
+        loop {
+            var skip: u64 = 0;
+            let sm = match (this.streams[index].store.loadNextMsg("".bytes(), seq, mut skip)) {
+                Ok(m) => m,
+                Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+                Err(_) => { break; }
+            };
+            seq = sm.seq + 1;
+            if (every) {
+                this.jsTrackSchedule(index, sm.seq, sm.subject.view(), sm.hdr.view(), sm.ts, false)?;
+            } else if (sm.hdr.length > 0) {
+                match (messageSchedule(sm.hdr.view(), sm.ts, now, borrow this.zones)) {
+                    Ok(SchedOf.Next(at, _, _)) => { this.jsScheduleInit(index, sm.seq, sm.subject.view(), at)?; }
+                    Ok(_) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            }
+        }
+        this.jsScheduleTimer(index, now);
+        return Ok();
+    }
+
+    /// processJetStreamMsgWithRollup's purge of a one-off schedule that fired (Nats-Schedule-Next: purge): its
+    /// subject's messages.
+    fn jsSchedulePurge(borrow mut this, index: usize, hdr: Slice<u8>) -> Result<void, RouterError> {
+        let next = sliceHeader("Nats-Schedule-Next".bytes(), hdr) ?? { return Ok(); };
+        if (next != "purge".bytes()) {
+            return Ok();
+        }
+        let scheduler = sliceHeader("Nats-Scheduler".bytes(), hdr) ?? "".bytes();
+        if (scheduler.length == 0) {
+            return Ok();
+        }
+        match (this.streams[index].store.purgeEx(scheduler, 0, 0)) {
+            Ok(_) => {}
+            Err(StoreError.NoMemory) => { return Err(RouterError.NoMemory); }
+            Err(_) => {}
+        }
+        return Ok();
+    }
+
+    /// ResetState, on a leader change: nothing is in flight.
+    fn jsSchedulesReset(borrow mut this, index: usize) {
+        for (k in 0..this.streams[index].schedules.length) {
+            this.streams[index].schedules[k].inflight = false;
+        }
+    }
+
+    /// Whether a stream schedules messages while the zones are not read yet.
+    public fn jsZonesWanted(borrow this) -> bool {
+        if (this.zonesLoaded) {
+            return false;
+        }
+        for (s in this.streams.iter()) {
+            if (s.cfg.allowSchedules) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The zones read (once, by the task): the streams that schedule messages take theirs again.
+    public fn jsZonesRead(borrow mut this, zones: Vector<NamedZone>) -> Result<void, RouterError> {
+        this.zones = zones;
+        this.zonesLoaded = true;
+        for (s in 0..this.streams.length) {
+            if (this.streams[s].cfg.allowSchedules) {
+                this.jsRecoverSchedules(s)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// The earliest schedule run of the streams, 0 for none.
+    fn jsNextScheduleAll(borrow this) -> i64 {
+        var next: i64 = 0;
+        for (s in this.streams.iter()) {
+            if (s.schedAt > 0 && (next == 0 || s.schedAt < next)) {
+                next = s.schedAt;
+            }
+        }
+        return next;
+    }
+
+    /// The streams whose schedule run is due.
+    public fn schedulesDue(borrow mut this, now: i64) -> Result<void, RouterError> {
+        var s: usize = 0;
+        while (s < this.streams.length) {
+            let at = this.streams[s].schedAt;
+            if (at > 0 && at <= now) {
+                this.jsRunSchedules(s)?;
+            }
+            s += 1;
+        }
+        return Ok();
+    }
+
+    /// The store's last message of a subject: null when there is none; Err(true) for another error (the schedule
+    /// waits for a later run).
+    fn jsSchedLast(borrow mut this, index: usize, subject: Slice<u8>) -> Result<StoredMsg?, bool> {
+        return match (this.streams[index].store.loadLastMsg(subject)) {
+            Ok(m) => Ok(Some(m)),
+            Err(StoreError.NotFound) => Ok(null),
+            Err(StoreError.Deleted) => Ok(null),
+            Err(_) => Err(true),
+        };
+    }
+
+    /// One schedule due (getScheduledMessages' task): its message made, or null; `gone` set when the schedule is
+    /// to go, `keep` when it stays as it is.
+    fn jsScheduleFire(
+        borrow mut this,
+        index: usize,
+        k: usize,
+        now: i64,
+        gone: borrow mut bool,
+    ) -> Result<SchedFired?, RouterError> {
+        let seq = this.streams[index].schedules[k].seq;
+        let ts = this.streams[index].schedules[k].ts;
+        let subject = copyBytesOf(this.streams[index].schedules[k].subject.view());
+        // The last message on the subject holds the schedule.
+        let held = match (this.jsSchedLast(index, subject.view())) {
+            Ok(m) => m,
+            Err(_) => { return Ok(null); }
+        };
+        let sm = match (held) {
+            Some(m) => {
+                if (m.seq != seq) {
+                    gone = true;
+                    return Ok(null);
+                }
+                m
+            }
+            null => {
+                gone = true;
+                return Ok(null);
+            }
+        };
+        if (this.streams[index].schedules[k].inflight) {
+            return Ok(null);
+        }
+        let pattern = sliceHeader("Nats-Schedule".bytes(), sm.hdr.view()) ?? "".bytes();
+        if (pattern.length == 0) {
+            gone = true;
+            return Ok(null);
+        }
+        let of = match (messageSchedule(sm.hdr.view(), ts, now, borrow this.zones)) {
+            Ok(o) => o,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        var next: i64 = 0;
+        var repeat = false;
+        var offset: i64 = 0;
+        match (of) {
+            SchedOf.Next(a, r, o) => {
+                next = a;
+                repeat = r;
+                offset = o;
+            }
+            _ => {
+                gone = true;
+                return Ok(null);
+            }
+        }
+        let ttl = match (scheduleTtl(sm.hdr.view())) {
+            Some(t) => copyBytesOf(t),
+            null => {
+                gone = true;
+                return Ok(null);
+            }
+        };
+        let target = copyBytesOf(sliceHeader("Nats-Schedule-Target".bytes(), sm.hdr.view()) ?? "".bytes());
+        if (target.length == 0) {
+            gone = true;
+            return Ok(null);
+        }
+        let rollup = copyBytesOf(sliceHeader("Nats-Schedule-Rollup".bytes(), sm.hdr.view()) ?? "".bytes());
+        let source = copyBytesOf(sliceHeader("Nats-Schedule-Source".bytes(), sm.hdr.view()) ?? "".bytes());
+        var from = sm;
+        if (source.length > 0) {
+            // The source subject's last message, else the schedule's own.
+            match (this.jsSchedLast(index, source.view())) {
+                Ok(Some(m)) => { from = m; }
+                Ok(null) => {}
+                Err(_) => { return Ok(null); }
+            }
+        }
+        let built = scheduleHeader(
+            from.hdr.view(),
+            subject.view(),
+            next,
+            repeat,
+            offset,
+            ttl.view(),
+            rollup.view(),
+        );
+        let hdr = match (built) {
+            Ok(h) => h,
+            Err(_) => { return Err(RouterError.NoMemory); }
+        };
+        this.streams[index].schedules[k].inflight = true;
+        return Ok(Some(SchedFired { seq: seq, target: target, hdr: hdr, msg: from.msg }));
+    }
+
+    /// runMsgScheduling: the schedules due fire, in their sequences' order; a replicated stream's leader proposes
+    /// their messages, its followers keep them in flight until they come through the log.
+    fn jsRunSchedules(borrow mut this, index: usize) -> Result<void, RouterError> {
+        this.streams[index].schedRunning = true;
+        let now = truncate<i64>(nowNs());
+        var fired = Vector<SchedFired>.create();
+        var k: usize = 0;
+        while (k < this.streams[index].schedules.length) {
+            if (this.streams[index].schedules[k].ts > now) {
+                k += 1;
+                continue;
+            }
+            var gone = false;
+            match (this.jsScheduleFire(index, k, now, mut gone)?) {
+                Some(f) => {
+                    if (!fired.push(f).isOk()) {
+                        return Err(RouterError.NoMemory);
+                    }
+                }
+                null => {}
+            }
+            if (gone) {
+                let _ = this.streams[index].schedules.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        fired.sortBy((a, b) => if (a.seq < b.seq) -1 else if (a.seq > b.seq) 1 else 0);
+        let account = this.streams[index].account;
+        let group = this.jsReplicated(index);
+        for (f in fired.iter()) {
+            match (group) {
+                Some(g) => {
+                    if (this.jsGroups[g].leader) {
+                        this.jsOutcome = OUT_STORED;
+                        this.jsPropose(g, index, f.target.view(), "".bytes(), f.hdr.view(), f.msg.view(), true)?;
+                    }
+                }
+                null => {
+                    this.jsProcess(
+                        index,
+                        account,
+                        f.target.view(),
+                        "".bytes(),
+                        f.hdr.view(),
+                        f.msg.view(),
+                        0,
+                        0,
+                        true,
+                        false,
+                    )?;
+                }
+            }
+        }
+        // The stream may be gone (a fired message cannot delete it, but stay safe).
+        if (index < this.streams.length) {
+            this.streams[index].schedRunning = false;
+            this.streams[index].schedAt = 0;
+            this.jsScheduleTimer(index, truncate<i64>(nowNs()));
+        }
+        return Ok();
+    }
+}

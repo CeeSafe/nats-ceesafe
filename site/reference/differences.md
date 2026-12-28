@@ -90,6 +90,9 @@ nats-server versions without them:
   Creating the same ephemeral consumer again under its name, with the `create` action, is not an error.
 - **Auth callout.** The signer of an encrypted answer is checked too. A user JWT that is not valid is refused at once.
 - **`-t`** creates no resolver directory and stores no `resolver_preload` accounts.
+- **Message schedules** (`allow_msg_schedules`) have three fixes of nats-server's main branch: a message that
+  another schedule sends to a schedule's subject replaces that schedule; a schedule whose message cannot be read for a
+  moment is kept; and a file stream that restarts goes on from where its schedules were.
 - **Several operators** may name the same system account, and each of them may delete accounts. If they name different
   ones, the server does not start: `system_account in operator JWTs must be identical`.
 
@@ -205,6 +208,8 @@ nats-server versions without them:
   batch whose write a stop cut short is applied again from the stream's log at the next start, by both servers.
 - **The first update of a consumer after a restart.** nats-server applies it but answers with the configuration from
   before it; nats-ceesafe answers with the new one.
+- **Time zones of message schedules** are read from the system once, when a stream first has schedules; a zone
+  file added to the system later is known after a restart. nats-server reads the zone's file each time.
 - **A start time with an offset of 24 hours or 60 minutes** (`+24:00`, `-01:60`) is refused as not a time. Go reads
   both: nats-server takes the second as `-02:00`, and fails on the first with `error creating store for consumer`.
 

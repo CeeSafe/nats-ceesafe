@@ -286,6 +286,10 @@ struct JsStream {
     expireAt: i64;
     /// A replicated stream's expiries its leader proposed and has not yet seen applied (the store's sdm pending).
     sdmPending: Vector<SdmPending>;
+    /// Its message schedules (MsgScheduling), the time of their next run (0 for none), and whether one runs.
+    schedules: Vector<MsgSched>;
+    schedAt: i64;
+    schedRunning: bool;
     /// A mirror's sync or the sources' (sourceInfo), the sources' last sequences stored (the store's
     /// SourcesState), and the next health check of the syncs (0 for none).
     syncs: Vector<JsSync>;
@@ -450,6 +454,9 @@ public struct JetStream {
     jsAccounts: Vector<bool>;
     /// Each account's limits, by tier ("" for all of them, else R1, R3 and so on; account_limits.cee).
     jsTiers: Vector<Vector<JsTier>>;
+    /// The system's time zones, read when a stream first schedules messages (schedules.cee).
+    zones: Vector<NamedZone>;
+    zonesLoaded: bool;
     /// In a cluster, each account's usage on the other servers, the tiers its usage has had, what this server last
     /// sent of it, and when the next usageTick is (account_limits.cee).
     jsRemote: Vector<RemoteUsage>;
@@ -883,13 +890,23 @@ async fn jetStreamWork(
                 Err(_) => { return Ok(); }
             }
         }
+        // A stream schedules messages: the system's time zones, read once before the next work.
+        if (state.jsZonesWanted()) {
+            let zones = await Async.blocking(() => loadAllZones());
+            match (state.jsZonesRead(zones)) {
+                Ok() => {}
+                Err(_) => { return Err(ServeError.NoMemory); }
+            }
+        }
         // The next inactive consumer's or stream expiry's time bounds the wait.
         let deletion = state.nextDeletion();
         let expiry = state.jsNextExpiryAll();
         let syncs = state.jsNextSyncAll();
         let metaAt = state.metaNext();
         let batchAt = state.jsNextBatchExpiry();
-        let nextA = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
+        let schedAt = state.jsNextScheduleAll();
+        let nextS = if (deletion == 0 || (expiry != 0 && expiry < deletion)) expiry else deletion;
+        let nextA = if (nextS == 0 || (schedAt != 0 && schedAt < nextS)) schedAt else nextS;
         let next0 = if (nextA == 0 || (batchAt != 0 && batchAt < nextA)) batchAt else nextA;
         let next1 = if (next0 == 0 || (syncs != 0 && syncs < next0)) syncs else next0;
         let next3 = if (next1 == 0 || (metaAt != 0 && metaAt < next1)) metaAt else next1;
@@ -1002,6 +1019,10 @@ async fn jetStreamWork(
             Err(_) => { return Err(ServeError.NoMemory); }
         }
         match (state.expireDue(truncate<i64>(nowNs()))) {
+            Ok() => {}
+            Err(_) => { return Err(ServeError.NoMemory); }
+        }
+        match (state.schedulesDue(truncate<i64>(nowNs()))) {
             Ok() => {}
             Err(_) => { return Err(ServeError.NoMemory); }
         }
@@ -1427,6 +1448,8 @@ impl JetStream {
             jsServerId: jsDup(serverId)?,
             jsAccountHash: Vector<Vector<u8>>.create(),
             jsTiers: Vector<Vector<JsTier>>.create(),
+            zones: Vector<NamedZone>.create(),
+            zonesLoaded: false,
             jsRemote: Vector<RemoteUsage>.create(),
             jsUsageTiers: Vector<Vector<String>>.create(),
             jsUsageSent: Vector<UsageSent>.create(),
@@ -2119,14 +2142,6 @@ impl JetStream {
             // A cluster places with it (createGroupForStream).
             given.unsupported.clear();
         }
-        // A setting a request may carry that this server would keep but not carry out (schedules): refused here,
-        // not at decoding, so a stream read back from a store still loads.
-        if (given.unsupported.view().length() == 0 && given.allowSchedules) {
-            given.unsupported = match (jsDup("allow_msg_schedules")) {
-                Ok(t) => t,
-                Err(_) => { return Err(jsNoMemory()); }
-            };
-        }
         // The account's streams, which a mirror or a source looks at: a cluster's assignments (checkStreamCfg's
         // getStream), as an origin may be on other servers only.
         var others = Vector<StreamCfg>.create();
@@ -2382,6 +2397,9 @@ impl JetStream {
             ttls: Vector<TtlEntry>.create(),
             expireAt: 0,
             sdmPending: Vector<SdmPending>.create(),
+            schedules: Vector<MsgSched>.create(),
+            schedAt: 0,
+            schedRunning: false,
             syncs: Vector<JsSync>.create(),
             srcState: Vector<SourceState>.create(),
             syncCheckAt: 0,
@@ -2559,6 +2577,7 @@ impl JetStream {
         this.streams[index].itr = itr;
         this.streams[index].rtr = rtr;
         let ttlsOn = checked.allowMsgTtl && !old.allowMsgTtl;
+        let schedulesOn = checked.allowSchedules && !old.allowSchedules;
         let sized = checked.maxMsgSize != old.maxMsgSize;
         let wasInterest = this.jsInterestOnly(index);
         this.streams[index].inbound.get().noAck.store(if (checked.noAck) 1 else 0);
@@ -2591,6 +2610,9 @@ impl JetStream {
             this.jsRecoverTtls(index)?;
         }
         this.jsNextExpiry(index);
+        if (schedulesOn) {
+            this.jsRecoverSchedules(index)?;
+        }
         return this.jsSyncUpdate(index, borrow old);
     }
 
@@ -3344,6 +3366,8 @@ impl JetStream {
         // A counter's message as stored: its value, and its sources (the counter step below).
         var countedHdr = Vector<u8>.create();
         var countedMsg = Vector<u8>.create();
+        // A schedule's header with the Nats-Rollup: sub its checks added.
+        var rolledHdr = Vector<u8>.create();
         var msg = body;
         // The client information an import added is not stored (processJetStreamMsg removes Nats-Request-Info): a
         // fast batch's message, and one a leader proposed with it, still has it here.
@@ -3480,16 +3504,15 @@ impl JetStream {
                 }
                 null => {}
             }
-            if (checks && !sourced && (jsHasHeader(hdr, "Nats-Schedule") || jsHasHeader(hdr, "Nats-Schedule-Next"))) {
-                return this.jsPubFail(account, reply, index, jsError(400, 10188, "message schedules is disabled"));
-            }
-            if (checks && !sourced && jsHasHeader(hdr, "Nats-Scheduler")) {
-                return this.jsPubFail(
-                    account,
-                    reply,
-                    index,
-                    jsError(400, 10212, "message schedules invalid scheduler"),
-                );
+            if (checks && !sourced) {
+                match (this.jsScheduleCheck(index, subject, hdr, null)?) {
+                    SchedCheck.Pass(_) => {}
+                    SchedCheck.Refused(e) => { return this.jsPubFail(account, reply, index, e); }
+                    SchedCheck.Rolled(h) => {
+                        rolledHdr = h;
+                        hdr = rolledHdr.view();
+                    }
+                }
             }
             if (checks && !sourced && jsHasHeader(hdr, "Nats-Stream-Source")) {
                 return this.jsPubFail(
@@ -3522,7 +3545,7 @@ impl JetStream {
                 }
                 return this.jsPubFail(account, reply, index, jsError(400, 10070, d.view()));
             }
-            let rollup = jsHeader(hdr, "Nats-Rollup")?;
+            let rollup = jsRollup(hdr)?;
             if (rollup.length > 0) {
                 if (checks && !sourced && (!this.streams[index].cfg.allowRollup || this.streams[index].cfg.denyPurge)) {
                     return this.jsPubFail(account, reply, index, jsError(500, 10111, "rollup not permitted"));
@@ -3586,6 +3609,7 @@ impl JetStream {
             Retention.Interest => true,
             _ => false,
         };
+        let rollupPurge = this.streams[index].cfg.allowRollup && !this.streams[index].cfg.denyPurge;
         // updateJetStreamEvent: the subject and the interest; a trace-only message goes no further.
         if (this.jsTrace.isSome() && !this.jsApplying) {
             let noInterest = interestOnly && !this.jsConsumersWant(index, subject);
@@ -3625,11 +3649,14 @@ impl JetStream {
                     return Err(RouterError.NoMemory);
                 }
             }
-            if (rollupSub || rollupAll) {
-                match (this.streams[index].store.purgeEx(if (rollupSub) subject else "".bytes(), 0, 0)) {
-                    Ok(_) => {}
-                    Err(_) => { return Err(RouterError.NoMemory); }
+            if (rollupPurge) {
+                if (rollupSub || rollupAll) {
+                    match (this.streams[index].store.purgeEx(if (rollupSub) subject else "".bytes(), 0, 0)) {
+                        Ok(_) => {}
+                        Err(_) => { return Err(RouterError.NoMemory); }
+                    }
                 }
+                this.jsSchedulePurge(index, hdr)?;
                 this.jsStoreEvents(index)?;
             }
             return this.jsPubAck(account, reply, index, seq, false);
@@ -3717,6 +3744,7 @@ impl JetStream {
         this.jsSignal(index, seq, subject);
         this.jsTrackSource(index, storedHdr);
         this.jsTrackTtl(index, seq, now, ttl)?;
+        this.jsTrackSchedule(index, seq, subject, storedHdr, now, true)?;
         this.streams[index].lastMsgId = msgId;
         if (this.streams[index].lastMsgId.length > 0 && this.streams[index].cfg.duplicates > 0) {
             var id = Vector<u8>.create();
@@ -3725,17 +3753,21 @@ impl JetStream {
                 return Err(RouterError.NoMemory);
             }
         }
-        // processJetStreamMsgWithRollup: the subject's (or the stream's) other messages go.
-        if (rollupSub) {
-            match (this.streams[index].store.purgeEx(subject, 0, 1)) {
-                Ok(_) => {}
-                Err(_) => { return Err(RouterError.NoMemory); }
+        // processJetStreamMsgWithRollup, when the stream allows roll-ups and purges: the subject's (or the
+        // stream's) other messages go, and a one-off schedule that fired.
+        if (rollupPurge) {
+            if (rollupSub) {
+                match (this.streams[index].store.purgeEx(subject, 0, 1)) {
+                    Ok(_) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
+            } else if (rollupAll) {
+                match (this.streams[index].store.purgeEx("".bytes(), 0, 1)) {
+                    Ok(_) => {}
+                    Err(_) => { return Err(RouterError.NoMemory); }
+                }
             }
-        } else if (rollupAll) {
-            match (this.streams[index].store.purgeEx("".bytes(), 0, 1)) {
-                Ok(_) => {}
-                Err(_) => { return Err(RouterError.NoMemory); }
-            }
+            this.jsSchedulePurge(index, storedHdr)?;
         }
         // Republished by the stream's leader only.
         if (rpSubject.length > 0 && !this.jsQuiet) {
@@ -4081,6 +4113,9 @@ impl JetStream {
             ttls: Vector<TtlEntry>.create(),
             expireAt: 0,
             sdmPending: Vector<SdmPending>.create(),
+            schedules: Vector<MsgSched>.create(),
+            schedAt: 0,
+            schedRunning: false,
             syncs: Vector<JsSync>.create(),
             srcState: Vector<SourceState>.create(),
             syncCheckAt: 0,
@@ -4100,6 +4135,7 @@ impl JetStream {
             this.jsRecoverTtls(index)?;
         }
         this.jsNextExpiry(index);
+        this.jsRecoverSchedules(index)?;
         this.jsRebuildDedupe(index)?;
         while (consumers.length > 0) {
             let fc = consumers.remove(0);
