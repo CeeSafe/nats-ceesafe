@@ -7453,6 +7453,8 @@ subject the stream stores (after its `subject_transform`) and settled it under t
 transform it was never settled. With nats-ceesafe leading, every publish with Nats-Expected-Last-Subject-Sequence after
 the first was refused (10164), and `discard: new` limits were reached early. `inflightmap.py` (new): an R3 stream with
 a transform, the leader on each server: 1.1.2 18 differences in csc and nsc, the new build 45 the same.
+1.1.3 is 1.1.2 with this fix alone (branch `release-1.1.3`, 90396b3), released on 2026-12-28: unit tests, the sweep and
+the 18 suites on Linux, CI on both, `inflightmap.py` 45 the same, and the published image's binary.
 
 Checked: `counter.py` (new) against nats-server: one server 61 the same; clusters of nats-ceesafe alone and mixed both
 ways, R1 streams 202 + 101 and R3 streams (also `replicas`: the leader on each server, 22 increments in flight, a

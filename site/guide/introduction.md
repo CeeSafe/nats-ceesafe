@@ -48,7 +48,7 @@ results compared. [How it is checked](/reference/how-it-is-checked) describes th
 
 ## Status
 
-Version 1.0.0 was released on 2026-12-10, fifteen fixes for it (1.0.1 to 1.0.15) by 2026-12-25, and 1.1.0, the first release since with new features, on 2026-12-27, with two fixes for it (1.1.1 and 1.1.2) the same day. It serves core NATS, accounts and JWTs, TLS, clusters, gateways, leaf
+Version 1.0.0 was released on 2026-12-10, fifteen fixes for it (1.0.1 to 1.0.15) by 2026-12-25, and 1.1.0, the first release since with new features, on 2026-12-27, with fixes for it (1.1.1 to 1.1.3) in the days after. It serves core NATS, accounts and JWTs, TLS, clusters, gateways, leaf
 nodes, JetStream on one server and in clusters, key-value and object stores, MQTT and WebSocket. Clustered JetStream
 is marked experimental. [Releases](/reference/releases) lists every version, and
 [Not supported yet](/reference/not-supported) lists what is refused.

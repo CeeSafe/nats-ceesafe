@@ -29,7 +29,8 @@ security fix for the logins of leaf nodes (branch `release-1.0.15`), on 2026-12-
 after 1.0, on 2026-12-27 (tag `v1.1.0`, image `vkuttyp/nats-ceesafe:1.1.0`), and 1.1.1, a fix for atomic batches on replicated
 streams in clusters with nats-server (branch `release-1.1.1`), the same day (tag `v1.1.1`, image `vkuttyp/nats-ceesafe:1.1.1`), and 1.1.2, an import's client information no
 longer kept on replicated streams in clusters with nats-server (branch `release-1.1.2`), the same day (tag `v1.1.2`, image
-`vkuttyp/nats-ceesafe:1.1.2`). This plan says what each release holds, what has to change in the
+`vkuttyp/nats-ceesafe:1.1.2`), and 1.1.3, replicated streams with a subject transform (branch `release-1.1.3`), on 2026-12-28
+(tag `v1.1.3`, image `vkuttyp/nats-ceesafe:1.1.3`). This plan says what each release holds, what has to change in the
 repository before the first one, and what must pass before any release is cut. The decisions it needs from the
 owner are listed at the end.
 
@@ -64,6 +65,7 @@ phase's "done when". The version is nats-ceesafe's own. The INFO line keeps adve
 | **1.1.0** | `main` after 1.0, steps 1 to 120 (PLAN.md; ROADMAP.md, R1): new features, and every fix of 1.0.1 to 1.0.15. | The every-release gates and those added for 1.0, with an upgrade in place from 1.0.14 and back, on one server and in a cluster (`upgrade110.py`, `upgradekeys.py`). |
 | **1.1.1** | Atomic batches on replicated streams (PLAN.md, after 1.1.0, step 121), alone. | Unit tests and the alloc sweep on macOS and Linux, the conformance suites on Linux and in CI on both; the batch probes (`atomicbatch.py`, `batchloss110.py` with the repair of a 1.1.0 copy) on macOS; the published image. |
 | **1.1.2** | Nats-Request-Info removed from applied messages (PLAN.md, after 1.1.0, step 122's fix), alone. | Unit tests and the alloc sweep and the conformance suites on Linux, CI on both; `reqinfo.py` on macOS; the published image. |
+| **1.1.3** | What a replicated stream's leader has in flight settled under the stored subject (PLAN.md, after 1.1.0, step 123's fix), alone. | Unit tests and the alloc sweep and the conformance suites on Linux, CI on both; `inflightmap.py` on macOS; the published image. |
 
 **Where it stands (2026-12-07):** phase 4's done-when held on 2026-12-06 and phase 5's on 2026-12-07 (PLAN.md,
 "where it stands" for each). 0.2.0 was not cut in between, so `main` now holds both. The gates below have been run on

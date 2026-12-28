@@ -9,6 +9,7 @@ that phase's completion criteria.
 
 | Release | Date | What it held | Docker image |
 |---|---|---|---|
+| [1.1.3](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.3) | 2026-12-28 | Fix: a replicated stream with a `subject_transform` that this server leads no longer refuses `Nats-Expected-Last-Subject-Sequence` after the first message, nor reaches `discard: new` limits early. Nothing else changes from 1.1.2. | `vkuttyp/nats-ceesafe:1.1.3` |
 | [1.1.2](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.2) | 2026-12-27 | Fix: in a cluster with nats-server, a replicated stream's copy on this server no longer keeps the client information a service import with `share` adds (`Nats-Request-Info`). Nothing else changes from 1.1.1. | `vkuttyp/nats-ceesafe:1.1.2` |
 | [1.1.1](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.1) | 2026-12-27 | Fix: in a cluster with nats-server, a stream of several replicas with `allow_atomic` keeps the same messages on every server; such streams can now be made here too. Nothing else changes from 1.1.0. | `vkuttyp/nats-ceesafe:1.1.1` |
 | [1.1.0](https://github.com/CeeSafe/nats-ceesafe/releases/tag/v1.1.0) | 2026-12-27 | New features: message tracing, auth callout, subject mappings, reload of accounts, consumer pause and priority groups, atomic batch publish, `sync`, the server's JetStream limits, more monitoring, and TLS without OpenSSL. Every fix of 1.0.1 to 1.0.15. | `vkuttyp/nats-ceesafe:1.1.0` |
@@ -37,6 +38,15 @@ WebSocket, and were checked and released together in 0.3.0.
 
 Each release's notes on GitHub list what it does not do yet, the known differences from nats-server, the toolchain
 it was built with, and how it was checked.
+
+## 1.1.3: replicated streams with a subject transform
+
+A replicated stream's leader keeps track of the messages it has sent to the other servers and they have not yet
+stored. With a stream `subject_transform`, nats-ceesafe never cleared them, in every release before this one. While it
+led such a stream, a publish with `Nats-Expected-Last-Subject-Sequence` after the first on a subject was refused
+(`wrong last sequence`, 10164), and `discard: new` limits were reached early. No message was lost or changed.
+
+**Upgrade if a replicated stream has a `subject_transform`.**
 
 ## 1.1.2: an import's client information on replicated streams
 
